@@ -1,0 +1,50 @@
+struct RpcExport {
+    mod_name: atom,
+    fun_name: atom,
+    arity: u64
+}
+
+quorum_size(total_nodes: u64): u64 ->
+    (total_nodes / 2) + 1.
+
+is_export_allowed(exports: Vec<RpcExport>, m: atom, f: atom, arity: u64): bool ->
+    for item in &exports {
+        if item.mod_name == m andalso item.fun_name == f andalso item.arity == arity ->
+            return true
+        end
+    },
+    false.
+
+simulate_camp_call(
+    exports: Vec<RpcExport>,
+    allowed_atoms: Vec<atom>,
+    reachable: bool,
+    m: atom,
+    f: atom,
+    tag: atom,
+    score: i64
+): Result<i64, String> ->
+    if not reachable -> return Err("nodedown") end,
+    if not lists:member(allowed_atoms, tag) -> return Err("atom_not_whitelisted") end,
+    if not is_export_allowed(exports, m, f, 2) -> return Err("export_denied") end,
+    Ok(score).
+
+main(): Result<{i64, bool, bool}, String> ->
+    exports: Vec<RpcExport> = vec:new(),
+    vec:push(exports, RpcExport { mod_name: 'camp_rpc', fun_name: 'ping_score', arity: 2 }),
+    whitelist: Vec<atom> = vec:new(),
+    vec:push(whitelist, 'survivor_ok'),
+    vec:push(whitelist, 'heartbeat'),
+    ok_score = simulate_camp_call(clone(exports), clone(whitelist), true, 'camp_rpc', 'ping_score', 'survivor_ok', 42)?,
+    blocked_fn = result:is_err(simulate_camp_call(clone(exports), clone(whitelist), true, 'camp_rpc', 'secret_hatch', 'survivor_ok', 42)),
+    blocked_atom = result:is_err(simulate_camp_call(clone(exports), clone(whitelist), true, 'camp_rpc', 'ping_score', 'untrusted_atom', 42)),
+    camp_reachability = [true, true, false],
+    acks: u64 = 0,
+    for alive in camp_reachability {
+        res = simulate_camp_call(clone(exports), clone(whitelist), alive, 'camp_rpc', 'ping_score', 'heartbeat', 1),
+        if result:is_ok(res) -> acks += 1 end
+    },
+    need = quorum_size(3),
+    io:println_u64(need),
+    io:println_u64(acks),
+    Ok({ok_score, blocked_fn andalso blocked_atom, acks >= need}).

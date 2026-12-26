@@ -1,0 +1,50 @@
+enum Outcome { Complete, Retry(i64), Failed(String) }
+
+quantity(text: String): Result<i64, String> ->
+    {amount, rest} = string:to_integer(text)?,
+    if
+        rest != "" -> Err("unexpected suffix");
+        amount <= 0 -> Err("quantity must be positive");
+        _ -> Ok(amount)
+    end.
+
+order_cost_with_audit(audit: u64, text: String, unit_price: i64): Result<i64, String> ->
+    defer { _ = std::atomic::store_u64(audit, 1) },
+    defer { _ = std::atomic::store_u64(audit, 2) },
+    amount = quantity(text)?,
+    Ok(amount * unit_price).
+
+perform(id: u64, attempt: u64): Result<u64, String> ->
+    if
+        id == 2 andalso attempt == 1 -> Err("temporary failure");
+        id == 3 -> Err("task failed");
+        _ -> Ok(id)
+    end.
+
+decide(id: u64, attempt: u64): Outcome ->
+    case perform(id, attempt) of
+        Ok(_) -> Outcome::Complete;
+        Err(reason) -> if attempt < 2 -> Outcome::Retry(50); _ -> Outcome::Failed(reason) end
+    end.
+
+describe(outcome: Outcome): String ->
+    case outcome of
+        Outcome::Complete -> "done";
+        Outcome::Retry(_) -> "retry";
+        Outcome::Failed(reason) -> reason
+    end.
+
+main(): Result<Vec<String>, String> ->
+    audit = std::atomic::new_u64(0)?,
+    ok_cost = order_cost_with_audit(audit, "3", 7)?,
+    bad_cost = order_cost_with_audit(audit, "3kg", 7),
+    cleanup_flag = std::atomic::load_u64(audit)?,
+    io:println_i64(ok_cost),
+    io:println_u64(cleanup_flag),
+    assert(result:is_err(bad_cost)),
+    outcomes: Vec<String> = vec:new(),
+    vec:push(outcomes, describe(decide(1, 1))),
+    vec:push(outcomes, describe(decide(2, 1))),
+    vec:push(outcomes, describe(decide(2, 2))),
+    vec:push(outcomes, describe(decide(3, 2))),
+    Ok(outcomes).

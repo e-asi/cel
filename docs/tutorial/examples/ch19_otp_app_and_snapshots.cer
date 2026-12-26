@@ -1,0 +1,51 @@
+app_def(name: String, deps: Vec<String>): application::Definition ->
+    application::Definition {
+        app: application:with_env(application:spec(name, "1.0.0"), "snapshot_schema", "1"),
+        dependencies: deps,
+        launch: fn(): Result<bool, String> -> Ok(true) end,
+        shutdown: fn(): Result<bool, String> -> Ok(true) end
+    }.
+
+restore_pending_ids(snapshot_json: String): Result<Vec<u64>, String> ->
+    doc = json:parse(snapshot_json)?,
+    version = case json:get(clone(doc), "version") of
+        Some(v) -> json:as_u64(v);
+        None -> None
+    end,
+    case version of
+        Some(1) -> _ = 1;
+        _ -> return Err("unsupported snapshot version")
+    end,
+    tasks_arr = case json:get(doc, "tasks") of
+        Some(arr) -> arr;
+        None -> return Err("missing tasks array")
+    end,
+    total = option:unwrap_or(json:size(clone(tasks_arr)), 0),
+    pending: Vec<u64> = vec:new(),
+    for idx in 0..total {
+        case json:at(clone(tasks_arr), idx) of
+            Some(item) ->
+                id_opt = case json:get(clone(item), "id") of Some(x) -> json:as_u64(x); None -> None end,
+                st_opt = case json:get(item, "status") of Some(s) -> json:as_str(s); None -> None end,
+                case {id_opt, st_opt} of
+                    {Some(id), Some("pending")} -> vec:push(pending, id);
+                    {Some(id), Some("retry")} -> vec:push(pending, id);
+                    _ -> _ = 0
+                end;
+            None -> _ = 0
+        end
+    },
+    Ok(pending).
+
+main(): Result<Vec<u64>, String> ->
+    _ = application:load(app_def("storage_core", vec:new()))?,
+    deps: Vec<String> = vec:new(),
+    vec:push(deps, "storage_core"),
+    _ = application:load(app_def("scheduler_app", deps))?,
+    boot_order = application:ensure_all_started("scheduler_app")?,
+    io:println(string:join(boot_order, " -> ")),
+    snap = "{\"version\":1,\"tasks\":[{\"id\":1,\"status\":\"done\"},{\"id\":2,\"status\":\"retry\"},{\"id\":3,\"status\":\"pending\"}]}",
+    restored = restore_pending_ids(snap)?,
+    _ = application:stop_application("scheduler_app")?,
+    _ = application:stop_application("storage_core")?,
+    Ok(restored).

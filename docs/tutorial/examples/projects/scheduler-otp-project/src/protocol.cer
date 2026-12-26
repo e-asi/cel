@@ -1,0 +1,70 @@
+module protocol.
+import scheduler.
+import snapshot.
+export [listen/2].
+
+struct Reply {
+    value: Json,
+    stop_requested: bool
+}
+
+dispatch(document: Json, service: ActorRef<Scheduler>): Result<Json, String> ->
+    op = text(clone(document), "op")?,
+    case op of
+        "status" -> Ok(view(call(service, Scheduler::Tasks())));
+        "schedule" ->
+            id = uint(clone(document), "id")?,
+            delay = case json:as_i64(field(document, "delay_ms")?) of
+                Some(v) -> v;
+                None -> return Err("delay_ms must be an integer")
+            end,
+            if delay < 0 orelse delay > 60000 -> return Err("delay_ms must be in 0..60000") end,
+            now = timer:unix_ms(),
+            _ = call(service, Scheduler::Submit(id, now + delay))?,
+            Ok(json:bool(true));
+        "cancel" ->
+            Ok(json:bool(call(service, Scheduler::Cancel(uint(document, "id")?))));
+        _ -> Err("unknown operation")
+    end.
+
+read_action(packet: Binary, service: ActorRef<Scheduler>): Result<Reply, String> ->
+    document = json:parse(binary:to_utf8(packet)?)?,
+    if string:eq(text(clone(document), "op")?, "stop") ->
+        return Ok(Reply { value: json:bool(true), stop_requested: true })
+    end,
+    Ok(Reply { value: dispatch(document, service)?, stop_requested: false }).
+
+handle(socket: u64, service: ActorRef<Scheduler>): Result<bool, String> ->
+    packet = case tcp:recv_packet_timeout(socket, tcp::Packet::Line, 4096, 3000)? of
+        Some(bytes) -> bytes;
+        None -> return Ok(false)
+    end,
+    action = read_action(packet, service),
+    response: Map<String, Json> = #{},
+    shutdown = case action of
+        Ok(reply) ->
+            maps:put(response, "result", reply.value),
+            reply.stop_requested;
+        Err(error) ->
+            maps:put(response, "error", json:str(error)),
+            false
+    end,
+    chunks = [string:to_binary(json:stringify(json:object(response))), <<"\n"/utf8>>],
+    sent = tcp:write_vectored_timeout(socket, chunks, 3000),
+    if shutdown -> return Ok(true) end,
+    _ = sent?,
+    Ok(false).
+
+listen(port: String, service: ActorRef<Scheduler>): Result<bool, String> ->
+    listener = tcp:listen(string:join(["127.0.0.1:", port], ""))?,
+    defer { _ = tcp:close(listener) },
+    while true {
+        socket = tcp:accept_timeout(listener, 60000)?,
+        outcome = handle(socket, service),
+        _ = tcp:close(socket),
+        case outcome of
+            Ok(true) -> return Ok(true);
+            _ -> _ = 0
+        end
+    },
+    Ok(false).

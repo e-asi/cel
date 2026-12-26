@@ -1,0 +1,141 @@
+behaviour(gen_server).
+
+struct Waiter {
+    caller: gen_server::From<Result<String, atom>>,
+    job: String
+}
+
+struct State {
+    booted: bool,
+    limit: u64,
+    in_flight: u64,
+    waiters: queue::Queue<Waiter>
+}
+
+enum Call {
+    RunNow(String) -> Result<String, atom>,
+    SyncQueue(String) -> Result<String, atom>,
+    Stats -> {bool, u64, u64}
+}
+
+enum Cast {
+    WorkerFinished
+}
+
+spawn_pool_worker(pool_pid: Pid, caller: Option<gen_server::From<Result<String, atom>>>, job: String): void ->
+    _ = spawn(fn[pool_pid: Pid, caller: Option<gen_server::From<Result<String, atom>>>, job: String]() ->
+        timer:sleep(10),
+        case caller of
+            Some(from_handle) ->
+                done_reply: Result<String, atom> = Ok(string:join(["done:", job], "")),
+                _ = gen_server:reply_to(from_handle, done_reply);
+            None ->
+                _ = 0
+        end,
+        gen_server:cast(pool_pid, Cast::WorkerFinished)
+    end).
+
+init(limit: u64): gen_server::Init<State> ->
+    q: queue::Queue<Waiter> = queue:new(),
+    gen_server:init_continue(
+        State { booted: false, limit: limit, in_flight: 0, waiters: q },
+        'attach_worker_sup'
+    ).
+
+handle_continue(tag: atom, state: State): gen_server::CastResult<State> ->
+    case tag of
+        'attach_worker_sup' ->
+            gen_server:noreply(State {
+                booted: true,
+                limit: state.limit,
+                in_flight: state.in_flight,
+                waiters: clone(state.waiters)
+            });
+        _ ->
+            gen_server:noreply(state)
+    end.
+
+handle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->
+    case req of
+        Call::RunNow(job) ->
+            if state.in_flight >= state.limit ->
+                full_reply: Result<String, atom> = Err('noalloc'),
+                gen_server:reply(full_reply, state)
+            ; _ ->
+                spawn_pool_worker(self(), None, clone(job)),
+                ok_reply: Result<String, atom> = Ok(string:join(["accepted:", job], "")),
+                gen_server:reply(ok_reply, State {
+                    booted: state.booted,
+                    limit: state.limit,
+                    in_flight: state.in_flight + 1,
+                    waiters: clone(state.waiters)
+                })
+            end;
+        Call::SyncQueue(job) ->
+            typed_from = gen_server:bind_from(req, from),
+            if state.in_flight < state.limit ->
+                spawn_pool_worker(self(), Some(typed_from), job),
+                gen_server:noreply(State {
+                    booted: state.booted,
+                    limit: state.limit,
+                    in_flight: state.in_flight + 1,
+                    waiters: clone(state.waiters)
+                })
+            ; _ ->
+                next_q = queue:push(clone(state.waiters), Waiter { caller: typed_from, job: job }),
+                gen_server:noreply(State {
+                    booted: state.booted,
+                    limit: state.limit,
+                    in_flight: state.in_flight,
+                    waiters: next_q
+                })
+            end;
+        Call::Stats ->
+            gen_server:reply({state.booted, state.in_flight, queue:size(clone(state.waiters))}, state)
+    end.
+
+handle_cast(msg: Cast, state: State): gen_server::CastResult<State> ->
+    case msg of
+        Cast::WorkerFinished ->
+            {next_q, maybe_waiter} = queue:pop(clone(state.waiters)),
+            case maybe_waiter of
+                Some(w) ->
+                    spawn_pool_worker(self(), Some(w.caller), w.job),
+                    gen_server:noreply(State {
+                        booted: state.booted,
+                        limit: state.limit,
+                        in_flight: state.in_flight,
+                        waiters: next_q
+                    });
+                None ->
+                    next_active = if state.in_flight > 0 -> state.in_flight - 1; _ -> 0 end,
+                    gen_server:noreply(State {
+                        booted: state.booted,
+                        limit: state.limit,
+                        in_flight: next_active,
+                        waiters: next_q
+                    })
+            end
+    end.
+
+handle_info(_info: gen_server::Info, state: State): gen_server::CastResult<State> ->
+    gen_server:noreply(state).
+
+main(): String ->
+    pool = result:unwrap_or(start_link(1), self()),
+    first = case gen_server:call(pool, Call::RunNow("job_a")) of
+        Ok(Ok(s)) -> s;
+        _ -> "unexpected"
+    end,
+    io:println(first),
+    second = case gen_server:call(pool, Call::RunNow("job_b")) of
+        Ok(Err('noalloc')) -> "overloaded:noalloc";
+        _ -> "unexpected"
+    end,
+    io:println(second),
+    queued = case gen_server:call(pool, Call::SyncQueue("job_c"), 2000) of
+        Ok(Ok(s)) -> s;
+        _ -> "timeout"
+    end,
+    _ = process:exit(pool, 'normal'),
+    queued.

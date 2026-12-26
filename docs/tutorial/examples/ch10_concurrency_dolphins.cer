@@ -1,0 +1,29 @@
+dolphin_loop(): void ->
+    receive
+        {from, 'do_a_flip'} ->
+            from ! "How about no?",
+            dolphin_loop();
+        {from, 'fish'} ->
+            from ! "So long and thanks for all the fish!";
+        _ ->
+            dolphin_loop()
+    end.
+
+ask_dolphin(dolphin: Pid, trick: atom): String ->
+    dolphin ! {self(), trick},
+    receive
+        reply: String -> reply
+    after 1000 ->
+        "dolphin swam away"
+    end.
+
+main(): String ->
+    dolphin = spawn(fn() -> dolphin_loop() end),
+    first = ask_dolphin(dolphin, 'do_a_flip'),
+    io:println(first),
+    slot_ok = case process:info(self()) of
+        Some(inf) -> inf.memory_bytes >= 320;
+        None -> false
+    end,
+    io:println(if slot_ok -> "c1m-slot-ok"; _ -> "missing-info" end),
+    ask_dolphin(dolphin, 'fish').

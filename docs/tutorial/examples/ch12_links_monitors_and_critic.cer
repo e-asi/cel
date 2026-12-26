@@ -1,0 +1,54 @@
+as_ref(r: Ref): Ref -> r.
+
+critic_loop(): void ->
+    receive
+        {from, req_ref, artist, album} ->
+            verdict = if
+                string:eq(clone(artist), "Rage Against the Turing Machine") -> "Unit Testify!";
+                string:eq(artist, "Johnny Crash") andalso string:eq(album, "The Token Ring of Fire") -> "Simply incredible.";
+                _ -> "They are terrible!"
+            end,
+            from ! {as_ref(req_ref), verdict},
+            critic_loop();
+        'shutdown' ->
+            true
+    end.
+
+judge_album(critic: Pid, artist: String, album: String): String ->
+    mref = process:monitor(critic),
+    req_ref = process:make_ref(),
+    critic ! {self(), req_ref, artist, album},
+    ans = receive
+        {^req_ref, review} -> string:trim(review);
+        {'DOWN', ^mref, ^critic, _} -> "critic crashed mid-review"
+    after 1000 ->
+        "review timeout"
+    end,
+    _ = process:demonitor(mref, true),
+    ans.
+
+main(): String ->
+    old_trap = trap_exit(true),
+    me = self(),
+    stubborn = spawn_link(fn[me: Pid]() ->
+        _ = trap_exit(true),
+        me ! {'ready', self()},
+        receive 'never' -> true end
+    end),
+    _ = receive {'ready', ^stubborn} -> true after 1000 -> false end,
+    _ = process:exit(stubborn, 'kill'),
+    kill_downgraded = receive
+        {'EXIT', ^stubborn, 'killed'} -> true
+    after 1000 ->
+        false
+    end,
+    io:println(if kill_downgraded -> "killed-downgrade-ok"; _ -> "unexpected" end),
+    dead_critic = spawn(fn() -> process:exit_self('stage_collapse') end),
+    timer:sleep(5),
+    io:println(judge_album(dead_critic, "Johnny Crash", "The Token Ring of Fire")),
+    live_critic = spawn_link(fn() -> critic_loop() end),
+    review = judge_album(live_critic, "Johnny Crash", "The Token Ring of Fire"),
+    live_critic ! 'shutdown',
+    _ = receive {'EXIT', ^live_critic, 'normal'} -> true after 1000 -> false end,
+    _ = trap_exit(old_trap),
+    review.

@@ -76,14 +76,40 @@
 .guide-index { font-size: .72rem; }
 .guide-select-label { display: none; }
 .guide-article { min-width: 0; }
-.guide-crumb { color: var(--muted); font-size: .79rem; margin-bottom: 1rem; }
+.guide-crumb { color: var(--muted); font-size: .79rem; margin-bottom: 1rem; display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
 .guide-crumb a, .guide-project { text-underline-offset: .22em; }
+.guide-doc-badge {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: .74rem;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: .15rem .48rem;
+}
 .guide-article h1 { font-size: clamp(2rem, 4.2cqi, 3.15rem); }
 .guide-intro { margin: .95rem 0; }
 .guide-prose { line-height: 1.85; margin: .6rem 0 1rem; overflow-wrap: anywhere; }
+.guide-cool {
+  margin: 1.45rem 0 1.65rem;
+  padding: 1rem 1.25rem;
+  background: var(--surface);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 6px 6px 0;
+}
+.guide-cool-title {
+  margin: 0 0 .35rem;
+  font-size: .82rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.guide-cool p { margin: 0; font-size: .95rem; line-height: 1.78; }
 .guide-practice, .guide-local, .guide-workshop { margin-top: 2rem; }
 .guide-workshop > .text-link { display: inline-block; margin-block-start: .9rem; }
-.guide-sample .site-code { max-height: 26rem; overflow: auto; line-height: 1.75; }
+.guide-sample .site-code { max-height: 28rem; overflow: auto; line-height: 1.75; }
 .guide-sample .code-edit { min-height: 44px; }
 .guide-expected {
   border-bottom: 1px solid var(--line);
@@ -137,6 +163,7 @@
     color: var(--ink);
     font: inherit;
   }
+  .guide-doc-badge { margin-left: 0; }
 }
 @media (pointer: coarse) {
   .guide-select-label select { font-size: 16px; }

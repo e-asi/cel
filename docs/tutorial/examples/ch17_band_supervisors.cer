@@ -1,0 +1,75 @@
+actor Musician {
+    state { notes_played: u64 = 0 }
+
+    Play(): u64 ->
+        state.notes_played += 1,
+        state.notes_played.
+
+    Count(): u64 ->
+        state.notes_played.
+
+    SnapString(): u64 ->
+        state.notes_played / 0.
+}
+
+actor CalmBandSup {
+    state { members: Vec<ChildRef<Musician>> = vec_new() }
+
+    Rehearse(): Vec<u64> ->
+        flags = supervisor:flags(supervisor::Strategy::OneForOne, 3, 5),
+        state.members = supervisor:start(CalmBandSup, flags, Musician, [
+            supervisor:with_shutdown(supervisor:permanent_child("singer"), 500),
+            supervisor:with_shutdown(supervisor:transient_child("drummer"), 500)
+        ]),
+        singer = child(state.members[0], Musician),
+        drummer = child(state.members[1], Musician),
+        _ = call(singer, Musician::Play()),
+        _ = call(singer, Musician::Play()),
+        _ = call(drummer, Musician::Play()),
+        mon = monitor(drummer, Musician),
+        r = request(drummer, Musician::SnapString()),
+        _ = receive(r, Musician::SnapString, 1000),
+        _ = down(mon, Musician),
+        _ = child_ready(state.members[1], Musician, 2000),
+        new_drummer = child(state.members[1], Musician),
+        s_after = call(singer, Musician::Count()),
+        d_after = call(new_drummer, Musician::Count()),
+        _ = supervisor:stop(CalmBandSup),
+        [s_after, d_after].
+}
+
+actor AngryBandSup {
+    state { members: Vec<ChildRef<Musician>> = vec_new() }
+
+    Rehearse(): Vec<u64> ->
+        flags = supervisor:flags(supervisor::Strategy::OneForAll, 3, 5),
+        state.members = supervisor:start(AngryBandSup, flags, Musician, [
+            supervisor:with_shutdown(supervisor:permanent_child("singer"), 500),
+            supervisor:with_shutdown(supervisor:permanent_child("drummer"), supervisor:brutal_kill())
+        ]),
+        singer = child(state.members[0], Musician),
+        drummer = child(state.members[1], Musician),
+        _ = call(singer, Musician::Play()),
+        _ = call(singer, Musician::Play()),
+        mon = monitor(drummer, Musician),
+        r = request(drummer, Musician::SnapString()),
+        _ = receive(r, Musician::SnapString, 1000),
+        _ = down(mon, Musician),
+        _ = child_ready(state.members[0], Musician, 2000),
+        _ = child_ready(state.members[1], Musician, 2000),
+        new_singer = child(state.members[0], Musician),
+        new_drummer = child(state.members[1], Musician),
+        s_after = call(new_singer, Musician::Count()),
+        d_after = call(new_drummer, Musician::Count()),
+        _ = supervisor:stop(AngryBandSup),
+        [s_after, d_after].
+}
+
+main(): {Vec<u64>, Vec<u64>} ->
+    calm = spawn(CalmBandSup),
+    calm_counts = call(calm, CalmBandSup::Rehearse()),
+    stop(calm, CalmBandSup),
+    angry = spawn(AngryBandSup),
+    angry_counts = call(angry, AngryBandSup::Rehearse()),
+    stop(angry, AngryBandSup),
+    {calm_counts, angry_counts}.

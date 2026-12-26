@@ -6,6 +6,7 @@
     "api:sync": "node scripts/sync-api.mjs",
     "api:check": "node scripts/check-api.mjs",
     "docs:sync": "node scripts/sync-docs.mjs",
+    "tutorial:check": "node scripts/check-tutorial.mjs",
     "build": "tsc --project tsconfig.json",
     "check": "tsc --project tsconfig.json --noEmit",
     "start": "node serve.mjs",

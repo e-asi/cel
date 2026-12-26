@@ -1,0 +1,21 @@
+import pool.
+
+test_ppool_rejects_when_saturated_and_drains_sync_queue(): bool ->
+    srv = case pool:start_link(1) of
+        Ok(pid) -> pid;
+        Err(_) -> return false
+    end,
+    defer { _ = process:exit(srv, 'normal') },
+    first_ok = case gen_server:call(srv, pool::Call::RunNow("j1")) of
+        Ok(Ok(_)) -> true;
+        _ -> false
+    end,
+    second_noalloc = case gen_server:call(srv, pool::Call::RunNow("j2")) of
+        Ok(Err('noalloc')) -> true;
+        _ -> false
+    end,
+    third_done = case gen_server:call(srv, pool::Call::SyncQueue("j3"), 2000) of
+        Ok(Ok(s)) -> string:eq(s, "done:j3");
+        _ -> false
+    end,
+    first_ok andalso second_noalloc andalso third_done.

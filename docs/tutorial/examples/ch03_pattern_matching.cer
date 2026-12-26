@@ -1,0 +1,23 @@
+latency(0: i64): String -> "no sample";
+latency(ms: i64): String when ms < 0 -> "invalid";
+latency(ms: i64): String when ms < 100 -> "fast";
+latency(_: i64): String -> "slow".
+
+verify_tagged(expected_tag: atom, packet: {atom, i64}): String ->
+    case packet of
+        {^expected_tag, ms} -> latency(ms);
+        {_, _} -> "foreign tag"
+    end.
+
+temperature_advice(celsius: i64): String ->
+    if
+        celsius < 0 -> "freezing";
+        celsius <= 26 -> "comfortable";
+        _ -> "overheating"
+    end.
+
+main(): String ->
+    io:println(latency(0)),
+    io:println(verify_tagged('probe', {'probe', 99})),
+    io:println(temperature_advice(22)),
+    latency(100).

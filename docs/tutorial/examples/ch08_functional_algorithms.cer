@@ -1,0 +1,87 @@
+struct Section { a: i64, b: i64, x: i64 }
+
+pop_two(stack: Vec<i64>): {Vec<i64>, i64, i64} ->
+    n = len(stack),
+    rhs = stack[n - 1],
+    lhs = stack[n - 2],
+    rest = lists:droplast(lists:droplast(stack)),
+    {rest, lhs, rhs}.
+
+rpn_step(stack: Vec<i64>, token: String): Result<Vec<i64>, String> ->
+    n = len(stack),
+    case token of
+        "+" ->
+            if n < 2 -> Err("stack underflow")
+            ; _ ->
+                {next, lhs, rhs} = pop_two(stack),
+                vec:push(next, lhs + rhs),
+                Ok(next)
+            end;
+        "-" ->
+            if n < 2 -> Err("stack underflow")
+            ; _ ->
+                {next, lhs, rhs} = pop_two(stack),
+                vec:push(next, lhs - rhs),
+                Ok(next)
+            end;
+        "*" ->
+            if n < 2 -> Err("stack underflow")
+            ; _ ->
+                {next, lhs, rhs} = pop_two(stack),
+                vec:push(next, lhs * rhs),
+                Ok(next)
+            end;
+        _ ->
+            {val, rest} = string:to_integer(token)?,
+            if rest != "" -> Err("bad token")
+            ; _ ->
+                vec:push(stack, val),
+                Ok(stack)
+            end
+    end.
+
+rpn(expr: String): Result<i64, String> ->
+    tokens = string:lexemes(expr, [" "]),
+    stack: Vec<i64> = vec:new(),
+    for tok in tokens {
+        stack = rpn_step(stack, tok)?
+    },
+    if len(stack) == 1 -> Ok(stack[0]); _ -> Err("unbalanced expression") end.
+
+shortest_step(state: {i64, String, i64, String}, sec: Section): {i64, String, i64, String} ->
+    {cost_a, path_a, cost_b, path_b} = state,
+    direct_a = cost_a + sec.a,
+    cross_a = cost_b + sec.b + sec.x,
+    {next_ca, next_pa} = if direct_a <= cross_a ->
+        {direct_a, string:join([clone(path_a), "A"], "")}
+    ; _ ->
+        {cross_a, string:join([clone(path_b), "BX"], "")}
+    end,
+    direct_b = cost_b + sec.b,
+    cross_b = cost_a + sec.a + sec.x,
+    {next_cb, next_pb} = if direct_b <= cross_b ->
+        {direct_b, string:join([path_b, "B"], "")}
+    ; _ ->
+        {cross_b, string:join([path_a, "AX"], "")}
+    end,
+    {next_ca, next_pa, next_cb, next_pb}.
+
+heathrow_to_london(road: Vec<Section>): {i64, String} ->
+    init_state: {i64, String, i64, String} = {0, "", 0, ""},
+    step_fn: Fn<{i64, String, i64, String}, Section, {i64, String, i64, String}> =
+        fn(st: {i64, String, i64, String}, s: Section): {i64, String, i64, String} ->
+            shortest_step(st, s)
+        end,
+    {ca, pa, cb, pb} = lists:foldl(road, init_state, step_fn),
+    if ca < cb -> {ca, pa}; _ -> {cb, pb} end.
+
+main(): Result<{i64, String}, String> ->
+    calc = rpn("10 4 3 + 2 * -")?,
+    io:println_i64(calc),
+    road = [
+        Section { a: 50, b: 10, x: 30 },
+        Section { a: 5,  b: 90, x: 20 },
+        Section { a: 40, b: 2,  x: 25 },
+        Section { a: 10, b: 8,  x: 0  }
+    ],
+    Ok(heathrow_to_london(road)).

@@ -1,0 +1,14 @@
+deadline_after(now_ms: u64, delay_ms: u64): u64 ->
+    now_ms + delay_ms.
+
+remaining_ms(now_ms: u64, due_ms: u64): u64 ->
+    if now_ms >= due_ms -> 0; _ -> due_ms - now_ms end.
+
+is_due(now_ms: u64, due_ms: u64): bool ->
+    remaining_ms(now_ms, due_ms) == 0.
+
+main(): bool ->
+    due_ms = deadline_after(1000, 250),
+    io:println_u64(due_ms),
+    io:println_u64(remaining_ms(1100, due_ms)),
+    is_due(1250, due_ms).

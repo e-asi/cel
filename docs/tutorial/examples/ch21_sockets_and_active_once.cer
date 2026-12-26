@@ -1,0 +1,46 @@
+encode_vectored_reply(status: String, detail: String): Vec<Binary> ->
+    [
+        <<"{\"status\":\""/utf8>>,
+        string:to_binary(status),
+        <<"\",\"detail\":\""/utf8>>,
+        string:to_binary(detail),
+        <<"\"}\n"/utf8>>
+    ].
+
+dispatch_json_line(packet: Binary): Result<String, String> ->
+    doc = json:parse(binary:to_utf8(packet)?)?,
+    op = case json:get(doc, "op") of
+        Some(field) -> json:as_str(field);
+        None -> None
+    end,
+    case op of
+        Some("status") -> Ok("read_tasks");
+        Some("schedule") -> Ok("enqueue_task");
+        Some("stop") -> Ok("save_and_stop");
+        _ -> Err("unknown operation")
+    end.
+
+process_active_once_stream(frames: Vec<Binary>, window_budget: u64): Result<Vec<String>, String> ->
+    handled: Vec<String> = vec:new(),
+    tokens = window_budget,
+    for frame in frames {
+        if tokens == 0 ->
+            return Ok(handled)
+        end,
+        tokens -= 1,
+        action = dispatch_json_line(frame)?,
+        vec:push(handled, action),
+        tokens += 1
+    },
+    Ok(handled).
+
+main(): Result<Vec<String>, String> ->
+    chunks = encode_vectored_reply("ok", "active_once"),
+    merged = binary:concat_parts(chunks)?,
+    io:println(string:trim(binary:to_utf8(merged)?)),
+    incoming = [
+        binary:from_utf8("{\"op\":\"schedule\"}"),
+        binary:from_utf8("{\"op\":\"status\"}"),
+        binary:from_utf8("{\"op\":\"stop\"}")
+    ],
+    process_active_once_stream(incoming, 1).

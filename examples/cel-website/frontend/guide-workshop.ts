@@ -12,71 +12,180 @@ interface Window {
     link: BilingualText;
   }
   const workshops: Record<string, Workshop> = {
-    "clock.cer": {
-      title: tr("延迟为零，何时算到期？", "When is a zero-delay task due?"),
-      challenge: tr("保持提交时刻为 1000，把延迟改成 0。先写下这三行的预测输出，再运行。两次比较分别用了哪个时刻？", "Keep the submission time at 1000 and set the delay to 0. Predict all three lines before running. Which instant does each comparison use?"),
-      explanation: tr("输出为 1000、true、true。第一次查询就在提交时刻，等号使它立即到期。最后一行仍用字面量 1250 查询，修改延迟只会改变比较右边的截止时刻。", "The lines are 1000, true and true. The first check runs at submission time, and equality makes the task due immediately. The last check still uses the literal 1250. Changing the delay changes the deadline on the right of each comparison."),
-      reading: "shell", link: tr("在 Shell 里重做这组计算", "Repeat the calculation in the shell")
+    "ch01_starting_out.cer": {
+      title: tr("零延迟与 4 字节 RGBA 像素会发生什么？", "What happens with zero delay and a 4-byte RGBA pixel?"),
+      challenge: tr("保持 now_ms = 1000，把 delay_ms 改成 0，同时把 coral 改成 <<240:8, 128:8, 64:8, 255:8>>。先预测三行打印与返回值，再运行核对。", "Keep now_ms = 1000, set delay_ms to 0, and change coral to <<240:8, 128:8, 64:8, 255:8>>. Predict all three printed lines and the return value before running."),
+      explanation: tr("打印变为 1000、true、true，返回值变为 0。等号让零延迟任务在提交当刻即到期；而 <<r:8, g:8, b:8>> 要求精确匹配 3 字节整块二进制，多出 alpha 通道会落入兜底分支 _ -> 0。", "The output becomes 1000, true, true and the return value becomes 0. Equality makes a zero-delay task ready immediately, while <<r:8, g:8, b:8>> requires an exact 3-byte binary, sending a 4-byte RGBA value to the wildcard branch."),
+      reading: "shell",
+      link: tr("在 Shell 文档中查看更多会话技巧", "Explore interactive shell sessions")
     },
-    "deadline.cer": {
-      title: tr("打印的值和返回的值分别给谁？", "Who receives the printed value and the return value?"),
-      challenge: tr("只把打印语句的参数改成数字 42。预测编辑器中的输出与返回值，再核对结果。如果调用方只关心任务是否到期，应当读取哪一个？", "Change only the argument of the print call to 42. Predict the output and the return value separately. Which one should a caller use to decide whether to run the task?"),
-      explanation: tr("程序打印 42，仍返回 true。截止时刻保存在 due_ms 中，最后一行继续用它做布尔判断。调用方可以直接使用 bool，命令行的 --json 报告则分别保留 stdout 和 result。", "The program prints 42 and returns true. The deadline stays in due_ms, which the last line uses in its comparison. A caller can use the bool directly. A CLI report with --json records stdout and result separately."),
-      reading: "cli", link: tr("查看 CLI 执行报告", "Read the CLI execution report")
+    "ch02_modules_and_programs.cer": {
+      title: tr("打印的值和返回的值分别交给谁？", "Who consumes printed text versus the return value?"),
+      challenge: tr("只把 remaining_ms(1100, due_ms) 改成 remaining_ms(1300, due_ms)。预测 stdout 和 result 是否都会改变？为什么 remaining_ms 要先判断 now_ms >= due_ms？", "Change only remaining_ms(1100, due_ms) to remaining_ms(1300, due_ms). Predict whether both stdout and result change, and why remaining_ms checks now_ms >= due_ms first."),
+      explanation: tr("第二行打印从 150 变为 0，但 main() 依然返回 true。前置比较防止了无符号 u64 在逾期时刻发生减法下溢，而 --json 报告将面向人类的 stdout 与面向调用方的带类型 result 严格分离。", "The second printed line changes from 150 to 0 while main() still returns true. The guard prevents unsigned u64 underflow once time passes due_ms, and --json separates human-facing stdout from caller-facing result."),
+      reading: "cli",
+      link: tr("查阅 CLI 类型检查与 JSON 执行报告", "Read about CLI type checks and JSON reports")
     },
-    "task_list.cer": {
-      title: tr("到期的任务会自动排序吗？", "In what order are due tasks returned?"),
-      challenge: tr("把登记任务 3 的整行移到任务 1 之前。保持三项的截止时刻和查询时刻不变。先按循环的每一步写下 ids，再运行核对。", "Move the entire line that appends task 3 above the line for task 1. Keep every deadline and the query time. Trace ids after each turn of the loop, then run it."),
-      explanation: tr("遍历从任务 3 开始，ids 先变为 [3]，再变为 [3, 1]。跳过任务 2 后返回 [3, 1]。截止时刻决定成员资格，返回顺序取决于向量中任务的先后。", "Task 3 is visited first, so ids becomes [3], then [3, 1]. Skipping task 2 leaves [3, 1]. The deadline determines membership. Position in the input vector determines order."),
-      reading: "language-reference", link: tr("查阅向量与循环的写法", "Look up collections and loops")
+    "ch03_pattern_matching.cer": {
+      title: tr("如果把通配子句移到最前面，编译器会放行吗？", "Will the compiler allow a wildcard clause above specific ones?"),
+      challenge: tr("先试着把 latency(_: i64) 移到 latency(0: i64) 之前观察编译诊断；恢复顺序后，把 verify_tagged('probe', {'probe', 99}) 的第一个参数改成 'metric'。", "Try moving latency(_: i64) above latency(0: i64) and inspect the diagnostic. Restore it, then change the first argument of verify_tagged('probe', {'probe', 99}) to 'metric'."),
+      explanation: tr("无条件通配子句前置会被编译器直接报 unreachable clause 错误拦下，杜绝死分支静默上线。改为 'metric' 后，钉住模式 ^expected_tag 比较 'metric' != 'probe'，安全走兜底分支打印 foreign tag。", "Placing an unconditional wildcard first is rejected at compile time as an unreachable clause. Passing 'metric' makes the pinned pattern ^expected_tag fail equality against 'probe', printing foreign tag."),
+      reading: "sd-pattern-matching",
+      link: tr("深入阅读模式匹配与穷尽性编译器原理", "Dive into pattern matching and exhaustiveness checking")
     },
-    "task_scheduler.cer": {
-      title: tr("两个 Scheduler 会看到同一批任务吗？", "Do two schedulers see the same tasks?"),
-      challenge: tr("在原来的三次登记之后，用 other = spawn(Scheduler) 创建第二个实例，把 Ready(1250) 发给 other。读取结果后关闭两个实例。还会得到 [1, 3] 吗？", "After the three registrations, create a second instance with other = spawn(Scheduler). Send Ready(1250) to other. Stop both instances after reading the result. Do you still get [1, 3]?"),
-      explanation: tr("查询得到 []。spawn 为新实例初始化空任务向量，而三条 Schedule 都发给了第一个引用。即使两个实例使用同一种消息，也要保存登记时的 Actor 引用才能查回对应的状态。", "The query returns []. The new instance starts with an empty task vector. All three Schedule calls went to the first reference. Both instances accept the same message type, so keep the reference that received the registrations to query that state."),
-      reading: "ownership", link: tr("阅读 Actor 私有状态与数据所有权", "Read about actor-private state and ownership")
+    "ch04_types_and_traits.cer": {
+      title: tr("到期任务会自动排序吗？新增枚举变体漏处理会怎样？", "Are due tasks sorted, and what if an enum variant is missed?"),
+      challenge: tr("把压入任务 3 的整行移到任务 1 之前并预测返回顺序；再试着给 enum Food 增加 Krill 变体但不改 food_calories，观察编译器的反应。", "Move the push for task 3 above task 1 and predict the returned IDs. Then add Krill to enum Food without updating food_calories and run a check."),
+      explanation: tr("返回顺序变为 [3, 1]：截止时刻决定是否入选，Vec<Task> 的登记顺序决定输出位置。给 Food 增加 Krill 后编译器立即报非穷尽匹配错误，比运行时崩溃或乐观成功类型化早一步锁死遗漏。", "The returned IDs become [3, 1]: deadlines decide membership while vector order decides position. Adding Krill triggers a compile-time exhaustiveness error before any code can run."),
+      reading: "sd-generics-traits-and-tail-calls",
+      link: tr("阅读泛型 Trait 单态化设计", "Read about generic trait monomorphization")
     },
-    "alarm.cer": {
-      title: tr("怎样区分两次同名任务的投递？", "How can you cancel one of two deliveries for the same task?"),
-      challenge: tr("把第二次 Schedule 的任务编号也改成 1，保留 60000 毫秒的延迟。用它返回的 timer_id 取消，预测 Fired() 里会有几个 1，再解释两次 Cancel 的布尔结果。", "Change the second Schedule call to task ID 1 as well. Keep its 60000 ms delay and cancel the timer_id it returns. Predict how many times 1 appears in Fired(), and explain both Cancel results."),
-      explanation: tr("Fired() 里只有一个 1。每次安排投递都有自己的定时器编号。第一次 Cancel 移除了较晚的投递，返回 true；用同一编号再次取消返回 false。较早的投递仍会向邮箱发送 Fire(1)。", "Fired() contains one 1. Each scheduled delivery has its own timer ID. The first Cancel removes the later delivery and returns true. Reusing that ID returns false. The earlier timer still delivers Fire(1) to the mailbox."),
-      reading: "actor-guide", link: tr("查阅消息、定时器与实例生命周期", "Read about messages, timers and actor lifetimes")
+    "ch05_ownership_and_borrowing.cer": {
+      title: tr("如果第一趟推导式不用借用 &readings 会发生什么？", "What happens if the first comprehension moves readings instead of borrowing?"),
+      challenge: tr("先把 0..=limit 改成半开区间 0..limit 预测第一行输出；再试着把推导式里的 n <- &readings 改成 n <- move readings，看哪一行首先触发所有权诊断。", "Change 0..=limit to the half-open range 0..limit and predict the first line. Then replace n <- &readings with n <- move readings and see which line fails ownership checking."),
+      explanation: tr("半开区间 0..10 by 5 不含终点 10，第一行打印变为 5。若第一趟用 move readings 消费掉向量，紧接着的 len(readings) 会立刻触发 use of moved value 编译错误，证明前借用、尾移动才是零拷贝最优解。", "The half-open range 0..10 by 5 excludes 10, printing 5. Moving readings in the comprehension makes len(readings) fail compile-time ownership checking immediately."),
+      reading: "ownership",
+      link: tr("阅读所有权、只读借用与跨进程零拷贝规则", "Read about ownership, borrowing, and zero-copy transfers")
     },
-    "task_outcome.cer": {
-      title: tr("一次重试是决定，还是已经发生的动作？", "Does a retry decision actually run another attempt?"),
-      challenge: tr("在 main() 里把两项都写成 describe(decide(2, 1))。如果连续评价两次同一个失败，第二次会变成 done 吗？沿着 perform、decide、describe 各走一遍。", "Make two entries in main() both call describe(decide(2, 1)). Will the second one say done? Follow the value through perform, decide and describe."),
-      explanation: tr("两项都是 retry。调用者传入的 attempt 始终是 1。Retry(50) 记录建议等待的时长，真正的调度器还要保存新的尝试次数，并在下次到期时再次执行。单靠重复读取同一个决定，任务不会前进。", "Both entries say retry because both callers supplied attempt 1. Retry(50) carries a suggested delay. The scheduler must record the next attempt number and invoke the worker again when it is due. Reading the same decision twice leaves the task at its first attempt."),
-      reading: "semantics", link: tr("查阅枚举、模式匹配和结果类型", "Read about enums, matching and result types")
+    "ch06_recursion_and_closures.cer": {
+      title: tr("闭包捕获的是变量名引用，还是创建那一刻的值快照？", "Does a closure capture a mutable variable alias or a creation-time value?"),
+      challenge: tr("把 offset = 99 移到 calibrate 闭包创建之前（替换最初的 2），重新推演三项校准值、偶数计数打印值与尾递归总和。", "Move offset = 99 above the creation of calibrate (replacing 2). Trace the three calibrated readings, the printed even count, and the tail-recursive sum."),
+      explanation: tr("fn[bias: i64 = offset] 在闭包创建瞬间按值锁定 bias = 99，读数变为 [102, 103, 104]；其中 102 和 104 为偶数（打印 2），总和返回 309。创建之后的外部重绑定绝不会篡改闭包内部环境。", "fn[bias: i64 = offset] captures 99 at creation time, yielding [102, 103, 104]. Two readings are even (printing 2) and the sum returns 309."),
+      reading: "sd-generics-traits-and-tail-calls",
+      link: tr("查阅闭包环境捕获与尾调用消除机制", "Inspect closure capture and tail-call elimination")
     },
-    "supervised_worker.cer": {
-      title: tr("重新取得 Worker 引用后，任务账本放在哪里？", "Where should task history live across a worker restart?"),
-      challenge: tr("在读取 before 之前，给 first 再发一次 Run(9)。保持替代实例上的调用次数不变。写下旧实例、刚重启的实例和执行完新任务的实例各自的计数。", "Before reading before, send one extra Run(9) to first. Keep the replacement's calls unchanged. Predict the old count, the count immediately after restart and the count after the new job."),
-      explanation: tr("结果是 [2, 0, 1]。监督规格帮助 Owner 找到替代实例，新 Worker 从 state 的默认值开始。让 Owner 按任务编号保存完成记录，它就能在换 Worker 后决定要重新派发哪些任务。", "The counts are [2, 0, 1]. The supervision slot lets Owner find the replacement, whose state starts at its declared default. If Owner tracks completions by task ID, it can decide which jobs need dispatching to the new worker."),
-      reading: "observer-incident", link: tr("实战：在 Observer 中排查 Worker 故障", "Investigate a worker failure in Observer")
+    "ch07_errors_and_defer.cer": {
+      title: tr("? 提前返回错误时，两行 defer 按什么顺序执行？", "In what order do multiple defers run when ? returns an error early?"),
+      challenge: tr("交换 order_cost_with_audit 开头两行 defer（先写 2、后写 1），保持第二次调用传入非法文本 \"3kg\"。预测打印的 cleanup_flag 会变成几？", "Swap the two defer lines at the top of order_cost_with_audit (store 2 first, then store 1) while keeping the failing \"3kg\" call. What will cleanup_flag print?"),
+      explanation: tr("打印变为 2。即使 quantity(\"3kg\")? 中途短路返回 Err，已注册的 defer 仍严格按后进先出（LIFO）栈序运行：后注册的写 1 先跑，先注册的写 2 最后落盘。", "It prints 2. Even when quantity(\"3kg\")? short-circuits with Err, registered defers execute in strict LIFO stack order: 1 runs first and 2 overwrites it last."),
+      reading: "semantics",
+      link: tr("查阅 Result、? 传播与 defer 清理契约", "Read the Result, ? propagation, and defer cleanup contract")
     },
-    "snapshot_version.cer": {
-      title: tr("版本号 1 和字符串“1”能互换吗？", "Can a string stand in for version number 1?"),
-      challenge: tr("把快照里的数字 1 改成 JSON 字符串，保持整个 JSON 合法。再试着删掉 version 字段。沿着 json:get、json:as_u64、case version 检查两条路径在哪里会合。", "Change the numeric 1 in the snapshot to a JSON string, keeping the JSON valid. Then try omitting version. Trace json:get, json:as_u64 and case version. Where do the two paths meet?"),
-      explanation: tr("字段缺失时 get 返回 None。字段存在但类型为字符串时，as_u64 返回 None。两条路径最终都进入版本检查的兜底分支，返回同一个错误。想给运维区分原因，可以在读取字段和检查类型时分别构造错误。", "A missing field makes get return None. A present string makes as_u64 return None. Both reach the fallback branch of the version check and return the same error. To distinguish them in a diagnostic, return separate errors at lookup and type conversion."),
-      reading: "stdlib-conventions", link: tr("查阅 Option 与 Result 的使用约定", "Look up Option and Result conventions")
+    "ch08_functional_algorithms.cer": {
+      title: tr("第一条横向联络道施工涨价后，最优路线会怎样改道？", "How does roadwork on the first crossover reroute Heathrow-to-London?"),
+      challenge: tr("把第一个街区 Section { a: 50, b: 10, x: 30 } 的横向耗时 x: 30 改成 x: 60。不动其余街区，先手算新的最短总耗时和路线串，再运行验证。", "In the first Section { a: 50, b: 10, x: 30 }, raise x from 30 to 60. Hand-calculate the new optimal cost and path string before running."),
+      explanation: tr("走 B(10)+X(60)=70 反超直接走北线 A(50)，因此前两段改为连走北线 A(50)+A(5)=55，在第二条联络道 X(20) 切回南线（75），再走 B(2)+B(8)，返回 {85, \"AAXBB\"}。", "Taking B(10)+X(60)=70 now loses to A(50), so the optimal route stays on A for two blocks (50+5=55), crosses on the second X(20) to 75, and finishes B(2)+B(8) for {85, \"AAXBB\"}."),
+      reading: "language-reference",
+      link: tr("查阅列表折叠与函数式控制流参考", "Review functional folds and control flow")
     },
-    "request.cer": {
-      title: tr("请求在哪一层被拒绝？", "At which layer does a request fail?"),
-      challenge: tr("依次给 dispatch 传入内容为 [、{}、以及 op 为数字的 JSON 对象的字节串。先判断每次能否走到操作分派，再比较三个错误。", "Give dispatch three payloads in turn: a lone opening square bracket, an empty JSON object, and an object with a numeric op. Predict which ones reach operation dispatch, then compare the errors."),
-      explanation: tr("单独的左方括号可以解码为 UTF-8，但 JSON 文档未结束，json:parse 后的 ? 会提前返回解析错误。另两份正文都能解析。缺少 op 或 op 类型错误都会落入最后的分支，返回 unknown operation。", "The lone bracket decodes as UTF-8 but starts an unfinished JSON array. The ? after json:parse returns the parser error early. Both other documents parse. Missing op and a non-string op both reach the final branch and return unknown operation."),
-      reading: "network-guide", link: tr("阅读网络服务的消息边界与错误处理", "Read about network framing and error handling")
+    "ch09_containers_and_binaries.cer": {
+      title: tr("帧长度失配和非法 UTF-8 字节分别在哪一层被拒绝？", "Where do framing mismatches fail compared to invalid UTF-8 bytes?"),
+      challenge: tr("把末尾 decode_frame 的输入先改成 <<1, 3:16/big, \"OK\">>，再改成 <<1, 2:16/big, 255:8, 255:8>>。比较两次返回的 Err 消息有何不同。", "Pass <<1, 3:16/big, \"OK\">> to decode_frame, then <<1, 2:16/big, 255:8, 255:8>>. Compare the two returned Err strings."),
+      explanation: tr("声明 3 字节却只有 2 字节时，位模式 <<1, size:16/big, body:size/binary>> 直接失配，返回 Err(\"invalid frame\")；而两个 0xFF 字节长度吻合进入第一分支，由 string:from_binary 拦截返回 UTF-8 编码错误。", "Declaring 3 bytes with a 2-byte body fails the binary pattern match itself, returning Err(\"invalid frame\"). Two 0xFF bytes match the 2-byte frame header and fail inside string:from_binary as invalid UTF-8."),
+      reading: "sd-sequences-and-bytes",
+      link: tr("深入了解 CowBinary 零拷贝切片与 UTF-8 布局", "Explore CowBinary zero-copy slicing and UTF-8 layout")
     },
-    "boundary_test.cer": {
-      title: tr("两条测试都通过，规则就写对了吗？", "Can a wrong rule pass both tests?"),
-      challenge: tr("把 >= 改成 ==。先运行原有两条断言，再在结尾补一条断言，要求 1251 查询 1250 时也应到期。比较两轮结果，最后恢复 >=。", "Replace >= with ==. Run the original two assertions. Then add one requiring a query at 1251 for a deadline of 1250 to be due. Compare the runs, then restore >=."),
-      explanation: tr("提前一毫秒和恰好到期都满足原有测试。新增的查询落在截止时刻之后，== 会漏掉逾期任务。三个固定输入分别覆盖界限之前、界限本身和界限之后，无需等待真实时钟。", "The original tests cover an early query and an exact match, so they both pass. The added query falls after the deadline, where == misses an overdue task. Three fixed inputs cover before, at and after the boundary without waiting for a clock."),
-      reading: "project-test-drive", link: tr("实战：把边界用例写入项目测试", "Put boundary cases into a project test suite")
+    "ch10_concurrency_dolphins.cer": {
+      title: tr("海豚吃完鱼退场后，再向它的 Pid 发消息会炸死调用方吗？", "Does messaging a terminated dolphin Pid crash the caller?"),
+      challenge: tr("在 main() 收到 'fish' 回复之后，再调用一次 ask_dolphin(dolphin, 'do_a_flip') 作为返回值。预测程序会报错崩溃还是返回特定文本？", "After ask_dolphin(dolphin, 'fish'), call ask_dolphin(dolphin, 'do_a_flip') once more and return its result. Will it crash or return a fallback string?"),
+      explanation: tr("不会崩溃，1000 毫秒后平滑返回 \"dolphin swam away\"。海豚处理 'fish' 后未尾递归已正常退出；向已死 Pid 执行 ! 异步发信会被运行时安全丢弃，由调用方的 after 1000 超时兜底接管。", "It never crashes; after 1000 ms it cleanly returns \"dolphin swam away\". Sending ! to an exited Pid is a safe no-op, and the caller's after 1000 timeout branch handles the silence."),
+      reading: "scheduler",
+      link: tr("阅读 C1M 进程邮箱与 4000 Reductions 公平抢占", "Read about C1M mailboxes and fair preemption")
     },
-    "package_entry.cer": {
-      title: tr("收到陌生命令，应该怎样结束？", "What happens when the command is unknown?"),
-      challenge: tr("下载这个单文件练习，用 cel run package_entry.cer --json -- pause 启动它。对照不带参数的执行，检查 result 中的分支。再看 main() 在两次运行中取命令的位置。", "Download this single-file exercise and run cel run package_entry.cer --json -- pause. Compare its result variant with a run that has no command-line arguments. Trace where main() gets its command on each run."),
-      explanation: tr("不带参数时 args 为空，入口使用 seed 并返回 Ok(\"pending\")。传入 pause 后，入口读取 args[0]，由 entry 的兜底分支返回 Err(\"expected seed or resume\")。测试交付制品时可以保留这一对输入，同时检查默认行为与错误分支。", "With empty args, the entry picks seed and returns Ok(\"pending\"). With pause, it reads args[0] and reaches the fallback in entry, which returns Err(\"expected seed or resume\"). Use both inputs when testing the packaged program to cover its default and error paths."),
-      reading: "deploy-guide", link: tr("查阅脚本包的构建与运行方式", "Look up script packaging and execution")
+    "ch11_fridge_and_timeouts.cer": {
+      title: tr("并发连取两次同一块豆腐，谁能拿到唯一的那一块？", "If two concurrent requests ask for the only tofu, which Ref gets it?"),
+      challenge: tr("把 second_req = send_take(fridge, \"milk\") 也改成取 \"tofu\"，保持先 await_take(second_req)、后 await_take(first_req) 的乱序领取不变。猜猜打印值和返回值分别是谁拿到 tofu？", "Change second_req to also request \"tofu\", keeping await_take(second_req) before await_take(first_req). Which wait gets \"tofu\" and which gets \"missing\"?"),
+      explanation: tr("依然打印 missing、返回 tofu！结果归属由请求进入冰箱邮箱的先后顺序决定：first_req 先被冰箱消费拿走唯一豆腐并寄出回信，即使调用方先拆 second_req 的信封，里面装的仍是 NotFound。", "It still prints missing and returns tofu! Ownership of the item is decided by arrival order at the fridge's mailbox: first_req arrived first and won the tofu, even though the caller awaited second_req first."),
+      reading: "selective-receive",
+      link: tr("深入阅读 Ref 书签与选择性接收性能机制", "Read how Ref bookmarks optimize selective receive")
+    },
+    "ch12_links_monitors_and_critic.cer": {
+      title: tr("如果不用 'kill' 而用普通退出原因，能杀掉 trap_exit 的死循环进程吗？", "Can a non-'kill' exit signal stop a process trapping exits?"),
+      challenge: tr("把 process:exit(stubborn, 'kill') 中的 'kill' 改成 'please_stop'。观察 stubborn 是否还会退出，以及第一行打印变成了什么？", "Replace 'kill' in process:exit(stubborn, 'kill') with 'please_stop'. Does stubborn exit, and what happens to the first printed line?"),
+      explanation: tr("stubborn 不会退出，第一行等待 1000ms 超时后打印 unexpected。普通退出信号会被开启 trap_exit(true) 的进程转成邮箱消息忽略掉；只有 'kill' 不可被拦截，并在向邻居传播时一步降级为 'killed'。", "stubborn stays alive and the caller times out after 1000 ms, printing unexpected. Trapping exits converts ordinary signals into mailbox messages; only 'kill' is untrappable, downgrading to 'killed' across links."),
+      reading: "sd-actor-messaging",
+      link: tr("阅读链接传播、'kill' 降级与监控器排空契约", "Study link propagation, 'kill' downgrade, and monitor flushing")
+    },
+    "ch13_concurrent_scheduler_v1.cer": {
+      title: tr("重复用同一个任务 ID 登记两次，只取消一次会怎样？", "What if the same task ID is scheduled twice before cancelling once?"),
+      challenge: tr("在取消前连续调用两次 rpc_schedule(srv, 2, 30) 和 rpc_schedule(srv, 2, 60000)，再调一次 rpc_cancel(srv, 2)。为什么旧定时器可能漏网？应当在 maps:put 前补什么动作？", "Schedule ID 2 twice (with 30 ms and 60000 ms) before calling rpc_cancel(srv, 2) once. Why can the first timer still fire, and what should precede maps:put?"),
+      explanation: tr("直接 maps:put(timers, uid, tref) 会覆盖掉第一次的 TimerRef 句柄而不取消时间轮里的旧槽！在覆盖前先检查 maps:remove(timers, uid) 并对旧句柄调 timer:cancel，即可彻底杜绝幽灵定时投递。", "Overwriting the map key loses the first TimerRef without cancelling its wheel entry. Removing any existing TimerRef and calling timer:cancel before inserting the replacement closes the leak."),
+      reading: "sd-wait-registry-and-timers",
+      link: tr("查阅 64 位单调分层时间轮与 O(1) 取消原理", "Read about the hierarchical timer wheel and O(1) cancellation")
+    },
+    "ch14_otp_gen_server.cer": {
+      title: tr("异步 cast 不等回复，为什么随后的同步 Ready 一定能看到取消已生效？", "Why is Ready guaranteed to observe the preceding asynchronous Cancel cast?"),
+      challenge: tr("先注释掉 gen_server:cast(srv, Cast::Cancel(0)) 观察返回值多出了哪个任务；再思考为什么恢复 cast 后绝不会出现 Ready 抢在 Cancel 前执行的乱序？", "Comment out gen_server:cast(srv, Cast::Cancel(0)) to see which ID reappears. Then explain why Ready can never overtake Cancel when sent from the same caller."),
+      explanation: tr("注释后返回 [0, 1, 3]，证明 init_continue 种下的 0 号任务先于一切外部请求完成初始化。恢复后，同一发送方发往同一接收方的消息严格保持点对点 FIFO 顺序，Cancel 必先于随后的 Ready 被消费。", "Without Cancel, [0, 1, 3] returns, proving init_continue ran before external calls. With Cancel restored, point-to-point FIFO ordering guarantees the server processes the cast before the subsequent call from the same sender."),
+      reading: "actor-guide",
+      link: tr("查阅 OTP 行为契约与延迟回复转交", "Review OTP behaviour contracts and deferred replies")
+    },
+    "ch15_statem_and_trade.cer": {
+      title: tr("阶段没变时，被 postpone 推迟的事件会提前重放吗？", "Are postponed events replayed before the phase actually changes?"),
+      challenge: tr("把开启谈判的 step_trade(m1, items, 10) 改成再塞一件装备 step_trade(m1, items, 105)（仍停留在阶段 0）。预测紧接着的 next_event 会弹出 101 吗？超时世代检查会输出什么？", "Replace step_trade(m1, items, 10) with step_trade(m1, items, 105) so the machine stays in phase 0. Does next_event replay 101, and what does accepts_timeout print?"),
+      explanation: tr("next_event 返回 None，超时检查打印 stale-accepted！被 postpone 的事件只有在 next_state 切换到不同阶段时才会转入 ready 重放队列，避免在原阶段原地无限重放死循环。", "next_event returns None and accepts_timeout prints stale-accepted. Postponed events move to the ready queue only when next_state transitions to a different phase."),
+      reading: "actor-guide",
+      link: tr("阅读状态机事件推迟与幽灵超时防御", "Read about state machine postponement and timeout generations")
+    },
+    "ch16_event_pg_and_logger.cer": {
+      title: tr("为什么动态调日志级别用 persistent_term，而记比分不能用它？", "Why store log thresholds in persistent_term, but never live scores?"),
+      challenge: tr("把开头的 <<\"info\">> 改成 <<\"warning\">> 观察日志过滤效果；再思考如果每得一分都调 persistent_term:put 存比分会带来什么性能隐患？", "Change <<\"info\">> to <<\"warning\">> and observe the filtered stdout. Why would calling persistent_term:put on every curling point hurt performance?"),
+      explanation: tr("改为 warning 后 INFO 日志在格式化前即被零锁跳过。persistent_term 专为极少修改、百万并发零锁读取的全局开关优化，高频写入会触发昂贵的全局发布同步；高频状态应留在进程或 ETS 表中。", "Raising the threshold to warning skips formatting at zero lock cost. persistent_term optimizes rare writes and massive lock-free reads; frequent writes belong in process state or ETS tables."),
+      reading: "observer",
+      link: tr("查阅分级结构化日志与运行时可观测性", "Explore structured logging and runtime observability")
+    },
+    "ch17_band_supervisors.cer": {
+      title: tr("Worker 崩溃重启后，拿着崩溃前的旧引用还能发消息吗？", "Does an old worker reference reach the newly restarted replacement?"),
+      challenge: tr("对比 CalmBandSup 返回的 [2, 0] 与 AngryBandSup 返回的 [0, 0]。如果重启后不调 child(state.members[1], Musician) 而继续用旧 drummer 变量调 Count() 会发生什么？", "Compare [2, 0] from CalmBandSup with [0, 0] from AngryBandSup. What happens if you call Count() on the pre-crash drummer variable instead of resolving child(state.members[1], Musician)?"),
+      explanation: tr("对旧 drummer 引用的调用会直接报错失败。每个新启动的替补实例都分配全新的唯一身份标识且状态重置为默认值 0；必须通过监督槽位 ChildRef 动态解析当前在岗实例，并把不可丢的核心账本保存在上层。", "Calling the old reference fails because it still points to the dead instance. Supervision creates a fresh identity at default state 0; resolve the active worker from its ChildRef slot and keep critical ledgers above the worker."),
+      reading: "observer-incident",
+      link: tr("实战：排查监督树 Worker 故障与重启熔断", "Investigate worker crashes and restart intensity")
+    },
+    "ch18_onion_and_ppool.cer": {
+      title: tr("如果池里的工人中途崩溃没发 WorkerFinished，怎样防止配额泄漏？", "How do you prevent quota leaks if a pooled worker crashes mid-job?"),
+      challenge: tr("先把 start_link(1) 改为 start_link(2) 观察 job_b 不再报 noalloc；再思考：若后台工人在完成前异常崩溃，生产级进程池靠什么原语确保 in_flight 配额 100% 归还？", "Change start_link(1) to start_link(2) so job_b is accepted immediately. Then reason: if a worker crashes before sending WorkerFinished, how does a production pool guarantee quota recovery?"),
+      explanation: tr("扩容到 2 后 job_a 与 job_b 并行受理，job_c 排队接棒。生产级进程池由协调进程对工人挂 spawn_monitor，在 handle_info 收到 {'DOWN', mref, pid, reason} 时统一归还配额并唤醒队列，无论正常退出还是崩溃都滴水不漏。", "With limit 2, job_a and job_b run concurrently while job_c queues. Production pools track workers via spawn_monitor and reclaim slots on {'DOWN', mref, pid, reason} so crashes never leak capacity."),
+      reading: "supervised-pool",
+      link: tr("阅读受监督有界资源池与租约排空设计", "Read about bounded supervised pools and draining")
+    },
+    "ch19_otp_app_and_snapshots.cer": {
+      title: tr("JSON 里的数字 1 与字符串 \"1\"，以及颠倒停机顺序会怎样？", "Can \"1\" stand in for version 1, and can you stop a dependency first?"),
+      challenge: tr("先将快照中的 \"version\":1 改为 \"version\":\"1\" 观察版本门禁；恢复后，交换末尾两行 stop_application 的先后顺序（先停 storage_core），看控制器如何保护依赖图。", "Change \"version\":1 to \"version\":\"1\" and check the error. Restore it, then swap the two stop_application calls at the bottom to stop storage_core while scheduler_app is still running."),
+      explanation: tr("字符串 \"1\" 令 json:as_u64 返回 None，在碰触业务进程前即被拒绝为 unsupported snapshot version。先停底层 storage_core 会被 application 控制器直接返回依赖冲突 Err，强制自顶向下逆序安全关停。", "A string version fails json:as_u64 and returns Err(\"unsupported snapshot version\"). Stopping storage_core while scheduler_app depends on it is blocked by the application controller."),
+      reading: "stdlib-conventions",
+      link: tr("查阅快照持久性与标准库资源约定", "Review durability and standard library conventions")
+    },
+    "ch20_packaging_and_hot_upgrade.cer": {
+      title: tr("如果在线迁移函数收到了未知源版本号，应该放行还是立刻中止？", "What must code_change do when given an unexpected source schema version?"),
+      challenge: tr("把 StateV1 { schema: 1, ... } 中的 schema 改成 2，同时把 main() 里的默认命令 \"resume\" 改成 \"pause\" 分两次运行，对比两处防御分支。", "Change schema: 1 in StateV1 to 2 and run, then restore it and change the default command in main() to \"pause\". Compare both defensive errors."),
+      explanation: tr("schema 为 2 时立即命中 old_vsn != 1 守卫返回 Err(\"unsupported source schema\")，防止在已升级过的内存上重复叠加转换；未知命令 \"pause\" 则返回 Err(\"expected seed or resume\")。", "An unexpected source schema returns Err(\"unsupported source schema\") before touching job records, while an unknown CLI subcommand returns Err(\"expected seed or resume\")."),
+      reading: "hot-update",
+      link: tr("深入阅读签名发布包、版本计数器与热迁移协议", "Read about signed releases, counters, and live state migration")
+    },
+    "ch21_sockets_and_active_once.cer": {
+      title: tr("如果处理完一包后忘了重装填 active_once 令牌，后续报文去哪了？", "Where do subsequent packets wait if you don't re-arm active_once?"),
+      challenge: tr("注释掉 process_active_once_stream 循环末尾的 tokens += 1，观察返回列表剩下几项；这对应真实 TCP 套接字中怎样的内核背压行为？", "Comment out tokens += 1 at the end of process_active_once_stream and inspect the returned list. What happens to the remaining bytes on a real TCP socket?"),
+      explanation: tr("只返回 [\"enqueue_task\"]。不重调 tcp:active_once 时套接字自动保持在 passive 状态，后续字节安全滞留在操作系统内核 TCP 接收缓冲区中，填满后通过 TCP 滑动窗口零窗口自然通知对端降速，保护进程邮箱绝不 OOM。", "Only [\"enqueue_task\"] is processed. On a real socket, omitting tcp:active_once leaves the socket passive so unread frames stay in the OS TCP receive buffer, applying natural TCP window backpressure instead of flooding the mailbox."),
+      reading: "network-guide",
+      link: tr("阅读网络分帧、向量写与流控背压指南", "Read the network framing, vectored I/O, and backpressure guide")
+    },
+    "ch22_testing_and_race_hunting.cer": {
+      title: tr("为什么只测 1249 和 1250 抓不住把 >= 写成 == 的致命漏洞？", "Why do two tests at 1249 and 1250 miss replacing >= with =="),
+      challenge: tr("把 is_due 中的 >= 改成 == 并运行：哪一条断言一击抓住了这个 bug？如果删掉 1251 那行断言，错写成 == 的代码还能被抓出来吗？", "Replace >= with == in is_due and run. Which assertion catches the bug? Would a suite testing only 1249 and 1250 notice anything wrong?"),
+      explanation: tr("1249（未到期 false）与 1250（恰好相等 true）在 == 下全能蒙混过关，正是第三点 1251（\"1ms after deadline\"）精准揪出了逾期任务永远不执行的漏洞！界限前、界限上、界限后三点缺一不可。", "Both 1249 (false) and 1250 (true) pass under ==! Only the third point at 1251 (\"1ms after deadline\") exposes that overdue tasks would never run."),
+      reading: "project-test-drive",
+      link: tr("实战：构建确定性边界测试与并发压测套件", "Build deterministic boundary and concurrency test suites")
+    },
+    "ch23_ets_shared_tables.cer": {
+      title: tr("在有序表里存十进制文本时间戳，为什么 1250 会排在 950 前面？", "Why does \"due:1250\" sort before \"due:950\" in a byte-ordered table?"),
+      challenge: tr("往 ordered_set_table 里多插一行 put(idx_tbl, <<\"due:950\">>, <<\"job_0\">>)?，然后查 range <<\"due:0000\">> 到 <<\"due:1600\">>。观察 job_0 出现在谁后面，怎样编码键才能让字节序严格等于时间序？", "Insert <<\"due:950\">> => <<\"job_0\">> and query range <<\"due:0000\">> to <<\"due:1600\">>. Why does job_0 sort after four-digit keys, and how should timestamp keys be encoded?"),
+      explanation: tr("字节字典序逐字节比较 ASCII 码：'1' (49) < '9' (57)，导致 4 位数 \"due:1250\" 排在 3 位数 \"due:950\" 之前！生产中应使用定长前导零（\"due:0950\"）或直接用大端 64 位整数二进制键 <<\"due:\", ts:64/big>>。", "Lexicographical byte order compares '1' (49) before '9' (57), placing \"due:1250\" ahead of \"due:950\". Use zero-padded fixed widths or big-endian binary integers <<\"due:\", ts:64/big>> so byte order matches numeric order."),
+      reading: "data-services",
+      link: tr("深入阅读分片共享内存表、乐观锁 CAS 与继承人机制", "Explore sharded tables, versioned CAS, and table heirs")
+    },
+    "ch24_distributed_cap_and_erpc.cer": {
+      title: tr("网络断成两半时，只剩自己的孤岛节点为什么必须主动拒写？", "Why must an isolated minority node refuse writes during a partition?"),
+      challenge: tr("把 camp_reachability 改成 [true, false, false]（两座友邻营地同时失联）。观察返回三元组的最后一个布尔值，解释为什么此时继续写入会酿成脑裂灾难。", "Change camp_reachability to [true, false, false]. Inspect the final boolean in the returned tuple and explain why accepting writes with 1 of 3 votes causes split-brain corruption."),
+      explanation: tr("实得票数 acks 降为 1，低于法定多数派门槛 2，返回 false。孤岛节点无法区分“对面两台都挂了”还是“对面两台凑够 2 票正作为合法主集群运行”，主动拒写才能保证全网最多只有一个合法多数派分区。", "With acks = 1 (< quorum 2), the check returns false. The isolated node cannot tell whether the other two crashed or formed a healthy 2-node majority on the other side of the partition, so refusing writes prevents split-brain divergence."),
+      reading: "sd-distributed-wire-and-flow-control",
+      link: tr("阅读分布式节点纪元、原子白名单与流控协议", "Read about node incarnations, atom whitelists, and distributed wire safety")
+    },
+    "ch25_failover_and_takeover.cer": {
+      title: tr("如果故障切换在 1500 毫秒才完成，主节点回切还会重跑旧任务吗？", "If failover happens at 1500 ms, does takeover re-run completed jobs?"),
+      challenge: tr("把 Failover 调用的时间参数从 1250 推迟到 1500，保持随后的 Takeover 仍在 1500。预测最终返回的 run_failover 与 run_takeover 两个数组。", "Delay the Failover timestamp from 1250 to 1500 while keeping Takeover at 1500. Predict both run_failover and run_takeover in the final tuple."),
+      explanation: tr("run_failover 变为 [2, 3]，run_takeover 变为 []！备节点 node_b 在 1500ms 接管时一口气补发了已到期的 2 和 3 并标为 completed；随后 node_a 发起 Takeover 推进纪元至 3，账本幂等跳过全部已完成项，零重复执行。", "run_failover becomes [2, 3] and run_takeover becomes []! Standby node_b dispatches both overdue tasks at 1500 ms and marks them completed; when node_a takes back leadership at epoch 3, completed entries are idempotently skipped."),
+      reading: "why-cel",
+      link: tr("回顾全书：为什么用 Cel 构建高可靠有状态后端", "Reflect on why Cel was built for reliable stateful systems")
     }
   };
 

@@ -1,0 +1,99 @@
+behaviour(gen_server).
+
+struct ScheduledJob {
+    id: u64,
+    due_ms: u64,
+    cancelled: bool
+}
+
+struct State {
+    bootstrapped: bool,
+    jobs: Vec<ScheduledJob>
+}
+
+enum Call {
+    Schedule({u64, u64, u64}) -> u64,
+    Ready(u64) -> Vec<u64>,
+    AsyncScore(u64) -> u64,
+    TotalCount -> u64
+}
+
+enum Cast {
+    Cancel(u64)
+}
+
+init(_seed: u64): gen_server::Init<State> ->
+    gen_server:init_continue(
+        State { bootstrapped: false, jobs: vec:new() },
+        'seed_system_job'
+    ).
+
+handle_continue(tag: atom, state: State): gen_server::CastResult<State> ->
+    case tag of
+        'seed_system_job' ->
+            jobs = clone(state.jobs),
+            vec:push(jobs, ScheduledJob { id: 0, due_ms: 1000, cancelled: false }),
+            gen_server:noreply(State { bootstrapped: true, jobs: jobs });
+        _ ->
+            gen_server:noreply(state)
+    end.
+
+handle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->
+    case req of
+        Call::Schedule(spec) ->
+            {id, now_ms, delay_ms} = spec,
+            due_ms = now_ms + delay_ms,
+            jobs = clone(state.jobs),
+            vec:push(jobs, ScheduledJob { id: id, due_ms: due_ms, cancelled: false }),
+            gen_server:reply(due_ms, State { bootstrapped: state.bootstrapped, jobs: jobs });
+        Call::Ready(now_ms) ->
+            ids: Vec<u64> = vec:new(),
+            for job in &state.jobs {
+                if (not job.cancelled) andalso now_ms >= job.due_ms ->
+                    vec:push(ids, job.id)
+                end
+            },
+            gen_server:reply(ids, state);
+        Call::AsyncScore(weight) ->
+            typed_from = gen_server:bind_from(req, from),
+            _ = spawn(fn[typed_from: gen_server::From<u64>, weight: u64]() ->
+                _ = gen_server:reply_to(typed_from, weight * 10)
+            end),
+            gen_server:noreply(state);
+        Call::TotalCount ->
+            gen_server:reply(len(state.jobs), state)
+    end.
+
+handle_cast(msg: Cast, state: State): gen_server::CastResult<State> ->
+    case msg of
+        Cast::Cancel(target_id) ->
+            updated: Vec<ScheduledJob> = vec:new(),
+            for job in &state.jobs {
+                if job.id == target_id ->
+                    vec:push(updated, ScheduledJob { id: job.id, due_ms: job.due_ms, cancelled: true })
+                ; _ ->
+                    vec:push(updated, clone(job))
+                end
+            },
+            gen_server:noreply(State { bootstrapped: state.bootstrapped, jobs: updated })
+    end.
+
+handle_info(_info: gen_server::Info, state: State): gen_server::CastResult<State> ->
+    gen_server:noreply(state).
+
+main(): Vec<u64> ->
+    old_trap = trap_exit(true),
+    srv = result:unwrap_or(start_link(0), self()),
+    _ = gen_server:call(srv, Call::Schedule({1, 1000, 250})),
+    _ = gen_server:call(srv, Call::Schedule({2, 1000, 500})),
+    _ = gen_server:call(srv, Call::Schedule({3, 1100, 150})),
+    gen_server:cast(srv, Cast::Cancel(0)),
+    score = result:unwrap_or(gen_server:call(srv, Call::AsyncScore(4)), 0),
+    io:println_u64(score),
+    ready = result:unwrap_or(gen_server:call(srv, Call::Ready(1250)), vec:new()),
+    total_jobs = result:unwrap_or(gen_server:call(srv, Call::TotalCount), 0),
+    io:println_u64(total_jobs),
+    _ = process:exit(srv, 'shutdown'),
+    _ = receive {'EXIT', ^srv, 'shutdown'} -> true after 1000 -> false end,
+    _ = trap_exit(old_trap),
+    ready.

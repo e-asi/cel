@@ -2,10 +2,12 @@ type LessonText = Record<SiteLanguage, string>;
 
 interface CourseLesson {
   file: string;
+  docChapter?: string;
   projectArchive?: boolean;
   title: LessonText;
   intro: LessonText;
   body: LessonText;
+  coolNote?: LessonText;
   exercise: LessonText;
   expected: LessonText;
   local: LessonText;
@@ -18,570 +20,342 @@ interface Window {
   CelGuideLessons: readonly CourseLesson[];
 }
 
-/* One course builds a task scheduler. Both locales share runnable Cel sources. */
+/* Five-part, 25-lesson Learn You Some Cel bilingual interactive course. */
 (() => {
   const tr = (zh: string, en: string): LessonText => ({ zh, en });
+  const defaultLocal = tr("下载本课单文件源码，在本地依次执行静态类型检查与无 I/O 沙箱运行，对照 JSON 报告中的 stdout 与带类型的 result 字段。", "Download this lesson's single-file source, then run type-checking and sandboxed execution locally to compare stdout and result in the JSON report.");
   const lessons: CourseLesson[] = [
     {
-      file: "clock.cer",
-      previousDefault: "1mv7tbq",
-      title: tr("用 Shell 算出到期时间", "Calculate a deadline in the shell"),
-      intro: tr("任务在第 1000 毫秒提交，延迟 250 毫秒。怎样判断它已经到期？", "A task arrives at millisecond 1000 with a delay of 250 milliseconds. When should the scheduler run it?"),
-      body: tr("把当前时刻和延迟相加，得到截止时刻 1250。比较 now_ms >= due_ms 的结果是布尔值，等号让截止时刻本身也算到期。在线程序用三次输出重现同一次 Shell 会话里的查询。", "Add the delay to the submission time to get a deadline of 1250. The comparison now_ms >= due_ms returns a boolean. Equality matters because the task is ready at the deadline itself. The online program prints the three observations from one shell session."),
-      exercise: tr("先运行程序，然后把最后一次查询的 1250 改成 1249，再改成 1251。预测每次最后一行的值。", "Run the program once. Change 1250 in the final comparison to 1249, then to 1251. Predict the last line each time."),
-      expected: tr("原程序依次打印 1250、false、true。改成 1249 后最后一行为 false，改成 1251 后为 true。", "The original prints 1250, false and true on separate lines. The last line becomes false at 1249 and true at 1251."),
-      local: tr("运行 cel shell，再逐行输入以下会话。每次用点结束提交，变量会保留到退出。", "Start cel shell, then enter the following session one line at a time. A period completes each entry. Bindings survive until you quit."),
-      commands: "now_ms = 1000.\ndelay_ms = 250.\ndue_ms = now_ms + delay_ms.\ndue_ms.\nnow_ms >= due_ms.\nnow_ms = 1250.\nnow_ms >= due_ms.\nquit().",
-      source: `show_comparison(value: bool): void ->
-    io:println(if value -> "true"; _ -> "false" end).
-
-main(): void ->
-    now_ms: u64 = 1000,
-    delay_ms: u64 = 250,
-    due_ms = now_ms + delay_ms,
-    io:println_u64(due_ms),
-    show_comparison(now_ms >= due_ms),
-    show_comparison(1250 >= due_ms).`
+      file: "ch01_starting_out.cer",
+      docChapter: "docs/tutorial/01-starting-out.md",
+      title: tr("启程：不可变算式与位语法", "Starting out: immutable math and bit syntax"),
+      intro: tr("任务在第 1000 毫秒提交、延迟 250 毫秒，怎样判断它何时到期，并用同一套模式语法拆开 24 位像素？", "A task arrives at millisecond 1000 with a 250 ms delay. How do we test its deadline and unpack a 24-bit RGB pixel with pattern syntax?"),
+      body: tr("Cel 的并发可靠性建立在引用透明性与不可变值语义之上：同样的输入调用同一个纯函数，永远产出同样的结果。在交互式 cel shell 中，每一条完整表达式都以句点（.）结束提交；算术与比较运算符在编译期严格校验位宽，now_ms >= due_ms 中的等号保证任务在截止毫秒当刻即算就绪。\n\n除了整数、布尔短路（andalso / orelse）、单引号原子（'ready'）与元组，Cel 直接支持所见即所得的位模式语法 <<r:8, g:8, b:8>>——无需手写移位与掩码，一行模式即可同时检验字节长度并提取红、绿、蓝三个通道。", "Cel's concurrency guarantees rest on referential transparency and immutable value semantics: calling a pure function with the same inputs yields the exact same result every time. In cel shell, each complete expression ends with a period (.); arithmetic and comparisons enforce exact integer widths at compile time, and equality in now_ms >= due_ms marks a task ready on the exact deadline millisecond.\n\nAlongside integers, short-circuit booleans (andalso / orelse), single-quoted atoms ('ready'), and tuples, Cel features declarative binary pattern syntax <<r:8, g:8, b:8>>—verifying exact byte length and extracting red, green, and blue channels without manual bit shifts."),
+      coolNote: tr("全局原子表（atom）上限为 1,048,576 且永不垃圾回收。原子仅用于代码内的有限协议标签与模块名，绝不要把来自外部网络或用户的动态文本转换成原子；开放文本一律使用 String 或 Binary。", "The global atom table holds at most 1,048,576 entries and is never garbage-collected. Reserve atoms for finite compile-time tags and module names; never convert untrusted external text into atoms—use String or Binary instead."),
+      exercise: tr("先运行一次程序。然后把最后一次到期查询的 1250 先改成 1249、再改成 1251，接着把珊瑚色像素的首字节从 240 改成 180，预测每次的输出与返回值。", "Run the program once. Change 1250 in the final comparison to 1249, then to 1251, and change the first byte of coral from 240 to 180. Predict both stdout and the return value."),
+      expected: tr("原程序依次打印 1250、false、true，并返回红色通道值 240。查询 1249 时第三行变为 false；首字节改为 180 后返回值变为 180。", "The original prints 1250, false, and true, returning the red channel 240. Querying at 1249 flips the third line to false; changing the first byte to 180 changes the return value to 180."),
+      local: tr("在本机启动 cel shell，逐行输入以下句点结尾的表达式重现计算，或直接运行下载的单文件源码。", "Start cel shell locally and enter these period-terminated expressions one by one, or run the downloaded source file."),
+      commands: "cel shell\nnow_ms = 1000.\ndelay_ms = 250.\ndue_ms = now_ms + delay_ms.\nnow_ms >= due_ms.\n1250 >= due_ms.\nquit().",
+      source: "show_bool(flag: bool): void ->\n    io:println(if flag -> \"true\"; _ -> \"false\" end).\n\nunpack_coral_red(pixel: Binary): u64 ->\n    case pixel of\n        <<r:8, g:8, b:8>> ->\n            if g == 128 andalso b == 64 -> r; _ -> 0 end;\n        _ -> 0\n    end.\n\nmain(): u64 ->\n    now_ms: u64 = 1000,\n    delay_ms: u64 = 250,\n    due_ms = now_ms + delay_ms,\n    io:println_u64(due_ms),\n    show_bool(now_ms >= due_ms),\n    show_bool(1250 >= due_ms),\n    coral = <<240:8, 128:8, 64:8>>,\n    unpack_coral_red(coral)."
     },
     {
-      file: "deadline.cer",
-      source: `deadline_after(now_ms: u64, delay_ms: u64): u64 ->
-    now_ms + delay_ms.
-
-is_due(now_ms: u64, due_ms: u64): bool ->
-    now_ms >= due_ms.
-
-main(): bool ->
-    due_ms = deadline_after(1000, 250),
-    io:println_u64(due_ms),
-    is_due(1250, due_ms).`,
-      title: tr("写第一个 .cer 程序", "Write your first .cer program"),
-      intro: tr("把上节的到期规则写进函数。一次运行，同时看到程序打印了什么，以及 main() 返回了什么。", "Turn the deadline rule into two functions. One run shows both what your program prints and what main() returns."),
-      body: tr("deadline_after 接收两个 u64，返回一个非负毫秒数。is_due 返回 bool。箭头后最后一个表达式就是函数的值。main() 先计算截止时刻，用 io:println_u64 打印，再返回这项任务在 1250 毫秒是否到期。", "deadline_after takes two u64 values and returns an unsigned millisecond count. is_due returns a bool. The last expression after the arrow supplies the function result. main() computes the deadline, prints it with io:println_u64, then checks whether the task is due at 1250."),
-      exercise: tr("把 main() 中传入的延迟从 250 改成 300，查询时刻保持 1250，再运行一次。", "Change the delay in main() from 250 to 300. Keep the query time at 1250 and run again."),
-      expected: tr("原程序打印 1250，返回 true。修改后打印 1300，返回 false。", "The original prints 1250 and returns true. After the edit it prints 1300 and returns false."),
-      local: tr("下载练习源码后，先检查类型，再运行。JSON 报告中的 stdout 是程序打印的文本，result 是带类型的返回值。", "Download the exercise. Check its types, then run it. In the JSON report, stdout contains printed text and result contains the typed return value."),
-      commands: "cel check deadline.cer --json\ncel run deadline.cer --json"
+      file: "ch02_modules_and_programs.cer",
+      docChapter: "docs/tutorial/02-modules-and-programs.md",
+      title: tr("模块与第一个 .cer 程序", "Modules and your first .cer program"),
+      intro: tr("把零散算式提炼为职责单一的函数：既安全防止无符号减法下溢，又分清打印文本与带类型返回值。", "Turn shell expressions into focused functions that guard against unsigned underflow and separate printed output from typed return values."),
+      body: tr("进入 .cer 源文件后，每个函数在箭头（->）左侧声明精确的参数与返回类型，右侧用逗号（,）串联顺序求值步骤，最后一个表达式的值自动作为函数返回值。remaining_ms 先判断 now_ms >= due_ms 再做减法，确保无符号毫秒 u64 在任务逾期后稳定归零而绝不下溢。\n\n在多文件工程中，模块顶部通过 module 与 export [fn/arity] 暴露最小公共接口。调用 cel run --json 时，标准输出保存在 stdout 字段供人类观察，main() 的返回值保存在带类型的 result 字段供上游逻辑断言。", "In a .cer source file, each function declares parameter and return types before the arrow (->), sequences steps with commas (,), and returns its final expression automatically. remaining_ms checks now_ms >= due_ms before subtracting so unsigned u64 timestamps settle cleanly to 0 instead of underflowing.\n\nIn multi-file projects, module headers use export [fn/arity] to expose a minimal surface. Running cel run --json records human-readable console output in stdout and main()'s typed result in result."),
+      coolNote: tr("尽量使用显式模块前缀调用（如 timer:unix_ms()、snapshot:load(path)）而非滥用裸 import，同时严禁模块间环形依赖——将纯数据结构与规则下沉到底层无依赖模块，是后续单测与热升级顺畅的前提。", "Prefer explicit module-qualified calls (such as timer:unix_ms() and snapshot:load(path)) over blanket unqualified imports, and forbid circular module dependencies so bottom-layer rules remain easy to test and hot-upgrade."),
+      exercise: tr("将 main() 中 deadline_after(1000, 250) 的延迟改为 300，保持后面查询的 1100 与 1250 不变，预测两行打印值与布尔返回值。", "Change the delay in deadline_after(1000, 250) to 300 while keeping the 1100 and 1250 queries unchanged. Predict both printed numbers and the returned boolean."),
+      expected: tr("原程序打印 1250 和 150，返回 true。延迟改为 300 后截止时刻推迟到 1300，打印 1300 和 200，在第 1250 毫秒尚未到期，返回 false。", "The original prints 1250 and 150 and returns true. With a 300 ms delay, the deadline moves to 1300, printing 1300 and 200 and returning false at 1250."),
+      local: defaultLocal,
+      commands: "cel check ch02_modules_and_programs.cer --json\ncel run ch02_modules_and_programs.cer --no-io --json",
+      source: "deadline_after(now_ms: u64, delay_ms: u64): u64 ->\n    now_ms + delay_ms.\n\nremaining_ms(now_ms: u64, due_ms: u64): u64 ->\n    if now_ms >= due_ms -> 0; _ -> due_ms - now_ms end.\n\nis_due(now_ms: u64, due_ms: u64): bool ->\n    remaining_ms(now_ms, due_ms) == 0.\n\nmain(): bool ->\n    due_ms = deadline_after(1000, 250),\n    io:println_u64(due_ms),\n    io:println_u64(remaining_ms(1100, due_ms)),\n    is_due(1250, due_ms)."
     },
     {
-      file: "task_list.cer",
-      source: `struct Task {
-    id: u64,
-    due_ms: u64
-}
-
-deadline_after(now_ms: u64, delay_ms: u64): u64 ->
-    now_ms + delay_ms.
-
-is_due(now_ms: u64, due_ms: u64): bool ->
-    now_ms >= due_ms.
-
-ready_ids(tasks: Vec<Task>, now_ms: u64): Vec<u64> ->
-    ids: Vec<u64> = vec:new(),
-    for task in tasks {
-        if is_due(now_ms, task.due_ms) ->
-            vec:push(ids, task.id)
-        end
-    },
-    ids.
-
-main(): Vec<u64> ->
-    tasks: Vec<Task> = vec:new(),
-    vec:push(tasks, Task { id: 1, due_ms: deadline_after(1000, 250) }),
-    vec:push(tasks, Task { id: 2, due_ms: deadline_after(1000, 500) }),
-    vec:push(tasks, Task { id: 3, due_ms: deadline_after(1100, 150) }),
-    ready_ids(tasks, 1250).`,
-      title: tr("找出任务列表中已到期的项", "Find due tasks in a list"),
-      intro: tr("任务 1 和 3 同时在第 1250 毫秒到期。用一个结构体、一组任务和一次循环找出它们。", "Tasks 1 and 3 share a deadline at millisecond 1250. Find them using a record, a collection and one loop."),
-      body: tr("Task 把 id 和 due_ms 放在一起。Vec<Task> 保存登记顺序。ready_ids 用 for 逐项比较当前时刻与截止时刻，把已经到期的编号追加到 Vec<u64>。任务 2 的截止时刻是 1500。", "Task keeps an id with its due_ms. A Vec<Task> preserves submission order. ready_ids iterates through it, compares each deadline against the query time and appends due IDs to a Vec<u64>. Task 2 is due at 1500."),
-      exercise: tr("只改 main() 最后一行传给 ready_ids 的查询时刻。先用 1249，再用 1500。", "Change just the query time in the final call to ready_ids. Try 1249, then 1500."),
-      expected: tr("在 1250 得到 [1, 3]。提前一毫秒得到 []，到 1500 得到 [1, 2, 3]。", "At 1250 you get [1, 3]. A millisecond earlier you get []. At 1500 you get [1, 2, 3]."),
-      local: tr("下载源码并运行，查看 result.value 中编号的顺序。", "Download and run the source. Inspect the order of IDs in result.value."),
-      commands: "cel run task_list.cer --json"
+      file: "ch03_pattern_matching.cer",
+      docChapter: "docs/tutorial/03-functions-and-pattern-matching.md",
+      title: tr("多子句模式匹配、卫语句与 ^ 钉住匹配", "Multi-clause matching, guards, and ^ pin patterns"),
+      intro: tr("告别层层嵌套的 if-else：用函数头子句、when 守卫与 ^expected_tag 钉住模式直接按数据形状分派逻辑。", "Replace nested if-else pyramids with multi-clause function heads, when guards, and ^expected_tag pin patterns."),
+      body: tr("latency 的四个子句按从上到下的顺序逐一尝试匹配：字面量 0 最先拦截未采样，两条 when 卫语句依次筛出非法负数与小于 100 毫秒的快速响应，末尾通配符 _ 兜底慢响应。记住标点三字口诀：逗号（,）读作“紧接着”，分号（;）读作“否则试试下一分支”，句点（.）读作“定义结束”。\n\n当模式中需要核对外部已有变量的值而非创建新变量遮蔽它时，使用显式钉住模式 ^expected_tag；而在产值的多分支 if 表达式中，编译器强制要求以 _ -> ... 显式闭合所有分支，彻底杜绝漏分支运行时崩溃。", "Cel tries latency's four clauses top to bottom: literal 0 catches missing samples, two when guards classify negative inputs and sub-100 ms responses, and _ catches everything else. Remember the punctuation rule: comma (,) means AND-NEXT, semicolon (;) means OR-ELSE, and period (.) means DONE.\n\nUse the explicit pin pattern ^expected_tag to compare against an existing variable without accidental shadowing. Value-producing if expressions must be exhaustive (typically closed with _ -> ...), preventing unhandled-branch crashes at compile time."),
+      coolNote: tr("when 卫语句只允许纯粹、无副作用且常数步终止的算术与内建比较，禁止调用任意自定义业务函数——这保证了无论是函数分派还是后续进程邮箱扫描，试探模式本身绝不会意外污染系统状态。", "when guards accept only pure, bounded arithmetic and built-in comparisons—never arbitrary user functions with side effects—ensuring pattern probing and mailbox scanning remain side-effect-free."),
+      exercise: tr("把 latency 第三子句的 ms < 100 改为 ms <= 100，再把 temperature_advice(22) 改为 temperature_advice(-5)，观察打印与返回值的变化。", "Relax ms < 100 in latency to ms <= 100, and change temperature_advice(22) to temperature_advice(-5). Inspect both stdout and the return value."),
+      expected: tr("原程序打印 no sample、fast、comfortable，返回 slow。修改后第三行打印变为 freezing，且 100 毫秒命中 <= 100 子句返回 fast。", "The original prints no sample, fast, and comfortable, returning slow. After the edit, the third line prints freezing and latency(100) returns fast."),
+      local: defaultLocal,
+      commands: "cel check ch03_pattern_matching.cer --json\ncel run ch03_pattern_matching.cer --no-io --json",
+      source: "latency(0: i64): String -> \"no sample\";\nlatency(ms: i64): String when ms < 0 -> \"invalid\";\nlatency(ms: i64): String when ms < 100 -> \"fast\";\nlatency(_: i64): String -> \"slow\".\n\nverify_tagged(expected_tag: atom, packet: {atom, i64}): String ->\n    case packet of\n        {^expected_tag, ms} -> latency(ms);\n        {_, _} -> \"foreign tag\"\n    end.\n\ntemperature_advice(celsius: i64): String ->\n    if\n        celsius < 0 -> \"freezing\";\n        celsius <= 26 -> \"comfortable\";\n        _ -> \"overheating\"\n    end.\n\nmain(): String ->\n    io:println(latency(0)),\n    io:println(verify_tagged('probe', {'probe', 99})),\n    io:println(temperature_advice(22)),\n    latency(100)."
     },
     {
-      file: "task_scheduler.cer",
-      source: `struct Task {
-    id: u64,
-    due_ms: u64
-}
-
-deadline_after(now_ms: u64, delay_ms: u64): u64 ->
-    now_ms + delay_ms.
-
-is_due(now_ms: u64, due_ms: u64): bool ->
-    now_ms >= due_ms.
-
-ready_ids(tasks: Vec<Task>, now_ms: u64): Vec<u64> ->
-    ids: Vec<u64> = vec:new(),
-    for task in tasks {
-        if is_due(now_ms, task.due_ms) ->
-            vec:push(ids, task.id)
-        end
-    },
-    ids.
-
-actor Scheduler {
-    state { tasks: Vec<Task> = vec:new() }
-
-    Schedule(id: u64, now_ms: u64, delay_ms: u64): u64 ->
-        due_ms = deadline_after(now_ms, delay_ms),
-        vec:push(state.tasks, Task { id: id, due_ms: due_ms }),
-        due_ms.
-
-    Ready(now_ms: u64): Vec<u64> ->
-        ready_ids(clone(state.tasks), now_ms).
-}
-
-main(): Vec<u64> ->
-    scheduler = spawn(Scheduler),
-    call(scheduler, Scheduler::Schedule(1, 1000, 250)),
-    call(scheduler, Scheduler::Schedule(2, 1000, 500)),
-    call(scheduler, Scheduler::Schedule(3, 1100, 150)),
-    ids = call(scheduler, Scheduler::Ready(1250)),
-    stop(scheduler, Scheduler),
-    ids.`,
-      title: tr("让第一个 Actor 管理任务", "Give an actor the task list"),
-      intro: tr("登记和查询可以发生在不同时间。把任务列表交给一个 Scheduler 实例，在消息之间保留状态。", "Submissions and queries can arrive at different times. Give one Scheduler instance ownership of the list so it survives between messages."),
-      body: tr("spawn 创建实例，Schedule 消息追加任务，Ready 消息读取状态。call 等待处理器回复，因此查询发生在登记之后。Ready 对任务列表使用 clone，让 Actor 继续持有原来的列表。stop 结束这次实例。", "spawn creates an instance. Schedule appends a task and Ready reads the state. Each call waits for a reply, so the query follows the submissions. Ready clones the list to leave the actor's own state intact. stop ends this instance."),
-      exercise: tr("在查询前登记任务 4，提交时间 1250，延迟为 0。再运行 Ready(1250)。", "Register task 4 immediately before the query. Give it a submission time of 1250 and a delay of 0, then run Ready(1250)."),
-      expected: tr("原查询返回 [1, 3]。新增登记后，同一个 Actor 返回 [1, 3, 4]。", "The original query returns [1, 3]. After the extra submission, the same actor returns [1, 3, 4]."),
-      local: tr("在线程序一次执行完预先写好的消息。本地下载源码后启动常驻会话，在提示符中依次输入后六行，比较登记前后的两次 Ready 查询。", "The online program sends its messages in a single run. Download the source and start a resident session locally. Enter the six lines after the command and compare the two Ready replies."),
-      commands: "cel serve task_scheduler.cer --actor Scheduler\nReady(1250)\nSchedule(1, 1000, 250)\nSchedule(2, 1000, 500)\nSchedule(3, 1100, 150)\nReady(1250)\n:stop"
+      file: "ch04_types_and_traits.cer",
+      docChapter: "docs/tutorial/04-static-types-and-traits.md",
+      title: tr("编译期铠甲：代数类型与泛型 Trait", "Compile-time armor: algebraic types and generic traits"),
+      intro: tr("为什么不能等到半夜线上喂错食物才想起类型检查？用 struct、enum 与单态化 Trait 在第 1 秒锁死业务契约。", "Why wait for a 3 a.m. crash to catch mismatched data? Lock down contracts at compile time with struct, enum, and monomorphized traits."),
+      body: tr("《Erlang 趣学指南》直到第 30 章才引入 Dialyzer 成功类型化分析，面对动物园小熊猫与巨型乌贼喂食器（Animal / Food）这类联合分支仍可能因乐观推断而漏报。Cel 将静态代数类型作为第一地基：enum 配合编译期穷尽性检查取代脆弱的裸标签元组，struct Task 为任务列表提供零偏移猜测的强类型布局。\n\n当长方形地块 Plot 与正方形瓷砖 Tile 共享同一套涂层估算公式时，trait Area 与泛型约束 paint<T: Area> 让算法只写一次，并由编译器针对每种具体类型单态化生成原生机器码——零虚函数表开销。", "Learn You Some Erlang introduces Dialyzer only in Chapter 30, where optimistic success typing can still let subtle union mismatches slip through. Cel puts static algebraic types at the foundation: exhaustive enums replace fragile tagged tuples, and struct Task gives collections a zero-guesswork memory layout.\n\nWhen Plot and Tile share the same coating formula, trait Area and paint<T: Area> let you write the algorithm once while the compiler monomorphizes dedicated native code for each concrete type with zero vtable overhead."),
+      coolNote: tr("不要为单一类型过度设计三层泛型 Trait：当数据形态是封闭且已知的有限变体（如动物种类、任务执行结局）时，直接用 enum 最清晰；只有当两个以上独立类型确实共享同一套非平凡算法时才提炼 Trait。", "Avoid over-engineering traits for a single type: when variants form a closed, known set (like task outcomes), use an enum; extract a trait only when multiple distinct types genuinely share a non-trivial algorithm."),
+      exercise: tr("将瓷砖 Tile { side: 4 } 的边长改为 3，并把结尾 ready_ids(tasks, 1250) 的查询时刻先后改为 1249 与 1500，观察涂层打印值与到期任务列表。", "Change Tile { side: 4 } to side: 3, then test ready_ids at query times 1249 and 1500. Inspect the printed paint total and returned task IDs."),
+      expected: tr("原程序打印 120 与 44，返回 [1, 3]。瓷砖边长改为 3 后第二行打印变为 12 + 18 = 30；查询时刻在 1249 返回 []，在 1500 返回 [1, 2, 3]。", "The original prints 120 and 44 and returns [1, 3]. Setting tile side to 3 changes the second line to 30; querying at 1249 returns [] and querying at 1500 returns [1, 2, 3]."),
+      local: defaultLocal,
+      commands: "cel check ch04_types_and_traits.cer --json\ncel run ch04_types_and_traits.cer --no-io --json",
+      source: "enum Animal { RedPanda, Squid }\nenum Food { Bamboo, Berries, SpermWhale }\n\nstruct Task {\n    id: u64,\n    due_ms: u64\n}\n\nstruct Plot { width: i64, height: i64 }\nstruct Tile { side: i64 }\n\ntrait Area {\n    area(value: Self): i64.\n}\n\nimpl Area for Plot {\n    area(value: Self): i64 -> value.width * value.height.\n}\n\nimpl Area for Tile {\n    area(value: Self): i64 -> value.side * value.side.\n}\n\npaint<T: Area>(surface: T, coats: i64): i64 ->\n    Area::area(surface) * coats.\n\nfeed(animal: Animal): Food ->\n    case animal of\n        Animal::RedPanda -> Food::Bamboo;\n        Animal::Squid -> Food::SpermWhale\n    end.\n\nfood_calories(food: Food): i64 ->\n    case food of\n        Food::Bamboo -> 120;\n        Food::Berries -> 80;\n        Food::SpermWhale -> 5000\n    end.\n\nready_ids(tasks: Vec<Task>, now_ms: u64): Vec<u64> ->\n    ids: Vec<u64> = vec:new(),\n    for task in tasks {\n        if now_ms >= task.due_ms ->\n            vec:push(ids, task.id)\n        end\n    },\n    ids.\n\nmain(): Vec<u64> ->\n    io:println_i64(food_calories(feed(Animal::RedPanda))),\n    io:println_i64(paint(Plot { width: 2, height: 3 }, 2) + paint(Tile { side: 4 }, 2)),\n    tasks: Vec<Task> = vec:new(),\n    vec:push(tasks, Task { id: 1, due_ms: 1250 }),\n    vec:push(tasks, Task { id: 2, due_ms: 1500 }),\n    vec:push(tasks, Task { id: 3, due_ms: 1250 }),\n    ready_ids(tasks, 1250)."
     },
     {
-      file: "alarm.cer",
-      previousDefault: "10s9rp4",
-      source: `actor Alarm {
-    state { fired: Vec<u64> = vec:new() }
-
-    Fire(id: u64) ->
-        vec:push(state.fired, id).
-
-    Schedule(id: u64, delay_ms: u64): u64 ->
-        me = self(Alarm),
-        send_after(delay_ms, me, Alarm::Fire(id)).
-
-    Cancel(timer_id: u64): bool ->
-        cancel_timer(timer_id).
-
-    Fired(): Vec<u64> ->
-        clone(state.fired).
-}
-
-wait_for_fire(alarm: ActorRef<Alarm>): Result<Vec<u64>, String> ->
-    deadline = timer:deadline_ms(3000),
-    while not timer:is_expired(deadline) {
-        fired = call(alarm, Alarm::Fired()),
-        if len(fired) > 0 -> return Ok(fired) end,
-        timer:sleep(10)
-    },
-    Err("alarm did not fire before the deadline").
-
-main(): Result<Vec<u64>, String> ->
-    alarm = spawn(Alarm),
-    call(alarm, Alarm::Schedule(1, 25)),
-    timer_id = call(alarm, Alarm::Schedule(2, 60000)),
-    cancelled = call(alarm, Alarm::Cancel(timer_id)),
-    cancelled_again = call(alarm, Alarm::Cancel(timer_id)),
-    assert(cancelled andalso not cancelled_again),
-    fired = wait_for_fire(alarm),
-    stop(alarm, Alarm),
-    fired.`,
-      title: tr("让任务自己到点", "Deliver a task on a timer"),
-      intro: tr("给同一个 Alarm 安排两次投递，在第二项触发前取消它。", "Schedule two deliveries to one Alarm and cancel the second before it fires."),
-      body: tr("send_after 返回定时器编号。要取消投递就传这个编号，任务本身的编号由 Fire 消息携带。第一次取消成功，重复取消返回 false。主程序用单调时钟设置 3 秒上限，在轮询间调用 timer:sleep 给运行时处理消息的机会。", "send_after returns the timer ID used for cancellation. The Fire message carries the separate task ID. The first cancellation succeeds and a repeated cancellation returns false. A monotonic deadline bounds the wait to three seconds. Between polls, timer:sleep gives the runtime time to deliver the message."),
-      exercise: tr("把 Alarm::Schedule(1, 25) 的任务编号从 1 改成 7。保留另一次安排和取消，观察 Fired() 的结果。", "Change the task ID in Alarm::Schedule(1, 25) from 1 to 7. Keep the second timer and its cancellation, then inspect Fired()."),
-      expected: tr("原程序返回 Ok([1])。改过后只有任务 7 触发，得到 Ok([7])。", "The original returns Ok([1]). With the change, only task 7 fires and the result is Ok([7])."),
-      local: tr("下载源码后可以多次运行，观察任务 2 始终被及时取消。", "Download the source and repeat the run to see task 2 cancelled before delivery."),
-      commands: "cel run alarm.cer --json"
+      file: "ch05_ownership_and_borrowing.cer",
+      docChapter: "docs/tutorial/05-ownership-and-borrowing.md",
+      title: tr("零拷贝的秘密：所有权、借用 & 与步进范围", "Zero-copy secrets: ownership, & borrows, and stepped ranges"),
+      intro: tr("既要进程间零共享可变内存，又不想每次发消息都深拷贝整棵数据？秘密就在“前几趟借用 &，最后一趟 move”。", "How does Cel isolate processes without deep-copying large payloads on every message? Borrow with & while inspecting, then move on final consumption."),
+      body: tr("在 Cel 中，整数、布尔、atom、Pid、Ref 等轻量标量自动按值复制；而 Vec、Map、String、Binary 等堆容器遵循唯一所有权规则。当同一批传感器读数需要分多趟处理时，推导式生成器 n <- &readings 以只读方式借用原向量筛出高值样本，原向量依然完好可读；到最后一趟求和不再需要原容器时，for n in move readings 零拷贝移交所有权完成消费。\n\n与此同时，0..=limit by step 步进闭区间直接在寄存器中按步长迭代刻度点，无需在堆上预分配临时序列向量。", "Scalar values (integers, booleans, atoms, Pid, Ref) copy implicitly, whereas heap containers (Vec, Map, String, Binary) have a single unique owner. When processing a batch in multiple passes, n <- &readings borrows the vector read-only so subsequent lines can still inspect len(readings); the final pass uses for n in move readings to consume it with zero cloning.\n\nStepped inclusive ranges like 0..=limit by step iterate directly in registers without allocating temporary arrays."),
+      coolNote: tr("遇到 use of moved value 编译提示时，切忌无脑到处套 clone()：先看能否把只读检查提前，再看能否改用 &xs 只读借用，只有两处确实需要各自独立持有或修改副本时才显式调用 clone(xs)。", "Don't paper over ownership diagnostics with reflexive clone() calls: reorder read-only checks first, use &xs borrows for read-only passes, and reserve clone(xs) for cases that truly require two independent copies."),
+      exercise: tr("把 sampled_schedule_sum(10, 5) 的步长从 5 改为 4，同时把过滤阈值从 n >= 4 改为 n >= 5，先预测三行打印和最终返回总和。", "Change the step in sampled_schedule_sum(10, 5) from 5 to 4, and raise the filter threshold from n >= 4 to n >= 5. Predict all three printed lines and the returned sum."),
+      expected: tr("原程序打印 15、2、3，返回 12。修改后 0..=10 by 4 采样 0、4、8 打印 12；高阈值个数变为 1；原向量长度仍为 3，最终总和仍返回 12。", "The original prints 15, 2, 3 and returns 12. With step 4 and threshold 5 it prints 12, 1, 3 and still returns 12."),
+      local: defaultLocal,
+      commands: "cel check ch05_ownership_and_borrowing.cer --json\ncel run ch05_ownership_and_borrowing.cer --no-io --json",
+      source: "sampled_schedule_sum(limit: i64, step: i64): i64 ->\n    total: i64 = 0,\n    for minute in 0..=limit by step {\n        total += minute\n    },\n    total.\n\nmain(): i64 ->\n    schedule_total = sampled_schedule_sum(10, 5),\n    io:println_i64(schedule_total),\n    readings = lists:seq(3, 5),\n    high = [n || n <- &readings, n >= 4],\n    io:println_u64(len(high)),\n    io:println_u64(len(readings)),\n    batch_sum: i64 = 0,\n    for n in move readings {\n        batch_sum += n\n    },\n    batch_sum."
     },
     {
-      file: "task_outcome.cer",
-      previousDefault: "xhdq01",
-      source: `enum Outcome { Complete, Retry(i64), Failed(String) }
-
-perform(id: u64, attempt: u64): Result<u64, String> ->
-    if
-        id == 2 andalso attempt == 1 -> Err("temporary failure");
-        id == 3 -> Err("task failed");
-        _ -> Ok(id)
-    end.
-
-decide(id: u64, attempt: u64): Outcome ->
-    result = perform(id, attempt),
-    case result of
-        Ok(_) -> Outcome::Complete;
-        Err(reason) -> if attempt < 2 -> Outcome::Retry(50); _ -> Outcome::Failed(reason) end
-    end.
-
-describe(outcome: Outcome): String ->
-    case outcome of
-        Outcome::Complete -> "done";
-        Outcome::Retry(_) -> "retry";
-        Outcome::Failed(reason) -> reason
-    end.
-
-main(): Vec<String> ->
-    outcomes: Vec<String> = vec:new(),
-    vec:push(outcomes, describe(decide(1, 1))),
-    vec:push(outcomes, describe(decide(2, 1))),
-    vec:push(outcomes, describe(decide(2, 2))),
-    vec:push(outcomes, describe(decide(3, 2))),
-    outcomes.`,
-      title: tr("处理失败和重试", "Decide when to retry"),
-      intro: tr("任务 2 第一次失败、第二次成功。用 Result 表达一次执行的结果，再决定调度器下一步做什么。", "Task 2 fails on its first attempt and succeeds on its second. Represent the execution result, then decide what the scheduler should do next."),
-      body: tr("perform 返回 Ok(id) 或 Err(reason)。decide 用 case 匹配它，把成功映射为 Complete；第一次失败安排 Retry(50)，第二次失败保留原因并标记 Failed。完整项目会把这 50 毫秒加到下次截止时刻。", "perform returns either Ok(id) or Err(reason). decide uses case to turn success into Complete. A first failure schedules Retry(50), and a second failure keeps the reason in Failed. The full project uses the 50 milliseconds to set the next deadline."),
-      exercise: tr("把 main() 最后记录的一次决定从 decide(3, 2) 改为 decide(3, 1)。任务 3 每次都失败，看看尝试次数如何影响决定。", "Change the last decision in main() from decide(3, 2) to decide(3, 1). Task 3 always fails. Inspect how the attempt count affects the decision."),
-      expected: tr("四项依次是 done、retry、done、task failed。改成第一次尝试后，最后一项变为 retry。", "The four entries are done, retry, done and task failed. Using the first attempt changes the final entry to retry."),
-      local: tr("下载并运行源码，通过 result.value 查看四次决定。", "Download and run the source. Find the four decisions in result.value."),
-      commands: "cel run task_outcome.cer --json"
+      file: "ch06_recursion_and_closures.cer",
+      docChapter: "docs/tutorial/06-recursion-and-higher-order.md",
+      title: tr("尾递归累加器与显式捕获闭包", "Tail-recursive accumulators and explicit closures"),
+      intro: tr("把中间结果放进累加器参数实现 O(1) 常数栈空间尾递归，并用显式捕获清单 fn[...] 把校准偏移量封入一等函数。", "Carry partial results in accumulator parameters for constant-stack tail recursion, and seal environment snapshots inside fn[...] closures."),
+      body: tr("当递归调用位于函数的最后一步动作（如 tail_sum_acc）时，编译器直接将其优化为原地覆盖寄存器并跳转回入口的尾调用（TCO）——即使迭代千万次也绝不增长调用栈，这正是第二卷常驻服务进程永不爆栈的基石。\n\n高阶函数 lists:map 与 lists:filter 接收 Fn<...> 函数值。Cel 采用显式环境捕获清单 fn[bias: i64 = offset](n: i64)，在创建闭包的瞬间按值锁定外部快照，既让内存所有权一目了然，又彻底消除了隐式同名变量遮蔽陷阱。", "When a recursive call is the very last action in a branch (as in tail_sum_acc), the compiler lowers it via tail-call optimization (TCO) into a register update and jump—running in O(1) stack space forever, which underpins long-lived server loops in Part II.\n\nHigher-order functions like lists:map and lists:filter accept typed Fn<...> values. Explicit capture lists fn[bias: i64 = offset](n: i64) snapshot environment bindings at closure creation, making ownership explicit and preventing accidental variable shadowing."),
+      coolNote: tr("教科书常见的两趟推导式快速排序适合理解分治思想，但每次递归双遍历且分配临时向量；在生产热路径上对向量排序请直接调用标准库 lists:sort(xs)。", "Two-pass comprehension quicksorts are great for teaching divide-and-conquer, but allocate temporary vectors at every level; use standard library lists:sort(xs) in production hot paths."),
+      exercise: tr("把首行 offset: i64 = 2 改为 5，保持创建闭包之后的 offset = 99 不动。先推演校准后的三项数值、偶数个数与总和，再运行验证。", "Change the initial offset: i64 = 2 to 5 while leaving the later offset = 99 untouched. Predict the calibrated values, the printed even count, and the final sum."),
+      expected: tr("原程序打印 1、返回 18。初始偏移改为 5 后，[3, 4, 5] 校准为 [8, 9, 10]，其中 8 和 10 共 2 个偶数（打印 2），尾递归总和返回 27。", "The original prints 1 and returns 18. Starting with offset 5 calibrates [3, 4, 5] to [8, 9, 10], printing 2 even numbers and returning 27."),
+      local: defaultLocal,
+      commands: "cel check ch06_recursion_and_closures.cer --json\ncel run ch06_recursion_and_closures.cer --no-io --json",
+      source: "tail_len_acc(xs: Vec<i64>, index: u64, acc: u64): u64 ->\n    if index >= len(xs) -> acc; _ -> tail_len_acc(xs, index + 1, acc + 1) end.\n\ntail_sum_acc(xs: Vec<i64>, index: u64, acc: i64): i64 ->\n    if index >= len(xs) -> acc; _ ->\n        val = xs[index],\n        tail_sum_acc(xs, index + 1, acc + val)\n    end.\n\nmain(): i64 ->\n    offset: i64 = 2,\n    calibrate: Fn<i64, i64> = fn[bias: i64 = offset](n: i64): i64 ->\n        n + bias\n    end,\n    offset = 99,\n    _ = offset,\n    raw = lists:seq(3, 5),\n    corrected = lists:map(raw, calibrate),\n    even_only = lists:filter(clone(corrected), fn(x: i64): bool -> x % 2 == 0 end),\n    io:println_u64(tail_len_acc(even_only, 0, 0)),\n    tail_sum_acc(corrected, 0, 0)."
     },
     {
-      file: "supervised_worker.cer",
-      previousDefault: "8h7jmv",
-      source: `actor Worker {
-    state { completed: u64 = 0 }
-
-    Run(id: u64): u64 ->
-        state.completed += 1,
-        id.
-
-    Count(): u64 -> state.completed.
-}
-
-actor Owner {
-    ReplaceWorker(): Vec<u64> ->
-        slot = supervise(Worker, "transient", 3, 1000),
-        first = child(slot, Worker),
-        call(first, Worker::Run(1)),
-        before = call(first, Worker::Count()),
-        watch = monitor(first, Worker),
-        exit(first, Worker, "demo worker failure"),
-        down(watch, Worker),
-
-        next = child(slot, Worker),
-        after_restart = call(next, Worker::Count()),
-        call(next, Worker::Run(2)),
-        after_run = call(next, Worker::Count()),
-        unsupervise(slot, Worker),
-
-        counts: Vec<u64> = vec:new(),
-        vec:push(counts, before),
-        vec:push(counts, after_restart),
-        vec:push(counts, after_run),
-        counts.
-}
-
-main(): Vec<u64> ->
-    owner = spawn(Owner),
-    counts = call(owner, Owner::ReplaceWorker()),
-    stop(owner, Owner),
-    counts.`,
-      title: tr("换掉退出的 Worker", "Replace an exited worker"),
-      intro: tr("Worker 执行过一次任务后异常退出。监督者会启动一个替代实例，它的计数从哪里开始？", "A worker exits abnormally after completing one task. A supervisor starts a replacement. What count does the new worker see?"),
-      body: tr("supervise 为 Worker 建立 transient 监督规格，允许 1000 毫秒内重启 3 次。Owner 先 monitor 旧实例，发出 exit，再用 down 等待退出通知。随后用 child 从原规格取得新引用，新实例的状态从默认值开始。", "supervise installs a transient child specification with a budget of three restarts per 1000 milliseconds. The owner monitors the old instance, sends exit and waits for its down notification. It then uses child on the same specification to find the replacement, whose state starts at its default."),
-      exercise: tr("在读取 after_run 前，加一行 call(next, Worker::Run(3)), 再观察替代实例的计数。", "Before reading after_run, insert call(next, Worker::Run(3)), and inspect the replacement worker's count."),
-      expected: tr("三个计数原为 [1, 0, 1]。多执行一次后得到 [1, 0, 2]。", "The original counts are [1, 0, 1]. One extra run changes them to [1, 0, 2]."),
-      local: tr("下载并运行源码。Owner 在结束时移除监督规格，main() 随后关闭 Owner。", "Download and run the example. The owner removes the child specification before main() stops the owner."),
-      commands: "cel run supervised_worker.cer --json"
+      file: "ch07_errors_and_defer.cer",
+      docChapter: "docs/tutorial/07-errors-exceptions-and-defer.md",
+      title: tr("与错误共舞：Result、?、defer 与重试状态", "Dancing with errors: Result, ?, defer, and retry outcomes"),
+      intro: tr("区分可预期的业务错误与致命运行时故障：用 Result 与 ? 零开销传播输入错误，用 defer 锁死逆序资源清理。", "Separate expected domain failures from hard crashes: propagate input errors at zero unwinding cost with Result and ?, and guarantee LIFO cleanup with defer."),
+      body: tr("订单数量解析失败或任务首次超时属于正常的业务分支，应当在返回类型中诚实声明 Result<T, E>。后缀算子 ? 在遇到 Ok 时自动解包，遇到 Err 时立即将其作为当前函数返回值提前退回；而在其之前注册的所有 defer 块都会严格按后进先出（LIFO）栈序执行清理。\n\n在主线定时任务规则中，perform 的成败被 decide 映射为三态枚举 Outcome：首次失败给出 Retry(50) 退避建议，连续第二次失败则封顶标记为 Failed(reason)，把纯重试决策与有状态时钟推进干净解耦。", "Malformed input quantities or transient first-attempt task failures are expected domain outcomes modeled explicitly with Result<T, E>. The postfix ? operator unwraps Ok or returns Err early from the enclosing function, running all previously registered defer blocks in strict LIFO order.\n\nFor our task scheduler, decide maps perform's Result into an algebraic Outcome: first-attempt failures suggest Retry(50), while second failures settle to Failed(reason), cleanly decoupling pure retry policy from stateful timers."),
+      coolNote: tr("defer 保障所有结构化返回路径（正常结束、return、?、break/continue）的清理；而遭遇除零等硬运行时故障时进程会立即中止防二次污染，跨进程故障恢复与句柄托孤应交给监控器、表继承人（heir）与监督树。", "defer runs across all structured exits (normal return, early return, ?, break/continue), whereas hard faults (like division by zero) abort the process immediately—rely on monitors, table heirs, and supervisors for crash recovery."),
+      exercise: tr("将 main() 中 order_cost_with_audit(audit, \"3\", 7)? 的输入 \"3\" 改为 \"4\"，并把最后一项 decide(3, 2) 改为 decide(3, 1)，观察订单金额与最后一项任务状态。", "Change \"3\" in order_cost_with_audit(audit, \"3\", 7)? to \"4\", and change the final decide(3, 2) to decide(3, 1). Inspect the printed cost and the final outcome entry."),
+      expected: tr("原程序打印 21 和 1，返回 Ok([\"done\", \"retry\", \"done\", \"task failed\"])。修改后打印 28 和 1，且任务 3 在第 1 次尝试时获得重试机会，返回末项变为 \"retry\"。", "The original prints 21 and 1 and returns Ok([\"done\", \"retry\", \"done\", \"task failed\"]). After the edit it prints 28 and 1, and the final entry becomes \"retry\"."),
+      local: defaultLocal,
+      commands: "cel check ch07_errors_and_defer.cer --json\ncel run ch07_errors_and_defer.cer --no-io --json",
+      source: "enum Outcome { Complete, Retry(i64), Failed(String) }\n\nquantity(text: String): Result<i64, String> ->\n    {amount, rest} = string:to_integer(text)?,\n    if\n        rest != \"\" -> Err(\"unexpected suffix\");\n        amount <= 0 -> Err(\"quantity must be positive\");\n        _ -> Ok(amount)\n    end.\n\norder_cost_with_audit(audit: u64, text: String, unit_price: i64): Result<i64, String> ->\n    defer { _ = std::atomic::store_u64(audit, 1) },\n    defer { _ = std::atomic::store_u64(audit, 2) },\n    amount = quantity(text)?,\n    Ok(amount * unit_price).\n\nperform(id: u64, attempt: u64): Result<u64, String> ->\n    if\n        id == 2 andalso attempt == 1 -> Err(\"temporary failure\");\n        id == 3 -> Err(\"task failed\");\n        _ -> Ok(id)\n    end.\n\ndecide(id: u64, attempt: u64): Outcome ->\n    case perform(id, attempt) of\n        Ok(_) -> Outcome::Complete;\n        Err(reason) -> if attempt < 2 -> Outcome::Retry(50); _ -> Outcome::Failed(reason) end\n    end.\n\ndescribe(outcome: Outcome): String ->\n    case outcome of\n        Outcome::Complete -> \"done\";\n        Outcome::Retry(_) -> \"retry\";\n        Outcome::Failed(reason) -> reason\n    end.\n\nmain(): Result<Vec<String>, String> ->\n    audit = std::atomic::new_u64(0)?,\n    ok_cost = order_cost_with_audit(audit, \"3\", 7)?,\n    bad_cost = order_cost_with_audit(audit, \"3kg\", 7),\n    cleanup_flag = std::atomic::load_u64(audit)?,\n    io:println_i64(ok_cost),\n    io:println_u64(cleanup_flag),\n    assert(result:is_err(bad_cost)),\n    outcomes: Vec<String> = vec:new(),\n    vec:push(outcomes, describe(decide(1, 1))),\n    vec:push(outcomes, describe(decide(2, 1))),\n    vec:push(outcomes, describe(decide(2, 2))),\n    vec:push(outcomes, describe(decide(3, 2))),\n    Ok(outcomes)."
     },
     {
-      file: "snapshot_version.cer",
+      file: "ch08_functional_algorithms.cer",
+      docChapter: "docs/tutorial/08-solving-problems-functionally.md",
+      title: tr("函数式解题实战：逆波兰与希思罗最短路径", "Functional problem solving: RPN and Heathrow-to-London"),
+      intro: tr("用同一个“状态折叠（Fold）”母题，一口气拿下带下溢保护的逆波兰计算器与双轨动态规划最短路径！", "Master stateful folding by building both an underflow-safe Reverse Polish Notation calculator and the Heathrow-to-London shortest-path solver."),
+      body: tr("逆波兰后缀表达式（如 \"10 4 3 + 2 * -\"）无需任何括号：逐词扫描时遇到数字压栈，遇到运算符弹出栈顶两项计算后压回，同时用 n < 2 与最终 len(stack) == 1 严密拦截缺操作数或漏算符的畸形算式。\n\n希思罗机场到伦敦的双主干道路网被切分为 Section { a, b, x } 街区序列。只需在 lists:foldl 累加器中同时维护抵达当前东口北线 A 与南线 B 的历史最短耗时及路径，每步比较“直行”与“从对侧经联络道 X 拐入”两种选择，一趟线性扫描即可锁定全局最优解 {75, \"BXAXBB\"}。", "Reverse Polish Notation (\"10 4 3 + 2 * -\") needs no parentheses: numbers push onto a Vec<i64> stack, operators pop two operands and push the result, and explicit stack-depth checks catch underflow or unbalanced expressions cleanly.\n\nFor the Heathrow-to-London road network of Section { a, b, x } blocks, lists:foldl carries the best cost and path to both northern road A and southern road B. Comparing straight travel against crossing via X finds the global optimum {75, \"BXAXBB\"} in a single O(N) pass."),
+      coolNote: tr("在小规模教学示例中每步直接拼接路线字符串直观易读；若路网规模扩大到十万级街区，折叠累加器内应改为向 Vec 追加单步原子标签，待折叠结束后一次性拼接成字符串以避免 O(N^2) 复制。", "Joining path strings per step is clear for small roadmaps; when folding over tens of thousands of steps, push step atoms onto a Vec and join once at the end to avoid quadratic string copying."),
+      exercise: tr("把逆波兰算式改为 \"5 1 2 + 4 * + 3 -\"（经典算式 5 + ((1 + 2) * 4) - 3），再把第三个街区的 b: 2 改为 b: 50，预测新打印值与最优路径。", "Change the RPN input to \"5 1 2 + 4 * + 3 -\" and raise b: 2 in the third road section to b: 50. Predict the printed RPN result and the new shortest road path."),
+      expected: tr("原程序打印 -4，返回 Ok([75, \"BXAXBB\"])。修改后经典 RPN 算式打印 14；第三段南线涨价后路线不再从第二段拐回南线，返回总耗时 103、路线 \"BXAAXB\"。", "The original prints -4 and returns Ok([75, \"BXAXBB\"]). With the edits, RPN prints 14 and the road solver reroutes along the north road in block 3, returning Ok([103, \"BXAAXB\"])."),
+      local: defaultLocal,
+      commands: "cel check ch08_functional_algorithms.cer --json\ncel run ch08_functional_algorithms.cer --no-io --json",
+      source: "struct Section { a: i64, b: i64, x: i64 }\n\npop_two(stack: Vec<i64>): {Vec<i64>, i64, i64} ->\n    n = len(stack),\n    rhs = stack[n - 1],\n    lhs = stack[n - 2],\n    rest = lists:droplast(lists:droplast(stack)),\n    {rest, lhs, rhs}.\n\nrpn_step(stack: Vec<i64>, token: String): Result<Vec<i64>, String> ->\n    n = len(stack),\n    case token of\n        \"+\" ->\n            if n < 2 -> Err(\"stack underflow\")\n            ; _ ->\n                {next, lhs, rhs} = pop_two(stack),\n                vec:push(next, lhs + rhs),\n                Ok(next)\n            end;\n        \"-\" ->\n            if n < 2 -> Err(\"stack underflow\")\n            ; _ ->\n                {next, lhs, rhs} = pop_two(stack),\n                vec:push(next, lhs - rhs),\n                Ok(next)\n            end;\n        \"*\" ->\n            if n < 2 -> Err(\"stack underflow\")\n            ; _ ->\n                {next, lhs, rhs} = pop_two(stack),\n                vec:push(next, lhs * rhs),\n                Ok(next)\n            end;\n        _ ->\n            {val, rest} = string:to_integer(token)?,\n            if rest != \"\" -> Err(\"bad token\")\n            ; _ ->\n                vec:push(stack, val),\n                Ok(stack)\n            end\n    end.\n\nrpn(expr: String): Result<i64, String> ->\n    tokens = string:lexemes(expr, [\" \"]),\n    stack: Vec<i64> = vec:new(),\n    for tok in tokens {\n        stack = rpn_step(stack, tok)?\n    },\n    if len(stack) == 1 -> Ok(stack[0]); _ -> Err(\"unbalanced expression\") end.\n\nshortest_step(state: {i64, String, i64, String}, sec: Section): {i64, String, i64, String} ->\n    {cost_a, path_a, cost_b, path_b} = state,\n    direct_a = cost_a + sec.a,\n    cross_a = cost_b + sec.b + sec.x,\n    {next_ca, next_pa} = if direct_a <= cross_a ->\n        {direct_a, string:join([clone(path_a), \"A\"], \"\")}\n    ; _ ->\n        {cross_a, string:join([clone(path_b), \"BX\"], \"\")}\n    end,\n    direct_b = cost_b + sec.b,\n    cross_b = cost_a + sec.a + sec.x,\n    {next_cb, next_pb} = if direct_b <= cross_b ->\n        {direct_b, string:join([path_b, \"B\"], \"\")}\n    ; _ ->\n        {cross_b, string:join([path_a, \"AX\"], \"\")}\n    end,\n    {next_ca, next_pa, next_cb, next_pb}.\n\nheathrow_to_london(road: Vec<Section>): {i64, String} ->\n    init_state: {i64, String, i64, String} = {0, \"\", 0, \"\"},\n    step_fn: Fn<{i64, String, i64, String}, Section, {i64, String, i64, String}> =\n        fn(st: {i64, String, i64, String}, s: Section): {i64, String, i64, String} ->\n            shortest_step(st, s)\n        end,\n    {ca, pa, cb, pb} = lists:foldl(road, init_state, step_fn),\n    if ca < cb -> {ca, pa}; _ -> {cb, pb} end.\n\nmain(): Result<{i64, String}, String> ->\n    calc = rpn(\"10 4 3 + 2 * -\")?,\n    io:println_i64(calc),\n    road = [\n        Section { a: 50, b: 10, x: 30 },\n        Section { a: 5,  b: 90, x: 20 },\n        Section { a: 40, b: 2,  x: 25 },\n        Section { a: 10, b: 8,  x: 0  }\n    ],\n    Ok(heathrow_to_london(road))."
+    },
+    {
+      file: "ch09_containers_and_binaries.cer",
+      docChapter: "docs/tutorial/09-data-structures-and-binaries.md",
+      title: tr("容器百宝箱与长度前缀二进制帧拆包", "Data containers and length-prefixed binary frames"),
+      intro: tr("在一个练习里串联结构体 .. 展开更新、Map 零库存辨析、UTF-8 双尺度测量、双栈 FIFO 队列与二进制协议推导。", "Combine struct .. updates, Map zero-stock lookups, UTF-8 byte vs. grapheme counts, Okasaki FIFO queues, and binary frame comprehensions."),
+      body: tr("结构体支持默认字段与展开更新 TaskRecord { status: \"done\", ..t0 }；maps:get 返回 Option，让 Some(0)（售罄）与 None（未上架）泾渭分明；string:length 统计网络传输所需的 UTF-8 字节数，而 to_graphemes 统计屏幕可见字符数；queue::Queue 用双栈实现均摊 O(1) 先进先出队列。\n\n面对二进制网络报文 <<1, size:16/big, body:size/binary>>，位模式在一行内完成版本号核验、大端 16 位长度读取与动态长度零拷贝切片，配合二进制推导式 <<(b - 32) || <<b>> <= body>> 流式转换载荷并校验 UTF-8。", "Structs support default fields and spread updates TaskRecord { status: \"done\", ..t0 }; maps:get returns Option to separate Some(0) (sold out) from None (unlisted); string:length counts wire UTF-8 bytes while to_graphemes counts user-visible characters; and queue::Queue provides amortized O(1) FIFO ordering.\n\nFor wire packets, <<1, size:16/big, body:size/binary>> checks version 1, reads a big-endian 16-bit length, and slices the exact payload with zero copying, while <<(b - 32) || <<b>> <= body>> transforms bytes via binary comprehension."),
+      coolNote: tr("处理独立数据报时使用精确收尾模式 <<1, size:16/big, body:size/binary>>；处理可能粘包的 TCP 连续字节流缓冲区时，务必在末尾加上 rest/binary 保留后续报文供下一轮循环继续拆解。", "Use exact-end patterns <<1, size:16/big, body:size/binary>> for discrete datagrams; when parsing a continuous TCP stream buffer, append rest/binary at the tail so coalesced packets stay buffered for the next iteration."),
+      exercise: tr("将标签 \"A猫\" 换成带表情符号的 \"A🐱\"，并把队列第一次入队的 10 改成 99，观察第 4、5、6 行打印值的变化。", "Replace \"A猫\" with \"A🐱\" and change the first queued number from 10 to 99. Predict how printed lines 4, 5, and 6 change."),
+      expected: tr("\"A猫\" 占 4 字节、2 个字素簇；换成 \"A🐱\" 后字节数打印升至 5，而显示字素簇数依然保持为 2！FIFO 队列首元素打印从 10 变为 99，返回值仍为 Ok(\"OK\")。", "\"A猫\" measures 4 UTF-8 bytes and 2 graphemes; \"A🐱\" increases byte length to 5 while keeping grapheme length at 2. The FIFO queue pop prints 99 instead of 10, and main still returns Ok(\"OK\")."),
+      local: defaultLocal,
+      commands: "cel check ch09_containers_and_binaries.cer --json\ncel run ch09_containers_and_binaries.cer --no-io --json",
+      source: "struct TaskRecord {\n    id: u64,\n    status: String = \"pending\",\n    attempts: u64 = 0\n}\n\ndescribe_stock(key: atom, stock: Map<atom, i64>): String ->\n    case maps:get(stock, key) of\n        Some(0) -> \"sold out\";\n        Some(_) -> \"in stock\";\n        None -> \"unknown item\"\n    end.\n\ndecode_frame(frame: Binary): Result<String, String> ->\n    case frame of\n        <<1, size:16/big, body:size/binary>> -> string:from_binary(body);\n        _ -> Err(\"invalid frame\")\n    end.\n\nmain(): Result<String, String> ->\n    t0 = TaskRecord { id: 7 },\n    t1 = TaskRecord { status: \"done\", attempts: t0.attempts + 1, ..t0 },\n    io:println(t1.status),\n    stock: Map<atom, i64> = #{'tea' => 0, 'coffee' => 4},\n    io:println(describe_stock('tea', clone(stock))),\n    io:println(describe_stock('water', stock)),\n    label = \"A猫\",\n    io:println_u64(string:length(clone(label))),\n    io:println_u64(len(string:to_graphemes(label))),\n    q0: queue::Queue<u64> = queue:new(),\n    q1 = queue:push(queue:push(q0, 10), 20),\n    {_, first_out} = queue:pop(q1),\n    io:println_u64(first_out ?? 0),\n    raw = <<1, 2:16/big, \"ok\">>,\n    upper_payload = case raw of\n        <<ver, sz:16/big, body:sz/binary>> ->\n            up = <<(b - 32) || <<b>> <= body>>,\n            <<ver:8, sz:16/big, up/binary>>;\n        _ -> <<>>\n    end,\n    decode_frame(upper_payload)."
+    },
+    {
+      file: "ch10_concurrency_dolphins.cer",
+      docChapter: "docs/tutorial/10-concurrency-hitchhikers-guide.md",
+      title: tr("并发编程漫游指南：C1M 海豚进程与邮箱", "Hitchhiker's guide to concurrency: C1M dolphins"),
+      intro: tr("派生一个仅占 320B 进程槽的轻量海豚进程，把自身 Pid 放进元组寄出，用尾递归循环维持常驻对话。", "Spawn a lightweight 320-byte C1M dolphin process, enclose your own Pid as a return address, and keep the service alive via tail recursion."),
+      body: tr("欢迎来到第二卷 C1M 并发运行时！在这里，每个进程都像封闭小黑屋里的独立个体，休眠槽仅占 320 字节，并由调度器按约 4000 Reductions（归约步预算）在多核间公平抢占，彻底免疫单个慢循环饿死全局的毛病。\n\n三大并发原语各司其职：spawn 派生新进程并立即返回其唯一身份 Pid；target ! msg 非阻塞异步投递消息；receive ... after ms 从自身邮箱模式匹配取信。dolphin_loop 在处理 'do_a_flip' 后尾递归调用自身继续守候，而在收到 'fish' 后不再递归，优雅结束生命周期。", "Welcome to Part II and the C1M process runtime! Each process owns an isolated mailbox and a compact 320-byte slot, preempted fairly every ~4,000 reductions across worker threads so CPU-heavy loops cannot starve peers.\n\nThree primitives drive everything: spawn launches a concurrent closure and returns its Pid; target ! msg delivers a message asynchronously; and receive ... after ms matches incoming mail with a timeout. dolphin_loop tail-recurses after 'do_a_flip' to stay resident, and stops recursing after 'fish' to exit cleanly."),
+      coolNote: tr("谨记阿姆达尔定律：若系统仍有 50% 的逻辑必须串行汇总，即便堆上一万颗 CPU 核心最多也只能提速 2 倍。只为需要故障隔离、独立状态或异步等待的实体开进程，密集纯算术请留在单进程向量内完成。", "Remember Amdahl's Law: if 50% of a workflow remains serialized, even infinite CPU cores cap speedup at 2x. Spawn processes for isolated lifecycles, state, and async waits—keep tight numerical loops inside vectors."),
+      exercise: tr("在第一次 ask_dolphin(dolphin, 'do_a_flip') 之后再多加一行 io:println(ask_dolphin(dolphin, 'do_a_flip'))，验证常驻尾递归海豚可以连续接待任意多次请求。", "Insert a second io:println(ask_dolphin(dolphin, 'do_a_flip')) right after the first flip call to verify the tail-recursive dolphin handles repeated requests."),
+      expected: tr("原程序打印一行 How about no? 与 c1m-slot-ok，返回感谢台词。多加一次翻跟头后连续打印两行 How about no?，最后依然正常收到鱼并退出。", "The original prints How about no? and c1m-slot-ok, returning the farewell quote. Adding a second flip prints How about no? twice before the final farewell."),
+      local: defaultLocal,
+      commands: "cel check ch10_concurrency_dolphins.cer --json\ncel run ch10_concurrency_dolphins.cer --no-io --json",
+      source: "dolphin_loop(): void ->\n    receive\n        {from, 'do_a_flip'} ->\n            from ! \"How about no?\",\n            dolphin_loop();\n        {from, 'fish'} ->\n            from ! \"So long and thanks for all the fish!\";\n        _ ->\n            dolphin_loop()\n    end.\n\nask_dolphin(dolphin: Pid, trick: atom): String ->\n    dolphin ! {self(), trick},\n    receive\n        reply: String -> reply\n    after 1000 ->\n        \"dolphin swam away\"\n    end.\n\nmain(): String ->\n    dolphin = spawn(fn() -> dolphin_loop() end),\n    first = ask_dolphin(dolphin, 'do_a_flip'),\n    io:println(first),\n    slot_ok = case process:info(self()) of\n        Some(inf) -> inf.memory_bytes >= 320;\n        None -> false\n    end,\n    io:println(if slot_ok -> \"c1m-slot-ok\"; _ -> \"missing-info\" end),\n    ask_dolphin(dolphin, 'fish')."
+    },
+    {
+      file: "ch11_fridge_and_timeouts.cer",
+      docChapter: "docs/tutorial/11-stateful-processes-and-timeouts.md",
+      title: tr("有状态冰箱进程、超时与 Ref 乱序收信", "Stateful fridge processes, timeouts, and Ref correlation"),
+      intro: tr("把食材清单放进尾递归参数保存状态，用唯一请求引用 Ref 跳过邮箱历史杂音并按引用乱序领回并发回复。", "Hold mutable state safely in tail-recursive loop parameters, and correlate concurrent out-of-order replies in O(1) using unique Ref bookmarks."),
+      body: tr("fridge_loop(food) 将当前冰箱库存保存在尾递归参数中，每次存入或取出食材就用更新后的列表进入下一轮等待，外部进程只能通过辅助 API 发信交互而无法偷改内部存储。\n\n当调用方连续发出两笔异步请求（先取 tofu，再取 milk），却想先等待第二笔、再回头取第一笔，甚至邮箱头部还积压着两条陈年噪声 stale_noise 时，process:make_ref() 生成的唯一身份证配合钉住模式 {^req_ref, ...} 能精准对号入座，最后再用 after 0 非阻塞排空残留杂音。", "fridge_loop(food) carries its inventory as a tail-recursive argument, advancing to the updated list on each store or take message while keeping callers behind clean helper functions.\n\nWhen a caller fires two concurrent requests (tofu first, milk second) and awaits the second reply before the first—even with stale_noise sitting at the head of its mailbox—process:make_ref() paired with {^req_ref, ...} correlates each reply accurately before after 0 flushes the leftover noise."),
+      coolNote: tr("千万别让无人认领的野生消息长期堆积在常驻服务邮箱里！如果没有刚创建的 make_ref 书签加速，未匹配的历史积压消息会导致每次选择性 receive 反复扫描旧信件；常驻服务端循环应始终保留兜底清理分支。", "Never let unmatched junk pile up in a long-lived server's mailbox! Without a fresh make_ref bookmark, selective receive must scan past unmatched messages; always keep a catch-all drain clause in resident server loops."),
+      exercise: tr("在存入 tofu 之后再加两行存入 \"milk\"（send_store + 等待 Stored），保持后面先等 second_req、后等 first_req 的顺序不变，观察打印与返回值。", "Store \"milk\" right after storing \"tofu\" (using send_store and awaiting Stored), keeping the out-of-order await_take sequence unchanged. Inspect stdout and the return value."),
+      expected: tr("原程序因冰箱里没有牛奶打印 missing、返回 tofu。提前存入牛奶后，先等待的 second_req 打印 milk，后领取的 first_req 依然返回 tofu。", "The original prints missing and returns tofu. Once milk is stored beforehand, awaiting second_req first prints milk while first_req still returns tofu."),
+      local: defaultLocal,
+      commands: "cel check ch11_fridge_and_timeouts.cer --json\ncel run ch11_fridge_and_timeouts.cer --no-io --json",
+      source: "enum FridgeReply {\n    Stored,\n    Found(String),\n    NotFound\n}\n\nas_ref(r: Ref): Ref -> r.\n\nfridge_loop(food: Vec<String>): void ->\n    receive\n        {from, req_ref, 'store', item} ->\n            vec:push(food, item),\n            from ! {as_ref(req_ref), FridgeReply::Stored},\n            fridge_loop(food);\n        {from, req_ref, 'take', target} ->\n            if lists:member(clone(food), clone(target)) ->\n                rest = lists:delete(food, clone(target)),\n                from ! {as_ref(req_ref), FridgeReply::Found(target)},\n                fridge_loop(rest)\n            ; _ ->\n                from ! {as_ref(req_ref), FridgeReply::NotFound},\n                fridge_loop(food)\n            end;\n        'terminate' ->\n            true\n    end.\n\nsend_store(fridge: Pid, item: String): Ref ->\n    req_ref = process:make_ref(),\n    fridge ! {self(), req_ref, 'store', item},\n    req_ref.\n\nsend_take(fridge: Pid, item: String): Ref ->\n    req_ref = process:make_ref(),\n    fridge ! {self(), req_ref, 'take', item},\n    req_ref.\n\nawait_take(req_ref: Ref): String ->\n    receive\n        {^req_ref, FridgeReply::Found(item)} -> item;\n        {^req_ref, FridgeReply::NotFound} -> \"missing\";\n        {^req_ref, FridgeReply::Stored} -> \"stored\"\n    after 1000 ->\n        \"timeout\"\n    end.\n\nmain(): String ->\n    me = self(),\n    me ! {'stale_noise', 1},\n    me ! {'stale_noise', 2},\n    foods: Vec<String> = vec:new(),\n    vec:push(foods, \"baking_soda\"),\n    fridge = spawn(fn[foods: Vec<String>]() -> fridge_loop(foods) end),\n    r_store = send_store(fridge, \"tofu\"),\n    _ = receive {^r_store, FridgeReply::Stored} -> true after 1000 -> false end,\n    first_req = send_take(fridge, \"tofu\"),\n    second_req = send_take(fridge, \"milk\"),\n    io:println(await_take(second_req)),\n    found = await_take(first_req),\n    fridge ! 'terminate',\n    _ = receive {'stale_noise', n} -> n + 0 > 0 after 0 -> false end,\n    _ = receive {'stale_noise', n} -> n + 0 > 0 after 0 -> false end,\n    found."
+    },
+    {
+      file: "ch12_links_monitors_and_critic.cer",
+      docChapter: "docs/tutorial/12-links-monitors-and-race-conditions.md",
+      title: tr("链接、监控器与乐评人竞态根治", "Links, monitors, and fixing the critic race"),
+      intro: tr("对端进程半路崩溃时别再傻等超时！实战 trap_exit、'kill' 一步降级与 Ref + monitor 无锁防竞态调用。", "Stop waiting for timeouts when a server crashes mid-request! Master trap_exit, 'kill' -> 'killed' downgrade, and race-free Ref + monitor RPCs."),
+      body: tr("spawn_link 建立双向生死锁链，配合 trap_exit(true) 可将邻居的异常崩溃转化为邮箱里的 {'EXIT', pid, reason} 信件。即便遇到自己也开启了 trap_exit 拒不退出的死循环子进程，发送终极信号 'kill' 也能强制将其终结，并在向父进程传播时一步降级为可安全捕获的 'killed'，防止连锁屠城。\n\n而在客户端请求服务（如乐评人 judge_album）时，先挂单向 process:monitor(critic)，再发带 Ref 的请求：一旦服务端此前已崩或中途崩溃，客户端微秒级收到 {'DOWN', ^mref, ^critic, _} 立即脱身，正常返回后调用 demonitor(mref, true) 同步排空拆监控。", "spawn_link binds two lifecycles together, while trap_exit(true) turns peer crashes into {'EXIT', pid, reason} messages. Even if a runaway child traps exits itself, sending 'kill' terminates it unconditionally and downgrades to 'killed' one hop away so supervisors can catch it safely.\n\nFor client-server calls like judge_album, attach a unidirectional process:monitor(critic) before sending a Ref-tagged request: if the server is dead or crashes mid-flight, {'DOWN', ^mref, ^critic, _} arrives immediately without waiting out the timeout, and demonitor(mref, true) flushes any trailing signal."),
+      coolNote: tr("慎用全局原子名注册（register / whereis）：在服务崩溃重启的微秒缝隙间按名字发信极易撞上空名或新旧实例串包，且全局名字会让并行单元测试互相冲突；优先显式传递强类型 Pid 并始终配合 Ref + monitor。", "Use global process registration (register / whereis) sparingly: lookups across crash-restart windows invite subtle races and break parallel tests; pass typed Pids explicitly and guard synchronous calls with Ref + monitor."),
+      exercise: tr("把最后向 live_critic 询问的乐队名从 \"Johnny Crash\" 改成 \"Rage Against the Turing Machine\"，预测两行打印值与最新乐评返回值。", "Change the artist queried on live_critic from \"Johnny Crash\" to \"Rage Against the Turing Machine\". Predict the two printed lines and the returned review."),
+      expected: tr("前两行依然秒级打印 killed-downgrade-ok 与 critic crashed mid-review（零超时卡顿），最终返回新乐评 \"Unit Testify!\"。", "The first two lines still print killed-downgrade-ok and critic crashed mid-review immediately, and the returned review becomes \"Unit Testify!\"."),
+      local: defaultLocal,
+      commands: "cel check ch12_links_monitors_and_critic.cer --json\ncel run ch12_links_monitors_and_critic.cer --no-io --json",
+      source: "as_ref(r: Ref): Ref -> r.\n\ncritic_loop(): void ->\n    receive\n        {from, req_ref, artist, album} ->\n            verdict = if\n                string:eq(clone(artist), \"Rage Against the Turing Machine\") -> \"Unit Testify!\";\n                string:eq(artist, \"Johnny Crash\") andalso string:eq(album, \"The Token Ring of Fire\") -> \"Simply incredible.\";\n                _ -> \"They are terrible!\"\n            end,\n            from ! {as_ref(req_ref), verdict},\n            critic_loop();\n        'shutdown' ->\n            true\n    end.\n\njudge_album(critic: Pid, artist: String, album: String): String ->\n    mref = process:monitor(critic),\n    req_ref = process:make_ref(),\n    critic ! {self(), req_ref, artist, album},\n    ans = receive\n        {^req_ref, review} -> string:trim(review);\n        {'DOWN', ^mref, ^critic, _} -> \"critic crashed mid-review\"\n    after 1000 ->\n        \"review timeout\"\n    end,\n    _ = process:demonitor(mref, true),\n    ans.\n\nmain(): String ->\n    old_trap = trap_exit(true),\n    me = self(),\n    stubborn = spawn_link(fn[me: Pid]() ->\n        _ = trap_exit(true),\n        me ! {'ready', self()},\n        receive 'never' -> true end\n    end),\n    _ = receive {'ready', ^stubborn} -> true after 1000 -> false end,\n    _ = process:exit(stubborn, 'kill'),\n    kill_downgraded = receive\n        {'EXIT', ^stubborn, 'killed'} -> true\n    after 1000 ->\n        false\n    end,\n    io:println(if kill_downgraded -> \"killed-downgrade-ok\"; _ -> \"unexpected\" end),\n    dead_critic = spawn(fn() -> process:exit_self('stage_collapse') end),\n    timer:sleep(5),\n    io:println(judge_album(dead_critic, \"Johnny Crash\", \"The Token Ring of Fire\")),\n    live_critic = spawn_link(fn() -> critic_loop() end),\n    review = judge_album(live_critic, \"Johnny Crash\", \"The Token Ring of Fire\"),\n    live_critic ! 'shutdown',\n    _ = receive {'EXIT', ^live_critic, 'normal'} -> true after 1000 -> false end,\n    _ = trap_exit(old_trap),\n    review."
+    },
+    {
+      file: "ch13_concurrent_scheduler_v1.cer",
+      docChapter: "docs/tutorial/13-designing-concurrent-scheduler.md",
+      title: tr("手搓并发应用：第一版定时任务调度器", "First concurrent app: pure-process task scheduler"),
+      intro: tr("主线项目第一次大集结：用纯 C1M 进程与 64 位单调时间轮跑通“客户端订阅、定时挂载、幂等取消与到点推送”。", "Milestone 1 of our capstone: wire C1M processes and the 64-bit monotonic timer wheel into a working task scheduler with subscriptions and cancellation."),
+      body: tr("融合《Erlang 趣学指南》第 13 章事件提醒器 evserv 与定时任务服务：scheduler_loop 在状态中维护任务 ID 到 TimerRef 的映射表及订阅者 Pid。收到 'schedule' 时，timer:send_after 在运行时分层时间轮上非阻塞挂载未来投递 {'fire', uid}，进程本身毫不停顿地继续受理后续取消或新任务。\n\n收到 'cancel' 时，从字典摘除句柄并调用 timer:cancel(tref)：首次取消未触发任务返回 true，重复取消同一任务幂等返回 false；任务 1 在 20 毫秒后准时向订阅者推送 {'task_due', 1}。", "Fusing LYSE Chapter 13's evserv with our task scheduler, scheduler_loop tracks a Map<u64, TimerRef> alongside an optional subscriber Pid. On 'schedule', timer:send_after registers a future {'fire', uid} message on the runtime's 64-bit timer wheel without blocking the server loop.\n\nOn 'cancel', removing the handle and calling timer:cancel(tref) returns true on the first cancellation and false on any duplicate attempt, while task 1 fires after 20 ms and notifies the subscriber with {'task_due', 1}."),
+      coolNote: tr("并发系统中存在“取消指令与刚刚触发的在途定时消息擦肩而过”的物理窗口：若业务要求取消成功后绝不外推，可在 {'fire', id} 分支核验 maps:remove(timers, uid) 是否仍为 Some(_)，以此过滤已在信箱途中的幻影触发消息。", "In any async timer system, a timer can fire into the mailbox instants before a cancel request runs; checking whether maps:remove(timers, uid) returned Some(_) inside {'fire', id} filters out in-flight ghost triggers."),
+      exercise: tr("把 rpc_schedule(srv, 1, 20) 的任务编号从 1 改成 7，保留任务 2 的登记与连续两次取消，观察打印与返回的任务编号向量。", "Change the task ID in rpc_schedule(srv, 1, 20) from 1 to 7 while keeping task 2 and its double cancellation intact. Inspect stdout and the returned vector."),
+      expected: tr("原程序打印 cancel-once-ok、返回 Ok([1])。改编号后依然打印 cancel-once-ok，只有 7 号任务到期触发，返回 Ok([7])。", "The original prints cancel-once-ok and returns Ok([1]). After the edit it still prints cancel-once-ok and returns Ok([7])."),
+      local: defaultLocal,
+      commands: "cel check ch13_concurrent_scheduler_v1.cer --json\ncel run ch13_concurrent_scheduler_v1.cer --no-io --json",
+      source: "as_ref(r: Ref): Ref -> r.\nas_pid(p: Pid): Pid -> p.\nas_u64(n: u64): u64 -> n.\n\nscheduler_loop(timers: Map<u64, TimerRef>, subscriber: Option<Pid>): void ->\n    receive\n        {from, req_ref, 'subscribe', client} ->\n            from ! {as_ref(req_ref), 'subscribed'},\n            scheduler_loop(timers, Some(as_pid(client)));\n        {from, req_ref, 'schedule', id, delay_ms} ->\n            uid = as_u64(id),\n            wait = as_u64(delay_ms),\n            tref = timer:send_after(wait, self(), {'fire', uid}),\n            maps:put(timers, uid, tref),\n            from ! {as_ref(req_ref), 'scheduled'},\n            scheduler_loop(timers, subscriber);\n        {from, req_ref, 'cancel', id} ->\n            uid = as_u64(id),\n            cancelled = case maps:remove(timers, uid) of\n                Some(tref) -> timer:cancel(tref);\n                None -> false\n            end,\n            from ! {as_ref(req_ref), if cancelled -> 'cancelled_yes'; _ -> 'cancelled_no' end},\n            scheduler_loop(timers, subscriber);\n        {'fire', id} ->\n            uid = as_u64(id),\n            _ = maps:remove(timers, uid),\n            case clone(subscriber) of\n                Some(client) -> client ! {'task_due', uid};\n                None -> true\n            end,\n            scheduler_loop(timers, subscriber);\n        {from, req_ref, 'shutdown'} ->\n            from ! {as_ref(req_ref), 'stopped'}\n    end.\n\nrpc_schedule(srv: Pid, id: u64, delay_ms: u64): bool ->\n    r = process:make_ref(),\n    srv ! {self(), r, 'schedule', id, delay_ms},\n    receive {^r, 'scheduled'} -> true after 1000 -> false end.\n\nrpc_cancel(srv: Pid, id: u64): bool ->\n    r = process:make_ref(),\n    srv ! {self(), r, 'cancel', id},\n    receive\n        {^r, 'cancelled_yes'} -> true;\n        {^r, 'cancelled_no'} -> false\n    after 1000 ->\n        false\n    end.\n\nmain(): Result<Vec<u64>, String> ->\n    srv = spawn_link(fn() ->\n        empty: Map<u64, TimerRef> = maps:new(),\n        scheduler_loop(empty, None)\n    end),\n    sub_ref = process:make_ref(),\n    srv ! {self(), sub_ref, 'subscribe', self()},\n    _ = receive {^sub_ref, 'subscribed'} -> true after 1000 -> false end,\n    assert(rpc_schedule(srv, 1, 20)),\n    assert(rpc_schedule(srv, 2, 60000)),\n    first_cancel = rpc_cancel(srv, 2),\n    second_cancel = rpc_cancel(srv, 2),\n    io:println(if first_cancel andalso not second_cancel -> \"cancel-once-ok\"; _ -> \"cancel-bug\" end),\n    fired: Vec<u64> = vec:new(),\n    got_one = receive\n        {'task_due', task_id} ->\n            vec:push(fired, as_u64(task_id)),\n            true\n    after 2000 ->\n        false\n    end,\n    stop_ref = process:make_ref(),\n    srv ! {self(), stop_ref, 'shutdown'},\n    _ = receive {^stop_ref, 'stopped'} -> true after 1000 -> false end,\n    if got_one -> Ok(fired); _ -> Err(\"timer did not fire\") end."
+    },
+    {
+      file: "ch14_otp_gen_server.cer",
+      docChapter: "docs/tutorial/14-otp-and-gen-server.md",
+      title: tr("步入 OTP 殿堂：零开销单态化 GenServer", "Enter OTP: zero-overhead monomorphized GenServer"),
+      intro: tr("告别手抄 make_ref 与 monitor 样板！用 behaviour(gen_server). 重构任务调度器，解锁 init_continue 与异步回复移交。", "Retire manual Ref and monitor boilerplate! Refactor the task scheduler onto behaviour(gen_server). with init_continue and async worker replies."),
+      body: tr("声明 behaviour(gen_server). 后，编译器自动为你生成带临时监控保护的同步 gen_server:call、异步 cast 与生命周期主循环，并将你的 State、enum Call（每个变体通过 -> RetType 静态绑定专属返回类型！）和 enum Cast 单态化编译为紧凑机器码。\n\n本课同时展示两项生产级绝技：① init 返回 init_continue(..., 'seed_system_job') 毫秒级释放父进程，并保证 handle_continue 先于任何外部请求种下 0 号种子任务；② Call::AsyncScore 通过 bind_from 将强类型回信句柄 From<u64> 移交后台子进程计算并调用 reply_to 直接回信，主调度器全程零阻塞！", "Declaring behaviour(gen_server). generates monitor-protected synchronous calls, asynchronous casts, and lifecycle hooks, monomorphizing your State, enum Call (where each variant statically binds its own -> ReturnType!), and enum Cast with zero dynamic dispatch.\n\nTwo production patterns shine here: (1) init_continue unblocks the parent immediately while guaranteeing handle_continue seeds job 0 before any external call runs; (2) Call::AsyncScore uses bind_from and reply_to to hand off slow work to a background process without stalling the server loop."),
+      coolNote: tr("绝对禁止在 GenServer 的任何回调内部对 self()（或两个服务互相在同步回调里对彼此）调用 gen_server:call——进程正在执行当前回调无法去收自己的下一封信，100% 会自死锁直至超时报错！", "Never invoke gen_server:call(self(), ...) inside a GenServer callback (or mutually between two servers inside handle_call)—a process cannot await a reply that requires finishing its current turn, causing an immediate self-deadlock!"),
+      exercise: tr("在 Ready(1250) 查询前多加一行 _ = gen_server:call(srv, Call::Schedule({4, 1250, 0})), 并把 AsyncScore(4) 改成 AsyncScore(9)，预测两行打印值与到期任务列表。", "Before Ready(1250), schedule task 4 with Call::Schedule({4, 1250, 0}) and change AsyncScore(4) to AsyncScore(9). Predict both printed numbers and the returned due IDs."),
+      expected: tr("原程序打印异步得分 40、总任务数 4，返回 [1, 3]。修改后打印得分 90、总任务数 5（含已取消的 0 号种子任务），返回 [1, 3, 4]。", "The original prints score 40 and total count 4, returning [1, 3]. With the edits it prints 90 and 5, returning [1, 3, 4]."),
+      local: defaultLocal,
+      commands: "cel check ch14_otp_gen_server.cer --json\ncel run ch14_otp_gen_server.cer --no-io --json",
+      source: "behaviour(gen_server).\n\nstruct ScheduledJob {\n    id: u64,\n    due_ms: u64,\n    cancelled: bool\n}\n\nstruct State {\n    bootstrapped: bool,\n    jobs: Vec<ScheduledJob>\n}\n\nenum Call {\n    Schedule({u64, u64, u64}) -> u64,\n    Ready(u64) -> Vec<u64>,\n    AsyncScore(u64) -> u64,\n    TotalCount -> u64\n}\n\nenum Cast {\n    Cancel(u64)\n}\n\ninit(_seed: u64): gen_server::Init<State> ->\n    gen_server:init_continue(\n        State { bootstrapped: false, jobs: vec:new() },\n        'seed_system_job'\n    ).\n\nhandle_continue(tag: atom, state: State): gen_server::CastResult<State> ->\n    case tag of\n        'seed_system_job' ->\n            jobs = clone(state.jobs),\n            vec:push(jobs, ScheduledJob { id: 0, due_ms: 1000, cancelled: false }),\n            gen_server:noreply(State { bootstrapped: true, jobs: jobs });\n        _ ->\n            gen_server:noreply(state)\n    end.\n\nhandle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->\n    case req of\n        Call::Schedule(spec) ->\n            {id, now_ms, delay_ms} = spec,\n            due_ms = now_ms + delay_ms,\n            jobs = clone(state.jobs),\n            vec:push(jobs, ScheduledJob { id: id, due_ms: due_ms, cancelled: false }),\n            gen_server:reply(due_ms, State { bootstrapped: state.bootstrapped, jobs: jobs });\n        Call::Ready(now_ms) ->\n            ids: Vec<u64> = vec:new(),\n            for job in &state.jobs {\n                if (not job.cancelled) andalso now_ms >= job.due_ms ->\n                    vec:push(ids, job.id)\n                end\n            },\n            gen_server:reply(ids, state);\n        Call::AsyncScore(weight) ->\n            typed_from = gen_server:bind_from(req, from),\n            _ = spawn(fn[typed_from: gen_server::From<u64>, weight: u64]() ->\n                _ = gen_server:reply_to(typed_from, weight * 10)\n            end),\n            gen_server:noreply(state);\n        Call::TotalCount ->\n            gen_server:reply(len(state.jobs), state)\n    end.\n\nhandle_cast(msg: Cast, state: State): gen_server::CastResult<State> ->\n    case msg of\n        Cast::Cancel(target_id) ->\n            updated: Vec<ScheduledJob> = vec:new(),\n            for job in &state.jobs {\n                if job.id == target_id ->\n                    vec:push(updated, ScheduledJob { id: job.id, due_ms: job.due_ms, cancelled: true })\n                ; _ ->\n                    vec:push(updated, clone(job))\n                end\n            },\n            gen_server:noreply(State { bootstrapped: state.bootstrapped, jobs: updated })\n    end.\n\nhandle_info(_info: gen_server::Info, state: State): gen_server::CastResult<State> ->\n    gen_server:noreply(state).\n\nmain(): Vec<u64> ->\n    old_trap = trap_exit(true),\n    srv = result:unwrap_or(start_link(0), self()),\n    _ = gen_server:call(srv, Call::Schedule({1, 1000, 250})),\n    _ = gen_server:call(srv, Call::Schedule({2, 1000, 500})),\n    _ = gen_server:call(srv, Call::Schedule({3, 1100, 150})),\n    gen_server:cast(srv, Cast::Cancel(0)),\n    score = result:unwrap_or(gen_server:call(srv, Call::AsyncScore(4)), 0),\n    io:println_u64(score),\n    ready = result:unwrap_or(gen_server:call(srv, Call::Ready(1250)), vec:new()),\n    total_jobs = result:unwrap_or(gen_server:call(srv, Call::TotalCount), 0),\n    io:println_u64(total_jobs),\n    _ = process:exit(srv, 'shutdown'),\n    _ = receive {'EXIT', ^srv, 'shutdown'} -> true after 1000 -> false end,\n    _ = trap_exit(old_trap),\n    ready."
+    },
+    {
+      file: "ch15_statem_and_trade.cer",
+      docChapter: "docs/tutorial/15-finite-state-machines-and-trade.md",
+      title: tr("有限状态机 gen_statem 与双人交易协议", "Finite state machines: gen_statem and peer trading"),
+      intro: tr("对等玩家交易不能互发同步 call（必死锁！）。用 gen_statem 的事件推迟重放、世代超时与槽号选主驯服异步乱序。", "Peer-to-peer trading deadlocks under synchronous calls. Tame out-of-order async protocols with gen_statem event postponement, timeout generations, and slot-order leader election."),
+      body: tr("在双人物品交易状态机（0=Idle, 1=Negotiate, 2=Ready, 3=Committed）中，网络延迟常导致对方的“放入装备 101”比“开启谈判 10”更早到达。gen_statem:postpone(ev, m) 将早到事件安全暂存；一旦收到 10 并调用 next_state(1, m) 跃迁进谈判阶段，next_event 立即按原序弹出 101 自动重放记账！\n\n与此同时，每次换态都会推进世代号 generation，让 accepts_timeout 自动拦截旧阶段残留在路上的幽灵超时消息；进入两阶段提交前，通过双方的槽号全序比较（101 < 205）零额外通信选出唯一协调主导方。", "In a two-player trade protocol (0=Idle, 1=Negotiate, 2=Ready, 3=Committed), an item offer (101) can arrive before negotiation opens (10). gen_statem:postpone shelves the early event safely; as soon as next_state(1, m) enters Negotiate, next_event replays 101 in order!\n\nState transitions also advance the machine's timeout generation so accepts_timeout blocks stale ghost timers from earlier phases, while total ordering on slot IDs (101 < 205) elects a single commit leader without extra round-trips."),
+      coolNote: tr("只对“明确将在后续阶段被消费的合法早到事件”调用 postpone；若把所有非法未知包都无脑 postpone，它们会在每次换态时反复重放堆积直至耗尽内存。", "Postpone only valid protocol events expected in a later phase; blindly postponing malformed or permanently unhandled messages causes them to bounce across transitions forever and leak memory."),
+      exercise: tr("把 elect_coordinator(101, 205) 的两个槽号对调为 (205, 101)，再把第二件放入的装备从 202 改成 303，观察角色打印与成交物品清单。", "Swap elect_coordinator(101, 205) to (205, 101) and change the second offered item from 202 to 303. Predict the printed role and final committed items."),
+      expected: tr("原程序打印 leader、stale-blocked、终态阶段 3，返回 [101, 202]。对调槽号后首行角色翻转为 follower，最终成交清单返回 [101, 303]。", "The original prints leader, stale-blocked, and 3, returning [101, 202]. Swapping slot IDs prints follower on line 1 and returns [101, 303]."),
+      local: defaultLocal,
+      commands: "cel check ch15_statem_and_trade.cer --json\ncel run ch15_statem_and_trade.cer --no-io --json",
+      source: "elect_coordinator(self_slot: u64, peer_slot: u64): atom ->\n    if self_slot < peer_slot -> 'lead_commit'; _ -> 'follow_commit' end.\n\n// Phase codes: 0 = Idle, 1 = Negotiate, 2 = Ready, 3 = Committed\n// Event codes: 10 = AskNegotiate, 20 = MarkReady, 30 = ConfirmCommit, >= 100 = Offer(item_id)\nstep_trade(\n    m: gen_statem::Machine<u64, u64>,\n    items: Vec<u64>,\n    ev: u64\n): {gen_statem::Machine<u64, u64>, Vec<u64>} ->\n    if\n        m.phase == 0 ->\n            if ev == 10 -> {gen_statem:next_state(1, m), items}\n            ; _ -> {gen_statem:postpone(ev, m), items}\n            end;\n        m.phase == 1 ->\n            if\n                ev >= 100 ->\n                    vec:push(items, ev),\n                    {m, items};\n                ev == 20 ->\n                    {gen_statem:next_state(2, m), items};\n                _ ->\n                    {m, items}\n            end;\n        m.phase == 2 ->\n            if ev == 30 -> {gen_statem:next_state(3, m), items}; _ -> {m, items} end;\n        _ ->\n            {m, items}\n    end.\n\nactor TimeoutTarget {\n    state { ticks: u64 = 0 }\n    Tick(): u64 -> state.ticks += 1, state.ticks.\n}\n\nmain(): Vec<u64> ->\n    role = elect_coordinator(101, 205),\n    io:println(if role == 'lead_commit' -> \"leader\"; _ -> \"follower\" end),\n    target = spawn(TimeoutTarget),\n    m0: gen_statem::Machine<u64, u64> = gen_statem:new(0),\n    stale_gen: u64 = gen_statem:timeout_generation(clone(m0)),\n    t1: u64 = send_after(5000, target, TimeoutTarget::Tick()),\n    m0 = gen_statem:arm_timeout(t1, m0),\n    items: Vec<u64> = vec:new(),\n    {m1, items} = step_trade(m0, items, 101),\n    {m2, items} = step_trade(m1, items, 10),\n    {replayed, m3} = gen_statem:next_event(m2),\n    {m3, items} = case replayed of\n        Some(ev) -> step_trade(m3, items, ev);\n        None -> {m3, items}\n    end,\n    io:println(if gen_statem:accepts_timeout(stale_gen, clone(m3)) -> \"stale-accepted\"; _ -> \"stale-blocked\" end),\n    {m4, items} = step_trade(m3, items, 202),\n    {m5, items} = step_trade(m4, items, 20),\n    {m6, final_items} = step_trade(m5, items, 30),\n    io:println_u64(m6.phase),\n    stop(target, TimeoutTarget),\n    final_items."
+    },
+    {
+      file: "ch16_event_pg_and_logger.cer",
+      docChapter: "docs/tutorial/16-event-broadcast-pg-and-logger.md",
+      title: tr("事件广播：冰壶记分牌、pg 进程组与 logger", "Event broadcast: curling scoreboard, pg, and logger"),
+      intro: tr("复刻冬奥冰壶实时播报总线：用 pg 进程组多消费者独立邮箱取代串行阻塞的旧式事件管理器，崩溃订阅者自动退群！", "Build an Olympic curling broadcast bus: replace single-process serial event bottlenecks with pg process groups and zero-lock persistent_term log thresholds."),
+      body: tr("传统单进程事件管理器一旦混入一个慢消费者就会卡死全场大屏幕。使用 pg:join('curling_bus', \"rink_1\", pid)，场馆电子牌 arena_board 与媒体流 press_feed 作为各自拥有独立信箱的 C1M 进程并行收信；当 press_feed 模拟断网崩溃退出后，pg 自动监听并摘除死亡成员，下一轮扇出人数自动从 2 精准收敛为 1。\n\n搭配 persistent_term 保存全局日志级别开关与 logger:format_kv 结构化格式化，百万并发进程可在零锁开销下动态判定是否输出分级日志。", "A single-process event manager stalls every listener whenever one handler blocks. With pg:join('curling_bus', \"rink_1\", pid), arena_board and press_feed run with independent mailboxes; when press_feed crashes with 'network_drop', pg automatically evicts the dead Pid so the next broadcast fanout drops cleanly from 2 to 1.\n\nPairing persistent_term for global log thresholds with logger:format_kv gives millions of processes lock-free level checks and structured key-value logs."),
+      coolNote: tr("persistent_term 专为“极少写入更新、全节点超高频读取”的配置开关与路由常量设计；绝不要把每秒高频跳动的实时业务比分或会话计数写进 persistent_term，高频并发读写请交给进程状态或第 23 课的 ETS 表。", "persistent_term is engineered for rare updates and massive lock-free reads (like config flags and log levels); never write high-frequency live counters into persistent_term—use process state or Lesson 23's ETS tables."),
+      exercise: tr("把第一轮给 'team_a' 加的分数从 2 改成 3，并把第二轮给 'team_b' 加的分数从 1 改成 2，预测扇出人数打印与最终场馆大屏幕总比分。", "Change 'team_a''s score in round 1 from 2 to 3, and 'team_b''s score in round 2 from 1 to 2. Predict the printed fanout counts and final arena scoreboard tuple."),
+      expected: tr("两次广播扇出人数仍依次打印 2 和 1，输出结构化 INFO 日志，场馆大屏幕汇总返回最新总比分 Ok([3, 2])。", "Fanout counts still print 2 and 1 followed by the structured INFO log line, and the arena scoreboard returns Ok([3, 2])."),
+      local: defaultLocal,
+      commands: "cel check ch16_event_pg_and_logger.cer --json\ncel run ch16_event_pg_and_logger.cer --no-io --json",
+      source: "scoreboard_subscriber(report_to: Pid, tag: String): void ->\n    score_a: u64 = 0,\n    score_b: u64 = 0,\n    running = true,\n    while running {\n        receive\n            {'add_points', 'team_a', pts} ->\n                score_a += pts;\n            {'add_points', 'team_b', pts} ->\n                score_b += pts;\n            'final_whistle' ->\n                report_to ! {'summary', clone(tag), score_a, score_b},\n                running = false\n        end\n    }.\n\nbroadcast_curling(scope: atom, group: String, team: atom, pts: u64): Result<u64, String> ->\n    members = pg:get_local_pids(scope, group)?,\n    for pid in &members {\n        pid ! {'add_points', team, pts}\n    },\n    Ok(len(members)).\n\nmain(): Result<{u64, u64}, String> ->\n    _ = persistent_term:put(<<\"curling.log_level\">>, <<\"info\">>)?,\n    cfg_level = string:from_binary(persistent_term:get(<<\"curling.log_level\">>, <<\"warning\">>)?)?,\n    min_lvl = logger:parse_level(cfg_level),\n    me = self(),\n    board = spawn(fn[me: Pid]() -> scoreboard_subscriber(me, \"arena_board\") end),\n    feed = spawn(fn[me: Pid]() -> scoreboard_subscriber(me, \"press_feed\") end),\n    _ = pg:join('curling_bus', \"rink_1\", board)?,\n    _ = pg:join('curling_bus', \"rink_1\", feed)?,\n    fanout1 = broadcast_curling('curling_bus', \"rink_1\", 'team_a', 2)?,\n    io:println_u64(fanout1),\n    feed_mon = process:monitor(feed),\n    _ = process:exit(feed, 'network_drop'),\n    _ = receive {'DOWN', ^feed_mon, ^feed, _} -> true after 1000 -> false end,\n    fanout2 = broadcast_curling('curling_bus', \"rink_1\", 'team_b', 1)?,\n    io:println_u64(fanout2),\n    if logger:should_log(min_lvl, logger:level_info()) ->\n        line = logger:format_kv(logger:level_info(), \"curling\", \"end_scored\", [{\"rink\", \"1\"}]),\n        io:println(line)\n    end,\n    board ! 'final_whistle',\n    final_score = receive\n        {'summary', \"arena_board\", a, b} -> {a, b}\n    after 1000 ->\n        {0, 0}\n    end,\n    _ = persistent_term:erase(<<\"curling.log_level\">>),\n    Ok(final_score)."
+    },
+    {
+      file: "ch17_band_supervisors.cer",
+      docChapter: "docs/tutorial/17-supervisors-and-band-rehearsal.md",
+      title: tr("监督树与暴躁乐队排练：OneForOne vs OneForAll", "Supervisors & band rehearsal: OneForOne vs. OneForAll"),
+      intro: tr("鼓手敲断鼓槌除零崩溃了！对比宽容领队（只换新鼓手，主唱进度保留）与暴躁领队（全乐队连坐重来）的故障恢复语义。", "The drummer just crashed with division by zero! Contrast a calm OneForOne bandleader against an angry OneForAll bandleader."),
+      body: tr("通过 supervisor:flags(strategy, max_restarts, max_seconds) 与声明式子规格（permanent_child / transient_child / with_shutdown），监督器将故障恢复策略与业务逻辑彻底解耦，并在滑动时间窗口内用最大重启次数熔断无限重启死循环。\n\n在 CalmBandSup（OneForOne）下，主唱已演奏 2 句、鼓手崩溃被自动替换后，主唱状态保持 2 不变而新鼓手从默认值 0 起步（[2, 0]）；而在强耦合连坐的 AngryBandSup（OneForAll）下，鼓手一人崩溃触发全团逆序停机重来，两人计数双双归零（[0, 0]）。", "Using supervisor:flags(strategy, max_restarts, max_seconds) and declarative child specs (permanent_child, transient_child, with_shutdown), supervisors isolate recovery policy from worker logic while bounding restart storms within a sliding window.\n\nUnder CalmBandSup (OneForOne), when the drummer crashes after the singer played 2 notes, only the drummer is replaced ([2, 0]); under AngryBandSup (OneForAll), the drummer's crash restarts the entire band back to initial defaults ([0, 0])."),
+      coolNote: tr("监督器负责复活“干活的工人进程”，但替补新实例总是从干净的初始默认状态起步——切勿把不可丢失的核心任务账本只放在随时会崩溃的外层 Worker 肚子里，核心账本应上移到错误内核或持久化存储！", "Supervisors restore execution capacity, resetting replacement workers to clean default state—never trap irreplaceable task ledgers inside crash-prone leaf workers; keep ledgers in an upstream Error Kernel or durable snapshot!"),
+      exercise: tr("在 CalmBandSup 中读取 s_after 之前，给刚替补上场的新鼓手 new_drummer 补发一次 _ = call(new_drummer, Musician::Play()), 观察返回的第一组数组如何变化。", "In CalmBandSup, send one Musician::Play() call to new_drummer right before reading d_after. Predict how the first tuple element changes."),
+      expected: tr("原程序返回 {[2, 0], [0, 0]}。新鼓手补演一次后，宽容领队乐队计数变为 [2, 1]，暴躁领队乐队仍为 [0, 0]。", "The original returns {[2, 0], [0, 0]}. After the replacement drummer plays once, CalmBandSup returns [2, 1] while AngryBandSup remains [0, 0]."),
+      local: defaultLocal,
+      commands: "cel check ch17_band_supervisors.cer --json\ncel run ch17_band_supervisors.cer --no-io --json",
+      source: "actor Musician {\n    state { notes_played: u64 = 0 }\n\n    Play(): u64 ->\n        state.notes_played += 1,\n        state.notes_played.\n\n    Count(): u64 ->\n        state.notes_played.\n\n    SnapString(): u64 ->\n        state.notes_played / 0.\n}\n\nactor CalmBandSup {\n    state { members: Vec<ChildRef<Musician>> = vec_new() }\n\n    Rehearse(): Vec<u64> ->\n        flags = supervisor:flags(supervisor::Strategy::OneForOne, 3, 5),\n        state.members = supervisor:start(CalmBandSup, flags, Musician, [\n            supervisor:with_shutdown(supervisor:permanent_child(\"singer\"), 500),\n            supervisor:with_shutdown(supervisor:transient_child(\"drummer\"), 500)\n        ]),\n        singer = child(state.members[0], Musician),\n        drummer = child(state.members[1], Musician),\n        _ = call(singer, Musician::Play()),\n        _ = call(singer, Musician::Play()),\n        _ = call(drummer, Musician::Play()),\n        mon = monitor(drummer, Musician),\n        r = request(drummer, Musician::SnapString()),\n        _ = receive(r, Musician::SnapString, 1000),\n        _ = down(mon, Musician),\n        _ = child_ready(state.members[1], Musician, 2000),\n        new_drummer = child(state.members[1], Musician),\n        s_after = call(singer, Musician::Count()),\n        d_after = call(new_drummer, Musician::Count()),\n        _ = supervisor:stop(CalmBandSup),\n        [s_after, d_after].\n}\n\nactor AngryBandSup {\n    state { members: Vec<ChildRef<Musician>> = vec_new() }\n\n    Rehearse(): Vec<u64> ->\n        flags = supervisor:flags(supervisor::Strategy::OneForAll, 3, 5),\n        state.members = supervisor:start(AngryBandSup, flags, Musician, [\n            supervisor:with_shutdown(supervisor:permanent_child(\"singer\"), 500),\n            supervisor:with_shutdown(supervisor:permanent_child(\"drummer\"), supervisor:brutal_kill())\n        ]),\n        singer = child(state.members[0], Musician),\n        drummer = child(state.members[1], Musician),\n        _ = call(singer, Musician::Play()),\n        _ = call(singer, Musician::Play()),\n        mon = monitor(drummer, Musician),\n        r = request(drummer, Musician::SnapString()),\n        _ = receive(r, Musician::SnapString, 1000),\n        _ = down(mon, Musician),\n        _ = child_ready(state.members[0], Musician, 2000),\n        _ = child_ready(state.members[1], Musician, 2000),\n        new_singer = child(state.members[0], Musician),\n        new_drummer = child(state.members[1], Musician),\n        s_after = call(new_singer, Musician::Count()),\n        d_after = call(new_drummer, Musician::Count()),\n        _ = supervisor:stop(AngryBandSup),\n        [s_after, d_after].\n}\n\nmain(): {Vec<u64>, Vec<u64>} ->\n    calm = spawn(CalmBandSup),\n    calm_counts = call(calm, CalmBandSup::Rehearse()),\n    stop(calm, CalmBandSup),\n    angry = spawn(AngryBandSup),\n    angry_counts = call(angry, AngryBandSup::Rehearse()),\n    stop(angry, AngryBandSup),\n    {calm_counts, angry_counts}."
+    },
+    {
+      file: "ch18_onion_and_ppool.cer",
+      docChapter: "docs/tutorial/18-onion-theory-and-process-pool.md",
       projectArchive: true,
-      previousDefault: "6a844y",
-      title: tr("让任务跨进程恢复", "Restore tasks from a snapshot"),
-      intro: tr("快照在进程之间传递任务状态。先判断版本是否兼容，再把已验证的任务交给 Actor。", "A snapshot carries task state across processes. Check the format version before handing restored tasks to an actor."),
-      body: tr("完整快照包含 version 和 tasks，任务行记录编号、截止时刻、尝试次数和状态。恢复器先验证整份快照。在线练习在内存中解析快照文本，只实现版本检查。下面的本地实验会实际写文件、结束第一个进程，再由第二个进程恢复。", "A snapshot contains version and tasks. Each task records an ID, deadline, attempt count and status. Recovery validates the whole snapshot first. The online exercise parses a snapshot in memory and implements its version check. The local experiment writes the file, exits, then restores it from a second process."),
-      exercise: tr("运行版本为 1 的快照，再把 JSON 中的版本改成 2。观察业务错误如何通过 Result 返回。", "Run the version 1 snapshot, then change the version in the JSON to 2. Inspect how the program returns the error in a Result."),
-      expected: tr("版本 1 得到 Ok(true)。版本 2 得到 Err(\"unsupported snapshot version\")。", "Version 1 returns Ok(true). Version 2 returns Err(\"unsupported snapshot version\")."),
-      local: tr("下载并解压课程项目包，在含有 project 文件夹的目录运行以下命令。seed 创建四项任务和快照，resume 由新进程读取并推进任务。结果中的状态依次为 done、done、failed、cancelled，尝试次数为 1、2、2、0。再运行一次 resume，核对终态保持一致。", "Download and extract the course project. Run the commands in the directory containing project. The seed process writes four tasks to a snapshot. A new resume process restores them and advances time. The final states are done, done, failed and cancelled, with attempt counts 1, 2, 2 and 0. Run resume again to check that terminal states persist."),
-      commands: "cel run-project project main --io-root . --json -- seed schedule.json\ncel run-project project main --io-root . --json -- resume schedule.json",
-      source: String.raw`check_version(snapshot: String): Result<bool, String> ->
-    document = json:parse(snapshot)?,
-    version = case json:get(document, "version") of
-        Some(value) -> json:as_u64(value);
-        None -> None
-    end,
-    case version of
-        Some(1) -> Ok(true);
-        _ -> Err("unsupported snapshot version")
-    end.
-
-main(): Result<bool, String> ->
-    check_version("{\"version\":1,\"tasks\":[]}").`
+      title: tr("洋葱理论、错误内核与有界进程池 ppool", "Onion theory, error kernels, and bounded pool ppool"),
+      intro: tr("把高风险慢任务推向洋葱外层，用有界配额池同时实现“满载立即回 noalloc 削峰”与“FIFO 延迟回复排队”。", "Push risky work to the outer onion layer while an Error Kernel enforces bounded concurrency via instant noalloc rejection and FIFO queued replies."),
+      body: tr("OTP 洋葱理论要求最内层的“错误内核”进程只做 100% 确定无外部异常的内存配额记账与队列进出，绝不阻塞在危险 I/O 上；同时使用 init_continue 完成异步启动衔接，彻底避开“在 GenServer::init 内同步调用父监督器 start_child 导致父子互等死锁”的经典陷阱。\n\n在配额上限 limit = 1 的进程池中：job_a 率先占用唯一槽位执行；此时到来的 RunNow(\"job_b\") 立即收到非致命的 Err('noalloc') 背压信号而绝不炸毁池服务；随后的 SyncQueue(\"job_c\") 则将强类型回信句柄 From 排入双栈队列，等 job_a 完工归还槽位瞬间自动接棒完赛！", "Onion Theory keeps the innermost Error Kernel restricted to infallible in-memory quota accounting and queue transitions, while init_continue avoids the classic deadlock of calling a parent supervisor synchronously inside GenServer::init.\n\nWith pool limit = 1, job_a takes the sole slot; an immediate RunNow(\"job_b\") receives a non-fatal Err('noalloc') backpressure reply; and SyncQueue(\"job_c\") parks its typed From handle in a FIFO queue until job_a finishes and triggers automatic dispatch."),
+      coolNote: tr("排队虽好，但无上限的等待队列（Unbounded Queue）在持续过载下终将积压超时僵尸请求并耗尽内存；生产进程池除了限制并发在飞数 limit，还应为 waiters 队列设置最大排队长度门限。", "Queuing smooths bursts, but an unbounded waiter queue under sustained overload accumulates timed-out zombie work; always cap both in-flight concurrency and maximum queue depth in production."),
+      exercise: tr("把 SyncQueue(\"job_c\") 的任务名改为 \"heavy_report\"，再试试把首行池配额 start_link(1) 改为 start_link(2)，对比两次输出。", "Rename \"job_c\" in SyncQueue to \"heavy_report\", then try changing start_link(1) to start_link(2) and compare both runs."),
+      expected: tr("配额为 1 时打印 accepted:job_a 与 overloaded:noalloc，返回 done:heavy_report；配额扩为 2 后 job_b 也被直接受理，第二行变为 accepted:job_b。", "At limit 1 it prints accepted:job_a and overloaded:noalloc, returning done:heavy_report; at limit 2 the second line becomes accepted:job_b."),
+      local: tr("下载并解压课程实战工程集 (.zip)，运行 ppool-project 多模块工程的完整编译检查与单元测试套件。", "Download and extract the course project archive (.zip) to run type checking and unit tests on the multi-module ppool-project."),
+      commands: "cel check ppool-project --json\ncel test ppool-project --json\ncel run-project ppool-project main --json",
+      source: "behaviour(gen_server).\n\nstruct Waiter {\n    caller: gen_server::From<Result<String, atom>>,\n    job: String\n}\n\nstruct State {\n    booted: bool,\n    limit: u64,\n    in_flight: u64,\n    waiters: queue::Queue<Waiter>\n}\n\nenum Call {\n    RunNow(String) -> Result<String, atom>,\n    SyncQueue(String) -> Result<String, atom>,\n    Stats -> {bool, u64, u64}\n}\n\nenum Cast {\n    WorkerFinished\n}\n\nspawn_pool_worker(pool_pid: Pid, caller: Option<gen_server::From<Result<String, atom>>>, job: String): void ->\n    _ = spawn(fn[pool_pid: Pid, caller: Option<gen_server::From<Result<String, atom>>>, job: String]() ->\n        timer:sleep(10),\n        case caller of\n            Some(from_handle) ->\n                done_reply: Result<String, atom> = Ok(string:join([\"done:\", job], \"\")),\n                _ = gen_server:reply_to(from_handle, done_reply);\n            None ->\n                _ = 0\n        end,\n        gen_server:cast(pool_pid, Cast::WorkerFinished)\n    end).\n\ninit(limit: u64): gen_server::Init<State> ->\n    q: queue::Queue<Waiter> = queue:new(),\n    gen_server:init_continue(\n        State { booted: false, limit: limit, in_flight: 0, waiters: q },\n        'attach_worker_sup'\n    ).\n\nhandle_continue(tag: atom, state: State): gen_server::CastResult<State> ->\n    case tag of\n        'attach_worker_sup' ->\n            gen_server:noreply(State {\n                booted: true,\n                limit: state.limit,\n                in_flight: state.in_flight,\n                waiters: clone(state.waiters)\n            });\n        _ ->\n            gen_server:noreply(state)\n    end.\n\nhandle_call(req: Call, from: gen_server::FromAny, state: State): gen_server::CallResult<State> ->\n    case req of\n        Call::RunNow(job) ->\n            if state.in_flight >= state.limit ->\n                full_reply: Result<String, atom> = Err('noalloc'),\n                gen_server:reply(full_reply, state)\n            ; _ ->\n                spawn_pool_worker(self(), None, clone(job)),\n                ok_reply: Result<String, atom> = Ok(string:join([\"accepted:\", job], \"\")),\n                gen_server:reply(ok_reply, State {\n                    booted: state.booted,\n                    limit: state.limit,\n                    in_flight: state.in_flight + 1,\n                    waiters: clone(state.waiters)\n                })\n            end;\n        Call::SyncQueue(job) ->\n            typed_from = gen_server:bind_from(req, from),\n            if state.in_flight < state.limit ->\n                spawn_pool_worker(self(), Some(typed_from), job),\n                gen_server:noreply(State {\n                    booted: state.booted,\n                    limit: state.limit,\n                    in_flight: state.in_flight + 1,\n                    waiters: clone(state.waiters)\n                })\n            ; _ ->\n                next_q = queue:push(clone(state.waiters), Waiter { caller: typed_from, job: job }),\n                gen_server:noreply(State {\n                    booted: state.booted,\n                    limit: state.limit,\n                    in_flight: state.in_flight,\n                    waiters: next_q\n                })\n            end;\n        Call::Stats ->\n            gen_server:reply({state.booted, state.in_flight, queue:size(clone(state.waiters))}, state)\n    end.\n\nhandle_cast(msg: Cast, state: State): gen_server::CastResult<State> ->\n    case msg of\n        Cast::WorkerFinished ->\n            {next_q, maybe_waiter} = queue:pop(clone(state.waiters)),\n            case maybe_waiter of\n                Some(w) ->\n                    spawn_pool_worker(self(), Some(w.caller), w.job),\n                    gen_server:noreply(State {\n                        booted: state.booted,\n                        limit: state.limit,\n                        in_flight: state.in_flight,\n                        waiters: next_q\n                    });\n                None ->\n                    next_active = if state.in_flight > 0 -> state.in_flight - 1; _ -> 0 end,\n                    gen_server:noreply(State {\n                        booted: state.booted,\n                        limit: state.limit,\n                        in_flight: next_active,\n                        waiters: next_q\n                    })\n            end\n    end.\n\nhandle_info(_info: gen_server::Info, state: State): gen_server::CastResult<State> ->\n    gen_server:noreply(state).\n\nmain(): String ->\n    pool = result:unwrap_or(start_link(1), self()),\n    first = case gen_server:call(pool, Call::RunNow(\"job_a\")) of\n        Ok(Ok(s)) -> s;\n        _ -> \"unexpected\"\n    end,\n    io:println(first),\n    second = case gen_server:call(pool, Call::RunNow(\"job_b\")) of\n        Ok(Err('noalloc')) -> \"overloaded:noalloc\";\n        _ -> \"unexpected\"\n    end,\n    io:println(second),\n    queued = case gen_server:call(pool, Call::SyncQueue(\"job_c\"), 2000) of\n        Ok(Ok(s)) -> s;\n        _ -> \"timeout\"\n    end,\n    _ = process:exit(pool, 'normal'),\n    queued."
     },
     {
-      file: "request.cer",
+      file: "ch19_otp_app_and_snapshots.cer",
+      docChapter: "docs/tutorial/19-building-otp-applications.md",
       projectArchive: true,
-      previousDefault: "1qc6d6w",
-      title: tr("从另一个终端操作任务", "Send requests from a second terminal"),
-      intro: tr("把 status 请求编码成一行 UTF-8 JSON，让服务从字节中读出操作名。", "Encode a status request as one line of UTF-8 JSON, then read the operation name back from its bytes."),
-      body: tr("客户端和服务端在每条 JSON 消息后写入换行。TCP 可能分次送来数据，服务端要读到一整行再解析。在线练习从已收齐的消息正文开始，演示 UTF-8 解码和操作分派。本地服务还执行任务登记、取消、查询、停机与快照保存。", "Client and server delimit each JSON message with a newline. TCP may deliver it in pieces, so the service reads a complete line before parsing. The online exercise starts with the complete payload and decodes and dispatches its operation. The local service also handles submission, cancellation, queries, shutdown and snapshot persistence."),
-      exercise: tr("把消息中的 status 改为 stop，再试一次 oops，观察已知操作和未知操作的结果。", "Change status in the message to stop, then to oops. Inspect the results for a known and an unknown operation."),
-      expected: tr("依次得到 Ok(\"read tasks\")、Ok(\"save and stop\") 与 Err(\"unknown operation\")。", "The results are Ok(\"read tasks\"), Ok(\"save and stop\") and Err(\"unknown operation\")."),
-      local: tr("先完成第 8 课以生成 schedule.json。保持终端 A 的服务运行，在同一目录打开终端 B 并依次运行客户端命令。status 应显示任务 6 已取消。stop 收到回复后，在终端 A 检查快照保存结果。", "Create schedule.json in lesson 8 first. Leave the service running in terminal A. Open terminal B in the same directory and run the client commands in order. The status reply should show task 6 as cancelled. After stop replies, check terminal A for the save result."),
-      commands: "# A\ncel run-project project main --allow-io --io-root . --timeout-ms 120000 --json -- serve schedule.json 4078\n\n# B\ncel run scheduler_client.cer --allow-io --json -- 4078 schedule 5 0\ncel run scheduler_client.cer --allow-io --json -- 4078 schedule 6 60000\ncel run scheduler_client.cer --allow-io --json -- 4078 cancel 6\ncel run scheduler_client.cer --allow-io --json -- 4078 status\ncel run scheduler_client.cer --allow-io --json -- 4078 stop",
-      source: String.raw`dispatch(packet: Binary): Result<String, String> ->
-    document = json:parse(binary:to_utf8(packet)?)?,
-    op = case json:get(document, "op") of
-        Some(field) -> json:as_str(field);
-        None -> None
-    end,
-    case op of
-        Some("status") -> Ok("read tasks");
-        Some("stop") -> Ok("save and stop");
-        _ -> Err("unknown operation")
-    end.
-
-main(): Result<String, String> ->
-    dispatch(binary:from_utf8("{\"op\":\"status\"}")).`
+      title: tr("组装 OTP 应用：依赖图启动与版本化快照恢复", "OTP applications: DAG boot and versioned snapshots"),
+      intro: tr("用 application 控制器按拓扑依赖顺序拉起子系统，并在注入监督树前全量校验版本化 JSON 快照以跨进程恢复任务。", "Boot subsystems in topological dependency order with the application controller, and validate versioned JSON snapshots before restoring tasks."),
+      body: tr("完整的 OTP 应用将监督树、环境配置与依赖关系封装为 application::Definition。调用 ensure_all_started(\"scheduler_app\") 会自动解析有向无环图，先拉起底层 storage_core 再拉起 scheduler_app；若任一环节启动失败则自动逆序回滚，运行期间也禁止误停仍被上层依赖的基础应用。\n\n在跨进程持久化恢复时，restore_pending_ids 先核验快照数字版本号 version == 1，再遍历任务数组过滤掉已处于不可逆终态（\"done\"）的 1 号任务，仅将未完结的 \"retry\" 与 \"pending\" 任务（[2, 3]）重新装入调度器。", "An OTP application bundles its supervision tree, environment config, and dependencies into an application::Definition. Calling ensure_all_started(\"scheduler_app\") resolves the DAG to boot storage_core before scheduler_app, rolls back in reverse on boot failure, and blocks stopping active dependencies.\n\nFor durable crash recovery, restore_pending_ids verifies numeric schema version == 1 first, skips terminal \"done\" entries, and reloads only unfinished \"retry\" and \"pending\" task IDs ([2, 3])."),
+      coolNote: tr("快照恢复保证任务“至少执行一次（At-Least-Once）”：若进程在调完外部扣款接口后、写盘前瞬间断电，重启后会重跑该任务——所有带外部副作用的任务动作务必携带幂等流水号！", "Snapshot recovery guarantees at-least-once execution: if power fails after an external API call but before saving the updated snapshot, recovery will re-run that task—always attach idempotency keys to external side effects!"),
+      exercise: tr("把快照 JSON 里任务 1 的状态从 \"done\" 改成 \"pending\"，观察恢复列表；再把 \"version\":1 改成 \"version\":2 观察错误拦截。", "Change task 1's status in the JSON string from \"done\" to \"pending\" and inspect the restored IDs; then change \"version\":1 to \"version\":2."),
+      expected: tr("原程序打印启动链 storage_core -> scheduler_app 并返回 Ok([2, 3])。任务 1 改为 pending 后返回 Ok([1, 2, 3])；版本号改为 2 后返回 Err(\"unsupported snapshot version\")。", "The original prints storage_core -> scheduler_app and returns Ok([2, 3]). Marking task 1 pending returns Ok([1, 2, 3]); setting version 2 returns Err(\"unsupported snapshot version\")."),
+      local: tr("解压完整工程集 (.zip)，运行受监督的 scheduler-otp-project：第一个进程 seed 写入真实磁盘快照退出，第二个新进程 resume 从磁盘恢复并推进四项任务抵达终态。", "Extract the course project archive (.zip) and run scheduler-otp-project: seed writes four tasks to disk and exits, then a fresh OS process restores the snapshot and drives tasks to terminal states."),
+      commands: "cel run-project scheduler-otp-project main --allow-io --io-root . --json -- seed schedule.json\ncel run-project scheduler-otp-project main --allow-io --io-root . --json -- resume schedule.json",
+      source: "app_def(name: String, deps: Vec<String>): application::Definition ->\n    application::Definition {\n        app: application:with_env(application:spec(name, \"1.0.0\"), \"snapshot_schema\", \"1\"),\n        dependencies: deps,\n        launch: fn(): Result<bool, String> -> Ok(true) end,\n        shutdown: fn(): Result<bool, String> -> Ok(true) end\n    }.\n\nrestore_pending_ids(snapshot_json: String): Result<Vec<u64>, String> ->\n    doc = json:parse(snapshot_json)?,\n    version = case json:get(clone(doc), \"version\") of\n        Some(v) -> json:as_u64(v);\n        None -> None\n    end,\n    case version of\n        Some(1) -> _ = 1;\n        _ -> return Err(\"unsupported snapshot version\")\n    end,\n    tasks_arr = case json:get(doc, \"tasks\") of\n        Some(arr) -> arr;\n        None -> return Err(\"missing tasks array\")\n    end,\n    total = option:unwrap_or(json:size(clone(tasks_arr)), 0),\n    pending: Vec<u64> = vec:new(),\n    for idx in 0..total {\n        case json:at(clone(tasks_arr), idx) of\n            Some(item) ->\n                id_opt = case json:get(clone(item), \"id\") of Some(x) -> json:as_u64(x); None -> None end,\n                st_opt = case json:get(item, \"status\") of Some(s) -> json:as_str(s); None -> None end,\n                case {id_opt, st_opt} of\n                    {Some(id), Some(\"pending\")} -> vec:push(pending, id);\n                    {Some(id), Some(\"retry\")} -> vec:push(pending, id);\n                    _ -> _ = 0\n                end;\n            None -> _ = 0\n        end\n    },\n    Ok(pending).\n\nmain(): Result<Vec<u64>, String> ->\n    _ = application:load(app_def(\"storage_core\", vec:new()))?,\n    deps: Vec<String> = vec:new(),\n    vec:push(deps, \"storage_core\"),\n    _ = application:load(app_def(\"scheduler_app\", deps))?,\n    boot_order = application:ensure_all_started(\"scheduler_app\")?,\n    io:println(string:join(boot_order, \" -> \")),\n    snap = \"{\\\"version\\\":1,\\\"tasks\\\":[{\\\"id\\\":1,\\\"status\\\":\\\"done\\\"},{\\\"id\\\":2,\\\"status\\\":\\\"retry\\\"},{\\\"id\\\":3,\\\"status\\\":\\\"pending\\\"}]}\",\n    restored = restore_pending_ids(snap)?,\n    _ = application:stop_application(\"scheduler_app\")?,\n    _ = application:stop_application(\"storage_core\")?,\n    Ok(restored)."
     },
     {
-      file: "boundary_test.cer",
+      file: "ch20_packaging_and_hot_upgrade.cer",
+      docChapter: "docs/tutorial/20-packaging-and-hot-upgrades.md",
       projectArchive: true,
-      previousDefault: "wb9snl",
-      title: tr("给任务规则写测试", "Test the deadline boundary"),
-      intro: tr("用 1249 和 1250 这两个固定输入，复现恰好到期前后的行为。", "Reproduce the instant before a deadline and the instant it arrives with two fixed inputs, 1249 and 1250."),
-      body: tr("把时间作为请求参数，测试就可以直接检查边界。在线练习用标准库 test 的断言检查两个时刻，失败时通过 ? 传回具体原因。本地项目用 test_ 前缀标记测试，分别覆盖到期、重试等待、两次失败、取消与快照版本。", "Passing time as an argument makes the boundary directly testable. The online exercise uses the test module to check both instants and propagates a failed assertion with ?. In the local project, test_ functions cover deadlines, retry delays, exhausted retries, cancellation and snapshot versions."),
-      exercise: tr("把 is_due 中的 >= 改成 >，运行，读出哪个断言首先失败。再恢复原条件。", "Change >= to > inside is_due. Run it and read which assertion fails first. Restore the original comparison."),
-      expected: tr("原程序返回 Ok(true)。改动后返回 Err(\"ready at deadline\")。", "The original returns Ok(true). With the change it returns Err(\"ready at deadline\")."),
-      local: tr("在解压后的课程目录运行整套测试和一个筛选测试。前者应 5 项通过，后者应 1 项通过、4 项被筛除。在 project/src/jobs.cer 中临时把 now_ms < task.due_ms 改成 <=，筛选测试应失败；恢复 < 后重跑。", "From the extracted course directory, run the full suite, then one filtered test. Expect five passes in the suite and one pass with four filtered out in the second run. In project/src/jobs.cer temporarily change now_ms < task.due_ms to <= to make the filtered test fail. Restore < and rerun."),
-      commands: "cel test project --json\ncel test project --filter due_boundary --json",
-      source: `is_due(now_ms: u64, due_ms: u64): bool ->
-    now_ms >= due_ms.
-
-main(): Result<bool, String> ->
-    test:assert_false(is_due(1249, 1250), "early execution")?,
-    test:assert_true(is_due(1250, 1250), "ready at deadline").`
+      title: tr("打包交付与不停机热升级 code_change", "Packaging artifacts and live hot-upgrade migration"),
+      intro: tr("让源码与单文件 .cps 便携包共享同一段命令行入口，并在冻结安全点将运行中的 StateV1 无损在线迁移至 StateV2！", "Share one CLI entry point across source and .cps packages, and migrate live in-memory StateV1 records cleanly to StateV2 via code_change."),
+      body: tr("Cel 将繁琐的传统发布流程浓缩为一体化命令：cel compile --deterministic 产出可复现的 .ccm 模块，cel escriptize 打包出单文件可执行脚本包 .cps，cel release / bundle sign 则提供带 Ed25519 签名与单调计数器的安全发布包。入口统一通过 application:args() 读取命令行参数。\n\n当有状态服务需要不停机升级内存结构时，系统按 sys:suspend -> code_change -> sys:resume 三步协议冻结业务邮箱，调用强类型转换函数 code_change_v1_to_v2 为每笔在途旧任务补齐 max_retries 与 queue_tag 新字段，零丢包恢复运行。", "Cel streamlines delivery into deterministic commands: cel compile --deterministic emits reproducible .ccm bytecode, cel escriptize bundles a single-file .cps executable, and cel bundle sign produces Ed25519-signed release bundles. Entry points read CLI flags uniformly via application:args().\n\nFor zero-downtime schema upgrades, the runtime follows sys:suspend -> code_change -> sys:resume, running typed code_change_v1_to_v2 migration logic to enrich in-flight jobs with max_retries and queue_tag without dropping queued mail."),
+      coolNote: tr("参与在线热升级的受管进程绝不能死死卡在无超时的同步阻塞系统调用（如裸 tcp:accept）上，否则无法回到主循环响应 sys:suspend 挂起指令，最终会被升级协调器超时强杀！", "Managed processes participating in hot upgrades must never block indefinitely in raw synchronous syscalls (like untimed tcp:accept), or they cannot respond to sys:suspend and will be killed when the upgrade timeout expires."),
+      exercise: tr("把 entry_dispatch(command, 1250) 的查询时刻从 1250 改为 1249 观察状态变化；再把 main() 中无参默认命令从 \"resume\" 改为 \"seed\" 运行一次。", "Change the timestamp in entry_dispatch(command, 1250) to 1249 and run; then change the default command in main() from \"resume\" to \"seed\"."),
+      expected: tr("原程序打印 resume、返回 Ok(\"critical:ready\")。时刻改为 1249 后返回 Ok(\"critical:pending\")；默认命令改为 seed 后打印 seed、返回 Ok(\"seeded-v2\")。", "The original prints resume and returns Ok(\"critical:ready\"). At 1249 it returns Ok(\"critical:pending\"); defaulting to seed prints seed and returns Ok(\"seeded-v2\")."),
+      local: tr("在解压后的工程目录对 scheduler-otp-project 执行确定性编译并打包为单文件 scheduler_otp.cps，验证直接从交付包执行 seed 与 resume。", "From the extracted archive directory, deterministically compile and package scheduler-otp-project into a single scheduler_otp.cps artifact, then run seed and resume directly from the package."),
+      commands: "cel check scheduler-otp-project --json\ncel compile scheduler-otp-project --deterministic --json\ncel escriptize scheduler-otp-project --out scheduler_otp.cps --json\ncel run scheduler_otp.cps --allow-io --io-root . --json -- seed packaged.json\ncel run scheduler_otp.cps --allow-io --io-root . --json -- resume packaged.json",
+      source: "struct StateV1 {\n    schema: u64,\n    jobs: Vec<{u64, u64}>\n}\n\nstruct JobV2 {\n    id: u64,\n    due_ms: u64,\n    max_retries: u64,\n    queue_tag: String\n}\n\nstruct StateV2 {\n    schema: u64,\n    jobs: Vec<JobV2>\n}\n\ncode_change_v1_to_v2(old_vsn: u64, old: StateV1, default_retries: u64): Result<StateV2, String> ->\n    if old_vsn != 1 -> return Err(\"unsupported source schema\") end,\n    upgraded: Vec<JobV2> = vec:new(),\n    for pair in old.jobs {\n        {id, due_ms} = pair,\n        vec:push(upgraded, JobV2 {\n            id: id,\n            due_ms: due_ms,\n            max_retries: default_retries,\n            queue_tag: \"critical\"\n        })\n    },\n    Ok(StateV2 { schema: 2, jobs: upgraded }).\n\nentry_dispatch(command: String, now_ms: u64): Result<String, String> ->\n    case command of\n        \"seed\" -> Ok(\"seeded-v2\");\n        \"resume\" ->\n            v1 = StateV1 { schema: 1, jobs: [{101, 1250}, {102, 1800}] },\n            v2 = code_change_v1_to_v2(v1.schema, v1, 3)?,\n            first = clone(v2.jobs[0]),\n            if now_ms >= first.due_ms ->\n                Ok(string:join([first.queue_tag, \":ready\"], \"\"))\n            ; _ ->\n                Ok(string:join([first.queue_tag, \":pending\"], \"\"))\n            end;\n        _ -> Err(\"expected seed or resume\")\n    end.\n\nmain(): Result<String, String> ->\n    args = application:args(),\n    command = if len(args) == 0 -> \"resume\"; _ -> clone(args[0]) end,\n    io:println(command),\n    entry_dispatch(command, 1250)."
     },
     {
-      file: "package_entry.cer",
+      file: "ch21_sockets_and_active_once.cer",
+      docChapter: "docs/tutorial/21-sockets-udp-tcp-and-active-once.md",
       projectArchive: true,
-      previousDefault: "17z57v8",
-      title: tr("打包并交付服务", "Package and run the service"),
-      intro: tr("脚本包保存入口和模块。源码运行和从包启动，应该进入同一段 main() 逻辑。", "A script package carries an entry point and its modules. Running the source and running the package should reach the same main() logic."),
-      body: tr("cel.config 声明入口模块，compile 生成 .ccm 模块，escriptize 将入口及依赖装进 .cps。在线练习用 application:args() 读取入口参数。seed 给出待执行状态，resume 根据当前时刻推进一个任务。本地项目还会打包模块，再从真实快照恢复任务。", "cel.config declares the entry module. compile builds .ccm modules and escriptize bundles them in a .cps file. The online exercise reads entry arguments through application:args(). The seed command starts a pending task. The resume command advances it according to the current time. Locally you will also package the modules and restore tasks from an actual snapshot."),
-      exercise: tr("在线运行没有命令行参数，入口会取默认操作。把 main() 内的默认值 seed 改为 resume，然后把调用时刻从 1250 改为 1249。下载练习后，也可运行 cel run package_entry.cer --json -- resume 传入命令。", "An online run has no command-line arguments, so the entry uses its default. Change the default from seed to resume inside main(). Then move the query time from 1250 to 1249. After downloading the exercise you can pass the same command with cel run package_entry.cer --json -- resume."),
-      expected: tr("seed 得到 Ok(\"pending\")。resume 在第 1250 毫秒得到 Ok(\"done\")，在 1249 毫秒得到 Ok(\"pending\")。", "Seed returns Ok(\"pending\"). Resume at millisecond 1250 returns Ok(\"done\"). At 1249 the task still returns Ok(\"pending\")."),
-      local: tr("先恢复第 10 课的条件并跑通测试。在解压后的课程目录依次检查、编译、打包。从生成的包分别运行 seed 和 resume，核对状态仍为 done、done、failed、cancelled。将包复制到另一台装有兼容 Cel 的机器后可用相同命令启动。", "Restore the condition changed in lesson 10 and pass the tests. From the extracted course directory, check, compile and package the project. Run seed and resume from the resulting package. Verify the final states still read done, done, failed and cancelled. The package can run on another machine with a compatible Cel installation."),
-      commands: "cel check project --json\ncel compile project --deterministic --json\ncel escriptize project --out tutorial_scheduler.cps --json\ncel run tutorial_scheduler.cps --allow-io --io-root . --json -- seed packaged.json\ncel run tutorial_scheduler.cps --allow-io --io-root . --json -- resume packaged.json",
-      source: `entry(command: String, now_ms: u64): Result<String, String> ->
-    case command of
-        "seed" -> Ok("pending");
-        "resume" -> if now_ms >= 1250 -> Ok("done"); _ -> Ok("pending") end;
-        _ -> Err("expected seed or resume")
-    end.
-
-main(): Result<String, String> ->
-    args = application:args(),
-    command = if len(args) == 0 -> "seed"; _ -> clone(args[0]) end,
-    entry(command, 1250).`
+      title: tr("套接字向量写与 TCP {active, once} 流控背压", "Vectored socket writes and TCP {active, once} backpressure"),
+      intro: tr("告别大字符串反复拼接拷贝与全主动收包爆邮箱！用 Vec<Binary> 向量写与单令牌 active_once 构建抗洪峰网络层。", "Eliminate repeated string concatenation copies and mailbox floods using Vec<Binary> vectored writes and single-token active_once flow control."),
+      body: tr("拼装网络响应时，encode_vectored_reply 将固定协议片段与动态文本排入 Vec<Binary>，在真实套接字上由 tcp:write_vectored_timeout 通过一次系统调用零合并拷贝发出。针对无天然边界的 TCP 字节流，使用行分帧（Line）或定长头分帧（Packet2 / Packet4）并强制设定单帧最大字节预算 max_bytes。\n\n收包端切忌暴露全主动 tcp:active（外部快发送方会灌爆邮箱 OOM）：采用 tcp:active_once 单令牌模式——每收一帧自动切回被动模式锁住内核滑动窗口，待当前业务分派完成后再显式重装填下一张接收令牌！", "When building wire replies, encode_vectored_reply collects static delimiters and dynamic payloads into a Vec<Binary> for single-syscall scatter-gather transmission via tcp:write_vectored_timeout. On incoming TCP streams, built-in framing (Line, Packet2, Packet4) pairs with a mandatory max_bytes ceiling.\n\nNever expose unbounded tcp:active sockets to untrusted traffic: tcp:active_once delivers a single frame and reverts to passive mode so the OS TCP window applies backpressure until your process finishes dispatching and re-arms the token."),
+      coolNote: tr("高并发网关中不要只靠单个进程串行阻塞在 accept -> 业务读写 -> close 上：Acceptor 拿到新连接后应立刻移交给独立会话进程（tcp:controlling_process）并转身继续接新客。", "Never serialize connection acceptance and full session I/O in a single loop under heavy load: hand accepted sockets off to dedicated session processes via tcp:controlling_process and return to accepting immediately."),
+      exercise: tr("把 incoming 里的第三帧 \"{\\\"op\\\":\\\"stop\\\"}\" 改成未知指令 \"{\\\"op\\\":\\\"reboot\\\"}\"，观察 ? 传播返回的错误；恢复后再把第一行的 \"active_once\" 改成 \"line_framed\"。", "Change the third incoming frame from \"stop\" to an unknown operation \"reboot\" and inspect the propagated error; restore it and change \"active_once\" in encode_vectored_reply to \"line_framed\"."),
+      expected: tr("原程序打印紧凑 JSON 响应行并返回 Ok([\"enqueue_task\", \"read_tasks\", \"save_and_stop\"])。遇到未知指令 \"reboot\" 时立即短路返回 Err(\"unknown operation\")。", "The original prints the JSON reply line and returns Ok([\"enqueue_task\", \"read_tasks\", \"save_and_stop\"]). Sending \"reboot\" short-circuits with Err(\"unknown operation\")."),
+      local: tr("打开两个本地终端：终端 A 启动监听 4078 端口的任务调度 TCP 服务，终端 B 使用客户端脚本跨网络登记、取消、查询任务并触发优雅落盘停机。", "Open two local terminals: run the TCP scheduler service on port 4078 in Terminal A, and issue remote schedule, cancel, status, and stop requests from Terminal B."),
+      commands: "# Terminal A\ncel run-project scheduler-otp-project main --allow-io --io-root . --timeout-ms 120000 --json -- serve schedule.json 4078\n\n# Terminal B\ncel run scheduler_client.cer --allow-io --json -- 4078 schedule 5 0\ncel run scheduler_client.cer --allow-io --json -- 4078 schedule 6 60000\ncel run scheduler_client.cer --allow-io --json -- 4078 cancel 6\ncel run scheduler_client.cer --allow-io --json -- 4078 status\ncel run scheduler_client.cer --allow-io --json -- 4078 stop",
+      source: "encode_vectored_reply(status: String, detail: String): Vec<Binary> ->\n    [\n        <<\"{\\\"status\\\":\\\"\"/utf8>>,\n        string:to_binary(status),\n        <<\"\\\",\\\"detail\\\":\\\"\"/utf8>>,\n        string:to_binary(detail),\n        <<\"\\\"}\\n\"/utf8>>\n    ].\n\ndispatch_json_line(packet: Binary): Result<String, String> ->\n    doc = json:parse(binary:to_utf8(packet)?)?,\n    op = case json:get(doc, \"op\") of\n        Some(field) -> json:as_str(field);\n        None -> None\n    end,\n    case op of\n        Some(\"status\") -> Ok(\"read_tasks\");\n        Some(\"schedule\") -> Ok(\"enqueue_task\");\n        Some(\"stop\") -> Ok(\"save_and_stop\");\n        _ -> Err(\"unknown operation\")\n    end.\n\nprocess_active_once_stream(frames: Vec<Binary>, window_budget: u64): Result<Vec<String>, String> ->\n    handled: Vec<String> = vec:new(),\n    tokens = window_budget,\n    for frame in frames {\n        if tokens == 0 ->\n            return Ok(handled)\n        end,\n        tokens -= 1,\n        action = dispatch_json_line(frame)?,\n        vec:push(handled, action),\n        tokens += 1\n    },\n    Ok(handled).\n\nmain(): Result<Vec<String>, String> ->\n    chunks = encode_vectored_reply(\"ok\", \"active_once\"),\n    merged = binary:concat_parts(chunks)?,\n    io:println(string:trim(binary:to_utf8(merged)?)),\n    incoming = [\n        binary:from_utf8(\"{\\\"op\\\":\\\"schedule\\\"}\"),\n        binary:from_utf8(\"{\\\"op\\\":\\\"status\\\"}\"),\n        binary:from_utf8(\"{\\\"op\\\":\\\"stop\\\"}\")\n    ],\n    process_active_once_stream(incoming, 1)."
+    },
+    {
+      file: "ch22_testing_and_race_hunting.cer",
+      docChapter: "docs/tutorial/22-unit-and-concurrency-testing.md",
+      title: tr("三点边界单测、属性缩减与并发竞态猎杀", "Three-point boundary tests, shrinking, and race hunting"),
+      intro: tr("把时钟抽成纯参数锁死 1249 / 1250 / 1251 三点边界，并用三进程并发抢订会议室（Carla、Mark、Dog）验证原子消息事务！", "Inject clock timestamps to lock down 1249 / 1250 / 1251 boundaries, run property shrinking, and hunt concurrency races with three contenders booking a meeting room."),
+      body: tr("可靠的测试体系由三道防线构成：① 对阈值边界同时断言界限前（1249）、界限上（1250）与界限后（1251），辅以 test:for_all_i64_shrink 随机属性测试自动收缩最小反例；② 对派生出的被测有状态进程紧跟 defer { reg ! 'stop' }，确保断言中途失败也能零泄漏清理夹具。\n\n③ 复刻《Erlang 趣学指南》第 28 章经典的会议室三件套（房间、投影仪、椅子）并发抢订：将三项预订收敛为单条原子消息 'book_all_atomic'，用同步栅栏收齐 carla、mark、dog 三路并发竞争者后核验拥有者强一致性！", "A rock-solid test pyramid combines three layers: (1) testing before (1249), at (1250), and after (1251) every deadline boundary alongside test:for_all_i64_shrink property checks; (2) pairing spawned stateful fixtures immediately with defer { reg ! 'stop' } so failed assertions never leak processes.\n\n(3) Replicating LYSE Chapter 28's classic meeting-room race: collapsing room, projector, and chairs into one atomic message 'book_all_atomic' and barrier-synchronizing three concurrent contenders (carla, mark, dog) proves split ownership can never occur."),
+      coolNote: tr("编写并发测试时严禁靠拍脑袋写 timer:sleep(50) 猜后台子进程何时跑完（高负载 CI 下必变随机红灯 Flaky Test）——始终使用显式完成栅栏消息或 monitor 'DOWN' 信号做确定性汇合！", "Never rely on arbitrary timer:sleep(50) guesses to wait for concurrent test workers (a guaranteed recipe for flaky CI failures)—always synchronize with explicit barrier messages or monitor 'DOWN' events!"),
+      exercise: tr("把 is_due 里的 >= 临时改成 > 运行一次，读出报错信息中哪一条断言最先失败；恢复 >= 后，再试试把 consistent_owners 故意取反看看断言诊断。", "Temporarily change >= in is_due to > and run to see which named assertion fails first; restore >= afterward."),
+      expected: tr("原程序打印 consistent-winner、返回 Ok(true)。把 >= 改成 > 后立即在第二条边界测试处精确报错返回 Err(\"assertion failed: exact deadline ...\")。", "The original prints consistent-winner and returns Ok(true). Changing >= to > fails immediately on the second boundary check with Err(\"assertion failed: exact deadline ...\")."),
+      local: tr("在本地运行 scheduler-otp-project 的全量测试套件，并用 --filter 单独秒级回归三点边界用例。", "Run the full scheduler-otp-project test suite locally, then run a targeted sub-millisecond check with --filter."),
+      commands: "cel test scheduler-otp-project --json\ncel test scheduler-otp-project --filter due_three_point --json",
+      source: "is_due(now_ms: u64, due_ms: u64): bool ->\n    now_ms >= due_ms.\n\nstruct Booking {\n    room_owner: String,\n    projector_owner: String,\n    chairs_owner: String\n}\n\nas_ref(r: Ref): Ref -> r.\n\nroom_registry_loop(state: Booking): void ->\n    receive\n        {'book_all_atomic', who} ->\n            next = if string:eq(clone(state.room_owner), \"\") ->\n                Booking {\n                    room_owner: clone(who),\n                    projector_owner: clone(who),\n                    chairs_owner: who\n                }\n            ; _ ->\n                state\n            end,\n            room_registry_loop(next);\n        {from, req_ref, 'snapshot'} ->\n            from ! {as_ref(req_ref), clone(state)},\n            room_registry_loop(state);\n        'stop' ->\n            true\n    end.\n\nconsistent_owners(b: Booking): bool ->\n    (not string:eq(clone(b.room_owner), \"\"))\n        andalso string:eq(clone(b.room_owner), clone(b.projector_owner))\n        andalso string:eq(b.projector_owner, b.chairs_owner).\n\nmain(): Result<bool, String> ->\n    _ = test:assert_false(is_due(1249, 1250), \"1ms before deadline\")?,\n    _ = test:assert_true(is_due(1250, 1250), \"exact deadline\")?,\n    _ = test:assert_true(is_due(1251, 1250), \"1ms after deadline\")?,\n    _ = test:for_all_i64_shrink(\n        42, 30, 0, 5000,\n        fn(delay: i64): bool ->\n            d: u64 = if delay < 0 -> 0; _ -> (delay as? u64) ?? 0 end,\n            is_due(1000 + d, 1000 + d)\n        end,\n        \"reflexive deadline property\"\n    )?,\n    reg = spawn(fn() ->\n        room_registry_loop(Booking { room_owner: \"\", projector_owner: \"\", chairs_owner: \"\" })\n    end),\n    defer { reg ! 'stop' },\n    me = self(),\n    for who in [\"carla\", \"mark\", \"dog\"] {\n        _ = spawn(fn[reg: Pid, me: Pid, who: String]() ->\n            reg ! {'book_all_atomic', who},\n            me ! 'contender_done'\n        end)\n    },\n    for _ in 0..3 {\n        _ = receive 'contender_done' -> true after 1000 -> false end\n    },\n    qref = process:make_ref(),\n    reg ! {me, qref, 'snapshot'},\n    is_consistent = receive\n        {^qref, b} -> consistent_owners(b)\n    after 1000 ->\n        false\n    end,\n    io:println(if is_consistent -> \"consistent-winner\"; _ -> \"race-corrupted\" end),\n    test:assert_true(is_consistent, \"atomic booking prevents split ownership\")."
+    },
+    {
+      file: "ch23_ets_shared_tables.cer",
+      docChapter: "docs/tutorial/23-ets-shared-tables-and-dets.md",
+      title: tr("突破单进程瓶颈：ETS 并发共享内存表家族", "Breaking single-process bottlenecks: the ETS table family"),
+      intro: tr("当十万次查询挤爆单个 GenServer 信箱时，用 ETS 原子计数、有序范围扫描表、TTL 缓存表与 ZSet 排行榜释放多核读吞吐！", "Offload read-heavy bottlenecks from single GenServer mailboxes onto ETS atomic counters, ordered range tables, TTL LRU caches, and ZSet leaderboards."),
+      body: tr("第五卷从打破单进程串行读取瓶颈开始。Cel 运行时内置了脱离单进程堆的五大共享内存表：ets 提供哈希与定宽 u64 原子计数器（update_counter_u64）；ordered_set_table 按键字典序排列，支持用 range 直接扫出落在 [due:1200, due:1600] 时间窗口内的到期任务！\n\n此外，cache_table 原生提供带容量上限与毫秒级 TTL 自动过期的并发缓存（put_ex），zset_table 原生提供按双精度浮点分值排序的实时健康度排行榜（zadd / zrevrange），配合 defer 确保所有表句柄作用域结束即清理。", "Part V opens by breaking single-mailbox read serialization. Cel provides five concurrent off-heap table engines: ets with unboxed u64 atomic counters (update_counter_u64); and ordered_set_table with lexicographical range scans that pull every job inside [due:1200, due:1600] in one call.\n\ncache_table adds capacity-bounded TTL caching (put_ex), while zset_table delivers score-ordered leaderboards (zadd / zrevrange) for live node health ranking—all paired with defer for leak-free handle cleanup."),
+      coolNote: tr("共享表的黄金并发纪律是“复合多步不变量写入归属单拥有者进程串行把关，单步原子点查与范围读向全并发开放”——切记原生 ETS 没有跨多表回滚事务，且有序表存数字键须定宽对齐或用大端二进制整数！", "Follow the golden ETS rule: serialize multi-step invariant writes through a single owner process while opening atomic single-row reads to all processes—and pad numeric text keys (or use big-endian binary integers) in ordered tables!"),
+      exercise: tr("把范围查询的上限从 <<\"due:1600\">> 扩大到 <<\"due:1900\">>，再把 node_a 的健康分从 98.5 提高到 99.9，预测打印的榜首节点与返回列表。", "Widen the range upper bound from <<\"due:1600\">> to <<\"due:1900\">> and raise node_a's score from 98.5 to 99.9. Predict the printed top node and returned jobs."),
+      expected: tr("原程序打印 1、allow、node_b，按序返回 Ok([\"job_1\", \"job_2\"])。修改后榜首翻转打印 node_a，范围扫描按时间序返回全部三项 Ok([\"job_1\", \"job_2\", \"job_3\"])。", "The original prints 1, allow, and node_b, returning Ok([\"job_1\", \"job_2\"]). After the edit, line 3 prints node_a and the widened scan returns Ok([\"job_1\", \"job_2\", \"job_3\"])."),
+      local: defaultLocal,
+      commands: "cel check ch23_ets_shared_tables.cer --json\ncel run ch23_ets_shared_tables.cer --no-io --json",
+      source: "main(): Result<Vec<String>, String> ->\n    reg_tbl = ets:new_set(\"u64,u64,u64,u64\", 0)?,\n    defer { _ = ets:close(reg_tbl) },\n    _ = ets:insert_u64_4(reg_tbl, 101, 1250, 0, 1)?,\n    attempts = ets:update_counter_u64(reg_tbl, 101, 2, 1)?,\n    io:println_i64(attempts),\n\n    idx_tbl = ordered_set_table:new()?,\n    defer { _ = ordered_set_table:close(idx_tbl) },\n    _ = ordered_set_table:put(idx_tbl, <<\"due:1500\">>, <<\"job_2\">>)?,\n    _ = ordered_set_table:put(idx_tbl, <<\"due:1250\">>, <<\"job_1\">>)?,\n    _ = ordered_set_table:put(idx_tbl, <<\"due:1800\">>, <<\"job_3\">>)?,\n    window = ordered_set_table:range(idx_tbl, <<\"due:1200\">>, <<\"due:1600\">>, 10)?,\n    due_jobs: Vec<String> = vec:new(),\n    for row in window {\n        {_, job_bin} = row,\n        vec:push(due_jobs, string:from_binary(job_bin)?)\n    },\n\n    cache = cache_table:new(64, 65536)?,\n    defer { _ = cache_table:close(cache) },\n    _ = cache_table:put_ex(cache, <<\"token:alpha\">>, <<\"allow\">>, 5000)?,\n    cached = case cache_table:get(cache, <<\"token:alpha\">>)? of\n        Some(v) -> string:from_binary(v)?;\n        None -> \"miss\"\n    end,\n    io:println(cached),\n\n    board = zset_table:new(64, 65536)?,\n    defer { _ = zset_table:close(board) },\n    _ = zset_table:zadd(board, <<\"node_a\">>, 98.5)?,\n    _ = zset_table:zadd(board, <<\"node_b\">>, 99.2)?,\n    top = zset_table:zrevrange(board, 0, 0)?,\n    if len(top) > 0 ->\n        {winner, _} = clone(top[0]),\n        io:println(string:from_binary(winner)?)\n    end,\n    Ok(due_jobs)."
+    },
+    {
+      file: "ch24_distributed_cap_and_erpc.cer",
+      docChapter: "docs/tutorial/24-distributed-fallacies-cap-and-rpc.md",
+      projectArchive: true,
+      title: tr("分布式八大谬误、CAP 多数派仲裁与安全 erpc", "Distributed fallacies, CAP quorum, and zero-trust erpc"),
+      intro: tr("僵尸营地对讲机失联时到底是阵亡还是网断了？用导出函数 + 原子双白名单锁死远程调用边界，靠 Quorum 多数派阻止脑裂！", "Did a peer camp crash or just lose radio contact? Guard cluster RPCs with export + atom whitelists and enforce majority Quorum to prevent split-brain."),
+      body: tr("物理网络总会丢包、抖动和分区（CAP 定理中的 P 不可避免）。Cel 的跨节点通信模块 distributed 与 erpc 摒弃了“拿到明文 Cookie 就能执行任意远程命令或塞爆原子表”的古典隐患：服务端必须显式声明允许外部调用的 {模块, 函数, 元数} 清单与合法原子白名单，未授权函数（如 'secret_hatch'）或陌生原子一律被当场拒绝。\n\n面对三节点集群中第三座营地失联（[true, true, false]）的分区现场，多数派门槛 quorum_size(3) = 2，存活的两座营地凑够 2 >= 2 票方可合法继续写入，孤岛少数派则自动拒写避开双主脑裂。", "Networks drop packets, stall, and partition (making P in CAP unavoidable). Cel's distributed and erpc modules replace all-or-nothing cookie trust with explicit zero-trust gates: endpoints whitelist exact {module, function, arity} exports and allowed atoms, rejecting unexported calls ('secret_hatch') and untrusted atoms at the wire boundary.\n\nWhen one of three camps loses contact ([true, true, false]), quorum_size(3) = 2 confirms that the 2-node majority can safely continue while the isolated 1-node minority halts writes to prevent split-brain."),
+      coolNote: tr("切勿把单机高频细粒度的百次小消息交互直接搬到跨机网络上（网络延迟比内存慢几个数量级，且百兆大消息会阻塞节点心跳导致假死断连）——跨节点边界应始终保持粗粒度、带超时且幂等。", "Never stretch chatty in-memory message loops naively across the network (wire latency is orders of magnitude higher, and giant payloads can starve heartbeats into false disconnects)—keep cross-node RPCs coarse-grained, timed, and idempotent."),
+      exercise: tr("把集群规模从 3 节点扩为 5 节点：将 quorum_size(3) 改为 quorum_size(5)，并将 camp_reachability 设为 [true, true, false, false, false]（仅 2 台连通），观察最后一项仲裁结果。", "Scale to a 5-node cluster: change quorum_size(3) to quorum_size(5) and set camp_reachability to [true, true, false, false, false] (only 2 reachable). Inspect the quorum verdict."),
+      expected: tr("原 3 节点 2 存活打印 2、2，返回 Ok([42, true, true])。5 节点法定门槛打印 3，仅 2 台存活时实得票数 2 < 3，返回末项变为 false（安全拒写防脑裂）。", "The 3-node run prints 2 and 2, returning Ok([42, true, true]). For 5 nodes, quorum prints 3 while acks prints 2, flipping the final tuple boolean to false to block minority writes."),
+      local: tr("解压工程集 (.zip)，运行 cluster-8ball-project 的仲裁与故障切换单元测试套件。", "Extract the project archive (.zip) and run the quorum and failover test suite in cluster-8ball-project."),
+      commands: "cel check cluster-8ball-project --json\ncel test cluster-8ball-project --json",
+      source: "struct RpcExport {\n    mod_name: atom,\n    fun_name: atom,\n    arity: u64\n}\n\nquorum_size(total_nodes: u64): u64 ->\n    (total_nodes / 2) + 1.\n\nis_export_allowed(exports: Vec<RpcExport>, m: atom, f: atom, arity: u64): bool ->\n    for item in &exports {\n        if item.mod_name == m andalso item.fun_name == f andalso item.arity == arity ->\n            return true\n        end\n    },\n    false.\n\nsimulate_camp_call(\n    exports: Vec<RpcExport>,\n    allowed_atoms: Vec<atom>,\n    reachable: bool,\n    m: atom,\n    f: atom,\n    tag: atom,\n    score: i64\n): Result<i64, String> ->\n    if not reachable -> return Err(\"nodedown\") end,\n    if not lists:member(allowed_atoms, tag) -> return Err(\"atom_not_whitelisted\") end,\n    if not is_export_allowed(exports, m, f, 2) -> return Err(\"export_denied\") end,\n    Ok(score).\n\nmain(): Result<{i64, bool, bool}, String> ->\n    exports: Vec<RpcExport> = vec:new(),\n    vec:push(exports, RpcExport { mod_name: 'camp_rpc', fun_name: 'ping_score', arity: 2 }),\n    whitelist: Vec<atom> = vec:new(),\n    vec:push(whitelist, 'survivor_ok'),\n    vec:push(whitelist, 'heartbeat'),\n    ok_score = simulate_camp_call(clone(exports), clone(whitelist), true, 'camp_rpc', 'ping_score', 'survivor_ok', 42)?,\n    blocked_fn = result:is_err(simulate_camp_call(clone(exports), clone(whitelist), true, 'camp_rpc', 'secret_hatch', 'survivor_ok', 42)),\n    blocked_atom = result:is_err(simulate_camp_call(clone(exports), clone(whitelist), true, 'camp_rpc', 'ping_score', 'untrusted_atom', 42)),\n    camp_reachability = [true, true, false],\n    acks: u64 = 0,\n    for alive in camp_reachability {\n        res = simulate_camp_call(clone(exports), clone(whitelist), alive, 'camp_rpc', 'ping_score', 'heartbeat', 1),\n        if result:is_ok(res) -> acks += 1 end\n    },\n    need = quorum_size(3),\n    io:println_u64(need),\n    io:println_u64(acks),\n    Ok({ok_score, blocked_fn andalso blocked_atom, acks >= need})."
+    },
+    {
+      file: "ch25_failover_and_takeover.cer",
+      docChapter: "docs/tutorial/25-distributed-failover-and-takeover.md",
+      projectArchive: true,
+      title: tr("高可用终章：分布式故障切换 Failover 与接管 Takeover", "HA finale: distributed Failover, Takeover, and fencing epochs"),
+      intro: tr("全书主线圆满收官！主节点断电崩溃瞬间由监控器触发备节点递增纪元 Failover 接棒，主节点修复后 Takeover 无损收回领导权。", "Capstone finale! Detect primary power loss via monitor, trigger epoch-fenced Failover on standby node_b, and execute clean Takeover when node_a returns."),
+      body: tr("在分布式 OTP 高可用架构中，应用拥有三种启动姿态：首次冷启动 Normal（node_a 在 1000ms 执行完任务 1 并标记 completed）；当监控探针捕获主节点 'power_loss' 崩溃信号 {'DOWN', ^mon, ^primary, _} 时，备节点 node_b 立即以 Failover(\"node_a\") 模式接管——将围栏纪元 epoch 推高至 2（封杀任何假死旧主的迟到写指令），幂等跳过已完成的任务 1，仅精准补发 1250ms 到期的任务 2！\n\n第 1500 毫秒原主节点 node_a 修复上线，发起 Takeover(\"node_b\") 将纪元推进至 3 并执行任务 3。跨越一次主机宕机与三代领导权交接，三项任务按序、不重、不漏全部达成！", "Distributed OTP high availability revolves around three startup modes: cold boot Normal (node_a runs task 1 at 1000 ms and marks it completed); automatic Failover(\"node_a\") when a monitor catches primary 'power_loss'—bumping the fencing epoch to 2 on standby node_b, skipping completed task 1 idempotently, and dispatching due task 2 at 1250 ms!\n\nAt 1500 ms, recovered primary node_a executes Takeover(\"node_b\"), advancing epoch to 3 and running task 3. Across a hard crash and three leadership epochs, every job executes exactly once on schedule!"),
+      coolNote: tr("没有任何分布式框架能替你违背物理定律：永远为每次主备切换单调递增围栏纪元（Fencing Epoch）以拦截假死旧主，永远用 completed 幂等状态与下游幂等键守护外部副作用——保持冷静，祝你在 Cel 的并发世界里旅途愉快！", "No framework can repeal physics: always increment a monotonic fencing epoch on every leadership change to fence off zombie primaries, and pair replicated completion flags with downstream idempotency keys. Keep it cool, and happy building with Cel!"),
+      exercise: tr("把神奇 8 号球的种子 magic_8ball(2) 改成 magic_8ball(0)，再把任务 2 的截止时刻从 1250 提前到 1000（让主节点断电前就跑完 1 和 2），观察 Failover 与 Takeover 各自执行的任务列表。", "Change magic_8ball(2) to magic_8ball(0), and move task 2's due_ms from 1250 to 1000 so node_a finishes tasks 1 and 2 before losing power. Predict run_failover and run_takeover."),
+      expected: tr("原程序返回 [\"node_a@127.0.0.1\", 3, [2], [3]]。任务 2 提前在断电前完成后，node_b 在 1250ms 接管时无积压到期项（run_failover 为 []），1500ms 回切后由 node_a 执行 [3]！", "The original returns [\"node_a@127.0.0.1\", 3, [2], [3]]. When task 2 finishes before the crash, node_b's Failover at 1250 ms dispatches [] (zero duplicate runs!) and node_a's Takeover at 1500 ms dispatches [3]."),
+      local: tr("解压工程集 (.zip)，运行 cluster-8ball-project 入口与测试套件，回顾从第 01 课毫秒加法到第 25 课分布式主备接管的完整演进之路！", "Extract the project archive (.zip) and run cluster-8ball-project and its tests to celebrate completing all 25 lessons of Learn You Some Cel!"),
+      commands: "cel run-project cluster-8ball-project main --json\ncel test cluster-8ball-project --json",
+      source: "enum StartMode {\n    Normal,\n    Failover(String),\n    Takeover(String)\n}\n\nstruct ReplicatedJob {\n    id: u64,\n    due_ms: u64,\n    completed: bool\n}\n\nstruct ClusterState {\n    leader: String,\n    epoch: u64,\n    ledger: Vec<ReplicatedJob>\n}\n\nmagic_8ball(seed: u64): String ->\n    answers = [\n        \"Signs point to yes\",\n        \"Ask again after failover\",\n        \"Quorum says definitely\"\n    ],\n    answers[seed % len(answers)].\n\napply_start_mode(\n    current: ClusterState,\n    new_node: String,\n    mode: StartMode,\n    now_ms: u64\n): {ClusterState, Vec<u64>} ->\n    bumped_epoch = case mode of\n        StartMode::Normal -> current.epoch + 1;\n        StartMode::Failover(_) -> current.epoch + 1;\n        StartMode::Takeover(_) -> current.epoch + 1\n    end,\n    dispatched: Vec<u64> = vec:new(),\n    updated: Vec<ReplicatedJob> = vec:new(),\n    for job in current.ledger {\n        if (not job.completed) andalso now_ms >= job.due_ms ->\n            vec:push(dispatched, job.id),\n            vec:push(updated, ReplicatedJob { id: job.id, due_ms: job.due_ms, completed: true })\n        ; _ ->\n            vec:push(updated, job)\n        end\n    },\n    {ClusterState { leader: new_node, epoch: bumped_epoch, ledger: updated }, dispatched}.\n\nmain(): {String, u64, Vec<u64>, Vec<u64>} ->\n    io:println(magic_8ball(2)),\n    primary = spawn(fn() ->\n        receive 'simulate_power_loss' -> process:exit_self('power_loss') end\n    end),\n    mon = process:monitor(primary),\n    initial = ClusterState {\n        leader: \"node_a@127.0.0.1\",\n        epoch: 0,\n        ledger: [\n            ReplicatedJob { id: 1, due_ms: 1000, completed: false },\n            ReplicatedJob { id: 2, due_ms: 1250, completed: false },\n            ReplicatedJob { id: 3, due_ms: 1500, completed: false }\n        ]\n    },\n    {s1, _} = apply_start_mode(initial, \"node_a@127.0.0.1\", StartMode::Normal, 1000),\n    io:println(clone(s1.leader)),\n    primary ! 'simulate_power_loss',\n    detected_crash = receive\n        {'DOWN', ^mon, ^primary, 'power_loss'} -> true\n    after 1000 ->\n        false\n    end,\n    assert(detected_crash),\n    {s2, run_failover} = apply_start_mode(s1, \"node_b@127.0.0.1\", StartMode::Failover(\"node_a@127.0.0.1\"), 1250),\n    io:println(clone(s2.leader)),\n    {s3, run_takeover} = apply_start_mode(s2, \"node_a@127.0.0.1\", StartMode::Takeover(\"node_b@127.0.0.1\"), 1500),\n    {s3.leader, s3.epoch, run_failover, run_takeover}."
     }
   ];
-
-  const independent: Omit<CourseLesson, "local" | "commands">[] = [
-    {
-      file: "latency_band.cer",
-      title: tr("用守卫给延迟分档", "Classify latency with guards"),
-      intro: tr("监控面板收到 0、99 和 100 毫秒，怎样分别显示无采样、快速和缓慢？", "A monitor receives 0, 99 and 100 milliseconds. Which readings mean no sample, a fast response or a slow one?"),
-      body: tr("latency 的四个子句按从上到下的顺序尝试。字面量 0 先匹配无采样；when 守卫再筛掉负数，并选出小于 100 的正数。最后的 _ 接住剩余输入。子句之间用分号，整个定义以句点结束。", "Cel tries the four latency clauses in order. The literal 0 handles a missing sample. The first when guard catches negative values and the next accepts readings below 100. The final wildcard accepts what remains. A semicolon separates clauses and a period ends the definition."),
-      exercise: tr("先预测 100 会落在哪一档，再把 ms < 100 改成 ms <= 100。保留这个修改，把 main 最后一个输入换成 -1，再看哪条守卫先命中。", "Predict where 100 lands, then change ms < 100 to ms <= 100. Keep that change and replace the final input in main with -1. Which guard gets it first?"),
-      expected: tr("最初打印 no sample、fast，返回 slow。放宽上界后返回 fast。把最后的输入换成 -1 后返回 invalid，因为负数先被第二个子句接住。", "The original prints no sample and fast and returns slow. The inclusive upper bound changes the result to fast. With -1 the result is invalid because the negative guard matches first."),
-      source: `latency(0: i64): String -> "no sample";
-latency(ms: i64): String when ms < 0 -> "invalid";
-latency(ms: i64): String when ms < 100 -> "fast";
-latency(_: i64): String -> "slow".
-
-main(): String ->
-    io:println(latency(0)),
-    io:println(latency(99)),
-    latency(100).`
-    },
-    {
-      file: "sampling_range.cer",
-      title: tr("用范围和步长生成采样点", "Generate sampling times with a stepped range"),
-      intro: tr("传感器每五分钟采样一次。用一个范围表达式决定第十分钟是否也会采样。", "A sensor takes a reading every five minutes. Choose a range that includes the reading at minute ten."),
-      body: tr("0..=10 包含两端，by 5 指定步长。每次迭代把当前分钟打印出来，再用 += 加入总和。这里总和用于核对采样点，实际程序可以把循环体替换成读取传感器的调用。", "The range 0..=10 includes both endpoints and by 5 sets the step. Each iteration prints the minute and adds it to a running total with +=. The total lets you check the schedule without a sensor."),
-      exercise: tr("把 0..=10 换成 0..10。试着根据返回值解释少了一次什么采样。恢复闭区间，再把步长改成 4。", "Change 0..=10 to 0..10. Use the returned total to identify the missing reading. Restore the inclusive range, then change the step to 4."),
-      expected: tr("原程序打印 0、5、10，返回 15。半开区间只打印 0、5，返回 5。闭区间按 4 步进时打印 0、4、8，返回 12。", "The original prints 0, 5 and 10 and returns 15. The half-open range prints 0 and 5 and returns 5. With an inclusive range and step 4 it prints 0, 4 and 8 and returns 12."),
-      source: `main(): i64 ->
-    total: i64 = 0,
-    for minute in 0..=10 by 5 {
-        io:println_i64(minute),
-        total += minute
-    },
-    total.`
-    },
-    {
-      file: "stock_lookup.cer",
-      title: tr("区分零库存与查无此货", "Distinguish zero stock from a missing item"),
-      intro: tr("商店把有货、售罄和从未登记的商品显示为三种状态。一次 Map 查询就能区分它们。", "A shop displays three states for items in stock, sold out and never listed. Get all three from a single map lookup."),
-      body: tr("Map<atom, i64> 用原子作为商品标识、整数作为数量。maps:get 返回 Option：Some(0) 表示有这条记录但数量为零，None 表示键不存在。函数按值接收 Map，前两次调用显式 clone，让最后一次调用仍可使用 stock。", "Map<atom, i64> associates an atom item ID with an integer quantity. maps:get returns an Option. Some(0) means a record exists with zero units, while None means the key is absent. The first two calls pass an explicit clone so the final call can use stock."),
-      exercise: tr("把 coffee 的数量改成 0，观察第二行。然后在表中加入 'water' => 2，观察 main 的返回值。", "Set the quantity for coffee to 0 and inspect the second line. Then add 'water' => 2 to the map and inspect the return value."),
-      expected: tr("原程序打印 sold out、in stock，返回 unknown item。coffee 清零后第二行变为 sold out。登记 water 后返回 in stock。", "The original prints sold out and in stock and returns unknown item. Setting coffee to zero changes the second line to sold out. Adding water changes the return value to in stock."),
-      source: `describe(key: atom, stock: Map<atom, i64>): String ->
-    case maps:get(stock, key) of
-        Some(0) -> "sold out";
-        Some(_) -> "in stock";
-        None -> "unknown item"
-    end.
-
-main(): String ->
-    stock: Map<atom, i64> = #{'tea' => 0, 'coffee' => 4},
-    io:println(describe('tea', clone(stock))),
-    io:println(describe('coffee', clone(stock))),
-    describe('water', stock).`
-    },
-    {
-      file: "unicode_label.cer",
-      title: tr("分清文本字节数和显示字符数", "Measure text in bytes and graphemes"),
-      intro: tr("消息要限制传输大小，界面还要限制用户可见的字符数。同一段标签文本可能给出两个不同数字。", "A message has a byte budget on the wire and a character limit on screen. Measure the same label both ways."),
-      body: tr("string:length 计算 UTF-8 字节数。string:to_graphemes 把文本拆为字素簇，再对所得向量取 len，适合按用户看到的字符数量计数。A 占一个字节，猫占三个字节，它们分别构成一个字素簇。", "string:length counts UTF-8 bytes. string:to_graphemes splits text into grapheme clusters, which you can count with len for a user-facing limit. A takes one byte and 猫 takes three. Each is one grapheme cluster."),
-      exercise: tr("把 A猫 中的猫换成 🐱。先猜标准输出与返回值哪一个会变，再把整个标签改成 AA。", "Replace 猫 in A猫 with 🐱. Predict whether the printed byte count or the returned grapheme count will change. Try AA as a third input."),
-      expected: tr("A猫 打印 4、返回 2。A🐱 打印 5、返回 2。AA 打印 2、返回 2。", "A猫 prints 4 and returns 2. A🐱 prints 5 and returns 2. AA prints 2 and returns 2."),
-      source: `main(): u64 ->
-    label = "A猫",
-    bytes = string:length(clone(label)),
-    pieces = string:to_graphemes(label),
-    io:println_u64(bytes),
-    len(pieces).`
-    },
-    {
-      file: "parse_quantity.cer",
-      title: tr("把输入错误沿 Result 原样传回", "Propagate input errors through Result"),
-      intro: tr("订单行的数量来自文本。要求整个输入都是正整数，才能继续乘以单价。", "An order quantity arrives as text. Accept a positive whole number before multiplying it by the unit price."),
-      body: tr("string:to_integer 解析十进制前缀，并返回数值和剩余字符串。? 在 Ok 时取出这对值，在 Err 时让当前函数直接返回错误。quantity 再检查后缀和正数约束，cost 用同样的 ? 保留具体错误原因。", "string:to_integer parses a decimal prefix and returns both the integer and the unused text. The ? operator unwraps Ok or returns Err from the current function. quantity checks the suffix and the positive-value rule. cost uses ? again so callers get the original reason."),
-      exercise: tr("依次用 \"3kg\"、\"0\" 和 \"x\" 替换 main 中的 \"3\"。哪两种错误由 quantity 创建，哪一种来自标准库？", "Replace \"3\" in main with \"3kg\", \"0\" and \"x\" in turn. Which two errors originate in quantity and which one comes from the standard library?"),
-      expected: tr("原输入返回 Ok(21)。3kg 返回 Err(\"unexpected suffix\")，0 返回 Err(\"quantity must be positive\")。x 没有十进制数字，解析器返回 Err(\"missing decimal digits\")。", "The original returns Ok(21). The suffix in 3kg yields Err(\"unexpected suffix\") and 0 yields Err(\"quantity must be positive\"). The parser returns Err(\"missing decimal digits\") for x."),
-      source: `quantity(text: String): Result<i64, String> ->
-    {amount, rest} = string:to_integer(text)?,
-    if
-        rest != "" -> Err("unexpected suffix");
-        amount <= 0 -> Err("quantity must be positive");
-        _ -> Ok(amount)
-    end.
-
-cost(text: String, price: i64): Result<i64, String> ->
-    amount = quantity(text)?,
-    Ok(amount * price).
-
-main(): Result<i64, String> ->
-    cost("3", 7).`
-    },
-    {
-      file: "area_trait.cer",
-      title: tr("让两种类型共享一个泛型算法", "Use one generic algorithm for two types"),
-      intro: tr("估算涂料用量时，长方形地块和方形瓷砖都要提供面积。怎样让涂层计算只写一次？", "A paint estimate needs the area of either a rectangular plot or a square tile. Keep the coat calculation in one place."),
-      body: tr("Area 的 trait 声明要求实现者提供 area(value: Self)。两个 impl 分别计算宽乘高和边长的平方。paint<T: Area> 的约束允许它对 T 调用 Area::area，再统一乘以涂层数。", "The Area trait requires area(value: Self). The two implementations compute width times height and side squared. The bound on paint<T: Area> lets it call Area::area for either type and then multiply by the number of coats."),
-      exercise: tr("将瓷砖的边长由 4 改为 3，保持两层涂料。运行前分别计算地块和瓷砖的用量，检查是否需要改动 paint。", "Change the tile side from 4 to 3 and keep two coats. Calculate both quantities before running. Do you need to change paint?"),
-      expected: tr("原程序打印地块用量 12，返回瓷砖用量 32。改动边长后仍打印 12，返回 18。paint 的实现可直接复用。", "The original prints 12 for the plot and returns 32 for the tile. The smaller tile leaves the output at 12 and changes the result to 18. The same paint implementation handles it."),
-      source: `struct Plot { width: i64, height: i64 }
-struct Tile { side: i64 }
-
-trait Area {
-    area(value: Self): i64.
-}
-
-impl Area for Plot {
-    area(value: Self): i64 -> value.width * value.height.
-}
-impl Area for Tile {
-    area(value: Self): i64 -> value.side * value.side.
-}
-
-paint<T: Area>(surface: T, coats: i64): i64 ->
-    Area::area(surface) * coats.
-
-main(): i64 ->
-    io:println_i64(paint(Plot { width: 2, height: 3 }, 2)),
-    paint(Tile { side: 4 }, 2).`
-    },
-    {
-      file: "calibrate_readings.cer",
-      title: tr("把校准值捕获进闭包", "Capture a calibration offset in a closure"),
-      intro: tr("三个温度读数都要加上同一偏移量。让 lists:map 接收一个记住偏移量的函数。", "Three sensor readings need the same correction. Pass lists:map a function that remembers its offset."),
-      body: tr("Fn<i64, i64> 表示接收和返回 i64 的函数值。fn[...] 里的赋值在创建闭包时把 offset 的值保存为 bias。lists:seq(3, 5) 生成 3、4、5，map 逐项调用闭包，sum 把新向量求和。", "Fn<i64, i64> is a function value taking and returning an i64. The assignment inside fn[...] saves offset as bias when the closure is created. lists:seq(3, 5) produces 3, 4 and 5. map calls the closure for each reading and sum totals the new vector."),
-      exercise: tr("在创建闭包之后、raw 赋值之前加入 offset = 8, 再运行。然后把最初的 offset 改成 8，比较两次结果。", "Insert offset = 8, after the closure and before the raw assignment. Run it, then change the initial offset to 8 and compare the results."),
-      expected: tr("最初的校准值为 2，读数变成 5、6、7，返回 18。在闭包创建之后重新赋值，仍返回 18。最初就绑定 8 时，返回 36。", "The offset starts at 2, producing 5, 6 and 7 for a total of 18. Reassigning offset after the closure was created still gives 18. Capturing 8 from the start gives 36."),
-      source: `main(): i64 ->
-    offset: i64 = 2,
-    calibrate: Fn<i64, i64> = fn[bias: i64 = offset](n: i64): i64 ->
-        n + bias
-    end,
-    raw = lists:seq(3, 5),
-    corrected = lists:map(raw, calibrate),
-    lists:sum(corrected).`
-    },
-    {
-      file: "batch_ownership.cer",
-      title: tr("分两次遍历同一批数据", "Borrow a batch before consuming it"),
-      intro: tr("先统计有多少读数达到阈值，再用原始整批读数求和。过滤后还需要原输入，最后一趟只需要总和。", "Count the readings above a threshold and then total the original batch. The first pass needs to preserve the input for the second."),
-      body: tr("推导式里的 n <- &readings 显式借用输入，筛出达到阈值的元素，组成一个新向量。程序随后仍可读取原向量长度。最后一趟 for n in move readings 把输入交给遍历，循环后只使用累加值。", "The generator n <- &readings explicitly borrows the input and collects matching elements into a new vector. The program can still inspect the length of the original. The final loop uses move readings to hand the batch to the traversal, then returns its accumulator."),
-      exercise: tr("把过滤条件从 n >= 4 改成 n >= 5。先判断筛出的数量、输入大小和总和里哪一个会变。", "Change the filter from n >= 4 to n >= 5. Predict which of the filtered count, original size and total will change."),
-      expected: tr("原程序打印 2 和 3，返回 12。提高阈值后打印 1 和 3，仍返回 12，因为求和用的仍是 3、4、5。", "The original prints 2 and 3 and returns 12. The higher threshold prints 1 and 3 and still returns 12 because the final loop visits 3, 4 and 5."),
-      source: `main(): i64 ->
-    readings = lists:seq(3, 5),
-    high = [n || n <- &readings, n >= 4],
-    io:println_u64(len(high)),
-    io:println_u64(len(readings)),
-    total: i64 = 0,
-    for n in move readings {
-        total += n
-    },
-    total.`
-    },
-    {
-      file: "decode_frame.cer",
-      title: tr("按帧头拆出二进制载荷", "Decode a length-prefixed binary frame"),
-      intro: tr("一条短消息依次保存版本、双字节长度和 UTF-8 载荷。用一个模式读取它，并区分长度错误与编码错误。", "A small frame carries a version, a two-byte length and a UTF-8 payload. Decode it and distinguish framing errors from text errors."),
-      body: tr("模式开头的 1 检查版本。size:16/big 读取大端序的 16 位长度，body:size/binary 取指定字节数。模式在此结束，因此整个帧都应匹配。头部或长度不合要求时走 _ 分支，载荷匹配后才交给 string:from_binary 检查 UTF-8。", "The literal 1 checks the version. size:16/big reads a 16-bit big-endian length and body:size/binary takes that many bytes. The pattern ends there, so it must match the whole frame. A version or length mismatch takes the wildcard branch. Only a matching payload reaches string:from_binary for UTF-8 validation."),
-      exercise: tr("保留 \"OK\"，把声明长度从 2 改成 3。然后恢复长度 2，将 \"OK\" 换成 255, 255 两个字节。比较两种 Err。", "Keep \"OK\" and change the declared length from 2 to 3. Restore length 2, then replace \"OK\" with the two bytes 255, 255. Compare the two errors."),
-      expected: tr("有效帧返回 Ok(\"OK\")。长度不符返回 Err(\"invalid frame\")，无效 UTF-8 字节返回 Err(\"invalid UTF-8 byte sequence\")。", "The valid frame returns Ok(\"OK\"). The wrong length returns Err(\"invalid frame\") and the invalid text bytes return Err(\"invalid UTF-8 byte sequence\")."),
-      source: `payload(frame: Binary): Result<String, String> ->
-    case frame of
-        <<1, size:16/big, body:size/binary>> -> string:from_binary(body);
-        _ -> Err("invalid frame")
-    end.
-
-main(): Result<String, String> ->
-    payload(<<1, 2:16/big, "OK">>).`
-    },
-    {
-      file: "correlated_replies.cer",
-      title: tr("按引用取回并发请求的回复", "Collect outstanding replies by reference"),
-      intro: tr("向同一 Actor 连发两次请求，先等待第二个，再取第一个。回复的归属由请求引用决定。", "Send two requests to the same actor, await the second one first, then collect the first. Each reference identifies its own reply."),
-      body: tr("request 返回引用，调用者可以保留多个尚未领取的回复。receive second of 只等待 second 对应的结果。随后用 first 领取另一条。两个 receive 都有错误分支和 1000 毫秒超时分支，最后显式停止这个示例创建的 Actor。", "request returns a reference, so the caller can keep more than one reply outstanding. receive second of waits for the second reference. The following receive collects the first one. Each receive handles an error and a 1000-millisecond timeout. The program stops the actor it created once both waits finish."),
-      exercise: tr("把第二个请求参数从 8 改成 9，先写下预期的打印值和返回值。再试试只改第一个请求，看发生变化的是哪一个值。", "Change the second request argument from 8 to 9. Predict both the printed value and the return value. Then change only the first argument and see which result moves."),
-      expected: tr("原程序先打印第二个回复 16，返回第一个回复 6。第二个参数改为 9 后打印 18，仍返回 6。只调整第一个请求时，返回值会变成那个参数的两倍。", "The original prints the second reply, 16, and returns the first reply, 6. Changing the second argument to 9 prints 18 and still returns 6. Changing only the first argument changes the return value to twice that argument."),
-      source: `actor Scale {
-    state {}
-    Double(n: i64): i64 -> n * 2.
-}
-
-main(): i64 ->
-    worker = spawn(Scale),
-    first = request(worker, Scale::Double(3)),
-    second = request(worker, Scale::Double(8)),
-    b = receive second of
-        value -> value;
-        Err(_) -> -1
-    after 1000 -> -2 end,
-    a = receive first of
-        value -> value;
-        Err(_) -> -1
-    after 1000 -> -2 end,
-    stop(worker, Scale),
-    io:println_i64(b),
-    a.`
-    }
-  ];
-  const local = tr("下载本课源码，在文件所在目录检查类型并运行。第二条命令的 JSON 报告分别给出 stdout 和 result，方便与在线结果逐项核对。", "Download this lesson’s source. From its directory, type-check the file and run it. The second command reports stdout and result separately so you can compare both with the online exercise.");
-  window.CelGuideLessons = [
-    ...lessons,
-    ...independent.map(lesson => ({
-      ...lesson, local,
-      commands: "cel check " + lesson.file + " --json\ncel run " + lesson.file + " --no-io --json"
-    }))
-  ];
+  window.CelGuideLessons = lessons;
 })();

@@ -1,0 +1,75 @@
+module scheduler.
+import jobs.
+export [Scheduler, Clock, SchedulerSup].
+
+actor Scheduler {
+    state { tasks: Vec<Task> = vec:new() }
+
+    Submit(id: u64, due_ms: i64): Result<bool, String> ->
+        if id == 0 -> return Err("id must be positive") end,
+        case index_of(clone(state.tasks), id) of
+            Some(_) -> return Err("duplicate id");
+            None -> _ = 0
+        end,
+        if len(state.tasks) >= 64 -> return Err("queue is full") end,
+        vec:push(state.tasks, Task { id: id, due_ms: due_ms, attempts: 0, status: "pending" }),
+        Ok(true).
+
+    Restore(tasks: Vec<Task>): bool ->
+        state.tasks = tasks,
+        true.
+
+    Cancel(id: u64): bool ->
+        case index_of(clone(state.tasks), id) of
+            None -> false;
+            Some(index) ->
+                task = clone(state.tasks[index]),
+                if not active(clone(task)) -> return false end,
+                state.tasks[index] = Task { status: "cancelled", ..task },
+                true
+        end.
+
+    Tick(now_ms: i64) ->
+        index: u64 = 0,
+        while index < len(state.tasks) {
+            task = clone(state.tasks[index]),
+            state.tasks[index] = advance(task, now_ms),
+            index += 1
+        }.
+
+    Tasks(): Vec<Task> -> clone(state.tasks).
+}
+
+actor Clock {
+    state { running: bool = true }
+
+    Pulse(target: ActorRef<Scheduler>) ->
+        if not state.running -> return end,
+        now = timer:unix_ms(),
+        send(target, Scheduler::Tick(now)),
+        me = self(Clock),
+        _ = send_after(25, me, Clock::Pulse(target)).
+
+    Halt(): bool ->
+        state.running = false,
+        true.
+}
+
+actor SchedulerSup {
+    state { slots: Vec<ChildRef<Scheduler>> = vec_new() }
+
+    Boot(initial: Vec<Task>): ActorRef<Scheduler> ->
+        flags = supervisor:flags(supervisor::Strategy::OneForOne, 3, 5),
+        state.slots = supervisor:start(SchedulerSup, flags, Scheduler, [
+            supervisor:with_shutdown(supervisor:permanent_child("scheduler-core"), 1000)
+        ]),
+        srv = child(state.slots[0], Scheduler),
+        _ = call(srv, Scheduler::Restore(initial)),
+        srv.
+
+    Current(): ActorRef<Scheduler> ->
+        child(state.slots[0], Scheduler).
+
+    Shutdown(): u64 ->
+        supervisor:stop(SchedulerSup).
+}

@@ -1,0 +1,51 @@
+import jobs.
+import scheduler.
+import snapshot.
+
+pending(id: u64): Task ->
+    Task { id: id, due_ms: 1250, attempts: 0, status: "pending" }.
+
+test_due_three_point_boundary(): bool ->
+    before = advance(pending(1), 1249),
+    at = advance(pending(1), 1250),
+    after_due = advance(pending(1), 1251),
+    before.attempts == 0 andalso string:eq(before.status, "pending")
+        andalso at.attempts == 1 andalso string:eq(at.status, "done")
+        andalso after_due.attempts == 1 andalso string:eq(after_due.status, "done").
+
+test_retry_waits_until_new_deadline(): bool ->
+    first = advance(pending(2), 1250),
+    before = advance(clone(first), 1299),
+    second = advance(clone(first), 1300),
+    first.due_ms == 1300 andalso first.attempts == 1
+        andalso before.attempts == 1 andalso string:eq(before.status, "pending")
+        andalso second.attempts == 2 andalso string:eq(second.status, "done").
+
+test_failure_stops_retrying(): bool ->
+    first = advance(pending(3), 1250),
+    second = advance(first, 1300),
+    later = advance(second, 1500),
+    later.attempts == 2 andalso string:eq(later.status, "failed").
+
+test_supervised_cancel_idempotency(): Result<bool, String> ->
+    sup = spawn(SchedulerSup),
+    empty: Vec<Task> = vec:new(),
+    service = call(sup, SchedulerSup::Boot(empty)),
+    defer {
+        _ = call(sup, SchedulerSup::Shutdown()),
+        stop(sup, SchedulerSup)
+    },
+    _ = call(service, Scheduler::Submit(1, 1250))?,
+    first = call(service, Scheduler::Cancel(1)),
+    second = call(service, Scheduler::Cancel(1)),
+    send(service, Scheduler::Tick(1250)),
+    tasks = call(service, Scheduler::Tasks()),
+    task = clone(tasks[0]),
+    Ok(first andalso (not second) andalso task.attempts == 0 andalso string:eq(task.status, "cancelled")).
+
+test_snapshot_rejects_new_version(): Result<bool, String> ->
+    document = json:parse("{\"version\":2,\"tasks\":[]}")?,
+    Ok(case decode(document) of
+        Ok(_) -> false;
+        Err(reason) -> string:eq(reason, "unsupported snapshot version")
+    end).

@@ -1,0 +1,55 @@
+module oracle.
+export [StartMode, ReplicatedJob, ClusterState, ask_8ball/1, quorum_size/1, apply_mode/4].
+
+enum StartMode {
+    Normal,
+    Failover(String),
+    Takeover(String)
+}
+
+struct ReplicatedJob {
+    id: u64,
+    due_ms: u64,
+    completed: bool
+}
+
+struct ClusterState {
+    leader: String,
+    epoch: u64,
+    ledger: Vec<ReplicatedJob>
+}
+
+ask_8ball(seed: u64): String ->
+    answers = [
+        "It is decidedly so",
+        "Ask again after failover",
+        "Quorum says definitely",
+        "Split-brain detected: hold writes"
+    ],
+    answers[seed % len(answers)].
+
+quorum_size(nodes: u64): u64 ->
+    (nodes / 2) + 1.
+
+apply_mode(
+    current: ClusterState,
+    new_leader: String,
+    mode: StartMode,
+    now_ms: u64
+): {ClusterState, Vec<u64>} ->
+    next_epoch = case mode of
+        StartMode::Normal -> current.epoch + 1;
+        StartMode::Failover(_) -> current.epoch + 1;
+        StartMode::Takeover(_) -> current.epoch + 1
+    end,
+    ran: Vec<u64> = vec:new(),
+    updated: Vec<ReplicatedJob> = vec:new(),
+    for job in current.ledger {
+        if (not job.completed) andalso now_ms >= job.due_ms ->
+            vec:push(ran, job.id),
+            vec:push(updated, ReplicatedJob { id: job.id, due_ms: job.due_ms, completed: true })
+        ; _ ->
+            vec:push(updated, job)
+        end
+    },
+    {ClusterState { leader: new_leader, epoch: next_epoch, ledger: updated }, ran}.

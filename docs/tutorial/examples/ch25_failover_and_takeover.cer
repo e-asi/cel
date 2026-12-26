@@ -1,0 +1,77 @@
+enum StartMode {
+    Normal,
+    Failover(String),
+    Takeover(String)
+}
+
+struct ReplicatedJob {
+    id: u64,
+    due_ms: u64,
+    completed: bool
+}
+
+struct ClusterState {
+    leader: String,
+    epoch: u64,
+    ledger: Vec<ReplicatedJob>
+}
+
+magic_8ball(seed: u64): String ->
+    answers = [
+        "Signs point to yes",
+        "Ask again after failover",
+        "Quorum says definitely"
+    ],
+    answers[seed % len(answers)].
+
+apply_start_mode(
+    current: ClusterState,
+    new_node: String,
+    mode: StartMode,
+    now_ms: u64
+): {ClusterState, Vec<u64>} ->
+    bumped_epoch = case mode of
+        StartMode::Normal -> current.epoch + 1;
+        StartMode::Failover(_) -> current.epoch + 1;
+        StartMode::Takeover(_) -> current.epoch + 1
+    end,
+    dispatched: Vec<u64> = vec:new(),
+    updated: Vec<ReplicatedJob> = vec:new(),
+    for job in current.ledger {
+        if (not job.completed) andalso now_ms >= job.due_ms ->
+            vec:push(dispatched, job.id),
+            vec:push(updated, ReplicatedJob { id: job.id, due_ms: job.due_ms, completed: true })
+        ; _ ->
+            vec:push(updated, job)
+        end
+    },
+    {ClusterState { leader: new_node, epoch: bumped_epoch, ledger: updated }, dispatched}.
+
+main(): {String, u64, Vec<u64>, Vec<u64>} ->
+    io:println(magic_8ball(2)),
+    primary = spawn(fn() ->
+        receive 'simulate_power_loss' -> process:exit_self('power_loss') end
+    end),
+    mon = process:monitor(primary),
+    initial = ClusterState {
+        leader: "node_a@127.0.0.1",
+        epoch: 0,
+        ledger: [
+            ReplicatedJob { id: 1, due_ms: 1000, completed: false },
+            ReplicatedJob { id: 2, due_ms: 1250, completed: false },
+            ReplicatedJob { id: 3, due_ms: 1500, completed: false }
+        ]
+    },
+    {s1, _} = apply_start_mode(initial, "node_a@127.0.0.1", StartMode::Normal, 1000),
+    io:println(clone(s1.leader)),
+    primary ! 'simulate_power_loss',
+    detected_crash = receive
+        {'DOWN', ^mon, ^primary, 'power_loss'} -> true
+    after 1000 ->
+        false
+    end,
+    assert(detected_crash),
+    {s2, run_failover} = apply_start_mode(s1, "node_b@127.0.0.1", StartMode::Failover("node_a@127.0.0.1"), 1250),
+    io:println(clone(s2.leader)),
+    {s3, run_takeover} = apply_start_mode(s2, "node_a@127.0.0.1", StartMode::Takeover("node_b@127.0.0.1"), 1500),
+    {s3.leader, s3.epoch, run_failover, run_takeover}.

@@ -1,0 +1,19 @@
+sampled_schedule_sum(limit: i64, step: i64): i64 ->
+    total: i64 = 0,
+    for minute in 0..=limit by step {
+        total += minute
+    },
+    total.
+
+main(): i64 ->
+    schedule_total = sampled_schedule_sum(10, 5),
+    io:println_i64(schedule_total),
+    readings = lists:seq(3, 5),
+    high = [n || n <- &readings, n >= 4],
+    io:println_u64(len(high)),
+    io:println_u64(len(readings)),
+    batch_sum: i64 = 0,
+    for n in move readings {
+        batch_sum += n
+    },
+    batch_sum.

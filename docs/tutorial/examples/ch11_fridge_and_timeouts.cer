@@ -1,0 +1,63 @@
+enum FridgeReply {
+    Stored,
+    Found(String),
+    NotFound
+}
+
+as_ref(r: Ref): Ref -> r.
+
+fridge_loop(food: Vec<String>): void ->
+    receive
+        {from, req_ref, 'store', item} ->
+            vec:push(food, item),
+            from ! {as_ref(req_ref), FridgeReply::Stored},
+            fridge_loop(food);
+        {from, req_ref, 'take', target} ->
+            if lists:member(clone(food), clone(target)) ->
+                rest = lists:delete(food, clone(target)),
+                from ! {as_ref(req_ref), FridgeReply::Found(target)},
+                fridge_loop(rest)
+            ; _ ->
+                from ! {as_ref(req_ref), FridgeReply::NotFound},
+                fridge_loop(food)
+            end;
+        'terminate' ->
+            true
+    end.
+
+send_store(fridge: Pid, item: String): Ref ->
+    req_ref = process:make_ref(),
+    fridge ! {self(), req_ref, 'store', item},
+    req_ref.
+
+send_take(fridge: Pid, item: String): Ref ->
+    req_ref = process:make_ref(),
+    fridge ! {self(), req_ref, 'take', item},
+    req_ref.
+
+await_take(req_ref: Ref): String ->
+    receive
+        {^req_ref, FridgeReply::Found(item)} -> item;
+        {^req_ref, FridgeReply::NotFound} -> "missing";
+        {^req_ref, FridgeReply::Stored} -> "stored"
+    after 1000 ->
+        "timeout"
+    end.
+
+main(): String ->
+    me = self(),
+    me ! {'stale_noise', 1},
+    me ! {'stale_noise', 2},
+    foods: Vec<String> = vec:new(),
+    vec:push(foods, "baking_soda"),
+    fridge = spawn(fn[foods: Vec<String>]() -> fridge_loop(foods) end),
+    r_store = send_store(fridge, "tofu"),
+    _ = receive {^r_store, FridgeReply::Stored} -> true after 1000 -> false end,
+    first_req = send_take(fridge, "tofu"),
+    second_req = send_take(fridge, "milk"),
+    io:println(await_take(second_req)),
+    found = await_take(first_req),
+    fridge ! 'terminate',
+    _ = receive {'stale_noise', n} -> n + 0 > 0 after 0 -> false end,
+    _ = receive {'stale_noise', n} -> n + 0 > 0 after 0 -> false end,
+    found.

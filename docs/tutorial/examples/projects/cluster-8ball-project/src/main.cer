@@ -1,0 +1,11 @@
+module main.
+import oracle.
+
+main(): Result<String, String> ->
+    ledger: Vec<ReplicatedJob> = vec:new(),
+    vec:push(ledger, ReplicatedJob { id: 1, due_ms: 1000, completed: false }),
+    vec:push(ledger, ReplicatedJob { id: 2, due_ms: 1250, completed: false }),
+    s0 = ClusterState { leader: "node_a@127.0.0.1", epoch: 0, ledger: ledger },
+    {s1, _} = apply_mode(s0, "node_a@127.0.0.1", StartMode::Normal, 1000),
+    {s2, _} = apply_mode(s1, "node_b@127.0.0.1", StartMode::Failover("node_a@127.0.0.1"), 1250),
+    Ok(string:join([s2.leader, ":", ask_8ball(s2.epoch)], "")).

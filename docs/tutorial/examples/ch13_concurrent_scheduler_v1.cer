@@ -1,0 +1,76 @@
+as_ref(r: Ref): Ref -> r.
+as_pid(p: Pid): Pid -> p.
+as_u64(n: u64): u64 -> n.
+
+scheduler_loop(timers: Map<u64, TimerRef>, subscriber: Option<Pid>): void ->
+    receive
+        {from, req_ref, 'subscribe', client} ->
+            from ! {as_ref(req_ref), 'subscribed'},
+            scheduler_loop(timers, Some(as_pid(client)));
+        {from, req_ref, 'schedule', id, delay_ms} ->
+            uid = as_u64(id),
+            wait = as_u64(delay_ms),
+            tref = timer:send_after(wait, self(), {'fire', uid}),
+            maps:put(timers, uid, tref),
+            from ! {as_ref(req_ref), 'scheduled'},
+            scheduler_loop(timers, subscriber);
+        {from, req_ref, 'cancel', id} ->
+            uid = as_u64(id),
+            cancelled = case maps:remove(timers, uid) of
+                Some(tref) -> timer:cancel(tref);
+                None -> false
+            end,
+            from ! {as_ref(req_ref), if cancelled -> 'cancelled_yes'; _ -> 'cancelled_no' end},
+            scheduler_loop(timers, subscriber);
+        {'fire', id} ->
+            uid = as_u64(id),
+            _ = maps:remove(timers, uid),
+            case clone(subscriber) of
+                Some(client) -> client ! {'task_due', uid};
+                None -> true
+            end,
+            scheduler_loop(timers, subscriber);
+        {from, req_ref, 'shutdown'} ->
+            from ! {as_ref(req_ref), 'stopped'}
+    end.
+
+rpc_schedule(srv: Pid, id: u64, delay_ms: u64): bool ->
+    r = process:make_ref(),
+    srv ! {self(), r, 'schedule', id, delay_ms},
+    receive {^r, 'scheduled'} -> true after 1000 -> false end.
+
+rpc_cancel(srv: Pid, id: u64): bool ->
+    r = process:make_ref(),
+    srv ! {self(), r, 'cancel', id},
+    receive
+        {^r, 'cancelled_yes'} -> true;
+        {^r, 'cancelled_no'} -> false
+    after 1000 ->
+        false
+    end.
+
+main(): Result<Vec<u64>, String> ->
+    srv = spawn_link(fn() ->
+        empty: Map<u64, TimerRef> = maps:new(),
+        scheduler_loop(empty, None)
+    end),
+    sub_ref = process:make_ref(),
+    srv ! {self(), sub_ref, 'subscribe', self()},
+    _ = receive {^sub_ref, 'subscribed'} -> true after 1000 -> false end,
+    assert(rpc_schedule(srv, 1, 20)),
+    assert(rpc_schedule(srv, 2, 60000)),
+    first_cancel = rpc_cancel(srv, 2),
+    second_cancel = rpc_cancel(srv, 2),
+    io:println(if first_cancel andalso not second_cancel -> "cancel-once-ok"; _ -> "cancel-bug" end),
+    fired: Vec<u64> = vec:new(),
+    got_one = receive
+        {'task_due', task_id} ->
+            vec:push(fired, as_u64(task_id)),
+            true
+    after 2000 ->
+        false
+    end,
+    stop_ref = process:make_ref(),
+    srv ! {self(), stop_ref, 'shutdown'},
+    _ = receive {^stop_ref, 'stopped'} -> true after 1000 -> false end,
+    if got_one -> Ok(fired); _ -> Err("timer did not fire") end.

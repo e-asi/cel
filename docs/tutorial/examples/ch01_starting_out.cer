@@ -1,0 +1,19 @@
+show_bool(flag: bool): void ->
+    io:println(if flag -> "true"; _ -> "false" end).
+
+unpack_coral_red(pixel: Binary): u64 ->
+    case pixel of
+        <<r:8, g:8, b:8>> ->
+            if g == 128 andalso b == 64 -> r; _ -> 0 end;
+        _ -> 0
+    end.
+
+main(): u64 ->
+    now_ms: u64 = 1000,
+    delay_ms: u64 = 250,
+    due_ms = now_ms + delay_ms,
+    io:println_u64(due_ms),
+    show_bool(now_ms >= due_ms),
+    show_bool(1250 >= due_ms),
+    coral = <<240:8, 128:8, 64:8>>,
+    unpack_coral_red(coral).

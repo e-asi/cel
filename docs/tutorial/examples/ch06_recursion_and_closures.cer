@@ -1,0 +1,21 @@
+tail_len_acc(xs: Vec<i64>, index: u64, acc: u64): u64 ->
+    if index >= len(xs) -> acc; _ -> tail_len_acc(xs, index + 1, acc + 1) end.
+
+tail_sum_acc(xs: Vec<i64>, index: u64, acc: i64): i64 ->
+    if index >= len(xs) -> acc; _ ->
+        val = xs[index],
+        tail_sum_acc(xs, index + 1, acc + val)
+    end.
+
+main(): i64 ->
+    offset: i64 = 2,
+    calibrate: Fn<i64, i64> = fn[bias: i64 = offset](n: i64): i64 ->
+        n + bias
+    end,
+    offset = 99,
+    _ = offset,
+    raw = lists:seq(3, 5),
+    corrected = lists:map(raw, calibrate),
+    even_only = lists:filter(clone(corrected), fn(x: i64): bool -> x % 2 == 0 end),
+    io:println_u64(tail_len_acc(even_only, 0, 0)),
+    tail_sum_acc(corrected, 0, 0).

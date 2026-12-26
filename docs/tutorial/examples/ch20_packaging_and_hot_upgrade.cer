@@ -1,0 +1,51 @@
+struct StateV1 {
+    schema: u64,
+    jobs: Vec<{u64, u64}>
+}
+
+struct JobV2 {
+    id: u64,
+    due_ms: u64,
+    max_retries: u64,
+    queue_tag: String
+}
+
+struct StateV2 {
+    schema: u64,
+    jobs: Vec<JobV2>
+}
+
+code_change_v1_to_v2(old_vsn: u64, old: StateV1, default_retries: u64): Result<StateV2, String> ->
+    if old_vsn != 1 -> return Err("unsupported source schema") end,
+    upgraded: Vec<JobV2> = vec:new(),
+    for pair in old.jobs {
+        {id, due_ms} = pair,
+        vec:push(upgraded, JobV2 {
+            id: id,
+            due_ms: due_ms,
+            max_retries: default_retries,
+            queue_tag: "critical"
+        })
+    },
+    Ok(StateV2 { schema: 2, jobs: upgraded }).
+
+entry_dispatch(command: String, now_ms: u64): Result<String, String> ->
+    case command of
+        "seed" -> Ok("seeded-v2");
+        "resume" ->
+            v1 = StateV1 { schema: 1, jobs: [{101, 1250}, {102, 1800}] },
+            v2 = code_change_v1_to_v2(v1.schema, v1, 3)?,
+            first = clone(v2.jobs[0]),
+            if now_ms >= first.due_ms ->
+                Ok(string:join([first.queue_tag, ":ready"], ""))
+            ; _ ->
+                Ok(string:join([first.queue_tag, ":pending"], ""))
+            end;
+        _ -> Err("expected seed or resume")
+    end.
+
+main(): Result<String, String> ->
+    args = application:args(),
+    command = if len(args) == 0 -> "resume"; _ -> clone(args[0]) end,
+    io:println(command),
+    entry_dispatch(command, 1250).

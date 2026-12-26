@@ -1,0 +1,42 @@
+module jobs.
+export [Outcome, Task, decide/2, index_of/2, active/1, advance/2].
+
+enum Outcome { Complete, Retry(i64), Failed(String) }
+
+struct Task {
+    id: u64,
+    due_ms: i64,
+    attempts: u64,
+    status: String
+}
+
+perform(id: u64, attempt: u64): Result<u64, String> ->
+    if id == 2 andalso attempt == 1 -> return Err("temporary failure") end,
+    if id == 3 -> return Err("task failed") end,
+    Ok(id).
+
+decide(id: u64, attempt: u64): Outcome ->
+    case perform(id, attempt) of
+        Ok(_) -> Outcome::Complete;
+        Err(reason) -> if attempt < 2 -> Outcome::Retry(50); _ -> Outcome::Failed(reason) end
+    end.
+
+index_of(tasks: Vec<Task>, id: u64): Option<u64> ->
+    index: u64 = 0,
+    for task in &tasks {
+        if task.id == id -> return Some(index) end,
+        index += 1
+    },
+    None.
+
+active(task: Task): bool ->
+    string:eq(task.status, "pending").
+
+advance(task: Task, now_ms: i64): Task ->
+    if (not active(clone(task))) orelse now_ms < task.due_ms -> return task end,
+    attempt = task.attempts + 1,
+    case decide(task.id, attempt) of
+        Outcome::Complete -> Task { attempts: attempt, status: "done", ..task };
+        Outcome::Retry(delay) -> Task { due_ms: now_ms + delay, attempts: attempt, ..task };
+        Outcome::Failed(_) -> Task { attempts: attempt, status: "failed", ..task }
+    end.

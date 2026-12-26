@@ -1,0 +1,82 @@
+module main.
+import jobs.
+import protocol.
+import scheduler.
+import snapshot.
+
+seed(path: String): Result<Json, String> ->
+    sup = spawn(SchedulerSup),
+    empty: Vec<Task> = vec:new(),
+    service = call(sup, SchedulerSup::Boot(empty)),
+    defer {
+        _ = call(sup, SchedulerSup::Shutdown()),
+        stop(sup, SchedulerSup)
+    },
+    now = timer:unix_ms(),
+    _ = call(service, Scheduler::Submit(1, now))?,
+    _ = call(service, Scheduler::Submit(2, now + 80))?,
+    _ = call(service, Scheduler::Submit(3, now))?,
+    _ = call(service, Scheduler::Submit(4, now))?,
+    _ = call(service, Scheduler::Cancel(4)),
+    tasks = call(service, Scheduler::Tasks()),
+    _ = snapshot:save(path, clone(tasks))?,
+    Ok(snapshot:view(tasks)).
+
+finished(tasks: Vec<Task>): bool ->
+    for task in &tasks {
+        if jobs:active(clone(task)) -> return false end
+    },
+    true.
+
+wait_for_tasks(service: ActorRef<Scheduler>): Result<Vec<Task>, String> ->
+    deadline = timer:deadline_ms(4000),
+    while not timer:is_expired(deadline) {
+        tasks = call(service, Scheduler::Tasks()),
+        if finished(clone(tasks)) -> return Ok(tasks) end,
+        timer:sleep(20)
+    },
+    Err("tasks still pending after timeout").
+
+resume(path: String): Result<Json, String> ->
+    restored = snapshot:load(clone(path))?,
+    sup = spawn(SchedulerSup),
+    service = call(sup, SchedulerSup::Boot(restored)),
+    clock = spawn(Clock),
+    send(clock, Clock::Pulse(service)),
+    completed = wait_for_tasks(service),
+    _ = call(clock, Clock::Halt()),
+    stop(clock, Clock),
+    _ = call(sup, SchedulerSup::Shutdown()),
+    stop(sup, SchedulerSup),
+    rows = completed?,
+    _ = snapshot:save(path, clone(rows))?,
+    Ok(snapshot:view(rows)).
+
+serve(path: String, port: String): Result<Json, String> ->
+    restored = snapshot:load(clone(path))?,
+    sup = spawn(SchedulerSup),
+    service = call(sup, SchedulerSup::Boot(restored)),
+    clock = spawn(Clock),
+    send(clock, Clock::Pulse(service)),
+    result = protocol:listen(port, service),
+    _ = call(clock, Clock::Halt()),
+    stop(clock, Clock),
+    rows = call(service, Scheduler::Tasks()),
+    _ = call(sup, SchedulerSup::Shutdown()),
+    stop(sup, SchedulerSup),
+    _ = result?,
+    _ = snapshot:save(path, clone(rows))?,
+    Ok(snapshot:view(rows)).
+
+main(): Result<Json, String> ->
+    args = application:args(),
+    if len(args) == 2 ->
+        mode = clone(args[0]),
+        path = clone(args[1]),
+        if string:eq(clone(mode), "seed") -> return seed(path) end,
+        if string:eq(mode, "resume") -> return resume(path) end
+    end,
+    if len(args) == 3 andalso string:eq(clone(args[0]), "serve") ->
+        return serve(clone(args[1]), clone(args[2]))
+    end,
+    Err("usage: seed|resume SNAPSHOT or serve SNAPSHOT PORT").

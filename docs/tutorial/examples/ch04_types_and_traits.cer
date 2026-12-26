@@ -1,0 +1,56 @@
+enum Animal { RedPanda, Squid }
+enum Food { Bamboo, Berries, SpermWhale }
+
+struct Task {
+    id: u64,
+    due_ms: u64
+}
+
+struct Plot { width: i64, height: i64 }
+struct Tile { side: i64 }
+
+trait Area {
+    area(value: Self): i64.
+}
+
+impl Area for Plot {
+    area(value: Self): i64 -> value.width * value.height.
+}
+
+impl Area for Tile {
+    area(value: Self): i64 -> value.side * value.side.
+}
+
+paint<T: Area>(surface: T, coats: i64): i64 ->
+    Area::area(surface) * coats.
+
+feed(animal: Animal): Food ->
+    case animal of
+        Animal::RedPanda -> Food::Bamboo;
+        Animal::Squid -> Food::SpermWhale
+    end.
+
+food_calories(food: Food): i64 ->
+    case food of
+        Food::Bamboo -> 120;
+        Food::Berries -> 80;
+        Food::SpermWhale -> 5000
+    end.
+
+ready_ids(tasks: Vec<Task>, now_ms: u64): Vec<u64> ->
+    ids: Vec<u64> = vec:new(),
+    for task in tasks {
+        if now_ms >= task.due_ms ->
+            vec:push(ids, task.id)
+        end
+    },
+    ids.
+
+main(): Vec<u64> ->
+    io:println_i64(food_calories(feed(Animal::RedPanda))),
+    io:println_i64(paint(Plot { width: 2, height: 3 }, 2) + paint(Tile { side: 4 }, 2)),
+    tasks: Vec<Task> = vec:new(),
+    vec:push(tasks, Task { id: 1, due_ms: 1250 }),
+    vec:push(tasks, Task { id: 2, due_ms: 1500 }),
+    vec:push(tasks, Task { id: 3, due_ms: 1250 }),
+    ready_ids(tasks, 1250).

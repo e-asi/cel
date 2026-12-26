@@ -1,0 +1,71 @@
+is_due(now_ms: u64, due_ms: u64): bool ->
+    now_ms >= due_ms.
+
+struct Booking {
+    room_owner: String,
+    projector_owner: String,
+    chairs_owner: String
+}
+
+as_ref(r: Ref): Ref -> r.
+
+room_registry_loop(state: Booking): void ->
+    receive
+        {'book_all_atomic', who} ->
+            next = if string:eq(clone(state.room_owner), "") ->
+                Booking {
+                    room_owner: clone(who),
+                    projector_owner: clone(who),
+                    chairs_owner: who
+                }
+            ; _ ->
+                state
+            end,
+            room_registry_loop(next);
+        {from, req_ref, 'snapshot'} ->
+            from ! {as_ref(req_ref), clone(state)},
+            room_registry_loop(state);
+        'stop' ->
+            true
+    end.
+
+consistent_owners(b: Booking): bool ->
+    (not string:eq(clone(b.room_owner), ""))
+        andalso string:eq(clone(b.room_owner), clone(b.projector_owner))
+        andalso string:eq(b.projector_owner, b.chairs_owner).
+
+main(): Result<bool, String> ->
+    _ = test:assert_false(is_due(1249, 1250), "1ms before deadline")?,
+    _ = test:assert_true(is_due(1250, 1250), "exact deadline")?,
+    _ = test:assert_true(is_due(1251, 1250), "1ms after deadline")?,
+    _ = test:for_all_i64_shrink(
+        42, 30, 0, 5000,
+        fn(delay: i64): bool ->
+            d: u64 = if delay < 0 -> 0; _ -> (delay as? u64) ?? 0 end,
+            is_due(1000 + d, 1000 + d)
+        end,
+        "reflexive deadline property"
+    )?,
+    reg = spawn(fn() ->
+        room_registry_loop(Booking { room_owner: "", projector_owner: "", chairs_owner: "" })
+    end),
+    defer { reg ! 'stop' },
+    me = self(),
+    for who in ["carla", "mark", "dog"] {
+        _ = spawn(fn[reg: Pid, me: Pid, who: String]() ->
+            reg ! {'book_all_atomic', who},
+            me ! 'contender_done'
+        end)
+    },
+    for _ in 0..3 {
+        _ = receive 'contender_done' -> true after 1000 -> false end
+    },
+    qref = process:make_ref(),
+    reg ! {me, qref, 'snapshot'},
+    is_consistent = receive
+        {^qref, b} -> consistent_owners(b)
+    after 1000 ->
+        false
+    end,
+    io:println(if is_consistent -> "consistent-winner"; _ -> "race-corrupted" end),
+    test:assert_true(is_consistent, "atomic booking prevents split ownership").

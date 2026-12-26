@@ -1,0 +1,51 @@
+scoreboard_subscriber(report_to: Pid, tag: String): void ->
+    score_a: u64 = 0,
+    score_b: u64 = 0,
+    running = true,
+    while running {
+        receive
+            {'add_points', 'team_a', pts} ->
+                score_a += pts;
+            {'add_points', 'team_b', pts} ->
+                score_b += pts;
+            'final_whistle' ->
+                report_to ! {'summary', clone(tag), score_a, score_b},
+                running = false
+        end
+    }.
+
+broadcast_curling(scope: atom, group: String, team: atom, pts: u64): Result<u64, String> ->
+    members = pg:get_local_pids(scope, group)?,
+    for pid in &members {
+        pid ! {'add_points', team, pts}
+    },
+    Ok(len(members)).
+
+main(): Result<{u64, u64}, String> ->
+    _ = persistent_term:put(<<"curling.log_level">>, <<"info">>)?,
+    cfg_level = string:from_binary(persistent_term:get(<<"curling.log_level">>, <<"warning">>)?)?,
+    min_lvl = logger:parse_level(cfg_level),
+    me = self(),
+    board = spawn(fn[me: Pid]() -> scoreboard_subscriber(me, "arena_board") end),
+    feed = spawn(fn[me: Pid]() -> scoreboard_subscriber(me, "press_feed") end),
+    _ = pg:join('curling_bus', "rink_1", board)?,
+    _ = pg:join('curling_bus', "rink_1", feed)?,
+    fanout1 = broadcast_curling('curling_bus', "rink_1", 'team_a', 2)?,
+    io:println_u64(fanout1),
+    feed_mon = process:monitor(feed),
+    _ = process:exit(feed, 'network_drop'),
+    _ = receive {'DOWN', ^feed_mon, ^feed, _} -> true after 1000 -> false end,
+    fanout2 = broadcast_curling('curling_bus', "rink_1", 'team_b', 1)?,
+    io:println_u64(fanout2),
+    if logger:should_log(min_lvl, logger:level_info()) ->
+        line = logger:format_kv(logger:level_info(), "curling", "end_scored", [{"rink", "1"}]),
+        io:println(line)
+    end,
+    board ! 'final_whistle',
+    final_score = receive
+        {'summary', "arena_board", a, b} -> {a, b}
+    after 1000 ->
+        {0, 0}
+    end,
+    _ = persistent_term:erase(<<"curling.log_level">>),
+    Ok(final_score).

@@ -1,0 +1,15 @@
+module main.
+import pool.
+
+main(): Result<String, String> ->
+    srv = case pool:start_link(1) of
+        Ok(pid) -> pid;
+        Err(_) -> return Err("failed to start pool")
+    end,
+    defer { _ = process:exit(srv, 'normal') },
+    _ = gen_server:call(srv, pool::Call::RunNow("scan_a")),
+    queued = case gen_server:call(srv, pool::Call::SyncQueue("scan_b"), 2000) of
+        Ok(Ok(done)) -> done;
+        _ -> return Err("pool queue failed")
+    end,
+    Ok(queued).

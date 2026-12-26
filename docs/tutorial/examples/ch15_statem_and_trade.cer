@@ -1,0 +1,59 @@
+elect_coordinator(self_slot: u64, peer_slot: u64): atom ->
+    if self_slot < peer_slot -> 'lead_commit'; _ -> 'follow_commit' end.
+
+// Phase codes: 0 = Idle, 1 = Negotiate, 2 = Ready, 3 = Committed
+// Event codes: 10 = AskNegotiate, 20 = MarkReady, 30 = ConfirmCommit, >= 100 = Offer(item_id)
+step_trade(
+    m: gen_statem::Machine<u64, u64>,
+    items: Vec<u64>,
+    ev: u64
+): {gen_statem::Machine<u64, u64>, Vec<u64>} ->
+    if
+        m.phase == 0 ->
+            if ev == 10 -> {gen_statem:next_state(1, m), items}
+            ; _ -> {gen_statem:postpone(ev, m), items}
+            end;
+        m.phase == 1 ->
+            if
+                ev >= 100 ->
+                    vec:push(items, ev),
+                    {m, items};
+                ev == 20 ->
+                    {gen_statem:next_state(2, m), items};
+                _ ->
+                    {m, items}
+            end;
+        m.phase == 2 ->
+            if ev == 30 -> {gen_statem:next_state(3, m), items}; _ -> {m, items} end;
+        _ ->
+            {m, items}
+    end.
+
+actor TimeoutTarget {
+    state { ticks: u64 = 0 }
+    Tick(): u64 -> state.ticks += 1, state.ticks.
+}
+
+main(): Vec<u64> ->
+    role = elect_coordinator(101, 205),
+    io:println(if role == 'lead_commit' -> "leader"; _ -> "follower" end),
+    target = spawn(TimeoutTarget),
+    m0: gen_statem::Machine<u64, u64> = gen_statem:new(0),
+    stale_gen: u64 = gen_statem:timeout_generation(clone(m0)),
+    t1: u64 = send_after(5000, target, TimeoutTarget::Tick()),
+    m0 = gen_statem:arm_timeout(t1, m0),
+    items: Vec<u64> = vec:new(),
+    {m1, items} = step_trade(m0, items, 101),
+    {m2, items} = step_trade(m1, items, 10),
+    {replayed, m3} = gen_statem:next_event(m2),
+    {m3, items} = case replayed of
+        Some(ev) -> step_trade(m3, items, ev);
+        None -> {m3, items}
+    end,
+    io:println(if gen_statem:accepts_timeout(stale_gen, clone(m3)) -> "stale-accepted"; _ -> "stale-blocked" end),
+    {m4, items} = step_trade(m3, items, 202),
+    {m5, items} = step_trade(m4, items, 20),
+    {m6, final_items} = step_trade(m5, items, 30),
+    io:println_u64(m6.phase),
+    stop(target, TimeoutTarget),
+    final_items.
