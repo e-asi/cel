@@ -1,6 +1,6 @@
-# 第 14 章 · 步入 OTP 殿堂：从手写 `my_server` 到零开销 `GenServer`
+# 第 17 章 · 步入 OTP 殿堂：从手写 `my_server` 到零开销 `GenServer`
 
-> **本章源码**：`docs/tutorial/examples/ch14_otp_gen_server.cer`  
+> **本章源码**：`docs/tutorial/examples/ch17_otp_gen_server.cer`  
 > **对标《Erlang 趣学指南》**：第 14 章（14.1 什么是 OTP + 14.2 提炼通用服务器 + 14.3–14.5 `gen_server` 详解）  
 > **主线演进**：告别手搓信封与 `Ref` 样板，把定时任务调度器升级为编译期零开销单态化的 `behaviour(gen_server).`！
 
@@ -54,7 +54,7 @@ enum Cast {
 | 回调函数 | 触发时机 | 典型返回构造器与核心价值 |
 | :--- | :--- | :--- |
 | **`init(arg)`** | `start_link` 创建子进程时**同步阻塞父进程**直至返回 | `gen_server:init_ok(state)`，或用 **`init_continue(state, 'tag')`** 秒回父进程、把耗时预热推迟到下一步！ |
-| **`handle_continue(tag, state)`** | `init_continue`（或 `reply_continue`）返回后**先于邮箱第一条外部请求**必定立即执行 | 预加载种子任务、连接平级服务、向父监督者申请动态子进程（第 18 章防死锁神器！） |
+| **`handle_continue(tag, state)`** | `init_continue`（或 `reply_continue`）返回后**先于邮箱第一条外部请求**必定立即执行 | 预加载种子任务、连接平级服务、向父监督者申请动态子进程（第 21 章防死锁神器！） |
 | **`handle_call(req, from, state)`** | 客户端调用 `gen_server:call(pid, req)`（默认 5000ms 超时，内嵌自动 `monitor`） | `gen_server:reply(val, next_state)` 立即回信；或 `noreply(next_state)` 将 `from` 转交后台异步回信！ |
 | **`handle_cast(msg, state)`** | 客户端调用 `gen_server:cast(pid, msg)` 异步通知 | `gen_server:noreply(next_state)` 或 `stop(reason, next_state)` |
 | **`handle_info(info, state)`** | 收到空闲超时 `Info::Timeout`、监控 `'DOWN'` 或原生 `!` 消息 | `noreply(next_state)` 或 `noreply_hibernate(next_state)` 空闲内存压缩 |
@@ -80,7 +80,7 @@ OTP 为此设计了优雅的**延迟回复转交机制**：
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch14_otp_gen_server.cer` 将我们的定时任务调度器正式重构为单态化 `GenServer`：启动时通过 `init_continue` 注入 `0` 号系统种子任务，接着同步登记 3 项业务任务、异步 `cast` 取消 `0` 号种子任务、把 `AsyncScore(4)` 移交后台子进程计算回复 `40`，查询第 `1250` 毫秒到期任务列表，最后通过 `'shutdown'` 信号干净停止服务：
+`ch17_otp_gen_server.cer` 将我们的定时任务调度器正式重构为单态化 `GenServer`：启动时通过 `init_continue` 注入 `0` 号系统种子任务，接着同步登记 3 项业务任务、异步 `cast` 取消 `0` 号种子任务、把 `AsyncScore(4)` 移交后台子进程计算回复 `40`，查询第 `1250` 毫秒到期任务列表，最后通过 `'shutdown'` 信号干净停止服务：
 
 ```cer
 behaviour(gen_server).
@@ -187,8 +187,8 @@ main(): Vec<u64> ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch14_otp_gen_server.cer --json
-cel run docs/tutorial/examples/ch14_otp_gen_server.cer --no-io --json
+cel check docs/tutorial/examples/ch17_otp_gen_server.cer --json
+cel run docs/tutorial/examples/ch17_otp_gen_server.cer --no-io --json
 ```
 
 实测结果：异步后台计分打印 `40`，总登记任务数（含被标记取消的 0 号种子任务 + 3 项业务任务）打印 `4`，未取消且在 `1250` 毫秒到期的任务准确返回 `["1", "3"]`：

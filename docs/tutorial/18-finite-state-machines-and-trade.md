@@ -1,6 +1,6 @@
-# 第 15 章 · 驯服有限状态机：`gen_statem` 与双人交易异步协议
+# 第 18 章 · 驯服有限状态机：`gen_statem` 与双人交易异步协议
 
-> **本章源码**：`docs/tutorial/examples/ch15_statem_and_trade.cer`  
+> **本章源码**：`docs/tutorial/examples/ch18_statem_and_trade.cer`  
 > **对标《Erlang 趣学指南》**：第 15 章（15.1–15.6 有限状态机、汪星人与双人玩家交易系统 `trade_fsm`）
 
 ## 1. 故事引入：当同一条消息在不同阶段有完全不同的含义，而且对面是个不按套路出牌的对等节点！
@@ -59,7 +59,7 @@ elect_coordinator(self_slot: u64, peer_slot: u64): atom ->
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch15_statem_and_trade.cer` 完整推演了一局双人交易状态机：
+`ch18_statem_and_trade.cer` 完整推演了一局双人交易状态机：
 1. 先按进程槽编号 `101 < 205` 无锁选出提交主导者 `"leader"`；
 2. 在阶段 `0`（`Idle`）挂载第一代超时令牌，并故意先塞入乱序早到的装备 `101`（自动被 `postpone` 推迟）；
 3. 收到 `10`（`AskNegotiate`）跃迁至阶段 `1`（`Negotiate`），通过 `gen_statem:next_event` 自动重放将装备 `101` 收入囊中，同时验证旧世代超时已被 `"stale-blocked"` 精准拦截；
@@ -130,8 +130,8 @@ main(): Vec<u64> ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch15_statem_and_trade.cer --json
-cel run docs/tutorial/examples/ch15_statem_and_trade.cer --no-io --json
+cel check docs/tutorial/examples/ch18_statem_and_trade.cer --json
+cel run docs/tutorial/examples/ch18_statem_and_trade.cer --no-io --json
 ```
 
 实测输出：依次打印 `"leader"`、`"stale-blocked"`、最终阶段号 `3`，并返回完整交易物品列表 `["101", "202"]`：

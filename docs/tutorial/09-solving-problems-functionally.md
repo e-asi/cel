@@ -1,6 +1,6 @@
-# 第 08 章 · 用函数式思维解题：逆波兰计算器与希思罗最优路径
+# 第 09 章 · 用函数式思维解题：逆波兰计算器与希思罗最优路径
 
-> **本章源码**：`docs/tutorial/examples/ch08_functional_algorithms.cer`  
+> **本章源码**：`docs/tutorial/examples/ch09_functional_algorithms.cer`  
 > **对标《Erlang 趣学指南》**：第 8 章（8.1 逆波兰表示法计算器 + 8.2 希思罗机场到伦敦的最优路径）
 
 ## 1. 故事引入：学完了语法积木，真刀真枪解两道经典算法题！
@@ -58,7 +58,7 @@
 
 在上面的 4 街区教学示例里，我们在每一步折叠中直接用 `string:join([path_b, "BX"], "")` 追加路线字符串，直观易读。但如果路网有十万个节点呢？每次在循环里新建一个越来越长的字符串会产生 $O(N^2)$ 的累计内存复制！
 
-**工程扩展法则**：当折叠步数达到万级以上时，累加器里应当只往 `Vec<atom>`（或 `Binary` 缓冲区）尾部 `push` 单步标签（均摊 $O(1)$），等整趟 `foldl` 彻底结束、选出唯一胜出路线后，在出口处一次性格式化成字符串。到第 21 章讲网络套接字向量写 `write_vectored` 时，我们会再次用到这条黄金准则。
+**工程扩展法则**：当折叠步数达到万级以上时，累加器里应当只往 `Vec<atom>`（或 `Binary` 缓冲区）尾部 `push` 单步标签（均摊 $O(1)$），等整趟 `foldl` 彻底结束、选出唯一胜出路线后，在出口处一次性格式化成字符串。到第 24 章讲网络套接字向量写 `write_vectored` 时，我们会再次用到这条黄金准则。
 
 ## 4. 写给 Erlang/OTP 背景读者的升级对照
 
@@ -66,7 +66,7 @@
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch08_functional_algorithms.cer` 将 RPN 求值器与希思罗机场最短路径求解器封装在同一份可独立运行的源码中：
+`ch09_functional_algorithms.cer` 将 RPN 求值器与希思罗机场最短路径求解器封装在同一份可独立运行的源码中：
 
 ```cer
 struct Section { a: i64, b: i64, x: i64 }
@@ -161,8 +161,8 @@ main(): Result<{i64, String}, String> ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch08_functional_algorithms.cer --json
-cel run docs/tutorial/examples/ch08_functional_algorithms.cer --no-io --json
+cel check docs/tutorial/examples/ch09_functional_algorithms.cer --json
+cel run docs/tutorial/examples/ch09_functional_algorithms.cer --no-io --json
 ```
 
 实测结果：RPN 表达式 `10 - ((4 + 3) * 2)` 精确打印 `-4`，希思罗最短路径返回总耗时 `"75"` 与行驶决策串 `"BXAXBB"`：

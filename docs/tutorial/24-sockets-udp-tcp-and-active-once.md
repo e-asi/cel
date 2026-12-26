@@ -1,6 +1,6 @@
-# 第 21 章 · 走出黑屋的套接字：向量写、UDP 与 TCP `{active, once}` 服务
+# 第 24 章 · 走出黑屋的套接字：向量写、UDP 与 TCP `{active, once}` 服务
 
-> **本章源码**：`docs/tutorial/examples/ch21_sockets_and_active_once.cer` + 网络工程 `docs/tutorial/examples/projects/scheduler-otp-project/`  
+> **本章源码**：`docs/tutorial/examples/ch24_sockets_and_active_once.cer` + 网络工程 `docs/tutorial/examples/projects/scheduler-otp-project/`  
 > **对标《Erlang 趣学指南》**：第 23 章（23.1 IO 列表 + 23.2 UDP 与 TCP 套接字 + 23.3–23.5 三种流控模式与并发接收池）  
 > **吸收现役课程**：全面升级原第 09 课 `network-service`（`request.cer`）
 
@@ -41,7 +41,7 @@ encode_vectored_reply(status: String, detail: String): Vec<Binary> ->
 
 切勿手写脆弱的半包拼接状态机！`tcp.cer` 内置了硬件级干净的分帧器 `enum Packet` / `ActivePacket`：
 - **`Line`**：按换行符 `\n` 切出完整一行（上限 `max_bytes` 防无换行超长恶意包攻击！）；
-- **`Packet2` / `Packet4`**：按大端 2 字节或 4 字节长度头自动收齐整帧载荷（与第 09 章二进制帧协议天作之合）。
+- **`Packet2` / `Packet4`**：按大端 2 字节或 4 字节长度头自动收齐整帧载荷（与第 10 章二进制帧协议天作之合）。
 
 ### 2.3 核心架构选型：三种 TCP 收包模式深度对决
 
@@ -67,7 +67,7 @@ encode_vectored_reply(status: String, detail: String): Vec<Binary> ->
 
 ## 5. 完整可运行示例与本地双终端 TCP 联调实验
 
-在线沙箱版 `ch21_sockets_and_active_once.cer` 演示了三层网络核心逻辑：① 用 `encode_vectored_reply` 组装 5 段零拼接响应缓冲；② 多层解码校验 UTF-8 与 JSON 操作名（`schedule` / `status` / `stop`）；③ 模拟 `window_budget = 1` 的 `{active, once}` 令牌流控循环——每次消费一帧先扣减令牌 `tokens -= 1`，业务处理完毕后显式重装填 `tokens += 1` 才允许接下一帧：
+在线沙箱版 `ch24_sockets_and_active_once.cer` 演示了三层网络核心逻辑：① 用 `encode_vectored_reply` 组装 5 段零拼接响应缓冲；② 多层解码校验 UTF-8 与 JSON 操作名（`schedule` / `status` / `stop`）；③ 模拟 `window_budget = 1` 的 `{active, once}` 令牌流控循环——每次消费一帧先扣减令牌 `tokens -= 1`，业务处理完毕后显式重装填 `tokens += 1` 才允许接下一帧：
 
 ```cer
 encode_vectored_reply(status: String, detail: String): Vec<Binary> ->
@@ -121,7 +121,7 @@ main(): Result<Vec<String>, String> ->
 运行在线沙箱验证：
 
 ```bash
-cel run docs/tutorial/examples/ch21_sockets_and_active_once.cer --no-io --json
+cel run docs/tutorial/examples/ch24_sockets_and_active_once.cer --no-io --json
 ```
 
 输出：

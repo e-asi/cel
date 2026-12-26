@@ -1,0 +1,70 @@
+struct Gateway {
+    port: i64,
+}
+
+struct NodeProfile {
+    gateway: Gateway,
+}
+
+tier_bonus(0: i64): i64 -> 0;
+tier_bonus(1: i64) -> 10;
+tier_bonus(_: i64) -> 25.
+
+sub_args(a: i64, b: i64): i64 -> a - b.
+
+scale_checked(factor: i64, sample: i64): Result<i64, String> ->
+    if sample >= 0 -> Ok(sample * factor); _ -> Err("negative sample") end.
+
+filter_last(pred: Fn<i64, bool>, xs: Vec<i64>): Vec<i64> -> lists:filter(xs, pred).
+map_last(f: Fn<i64, i64>, xs: Vec<i64>): Vec<i64> -> lists:map(xs, f).
+
+lookup_raw_quota(tier: i64): Option<i64> ->
+    if tier >= 1 -> Some(tier * 40); _ -> None end.
+
+quota_to_u8(tier: i64): i64 ->
+    maybe
+        Some(raw) ?= lookup_raw_quota(tier),
+        Ok(scaled) ?= scale_checked(2, raw),
+        Some(byte_val) ?= (scaled as? u8),
+        ((byte_val as? i64) ?? -1) + tier_bonus(tier)
+    else
+        None -> -1;
+        Err(_) -> -2
+    end.
+
+configure_endpoint(host: String, port: i64 = 8080, retries: i64 = 3): String ->
+    glyph: char = c'λ',
+    badge = "${host}:${port}#${retries}|${glyph}",
+    if host.len() > 0 -> badge; _ -> "invalid" end.
+
+first_overload_slot(limit: i64): i64 ->
+    visited: i64 = 0,
+    for outer: row in 1..=3 {
+        for col in 1..=3 {
+            visited += 1,
+            if row * 10 + col >= limit -> break outer end
+        }
+    },
+    visited.
+
+main(): Result<String, String> ->
+    live: Option<NodeProfile> = Some(NodeProfile { gateway: Gateway { port: 9090 } }),
+    offline: Option<NodeProfile> = None,
+    p_live = live?.gateway.port ?? 8080,
+    p_fallback = offline?.gateway.port ?? 8080,
+    io:println("${p_live}/${p_fallback}"),
+
+    mixed_pipe = 5 |> sub_args(2) |>> sub_args(10),
+    piped_try = 4 |>> scale_checked(5)? |> sub_args(3),
+    batch = [1, -2, 3, 4]
+        |>> filter_last(|x| x > 0)
+        |>> map_last(|x| { y = x * 10, return y + 1 }),
+    io:println("${mixed_pipe}/${piped_try}/${lists:sum(batch)}"),
+
+    q_ok = quota_to_u8(2),
+    q_overflow = quota_to_u8(4),
+    q_missing = quota_to_u8(0),
+    io:println("${q_ok}/${q_overflow}/${q_missing}"),
+
+    io:println_i64(first_overload_slot(22)),
+    Ok(configure_endpoint(retries => 5, port => p_live, host => "sched")).

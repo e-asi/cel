@@ -1,6 +1,6 @@
-# 第 25 章 · 高可用终章：分布式 OTP 应用、故障切换与接管实战
+# 第 28 章 · 高可用终章：分布式 OTP 应用、故障切换与接管实战
 
-> **本章源码**：`docs/tutorial/examples/ch25_failover_and_takeover.cer` + 完整集群工程 `docs/tutorial/examples/projects/cluster-8ball-project/`  
+> **本章源码**：`docs/tutorial/examples/ch28_failover_and_takeover.cer` + 完整集群工程 `docs/tutorial/examples/projects/cluster-8ball-project/`  
 > **对标《Erlang 趣学指南》**：第 27 章（分布式 OTP 应用与 Magic 8-Ball 主备切换）+ 全书后记与十级修炼深渊  
 > **全书主线终极封板**：从第 01 章的一条毫秒加法 `1000 + 250` 出发，我们的定时任务调度器正式加冕为**跨节点故障自动切换（Failover）与主节点回归优雅接管（Takeover）的高可用分布式服务**！
 
@@ -30,7 +30,7 @@
 
 ### 2.2 账本幂等推进：跨越三代领导者，每项任务只跑一次！
 
-把整本书 25 章拼成的定时任务调度器终极形态摊开来看，它的生命力令人惊叹：
+把整本书 28 章拼成的定时任务调度器终极形态摊开来看，它的生命力令人惊叹：
 - **第 `1000` 毫秒（`Normal` @ `node_a`，`epoch = 1`）**：`node_a` 正常拉起，检查三项复制任务（截止时刻分别为 `1000`、`1250`、`1500`），立即派发已到期的任务 `1` 并将其标记为 `completed: true`；
 - **第 `1250` 毫秒前夕**：`node_a` 遭遇突发断电故障（`'power_loss'`），监控器瞬间捕获 `{'DOWN', ^mon, ^primary, 'power_loss'}`；
 - **第 `1250` 毫秒（`Failover("node_a")` @ `node_b`，`epoch = 2`）**：备节点 `node_b` 立即接棒！它扫描复制账本：任务 `1` 虽然满足 `1250 >= 1000`，但因 `completed == true` **被幂等跳过，绝不重复执行**；刚到期的任务 `2`（`due_ms: 1250`）被 `node_b` 精准补发并标为完成！
@@ -50,14 +50,14 @@
 
 ## 4. 写给 Erlang/OTP 背景读者的全书收官对照
 
-走完这 25 章旅程，你已经完整见证了 Cel 如何在致敬并吸收 Erlang/OTP 四十年电信级容错智慧的同时，补齐了现代系统工程最渴望的三块拼图：
+走完这 28 章旅程，你已经完整见证了 Cel 如何在致敬并吸收 Erlang/OTP 四十年电信级容错智慧的同时，补齐了现代系统工程最渴望的三块拼图：
 1. **编译期静态代数类型与泛型 `Trait` 单态化**（第 04、14 章）：把原本留到半夜线上崩溃或靠 Dialyzer 猜的协议失配消灭在编译第 1 秒；
 2. **唯一所有权与只读借用 `&` 零拷贝隔离**（第 05、10 章）：不靠共享可变内存锁，也不必为大消息跨进程深拷贝买单；
 3. **现代一体化工具链与零信任分布式边界**（第 20、23、24 章）：从 `cel check/test/escriptize/release` 到内置 `cache_table`/`zset_table` 与双白名单 `erpc`，开箱即是生产标准。
 
 ## 5. 完整可运行示例与集群工程实验
 
-`ch25_failover_and_takeover.cer` 先摇动一次神奇 8 号球占卜（`"Quorum says definitely"`），随后真实派生并监控主节点模拟进程 `primary`，在 `Normal` 启动跑完任务 `1` 后向 `primary` 注入断电崩溃 `'power_loss'`，由监控探针捕获 `'DOWN'` 立即触发备节点 `node_b` 的 `Failover` 接管（仅执行任务 `2`），最后执行 `node_a` 回归 `Takeover`（仅执行任务 `3`），输出完整三代纪元轨迹：
+`ch28_failover_and_takeover.cer` 先摇动一次神奇 8 号球占卜（`"Quorum says definitely"`），随后真实派生并监控主节点模拟进程 `primary`，在 `Normal` 启动跑完任务 `1` 后向 `primary` 注入断电崩溃 `'power_loss'`，由监控探针捕获 `'DOWN'` 立即触发备节点 `node_b` 的 `Failover` 接管（仅执行任务 `2`），最后执行 `node_a` 回归 `Takeover`（仅执行任务 `3`），输出完整三代纪元轨迹：
 
 ```cer
 enum StartMode {
@@ -142,7 +142,7 @@ main(): {String, u64, Vec<u64>, Vec<u64>} ->
 运行在线沙箱与集群工程 `cluster-8ball-project` 完整测试验证：
 
 ```bash
-cel run docs/tutorial/examples/ch25_failover_and_takeover.cer --no-io --json
+cel run docs/tutorial/examples/ch28_failover_and_takeover.cer --no-io --json
 cel test docs/tutorial/examples/projects/cluster-8ball-project --json
 ```
 

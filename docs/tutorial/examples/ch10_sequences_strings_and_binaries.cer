@@ -1,0 +1,50 @@
+decode_packet(packet: Binary): Result<{i64, String, u64}, String> ->
+    case packet of
+        <<1:8, temp:16/signed-big, size:16/big, body:size/binary, rest/binary>> ->
+            upper = <<(if b >= 97 andalso b <= 122 -> b - 32; _ -> b end) || <<b>> <= body>>,
+            text = string:from_binary(upper)?,
+            Ok({temp, text, rest.len()});
+        _ ->
+            Err("malformed packet")
+    end.
+
+main(): Result<String, String> ->
+    xs: Vec<i64> = vec:new(),
+    xs.reserve(8),
+    xs.push(30),
+    xs.push(10),
+    xs.insert(1, 20),
+    xs.push(20),
+    xs.reverse(),
+    _ = xs.remove(0),
+    unique_sorted = lists:usort(clone(xs)),
+    top_two = vec:take(clone(unique_sorted), 2),
+    has_thirty = vec:any(clone(unique_sorted), |n| n == 30),
+    io:println("vec=${unique_sorted.len()},top2=${lists:sum(top_two)},has30=${has_thirty}"),
+
+    chain0: list::List<i64> = list:new(),
+    chain1 = list:cons(20, list:cons(10, chain0)?)?,
+    head_val = case list:uncons(chain1)? of
+        Some({h, _}) -> h;
+        None -> -1
+    end,
+    io:println_i64(head_val),
+
+    raw_tag = "  A猫🐱:ready,queued  ",
+    clean = string:trim(raw_tag),
+    parts = string:split(clone(clean), ":"),
+    label = vec:first(clone(parts)) ?? "",
+    flags_csv = vec:last(parts) ?? "",
+    flag_items = string:split(flags_csv, ","),
+    rejoined = string:join(flag_items, "|"),
+    rejoined.push("!"),
+    has_ready = rejoined.starts_with("ready"),
+    io:println("bytes=${string:length(clone(label))},chars=${string:grapheme_length(label)},flags=${rejoined},ok=${has_ready}"),
+
+    payload = binary:from_hex("6f6b")?,
+    trailer = <<"TAIL">>,
+    header = <<1:8, (-12):16/signed-big, (payload.len()):16/big>>,
+    wire = header.concat(payload).concat(trailer),
+    {temp_c, msg, rest_bytes} = decode_packet(wire)?,
+    hex_msg = binary:to_hex(string:to_binary(clone(msg))),
+    Ok("${temp_c}:${msg}:${hex_msg}:rest=${rest_bytes}").

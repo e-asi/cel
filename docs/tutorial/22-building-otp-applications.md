@@ -1,6 +1,6 @@
-# 第 19 章 · 组装完整 OTP 应用：`application` 控制器与持久化调度器
+# 第 22 章 · 组装完整 OTP 应用：`application` 控制器与持久化调度器
 
-> **本章源码**：`docs/tutorial/examples/ch19_otp_app_and_snapshots.cer` + 完整工程 `docs/tutorial/examples/projects/scheduler-otp-project/`  
+> **本章源码**：`docs/tutorial/examples/ch22_otp_app_and_snapshots.cer` + 完整工程 `docs/tutorial/examples/projects/scheduler-otp-project/`  
 > **对标《Erlang 趣学指南》**：第 19 章（以 OTP 方式构建应用）+ 第 20 章（应用之统计计数与依赖编排）  
 > **吸收现役课程**：全面升级原第 08 课 `snapshot_version.cer` 与 `scheduler-project`
 
@@ -50,8 +50,8 @@
 }
 ```
 
-看看 `scheduler-otp-project/src/snapshot.cer` 在恢复快照时遵守的三条铁律（这也是第 18 章洋葱理论的直接落地！）：
-1. **第一眼先验 `version` 数字版本号**：注意 JSON 中的数字 `1` 与字符串 `"1"` 是截然不同的类型！`json:as_u64` 对缺失字段或字符串 `"1"` 均返回 `None`，任何非 `Some(1)` 的快照都会在碰触业务进程前被拒之门外（`Err("unsupported snapshot version")`），为未来第 20 章升级 v2 格式留好清晰闸门；
+看看 `scheduler-otp-project/src/snapshot.cer` 在恢复快照时遵守的三条铁律（这也是第 21 章洋葱理论的直接落地！）：
+1. **第一眼先验 `version` 数字版本号**：注意 JSON 中的数字 `1` 与字符串 `"1"` 是截然不同的类型！`json:as_u64` 对缺失字段或字符串 `"1"` 均返回 `None`，任何非 `Some(1)` 的快照都会在碰触业务进程前被拒之门外（`Err("unsupported snapshot version")`），为未来第 23 章升级 v2 格式留好清晰闸门；
 2. **在纯函数外层做完全量一致性校验，再一次性注入 `SchedulerSup`**：检查任务总数不超过配额（`<= 64`）、无重复任务 `id`、且状态与尝试次数自洽（例如 `"done"` 必须尝试过 1 或 2 次，`"failed"` 必须耗尽 2 次尝试）。**绝不允许一边解析损坏了一半的 JSON 一边往运行中的调度器里塞脏数据**！
 3. **只重装未终结的活跃任务**：`"done"`、`"failed"`、`"cancelled"` 属于不可逆终态（Terminal States），无论重启恢复多少次都保持原样，只推进仍处于待执行/待重试状态的活跃任务。
 
@@ -69,7 +69,7 @@
 
 ## 5. 完整可运行示例与本地双进程快照恢复实验
 
-在线沙箱版 `ch19_otp_app_and_snapshots.cer` 在纯内存中完整跑通了 `application` 拓扑依赖启动（自动先启 `"storage_core"`、再启 `"scheduler_app"`）以及版本化 JSON 快照解析筛选未完成任务（跳过已完成的任务 `1`，准确恢复待重试的任务 `2` 与待执行的任务 `3`）：
+在线沙箱版 `ch22_otp_app_and_snapshots.cer` 在纯内存中完整跑通了 `application` 拓扑依赖启动（自动先启 `"storage_core"`、再启 `"scheduler_app"`）以及版本化 JSON 快照解析筛选未完成任务（跳过已完成的任务 `1`，准确恢复待重试的任务 `2` 与待执行的任务 `3`）：
 
 ```cer
 app_def(name: String, deps: Vec<String>): application::Definition ->
@@ -128,7 +128,7 @@ main(): Result<Vec<u64>, String> ->
 运行在线沙箱示例：
 
 ```bash
-cel run docs/tutorial/examples/ch19_otp_app_and_snapshots.cer --no-io --json
+cel run docs/tutorial/examples/ch22_otp_app_and_snapshots.cer --no-io --json
 ```
 
 输出：
@@ -156,7 +156,7 @@ cel run-project docs/tutorial/examples/projects/scheduler-otp-project main --all
 
 ## 6. 动手推演挑战：字符串版本号 `"1"` 与颠倒停机顺序
 
-1. 把 `ch19_otp_app_and_snapshots.cer` 快照字符串里的 `"version":1` 改成 JSON 字符串 `"version":"1"`，程序还能返回 `Ok(["2", "3"])` 吗？
+1. 把 `ch22_otp_app_and_snapshots.cer` 快照字符串里的 `"version":1` 改成 JSON 字符串 `"version":"1"`，程序还能返回 `Ok(["2", "3"])` 吗？
 2. 把 `main()` 末尾最后两行 `stop_application` 的顺序反过来（先停 `"storage_core"`，再停 `"scheduler_app"`），会发生什么？
 
 <details>

@@ -1,6 +1,6 @@
-# 第 12 章 · 链接、监控器与命名进程的竞态陷阱
+# 第 15 章 · 链接、监控器与命名进程的竞态陷阱
 
-> **本章源码**：`docs/tutorial/examples/ch12_links_monitors_and_critic.cer`  
+> **本章源码**：`docs/tutorial/examples/ch15_links_monitors_and_critic.cer`  
 > **对标《Erlang 趣学指南》**：第 12 章（12.1 链接 + 12.2 监控器 + 12.3 命名进程与乐评人竞态修复）
 
 ## 1. 故事引入：如果海豚或冰箱在半路暴毙，为什么我还要傻等 1000 毫秒超时？
@@ -53,7 +53,7 @@ _ = process:demonitor(mref, true)
 1. **坑一**：`whereis('critic')` 返回 `None`（监督者正在重启新乐评人，名字还没注册上）；
 2. **坑二**：你刚查到 `Some(pid)`，还没来得及执行 `pid ! msg`，旧乐评人崩了，消息石沉大海，你卡死在 `receive`；
 3. **坑三（最阴险的串包故障）**：你刚发完请求，旧乐评人崩了，监督者瞬间把**新乐评人**注册到了同一个 `'critic'` 名字上，或者你之前超时的旧请求回信突然姗姗来迟——如果你在 `receive` 里写的是 `{^critic_pid, review}`，新旧实例切换或并发请求交错立刻导致串包或死等！
-4. **根治方案（也就是下一章和第 14 章 `GenServer::call` 的标准心脏）**：
+4. **根治方案（也就是下一章和第 17 章 `GenServer::call` 的标准心脏）**：
    - 先对目标 `Pid` 挂上单向临时监控 `mref = process:monitor(critic)`（即便目标此刻已死，也会保底收到 `'DOWN'`）；
    - 生成唯一请求身份证 `req_ref = process:make_ref()` 随请求发出；
    - 在 `receive` 中只认 `{^req_ref, review}` 或 `{'DOWN', ^mref, ^critic, _}`；
@@ -64,8 +64,8 @@ _ = process:demonitor(mref, true)
 ## 3. 保持冷静（Keep It Cool）：别滥用全局注册名 `register`
 
 既然 `process:register('name', pid)` 这么方便，为什么不给系统里的每个进程都起个名字？
-1. **全局单点表争用与命名冲突**：注册表是全节点唯一的扁平原子映射表，动态会话如果都去抢名字不仅拖慢创建速度，还会让并行跑单元测试时因为争抢同一个全局名字互相炸毁（第 22 章重点避坑！）；
-2. **只给长生命周期的单例基础设施或顶层入口起名字**，普通会话和动态任务工人一律直接传递强类型 `Pid`（或交给第 16 章的 `pg` 进程组与第 23 章的 `ETS` 并发索引表管理）。
+1. **全局单点表争用与命名冲突**：注册表是全节点唯一的扁平原子映射表，动态会话如果都去抢名字不仅拖慢创建速度，还会让并行跑单元测试时因为争抢同一个全局名字互相炸毁（第 25 章重点避坑！）；
+2. **只给长生命周期的单例基础设施或顶层入口起名字**，普通会话和动态任务工人一律直接传递强类型 `Pid`（或交给第 19 章的 `pg` 进程组与第 26 章的 `ETS` 并发索引表管理）。
 
 ## 4. 写给 Erlang/OTP 背景读者的升级对照
 
@@ -74,7 +74,7 @@ _ = process:demonitor(mref, true)
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch12_links_monitors_and_critic.cer` 依次实战检验了两大核心机制：① 子进程开启 `trap_exit(true)` 负隅顽抗时，父进程发出 `'kill'` 强杀信号并收到一步降级后的 `{'EXIT', ^stubborn, 'killed'}`；② 用 `Ref + monitor + demonitor(..., true)` 武装的 `judge_album` 函数，先面对一个已崩溃的乐评人瞬间返回 `"critic crashed mid-review"`（零超时傻等！），再从健康乐评人处拿到 Johnny Crash 专辑的好评：
+`ch15_links_monitors_and_critic.cer` 依次实战检验了两大核心机制：① 子进程开启 `trap_exit(true)` 负隅顽抗时，父进程发出 `'kill'` 强杀信号并收到一步降级后的 `{'EXIT', ^stubborn, 'killed'}`；② 用 `Ref + monitor + demonitor(..., true)` 武装的 `judge_album` 函数，先面对一个已崩溃的乐评人瞬间返回 `"critic crashed mid-review"`（零超时傻等！），再从健康乐评人处拿到 Johnny Crash 专辑的好评：
 
 ```cer
 as_ref(r: Ref): Ref -> r.
@@ -136,8 +136,8 @@ main(): String ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch12_links_monitors_and_critic.cer --json
-cel run docs/tutorial/examples/ch12_links_monitors_and_critic.cer --no-io --json
+cel check docs/tutorial/examples/ch15_links_monitors_and_critic.cer --json
+cel run docs/tutorial/examples/ch15_links_monitors_and_critic.cer --no-io --json
 ```
 
 实测结果（耗时仅毫微秒级，对已死进程调用完全没有触发 1000ms 超时等待！）：

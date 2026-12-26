@@ -1,0 +1,71 @@
+enum Priority codec {
+    Normal,
+    Urgent(u64),
+}
+
+struct Invoice codec {
+    id: u64,
+    priority: Priority,
+    tags: Vec<String>,
+    memo: Option<String>,
+}
+
+parse_positive(raw: String): Result<i64, String> ->
+    case string:to_integer(raw) of
+        Ok({n, ""}) when n > 0 -> Ok(n);
+        _ -> Err("invalid positive int")
+    end.
+
+main(): Result<String, String> ->
+    opt_port: Option<i64> = Some(90),
+    resolved_port = opt_port
+        |>> option:map(|p| p + 8000)
+        |>> option:and_then(|p| if p < 65535 -> Some(p); _ -> None end)
+        |> option:unwrap_or(8080),
+
+    qty_res = parse_positive("12")
+        |>> result:map(|n| n * 3)
+        |>> result:map_err(|e| "err:${e}"),
+    qty = result:unwrap_or(qty_res, 0),
+    io:println("port=${resolved_port},qty=${qty}"),
+
+    inv = Invoice {
+        id: 101,
+        priority: Priority::Urgent(1),
+        tags: vec:from(["vip", "annual"]),
+        memo: Some("prepaid")
+    },
+    inv_json = inv.to_json(),
+    inv_roundtrip = Invoice::from_json(clone(inv_json))?,
+    inv_term_ok = Invoice::from_term(inv_roundtrip.to_term())?,
+
+    legacy_json = "{\"id\":102,\"priority\":\"Normal\",\"tags\":[\"legacy\"],\"deprecated_col\":999}",
+    evolved = Invoice::from_json(legacy_json)?,
+    evolved_memo = option:unwrap_or(evolved.memo, "no_memo"),
+
+    dom = json:parse(inv_json)?,
+    dom_id = json:get(dom, "id")
+        |>> option:and_then(|v| json:as_u64(v))
+        |> option:unwrap_or(0),
+    io:println("codec_id=${inv_term_ok.id},dom_id=${dom_id},evolved=${evolved.id}:${evolved_memo}"),
+
+    unit_price = decimal:parse("19.99")?,
+    tax = decimal:parse("1.655")?,
+    three = decimal:parse("3")?,
+    subtotal = decimal:multiply(unit_price, three)?,
+    gross = decimal:round(decimal:add(subtotal, tax), 2)?,
+    gross_str = decimal:format(gross)?,
+
+    big_a = bigint:parse("100000000000000000000")?,
+    big_b = bigint:from_u64(42),
+    big_str = bigint:format(bigint:multiply(big_a, big_b))?,
+
+    t_map = term:put(term:empty_map(), 'invoice_total', term:int(77))?,
+    wire = term:term_to_binary(t_map)?,
+    blocked_default = result:is_err(term:binary_to_term(clone(wire))),
+    decoded_ok = term:binary_to_term_with_atoms(wire, vec:from(['invoice_total']))?,
+    ok_val = case term:get(decoded_ok, 'invoice_total')? of
+        Some(v) -> option:unwrap_or(term:as_int(v), -1);
+        None -> -1
+    end,
+    Ok("total=${gross_str},big=${big_str},term=${ok_val},whitelist_blocked=${blocked_default}").

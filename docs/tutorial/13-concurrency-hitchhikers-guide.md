@@ -1,6 +1,6 @@
-# 第 10 章 · 并发编程漫游指南：海豚进程、邮箱与公平抢占
+# 第 13 章 · 并发编程漫游指南：海豚进程、邮箱与公平抢占
 
-> **本章源码**：`docs/tutorial/examples/ch10_concurrency_dolphins.cer`  
+> **本章源码**：`docs/tutorial/examples/ch13_concurrency_dolphins.cer`  
 > **对标《Erlang 趣学指南》**：第 10 章（10.1–10.4 并发编程漫游指南）  
 > **第二卷揭幕**：正式进入 C1M（单机百万级轻量进程）并发运行时！
 
@@ -76,7 +76,7 @@ dolphin_loop(): void ->
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch10_concurrency_dolphins.cer` 派生一只常驻海豚进程，先让它翻跟头（收到傲娇拒绝并继续存活），顺带用 `process:info(self())` 校验当前 C1M 进程槽状态，最后喂它一条鱼让它留下临别赠言并优雅退出：
+`ch13_concurrency_dolphins.cer` 派生一只常驻海豚进程，先让它翻跟头（收到傲娇拒绝并继续存活），顺带用 `process:info(self())` 校验当前 C1M 进程槽状态，最后喂它一条鱼让它留下临别赠言并优雅退出：
 
 ```cer
 dolphin_loop(): void ->
@@ -113,8 +113,8 @@ main(): String ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch10_concurrency_dolphins.cer --json
-cel run docs/tutorial/examples/ch10_concurrency_dolphins.cer --no-io --json
+cel check docs/tutorial/examples/ch13_concurrency_dolphins.cer --json
+cel run docs/tutorial/examples/ch13_concurrency_dolphins.cer --no-io --json
 ```
 
 实测输出（注意统计信息里的 `"jitFrames": "c1m-proc"`，表明已切入原生 C1M 轻量进程调度引擎！）：
@@ -138,6 +138,6 @@ cel run docs/tutorial/examples/ch10_concurrency_dolphins.cer --no-io --json
 <details>
 <summary>核对推导</summary>
 
-程序既不会崩溃，也不会永久卡死，而是在等待 1000 毫秒后体面地返回 `"dolphin swam away"`！原因有二：① 海豚进程在处理完 `'fish'` 分支后没有递归调用 `dolphin_loop()`，已经正常终止；② 在 Cel 与 Erlang 模型中，用 `!` 向一个已经死掉的 `Pid` 发信是完全合法的无操作（消息被静默丢弃），随后调用方的 `receive ... after 1000` 超时保护准时触发，将异常转化为可控返回值。到了第 12 章加上 `monitor` 后，我们甚至连这 1000 毫秒都不用傻等，海豚退出的同一微秒就能立刻收到通知！
+程序既不会崩溃，也不会永久卡死，而是在等待 1000 毫秒后体面地返回 `"dolphin swam away"`！原因有二：① 海豚进程在处理完 `'fish'` 分支后没有递归调用 `dolphin_loop()`，已经正常终止；② 在 Cel 与 Erlang 模型中，用 `!` 向一个已经死掉的 `Pid` 发信是完全合法的无操作（消息被静默丢弃），随后调用方的 `receive ... after 1000` 超时保护准时触发，将异常转化为可控返回值。到了第 15 章加上 `monitor` 后，我们甚至连这 1000 毫秒都不用傻等，海豚退出的同一微秒就能立刻收到通知！
 
 </details>

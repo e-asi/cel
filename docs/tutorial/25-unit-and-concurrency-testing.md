@@ -1,6 +1,6 @@
-# 第 22 章 · 从确定性单测到并发竞态猎杀：`test` 框架与系统测试套件
+# 第 25 章 · 从确定性单测到并发竞态猎杀：`test` 框架与系统测试套件
 
-> **本章源码**：`docs/tutorial/examples/ch22_testing_and_race_hunting.cer`  
+> **本章源码**：`docs/tutorial/examples/ch25_testing_and_race_hunting.cer`  
 > **对标《Erlang 趣学指南》**：第 24 章（EUnit 单元测试与夹具）+ 第 28 章（Common Test 系统集成测试与 `meeting` 竞态猎杀）  
 > **吸收现役课程**：全面升级原第 10 课 `boundary_test.cer`
 
@@ -18,7 +18,7 @@
 
 ### 2.1 第一层：把时钟当参数注入，用“三点边界 + 属性缩减”锁死纯规则
 
-为什么第 19 章我们要把 `jobs:advance(task, now_ms)` 设计成不自己调 `timer:unix_ms()`、而是把 `now_ms` 作为普通整数参数传进来的纯函数？**因为一旦把真实时间抽离成参数，原本需要干等几分钟且极易受机器负载抖动影响的定时测试，瞬间变成 0.01 毫秒跑完的纯算术断言！**
+为什么第 22 章我们要把 `jobs:advance(task, now_ms)` 设计成不自己调 `timer:unix_ms()`、而是把 `now_ms` 作为普通整数参数传进来的纯函数？**因为一旦把真实时间抽离成参数，原本需要干等几分钟且极易受机器负载抖动影响的定时测试，瞬间变成 0.01 毫秒跑完的纯算术断言！**
 
 针对任何有序阈值边界 `due_ms = 1250`，永远遵循**三点边界法则**：
 - **界限前 1 单位（`1249`）**：`test:assert_false(is_due(1249, 1250), "1ms before deadline")?`；
@@ -53,7 +53,7 @@
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch22_testing_and_race_hunting.cer` 在一个程序里完整跑通了三层验证金字塔：① `1249 / 1250 / 1251` 三点到期边界断言；② 30 轮带缩减器的随机自反属性验证；③ 派生 `"carla"`、`"mark"`、`"dog"` 三个并发进程同时抢订会议室三件套，并通过同步栅栏汇合校验无论谁抢赢都绝不出现资产分裂：
+`ch25_testing_and_race_hunting.cer` 在一个程序里完整跑通了三层验证金字塔：① `1249 / 1250 / 1251` 三点到期边界断言；② 30 轮带缩减器的随机自反属性验证；③ 派生 `"carla"`、`"mark"`、`"dog"` 三个并发进程同时抢订会议室三件套，并通过同步栅栏汇合校验无论谁抢赢都绝不出现资产分裂：
 
 ```cer
 is_due(now_ms: u64, due_ms: u64): bool ->
@@ -132,7 +132,7 @@ main(): Result<bool, String> ->
 同时体验单文件沙箱运行与本地多模块工程的精确过滤测试命令：
 
 ```bash
-cel run docs/tutorial/examples/ch22_testing_and_race_hunting.cer --no-io --json
+cel run docs/tutorial/examples/ch25_testing_and_race_hunting.cer --no-io --json
 cel test docs/tutorial/examples/projects/scheduler-otp-project --json
 cel test docs/tutorial/examples/projects/scheduler-otp-project --filter due_three_point --json
 ```

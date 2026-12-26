@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Automated parity & sandbox execution gate for the 25-chapter Learn You Some Cel guide:
-// 1. Verifies 25 bilingual lessons in public/guide-data.js & 25 workshops in public/guide-workshop.js.
-// 2. Verifies 1:1 source parity with docs/tutorial/examples/ch01..ch25_*.cer and existence of docs/tutorial/*.md.
+// Automated parity & sandbox execution gate for the 28-chapter Learn You Some Cel guide:
+// 1. Verifies 28 bilingual lessons in public/guide-data.js & 28 workshops in public/guide-workshop.js.
+// 2. Verifies 1:1 source parity with docs/tutorial/examples/ch01..ch28_*.cer and existence of docs/tutorial/*.md.
 // 3. Verifies every workshop reading link resolves to a real article in examples/cel-website/docs/en/<slug>.md.
-// 4. If a compiled `cel` CLI binary is provided via CEL_BIN (or found in PATH), executes all 25 lessons under `--no-io --json`.
+// 4. If a compiled `cel` CLI binary is provided via CEL_BIN (or found in PATH), executes all 28 lessons under `--no-io --json`.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -35,8 +35,8 @@ vm.runInContext(fs.readFileSync(path.join(siteRoot, "public/guide-data.js"), "ut
 vm.runInContext(fs.readFileSync(path.join(siteRoot, "public/guide-workshop.js"), "utf8"), sandbox);
 
 const lessons = sandbox.window.CelGuideLessons;
-if (!Array.isArray(lessons) || lessons.length !== 25) {
-  throw new Error(`Expected 25 lessons in CelGuideLessons, got ${lessons?.length}`);
+if (!Array.isArray(lessons) || lessons.length !== 28) {
+  throw new Error(`Expected 28 lessons in CelGuideLessons, got ${lessons?.length}`);
 }
 
 for (let i = 0; i < lessons.length; i++) {
@@ -94,7 +94,7 @@ if (celBin && fs.existsSync(celBin)) {
       throw new Error(`Execution failed for ${lesson.file}: ${out}`);
     }
   }
-  console.log(`check-tutorial: 25/25 bilingual lessons, workshops, doc links, and --no-io JIT runs PASSED.`);
+  console.log(`check-tutorial: 28/28 bilingual lessons, workshops, doc links, and --no-io JIT runs PASSED.`);
 } else {
-  console.log(`check-tutorial: 25/25 bilingual lessons, workshops, source parity, and doc links PASSED.`);
+  console.log(`check-tutorial: 28/28 bilingual lessons, workshops, source parity, and doc links PASSED.`);
 }

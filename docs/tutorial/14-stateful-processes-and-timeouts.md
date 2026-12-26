@@ -1,6 +1,6 @@
-# 第 11 章 · 有状态进程、超时与选择性接收的真相
+# 第 14 章 · 有状态进程、超时与选择性接收的真相
 
-> **本章源码**：`docs/tutorial/examples/ch11_fridge_and_timeouts.cer`  
+> **本章源码**：`docs/tutorial/examples/ch14_fridge_and_timeouts.cer`  
 > **对标《Erlang 趣学指南》**：第 11 章（11.1–11.4 多进程进阶与选择性接收）  
 > **吸收现役课程**：原第 04 课核心状态隔离思想 + 原官网第 21 课 `correlated_replies.cer`
 
@@ -90,7 +90,7 @@ found = await_take(first_req),      // 再回头领走 first_req ("tofu")！
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch11_fridge_and_timeouts.cer` 先故意往自己的信箱里塞入两条历史陈年噪声 `{'stale_noise', 1}` 和 `{'stale_noise', 2}`，随后启动冰箱存入 `"tofu"`，并发连发两笔取物请求并**故意倒序先领第二笔、再领第一笔**，最后用 `after 0` 把两条历史噪声打扫干净：
+`ch14_fridge_and_timeouts.cer` 先故意往自己的信箱里塞入两条历史陈年噪声 `{'stale_noise', 1}` 和 `{'stale_noise', 2}`，随后启动冰箱存入 `"tofu"`，并发连发两笔取物请求并**故意倒序先领第二笔、再领第一笔**，最后用 `after 0` 把两条历史噪声打扫干净：
 
 ```cer
 enum FridgeReply {
@@ -161,8 +161,8 @@ main(): String ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch11_fridge_and_timeouts.cer --json
-cel run docs/tutorial/examples/ch11_fridge_and_timeouts.cer --no-io --json
+cel check docs/tutorial/examples/ch14_fridge_and_timeouts.cer --json
+cel run docs/tutorial/examples/ch14_fridge_and_timeouts.cer --no-io --json
 ```
 
 实测结果：先等待的第二笔 `"milk"` 准确打印 `"missing"`，后领取的第一笔 `"tofu"` 毫发无损地返回 `"tofu"`：

@@ -1,6 +1,6 @@
-# 第 18 章 · 洋葱理论、错误内核与有界进程池 `ppool`
+# 第 21 章 · 洋葱理论、错误内核与有界进程池 `ppool`
 
-> **本章源码**：`docs/tutorial/examples/ch18_onion_and_ppool.cer` + 完整多模块工程 `docs/tutorial/examples/projects/ppool-project/`  
+> **本章源码**：`docs/tutorial/examples/ch21_onion_and_ppool.cer` + 完整多模块工程 `docs/tutorial/examples/projects/ppool-project/`  
 > **对标《Erlang 趣学指南》**：第 18 章（18.1–18.6 构建监督树与通用有界进程池 `ppool`）
 
 ## 1. 故事引入：无限 `spawn` 很爽，但一万个并发文件句柄会当场把操作系统呛死！
@@ -9,7 +9,7 @@
 
 我们需要一个**有界并发阀门（Bounded Process Pool，`ppool`）**：你可以给池子设定硬配额（比如最多允许 `N` 个任务同时在飞），当第 `N + 1` 个请求到来时，为调用方提供两种干净明确的工程策略：
 1. **立即非致命拒绝（`RunNow` $\rightarrow$ `Err('noalloc')`）**：适用于网关削峰限流——池子满了立刻诚实告知调用方稍后再试，**绝不因为超载就把池管理员自己炸崩溃**！
-2. **有序延迟排队（`SyncQueue`）**：利用我们在第 09 章学的双栈 FIFO 队列 `queue::Queue` 和第 14 章学的 `gen_server::From<R>` 延迟回信句柄，把超出配额的请求排进等待队列；每当有一个在飞工人完工汇报 `Cast::WorkerFinished`，立刻按先进先出顺序把等待队列头部的任务顶上去执行！
+2. **有序延迟排队（`SyncQueue`）**：利用我们在第 11 章学的双栈 FIFO 队列 `queue::Queue` 和第 17 章学的 `gen_server::From<R>` 延迟回信句柄，把超出配额的请求排进等待队列；每当有一个在飞工人完工汇报 `Cast::WorkerFinished`，立刻按先进先出顺序把等待队列头部的任务顶上去执行！
 
 而在搭建这棵监督树之前，我们必须先掌握整个 Erlang/OTP 架构学的最高心法——**错误内核（Error Kernel）与洋葱理论（Onion Theory）**。
 
@@ -45,7 +45,7 @@ Jesper Louis Andersen 与 Fred Hébert 把一个高可靠并发系统的监督�
 2. 结果 `ppool_serv` 在自己的 `init` 函数里，反过来调用 `supervisor:start_child(parent_sup, worker_sup_spec)`（向父监督器发同步消息请求动态挂载工人子监督器，并原地死等父监督器回信）！
 3. 父等子初始化完，子等父回信建孙子——**双向死锁，系统直接卡死在启动阶段！**
 
-在原书旧版 OTP 里，作者不得不发一条丑陋的 `self() ! {start_worker_sup, ...}` 自消息绕过去（还得小心别被外部请求抢先插队）；而在现代 OTP 与 Cel 中，第 14 章学到的 **`gen_server:init_continue(state, 'attach_worker_sup')`** 正是为此而生的官方解药：
+在原书旧版 OTP 里，作者不得不发一条丑陋的 `self() ! {start_worker_sup, ...}` 自消息绕过去（还得小心别被外部请求抢先插队）；而在现代 OTP 与 Cel 中，第 17 章学到的 **`gen_server:init_continue(state, 'attach_worker_sup')`** 正是为此而生的官方解药：
 - `init` 毫秒级立即返回，先把父监督器解放出来进入正常接信状态；
 - 运行时保证紧接着在第一条外部业务 `Call` 之前执行 `handle_continue('attach_worker_sup', state)`，此时再安全地完成池初始化，零死锁、零插队风险！
 
@@ -61,7 +61,7 @@ Jesper Louis Andersen 与 Fred Hébert 把一个高可靠并发系统的监督�
 
 ## 5. 完整可运行示例与本地多模块工程实验
 
-单文件沙箱版 `ch18_onion_and_ppool.cer` 构建了一个并发配额上限 `limit = 1` 的有界进程池：
+单文件沙箱版 `ch21_onion_and_ppool.cer` 构建了一个并发配额上限 `limit = 1` 的有界进程池：
 1. 第一笔 `RunNow("job_a")` 抢到唯一配额，立即受理打印 `"accepted:job_a"` 并在后台耗时执行；
 2. 趁 `job_a` 仍在飞行中，第二笔 `RunNow("job_b")` 撞上配额上限，错误内核稳如泰山，立即返回非致命限流信号打印 `"overloaded:noalloc"`；
 3. 紧接着第三笔 `SyncQueue("job_c")` 进入双栈 FIFO 等待队列，等 `job_a` 完工汇报 `Cast::WorkerFinished` 的那一刻被自动唤醒派发，最终顺利拿回 `"done:job_c"`！
@@ -213,7 +213,7 @@ main(): String ->
 运行单文件沙箱与完整多模块工程 `ppool-project` 的测试套件：
 
 ```bash
-cel run docs/tutorial/examples/ch18_onion_and_ppool.cer --no-io --json
+cel run docs/tutorial/examples/ch21_onion_and_ppool.cer --no-io --json
 cel test docs/tutorial/examples/projects/ppool-project --json
 ```
 
@@ -231,7 +231,7 @@ cel test docs/tutorial/examples/projects/ppool-project --json
 ## 6. 动手推演挑战：扩容配额与工人中途崩溃时的配额回收漏洞
 
 1. 把 `main()` 第一行 `start_link(1)` 的并发配额上限从 `1` 扩容到 `2`，第二行关于 `"job_b"` 的输出会变成什么？
-2. （高阶架构思考题）在当前的 `spawn_pool_worker` 简版实现里，工人在最后一行通过 `gen_server:cast(pool_pid, Cast::WorkerFinished)` 归还配额。万一工人在 `timer:sleep(10)` 之后执行危险用户代码时**异常崩溃了**，还没来得及发 `WorkerFinished`——`in_flight` 配额会发生什么？在工业级 `ppool` 中应该用第 12 章的什么原语堵死这处配额泄漏？
+2. （高阶架构思考题）在当前的 `spawn_pool_worker` 简版实现里，工人在最后一行通过 `gen_server:cast(pool_pid, Cast::WorkerFinished)` 归还配额。万一工人在 `timer:sleep(10)` 之后执行危险用户代码时**异常崩溃了**，还没来得及发 `WorkerFinished`——`in_flight` 配额会发生什么？在工业级 `ppool` 中应该用第 15 章的什么原语堵死这处配额泄漏？
 
 <details>
 <summary>核对推导</summary>

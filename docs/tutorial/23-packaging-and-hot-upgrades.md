@@ -1,6 +1,6 @@
-# 第 20 章 · 打包交付与在线热升级：从便携包到不停机状态迁移
+# 第 23 章 · 打包交付与在线热升级：从便携包到不停机状态迁移
 
-> **本章源码**：`docs/tutorial/examples/ch20_packaging_and_hot_upgrade.cer`  
+> **本章源码**：`docs/tutorial/examples/ch23_packaging_and_hot_upgrade.cer`  
 > **对标《Erlang 趣学指南》**：第 21 章（发布包 Release）+ 第 22 章（Process Quest 在线升级与 `relup` 地狱复盘）  
 > **吸收现役课程**：全面升级原第 11 课 `package_entry.cer`
 
@@ -46,7 +46,7 @@
 
 从中我们提炼出两条生产铁律：
 1. **绝不在需要参与热升级的受管进程里执行无限期阻塞 I/O**：网络接收循环应当使用带超时的 `tcp:accept_timeout` / `accept_or_shutdown_timeout` 或下一章的 `{active, once}` 消息驱动模式，确保进程随时能回到事件循环响应系统挂起与优雅关停信号；
-2. **非必要不滥用有状态热更**：对于无状态或已具备跨节点主备切换（第 25 章）的服务，滚动重启往往比编写复杂的双向状态迁移脚本更简单稳妥；把在线签名热升级留给真正不能断开长连接的有状态核心节点。
+2. **非必要不滥用有状态热更**：对于无状态或已具备跨节点主备切换（第 28 章）的服务，滚动重启往往比编写复杂的双向状态迁移脚本更简单稳妥；把在线签名热升级留给真正不能断开长连接的有状态核心节点。
 
 ## 4. 写给 Erlang/OTP 背景读者的升级对照
 
@@ -54,7 +54,7 @@
 
 ## 5. 完整可运行示例与本地打包交付实验
 
-在线沙箱版 `ch20_packaging_and_hot_upgrade.cer` 将 `application:args()` 入口命令解析与 `StateV1 -> StateV2` 在线状态迁移融合在一起：当命令为 `"resume"`（无命令行参数时的默认值）时，程序将内存中搭载两项旧格式二元组任务 `[{101, 1250}, {102, 1800}]` 的 `StateV1` 在线迁移为补齐了 `max_retries: 3` 和 `queue_tag: "critical"` 的 `StateV2`，并判定第 `1250` 毫秒首项任务已升级就绪：
+在线沙箱版 `ch23_packaging_and_hot_upgrade.cer` 将 `application:args()` 入口命令解析与 `StateV1 -> StateV2` 在线状态迁移融合在一起：当命令为 `"resume"`（无命令行参数时的默认值）时，程序将内存中搭载两项旧格式二元组任务 `[{101, 1250}, {102, 1800}]` 的 `StateV1` 在线迁移为补齐了 `max_retries: 3` 和 `queue_tag: "critical"` 的 `StateV2`，并判定第 `1250` 毫秒首项任务已升级就绪：
 
 ```cer
 struct StateV1 {
@@ -113,8 +113,8 @@ main(): Result<String, String> ->
 运行在线沙箱验证：
 
 ```bash
-cel run docs/tutorial/examples/ch20_packaging_and_hot_upgrade.cer --no-io --json
-cel run docs/tutorial/examples/ch20_packaging_and_hot_upgrade.cer --no-io --json -- seed
+cel run docs/tutorial/examples/ch23_packaging_and_hot_upgrade.cer --no-io --json
+cel run docs/tutorial/examples/ch23_packaging_and_hot_upgrade.cer --no-io --json -- seed
 ```
 
 默认无参运行输出 `"resume\n"` 并返回 `Ok("critical:ready")`；带上 `-- seed` 参数运行则输出 `"seed\n"` 并返回 `Ok("seeded-v2")`。
@@ -131,7 +131,7 @@ cel run /tmp/scheduler_otp.cps --allow-io --io-root /tmp --json -- resume packag
 
 ## 6. 动手推演挑战：未知命令行参数与源版本失配
 
-1. 在本地终端运行 `cel run docs/tutorial/examples/ch20_packaging_and_hot_upgrade.cer --no-io --json -- pause`（传入陌生子命令 `pause`），`stdout` 与 `result` 分别是什么？
+1. 在本地终端运行 `cel run docs/tutorial/examples/ch23_packaging_and_hot_upgrade.cer --no-io --json -- pause`（传入陌生子命令 `pause`），`stdout` 与 `result` 分别是什么？
 2. 如果在在线编辑器中把 `StateV1 { schema: 1, ... }` 里的 `schema` 改成 `99`（模拟不小心在已经是新版的内存上重复跑了 v1 迁移函数），`code_change_v1_to_v2` 的哪一道防线会生效？
 
 <details>

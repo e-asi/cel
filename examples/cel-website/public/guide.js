@@ -4,12 +4,12 @@
   const copy = {
     zh: {
       title: "Cel 趣学指南",
-      intro: "全书五卷共 {total} 课。从不可变算式、编译期静态类型与零拷贝所有权出发，历经 C1M 百万级轻量进程、OTP 单态化 GenServer 与监督树、在线热升级与 {active, once} 套接字流控，直至构建出跨节点自动故障切换与接管的分布式任务调度系统。",
+      intro: "全书五卷共 {total} 课。从不可变算式、现代语法糖、编译期静态类型、零拷贝所有权与全部标准库数据结构 API 出发，历经 C1M 百万级轻量进程、OTP 单态化 GenServer 与监督树、在线热升级与 {active, once} 套接字流控，直至构建出跨节点自动故障切换与接管的分布式任务调度系统。",
       start: "开始第一课",
       resume: "继续第 {n} 课",
       catalog: "课程目录",
       lesson: "第 {n} 课",
-      stages: ["第一卷 · 函数式与静态基石", "第二卷 · C1M 并发与容错", "第三卷 · OTP 行为与监督树", "第四卷 · 发布、热更、网络与测试", "第五卷 · 共享存储与分布式高可用"],
+      stages: ["第一卷 · 函数式、现代语法与全数据结构 API", "第二卷 · C1M 并发与容错", "第三卷 · OTP 行为与监督树", "第四卷 · 发布、热更、网络与测试", "第五卷 · 共享存储与分布式高可用"],
       cool: "保持冷静 · 工程边界",
       practice: "动手练习",
       expected: "查看预期结果",
@@ -27,12 +27,12 @@
     },
     en: {
       title: "Learn You Some Cel",
-      intro: "A five-part, {total}-lesson progressive course. Start with immutable expressions, static algebraic types, and zero-copy ownership; master C1M lightweight processes, monomorphized OTP GenServers, supervision trees, live upgrades, and {active, once} socket backpressure; and finish with an active-standby distributed task scheduler.",
+      intro: "A five-part, {total}-lesson progressive course. Master immutable expressions, modern ergonomic syntax, static algebraic types, zero-copy ownership, and every standard data structure API; advance through C1M lightweight processes, monomorphized OTP GenServers, supervision trees, live upgrades, and {active, once} socket backpressure; and finish with an active-standby distributed task scheduler.",
       start: "Start lesson 01",
       resume: "Continue lesson {n}",
       catalog: "Course contents",
       lesson: "Lesson {n}",
-      stages: ["Part I · Functional & Static Foundations", "Part II · C1M Concurrency & Faults", "Part III · OTP Behaviours & Supervision", "Part IV · Releases, Sockets & Testing", "Part V · Shared Tables & Distribution"],
+      stages: ["Part I · Syntax, Ownership & All Data Structures", "Part II · C1M Concurrency & Faults", "Part III · OTP Behaviours & Supervision", "Part IV · Releases, Sockets & Testing", "Part V · Shared Tables & Distribution"],
       cool: "Keep It Cool · Engineering Boundaries",
       practice: "Try it yourself",
       expected: "Show expected result",
@@ -49,7 +49,7 @@
       return: "Back to the course"
     }
   };
-  const stages = [[0, 9], [9, 13], [13, 19], [19, 22], [22, lessons.length]];
+  const stages = [[0, 12], [12, 16], [16, 22], [22, 25], [25, lessons.length]];
   const lastLessonKey = "cel.website.guide.last";
   const number = i => String(i + 1).padStart(2, "0");
   const href = (lang, index) => "#/" + lang + "/learn" + (index === undefined ? "" : "/" + number(index));

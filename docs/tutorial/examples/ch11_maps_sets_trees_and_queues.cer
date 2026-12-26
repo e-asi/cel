@@ -1,0 +1,81 @@
+struct TaskMeta {
+    id: u64,
+    status: String = "pending",
+    retries: u64 = 0,
+}
+
+struct RouteKey {
+    method: String,
+    path: String,
+}
+
+describe_stock(item: atom, stock: Map<atom, i64>): String ->
+    case stock.get(item) of
+        Some(0) -> "sold_out";
+        Some(n) -> "in_stock(${n})";
+        None -> "unlisted"
+    end.
+
+collect_gb_keys(it0: gb_trees::Iterator<i64, String>): Vec<i64> ->
+    acc: Vec<i64> = vec:new(),
+    cur = it0,
+    while true {
+        case gb_trees:next(cur) of
+            Some({k, _, next_it}) ->
+                acc.push(k),
+                cur = next_it;
+            None ->
+                break
+        end
+    },
+    acc.
+
+main(): Result<String, String> ->
+    m0 = TaskMeta { id: 7 },
+    m1 = TaskMeta { status: "running", retries: m0.retries + 1, ..m0 },
+
+    stock: Map<atom, i64> = #{'tea' => 0, 'coffee' => 3},
+    stock.put('cocoa', 5),
+    s_tea = describe_stock('tea', clone(stock)),
+    s_water = describe_stock('water', stock),
+
+    routes: Map<RouteKey, i64> = maps:new(),
+    routes.put(RouteKey { method: "GET", path: "/tasks" }, 10),
+    routes = maps:update_with(routes, RouteKey { method: "GET", path: "/tasks" }, |n| n + 5, 0),
+    hits = maps:get_or(routes, RouteKey { method: "GET", path: "/tasks" }, 0),
+    io:println("${m1.status}:${s_tea}/${s_water}:hits=${hits}"),
+
+    props: Vec<{atom, String}> = vec_from([{'tag', "core"}, {'mode', "fast"}, {'tag', "otp"}]),
+    all_tags = proplists:get_all_values(clone(props), 'tag'),
+    mode = proplists:get_value(props, 'mode', "safe"),
+
+    s_a = sets:from_list(vec_from(["db", "cache", "rpc"])),
+    s_b = sets:from_list(vec_from(["cache", "rpc", "metrics"])),
+    common_set = sets:intersection(s_a, s_b),
+    os_a = ordsets:from_list(vec_from([30, 10, 20])),
+    os_b = ordsets:add_element(ordsets:from_list(vec_from([20, 40])), 10),
+    os_diff = ordsets:subtract(os_a, os_b),
+    io:println("tags=${all_tags.len()},mode=${mode},common=${sets:size(common_set)},diff_first=${os_diff[0]}"),
+
+    t0: gb_trees::Tree<i64, String> = gb_trees:empty(),
+    t1 = gb_trees:enter(gb_trees:enter(gb_trees:enter(t0, 30, "low"), 10, "urgent"), 20, "normal"),
+    t2 = gb_trees:delete_any(t1, 99),
+    ordered_keys = collect_gb_keys(gb_trees:iterator(clone(t2))),
+    empty_t1: tree::Tree<i64> = tree:new(),
+    empty_t2: tree::Tree<i64> = tree:new(),
+    empty_t3: tree::Tree<i64> = tree:new(),
+    b_leaf = tree:node(5, empty_t1, empty_t2)?,
+    b_root = tree:node(10, b_leaf, empty_t3)?,
+    b_sum = tree:fold(b_root, 0, |acc: i64, v: i64| acc + v)?,
+
+    q0: queue::Queue<i64> = queue:new(),
+    q1 = queue:in_r(queue:in_back(queue:in_back(q0, 20), 30), 10),
+    {front_opt, q2} = queue:out(q1),
+    front_val = front_opt ?? -1,
+    rear_val = queue:peek_r(q2) ?? -1,
+
+    st0: stack::Stack<String> = stack:new(),
+    st1 = stack:push(stack:push(st0, "step1"), "step2"),
+    {_, top_opt} = stack:pop(st1),
+    top_val = top_opt ?? "none",
+    Ok("gb_first=${ordered_keys[0]},tree_sum=${b_sum},q=${front_val}..${rear_val},top=${top_val}").

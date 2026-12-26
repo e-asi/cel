@@ -1,6 +1,6 @@
-# 第 16 章 · 事件解耦与广播：冰壶记分牌、`pg` 进程组与结构化 `logger`
+# 第 19 章 · 事件解耦与广播：冰壶记分牌、`pg` 进程组与结构化 `logger`
 
-> **本章源码**：`docs/tutorial/examples/ch16_event_pg_and_logger.cer`  
+> **本章源码**：`docs/tutorial/examples/ch19_event_pg_and_logger.cer`  
 > **对标《Erlang 趣学指南》**：第 16 章（16.1–16.3 事件处理器与冬奥冰壶记分牌）
 
 ## 1. 故事引入：冬奥会冰壶场馆记分牌，为什么不能让一个慢记者拖垮全场大屏幕？
@@ -61,7 +61,7 @@ end
 
 `persistent_term` 的读路径之所以能做到零锁免拷贝，代价是**每次 `put` 更新或 `erase` 删除已有键时，运行时都需要做一次重量级的全局安全发布同步**。记住黄金分界线：
 - **启动后几乎不变的全局配置、路由规则表、动态日志级别开关** $\rightarrow$ 用 `persistent_term`；
-- **每秒成百上千次更新的实时比分、会话计数、动态缓存** $\rightarrow$ 用独立进程状态或第 23 章的 `ets` 并发共享表！
+- **每秒成百上千次更新的实时比分、会话计数、动态缓存** $\rightarrow$ 用独立进程状态或第 26 章的 `ets` 并发共享表！
 
 ## 4. 写给 Erlang/OTP 背景读者的升级对照
 
@@ -69,7 +69,7 @@ end
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch16_event_pg_and_logger.cer` 搭建了冬奥冰壶 1 号赛道的实时播报总线：先将场馆大屏幕 `board` 与媒体流 `feed` 加入 `'curling_bus'` 的 `"rink_1"` 进程组，第一轮广播扇出给 `2` 位观众；随后模拟媒体流 `feed` 断网崩溃，验证第二轮广播自动收敛为 `1` 位健康观众且场馆大屏幕丝毫不受牵连，同时输出受 `persistent_term` 门控的结构化日志并收回全场总比分 `{2, 1}`：
+`ch19_event_pg_and_logger.cer` 搭建了冬奥冰壶 1 号赛道的实时播报总线：先将场馆大屏幕 `board` 与媒体流 `feed` 加入 `'curling_bus'` 的 `"rink_1"` 进程组，第一轮广播扇出给 `2` 位观众；随后模拟媒体流 `feed` 断网崩溃，验证第二轮广播自动收敛为 `1` 位健康观众且场馆大屏幕丝毫不受牵连，同时输出受 `persistent_term` 门控的结构化日志并收回全场总比分 `{2, 1}`：
 
 ```cer
 scoreboard_subscriber(report_to: Pid, tag: String): void ->
@@ -128,8 +128,8 @@ main(): Result<{u64, u64}, String> ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch16_event_pg_and_logger.cer --json
-cel run docs/tutorial/examples/ch16_event_pg_and_logger.cer --no-io --json
+cel check docs/tutorial/examples/ch19_event_pg_and_logger.cer --json
+cel run docs/tutorial/examples/ch19_event_pg_and_logger.cer --no-io --json
 ```
 
 实测输出：两次扇出人数精确从 `2` 自动降至 `1`，打印结构化日志 `[INFO] [curling] end_scored rink=1`，并返回场馆大屏幕记下的最终比分 `Ok(["2", "1"])`：

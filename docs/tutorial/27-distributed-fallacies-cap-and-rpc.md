@@ -1,6 +1,6 @@
-# 第 24 章 · 黑暗森林里的分布式编程：八大谬误、CAP 与安全集群互联
+# 第 27 章 · 黑暗森林里的分布式编程：八大谬误、CAP 与安全集群互联
 
-> **本章源码**：`docs/tutorial/examples/ch24_distributed_cap_and_erpc.cer`  
+> **本章源码**：`docs/tutorial/examples/ch27_distributed_cap_and_erpc.cer`  
 > **对标《Erlang 趣学指南》**：第 26 章（26.1–26.11 分布式编程、僵尸幸存者营地、八大谬误、CAP 与远程调用）
 
 ## 1. 故事引入：僵尸危机爆发后的三个幸存者营地，对讲机没声音到底是死了还是进隧道了？
@@ -62,7 +62,7 @@ $$\text{Quorum}(N) = \lfloor N / 2 \rfloor + 1$$
 
 ## 5. 完整可运行示例与本地集群实验
 
-在线沙箱版 `ch24_distributed_cap_and_erpc.cer` 在 `--no-io` 隔离环境中完整复现了 `erpc` 双重安全门禁与三营地网络分区 Quorum 投票：
+在线沙箱版 `ch27_distributed_cap_and_erpc.cer` 在 `--no-io` 隔离环境中完整复现了 `erpc` 双重安全门禁与三营地网络分区 Quorum 投票：
 1. 只向外部授权开放 `'camp_rpc':'ping_score'/2` 以及 `['survivor_ok', 'heartbeat']` 两个合法原子；
 2. 验证合法调用拿到 `42` 分，而企图越权偷调未导出内部函数 `'secret_hatch'` 或塞入陌生原子 `'untrusted_atom'` 均被当场拒之门外；
 3. 在 `[true, true, false]`（Charlie 营地断网失联）的三节点分区现场，计算法定门槛 `quorum_size(3) = 2`，实收 `2` 票存活确认，满足多数派安全放行：
@@ -123,8 +123,8 @@ main(): Result<{i64, bool, bool}, String> ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch24_distributed_cap_and_erpc.cer --json
-cel run docs/tutorial/examples/ch24_distributed_cap_and_erpc.cer --no-io --json
+cel check docs/tutorial/examples/ch27_distributed_cap_and_erpc.cer --json
+cel run docs/tutorial/examples/ch27_distributed_cap_and_erpc.cer --no-io --json
 ```
 
 实测输出：打印法定票数 `2`、实得票数 `2`，返回 `Ok(["42", true, true])`：

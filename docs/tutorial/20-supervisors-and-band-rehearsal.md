@@ -1,6 +1,6 @@
-# 第 17 章 · 谁来监督监督者：故障隔离策略与暴躁乐队排练
+# 第 20 章 · 谁来监督监督者：故障隔离策略与暴躁乐队排练
 
-> **本章源码**：`docs/tutorial/examples/ch17_band_supervisors.cer`  
+> **本章源码**：`docs/tutorial/examples/ch20_band_supervisors.cer`  
 > **对标《Erlang 趣学指南》**：第 17 章（17.1–17.4 监督者原理与摇滚乐队 `band_supervisor` 实战）  
 > **吸收现役课程**：全面升级原第 07 课 `supervised_worker.cer`
 
@@ -53,7 +53,7 @@
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch17_band_supervisors.cer` 正面对比了两位性格截然不同的乐队领队：
+`ch20_band_supervisors.cer` 正面对比了两位性格截然不同的乐队领队：
 1. **宽容领队 `CalmBandSup`（`OneForOne`）**：主唱唱了 `2` 句、鼓手敲了 `1` 下，接着鼓手敲断琴弦除零崩溃；监督器原地拉起新鼓手后，主唱的进度依然完好保留在 `2`，新鼓手归零为 `0`（返回 `[2, 0]`）；
 2. **暴躁领队 `AngryBandSup`（`OneForAll`）**：同样主唱先唱了 `2` 句、鼓手崩溃；暴躁领队一挥手把无辜的主唱也连坐重启，两人进度双双清零回到 `[0, 0]`！
 
@@ -138,8 +138,8 @@ main(): {Vec<u64>, Vec<u64>} ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch17_band_supervisors.cer --json
-cel run docs/tutorial/examples/ch17_band_supervisors.cer --no-io --json
+cel check docs/tutorial/examples/ch20_band_supervisors.cer --json
+cel run docs/tutorial/examples/ch20_band_supervisors.cer --no-io --json
 ```
 
 实测结果清晰对比了 `OneForOne` 的 `["2", "0"]` 与 `OneForAll` 的 `["0", "0"]`：

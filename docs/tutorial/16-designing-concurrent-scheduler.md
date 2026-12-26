@@ -1,6 +1,6 @@
-# 第 13 章 · 手搓第一个并发应用：定时提醒与任务调度器初版
+# 第 16 章 · 手搓第一个并发应用：定时提醒与任务调度器初版
 
-> **本章源码**：`docs/tutorial/examples/ch13_concurrent_scheduler_v1.cer`  
+> **本章源码**：`docs/tutorial/examples/ch16_concurrent_scheduler_v1.cer`  
 > **对标《Erlang 趣学指南》**：第 13 章（13.1–13.8 设计并发应用程序 `evserv`）  
 > **吸收现役课程**：原第 04 课 `task_scheduler.cer` + 原第 05 课 `alarm.cer`  
 > **主线项目第一次大集结**：用纯 C1M 进程与单调时间轮，从零跑通完整的“订阅 — 定时登记 — 幂等取消 — 到点推送 — 优雅停机”闭环！
@@ -34,7 +34,7 @@
           │ <───────────────────────────────────────────── │ (从定时器表移除并推送通知)
 ```
 
-把每条同步请求都带上 `{from, req_ref, ...}`，让客户端辅助函数 `rpc_schedule` 与 `rpc_cancel` 只匹配 `{^r, ...}`——我们在第 11 章学到的防串包封装立刻派上了用场。
+把每条同步请求都带上 `{from, req_ref, ...}`，让客户端辅助函数 `rpc_schedule` 与 `rpc_cancel` 只匹配 `{^r, ...}`——我们在第 14 章学到的防串包封装立刻派上了用场。
 
 ### 2.2 接入单调时间轮：`timer:send_after` 与幂等 `timer:cancel`
 
@@ -68,11 +68,11 @@
 
 ## 4. 写给 Erlang/OTP 背景读者的升级对照
 
-- **无需为每个待办任务派生一个空睡子进程**：原书 `evserv` 为了绕过 `after` 限制，每登记一个事件都要 `spawn_link` 一个专门在 `receive after` 里睡觉的子进程 `event`；而在 Cel 中，单进程直接配合运行时 `timer:send_after` 时间轮即可管理成千上万个独立 `TimerRef`，内存与调度开销更低，当然你也可以像第 18 章那样按需为重耗时任务执行单独派生工作进程。
+- **无需为每个待办任务派生一个空睡子进程**：原书 `evserv` 为了绕过 `after` 限制，每登记一个事件都要 `spawn_link` 一个专门在 `receive after` 里睡觉的子进程 `event`；而在 Cel 中，单进程直接配合运行时 `timer:send_after` 时间轮即可管理成千上万个独立 `TimerRef`，内存与调度开销更低，当然你也可以像第 21 章那样按需为重耗时任务执行单独派生工作进程。
 
 ## 5. 完整可运行示例与 CLI 实验
 
-`ch13_concurrent_scheduler_v1.cer` 构建了完整的初版纯 C1M 进程调度器：客户端先订阅通知，连续登记 20 毫秒后触发的任务 `1` 和 60 秒后触发的任务 `2`，对任务 `2` 连续执行两次取消（验证首次成功、二次幂等返回 `false`），等待任务 `1` 准时到点投递 `{'task_due', 1}`，最后发送 `'shutdown'` 握手优雅停机：
+`ch16_concurrent_scheduler_v1.cer` 构建了完整的初版纯 C1M 进程调度器：客户端先订阅通知，连续登记 20 毫秒后触发的任务 `1` 和 60 秒后触发的任务 `2`，对任务 `2` 连续执行两次取消（验证首次成功、二次幂等返回 `false`），等待任务 `1` 准时到点投递 `{'task_due', 1}`，最后发送 `'shutdown'` 握手优雅停机：
 
 ```cer
 as_ref(r: Ref): Ref -> r.
@@ -156,8 +156,8 @@ main(): Result<Vec<u64>, String> ->
 运行验证：
 
 ```bash
-cel check docs/tutorial/examples/ch13_concurrent_scheduler_v1.cer --json
-cel run docs/tutorial/examples/ch13_concurrent_scheduler_v1.cer --no-io --json
+cel check docs/tutorial/examples/ch16_concurrent_scheduler_v1.cer --json
+cel run docs/tutorial/examples/ch16_concurrent_scheduler_v1.cer --no-io --json
 ```
 
 实测结果：打印 `"cancel-once-ok"`，任务 `2` 被干净拦截，仅任务 `1` 准时触发并返回 `Ok(["1"])`：
