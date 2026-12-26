@@ -1,7 +1,7 @@
 // Synchronous native entry: recursive data and statically selected trait calls.
 enum Tree{Leaf(u64),Branch(Children)}
 struct Children{left:Heap<Tree>,right:Heap<Tree>}
-trait Total{total(value:Self): Result<u64,String>;}
+trait Total{total(value:Self): Result<u64,String>.}
 impl Total for Heap<Tree>{
     total(value:Self): Result<u64,String> ->
         case heap_unbox(value)? of

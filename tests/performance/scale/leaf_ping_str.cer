@@ -1,9 +1,9 @@
 //! Leaf actor with String payload for idle RSS reclaim benchmark.
 
 actor Leaf {
-    state { v: u64 = 0; }
-    on Ping(x: u64, s: String) -> u64 {
-        state.v = x;
-        return state.v;
-    }
+    state { v: u64 = 0 }
+    Ping(x: u64, s: String): u64 ->
+        state.v = x,
+        return state.v
+    .
 }

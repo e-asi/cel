@@ -1,4 +1,4 @@
-module examples.actor.recursive_transaction;
+module examples.actor.recursive_transaction.
 
 // Experimental native Actor transactional state output profile.
 // Every Handler invocation produces the reply and ALL state fields
@@ -9,7 +9,7 @@ module examples.actor.recursive_transaction;
 
 actor Inbox {
     state {
-        last:Option<Result<u64,bool>>=None()
+        last:Option<Result<u64,bool>>=None(),
         enabled:bool=false
     }
 

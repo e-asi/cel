@@ -1,7 +1,7 @@
 //! 仿 Erlang `logger` 的分级与结构化日志模块，支持按级别分流到输出设备。
 module logger.
-import io;
-import file;
+import io.
+import file.
 export_all.
 
 /// DEBUG 级别（10）。
@@ -105,7 +105,7 @@ log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): b
     if level < global_level() -> return false end,
     obj = build_json_obj(level, tag, msg, fields),
     case get_process_metadata() of
-        Ok(meta) -> { if (json:size(meta) ?? 0) > 0 -> begin maps:put(obj, "meta", meta); end end };
+        Ok(meta) -> { if (json:size(meta) ?? 0) > 0 -> begin maps:put(obj, "meta", meta) end end };
         Err(_) -> {}
     end,
     result:unwrap_or(emit_raw(level, json:stringify(json:object(obj))), false).
@@ -253,20 +253,20 @@ emit(level: u64, line: String): Result<bool,String> ->
     emit_raw(level, line).
 
 /// 校验字符串是否为指定长度的十六进制串且不全为 0。
-fn is_valid_hex_id(value: String, expected_len: u64) -> bool {
-    if string:len(value) != expected_len -> return false end;
-    bytes = binary:from_utf8(value);
-    all_zero: bool = true;
-    i: u64 = 0;
+is_valid_hex_id(value: String, expected_len: u64): bool ->
+    if string:len(value) != expected_len -> return false end,
+    bytes = binary:from_utf8(value),
+    all_zero: bool = true,
+    i: u64 = 0,
     while i < expected_len {
         b = bytes[i],
         is_hex = (b >= 48 andalso b <= 57) orelse (b >= 97 andalso b <= 102) orelse (b >= 65 andalso b <= 70),
         if not is_hex -> return false end,
         all_zero = if b != 48 -> false; _ -> all_zero end,
         i += 1
-    }
-    return all_zero == false;
-}
+    },
+    return all_zero == false
+.
 
 /// 构造 W3C `traceparent` 头（`00-<32hex>-<16hex>-<01|00>`）。
 traceparent_format(trace_id: String, span_id: String, sampled: bool): Result<String, String> ->

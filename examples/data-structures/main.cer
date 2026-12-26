@@ -1,11 +1,11 @@
 module main.
-import bigint;
-import decimal;
-import list;
-import queue;
-import sets;
-import stack;
-import tree;
+import bigint.
+import decimal.
+import list.
+import queue.
+import sets.
+import stack.
+import tree.
 
 main(): Result<String, String> ->
     queue: queue::Queue<u64> = queue:new(),

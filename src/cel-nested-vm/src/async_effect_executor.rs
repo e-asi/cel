@@ -191,7 +191,7 @@ mod tests{
     use crate::async_wake::{AsyncWakeTask,AsyncOutcome,AsyncWakeError};
 
     fn task(waits:&Arc<WaitRegistry>,namespace:u64)->Arc<AsyncWakeTask>{
-        let ast=parse("async fn query()->i64{n:i64=await fetch();return n;}")
+        let ast=parse("async query():i64 -> n:i64=await fetch(),return n.")
             .unwrap();
         let Item::Function(function)=&ast.items[0] else{panic!();};
         AsyncWakeTask::new(waits,Arc::new(CodeImage::new(

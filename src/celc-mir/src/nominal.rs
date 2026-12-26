@@ -311,7 +311,12 @@ impl Registry{
 pub fn prepare(p:&Program)->Result<Program>{Ok(prepare_registered(p)?.0)}
 pub fn prepare_registered(p:&Program)->Result<(Program,Registry)>{
  if p.items.iter().any(|i|matches!(i,Item::Function(f)if heap::operation(&f.name))){return fail("Heap operation names are reserved");}
- let prepared=crate::traits::lower(p)?;let p=&prepared;validate_templates(p)?;let mut actors=Vec::<Actor>::new();
+ let normalized=celc_parser::local_infer::normalize_program(p);
+ let p=normalized.as_ref().unwrap_or(p);
+ let prepared=crate::traits::lower(p)?;
+ let normalized_after_traits=celc_parser::local_infer::normalize_program(&prepared);
+ let p=normalized_after_traits.as_ref().unwrap_or(&prepared);
+ validate_templates(p)?;let mut actors=Vec::<Actor>::new();
  loop{let mut source=p.clone();source.items.extend(actors.iter().cloned().map(Item::Actor));
   let specialized=specialize_inner(&source)?;let mut expansion=Expansion::new(p);let mut result=expansion.finish(&specialized)?;result.traits.clear();result.impls.clear();
   let mut added=false;for a in expansion.actors{if !actors.iter().any(|old|old.name==a.name){actors.push(a);added=true;}}

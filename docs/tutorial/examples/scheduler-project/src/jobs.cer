@@ -1,4 +1,4 @@
-module jobs;
+module jobs.
 export [Outcome, Task, decide/2, index_of/2, active/1, advance/2].
 
 enum Outcome { Complete, Retry(i64), Failed(String) }
@@ -9,38 +9,38 @@ struct Task {
     status: String
 }
 
-perform(id: u64, attempt: u64) -> Result<u64, String> {
-    if id == 2 andalso attempt == 1 -> return Err("temporary failure"); end
-    if id == 3 -> return Err("task failed"); end
-    return Ok(id);
-}
+perform(id: u64, attempt: u64): Result<u64, String> ->
+    if id == 2 andalso attempt == 1 -> return Err("temporary failure") end,
+    if id == 3 -> return Err("task failed") end,
+    return Ok(id)
+.
 
-decide(id: u64, attempt: u64) -> Outcome {
+decide(id: u64, attempt: u64): Outcome ->
     return case perform(id, attempt) of
         Ok(_) -> Outcome::Complete;
         Err(reason) -> if attempt < 2 -> Outcome::Retry(50); _ -> Outcome::Failed(reason) end
-    end;
-}
+    end
+.
 
-index_of(tasks: Vec<Task>, id: u64) -> Option<u64> {
-    index: u64 = 0;
+index_of(tasks: Vec<Task>, id: u64): Option<u64> ->
+    index: u64 = 0,
     for task in tasks {
-        if task.id == id -> return Some(index); end
-        index += 1;
-    }
-    return None;
-}
+        if task.id == id -> return Some(index) end,
+        index += 1
+    },
+    return None
+.
 
-active(task: Task) -> bool {
-    return str_eq(task.status, "pending");
-}
+active(task: Task): bool ->
+    return str_eq(task.status, "pending")
+.
 
-advance(task: Task, now_ms: i64) -> Task {
-    if not active(clone(task)) orelse now_ms < task.due_ms -> return task; end
-    attempt = task.attempts + 1;
+advance(task: Task, now_ms: i64): Task ->
+    if not active(clone(task)) orelse now_ms < task.due_ms -> return task end,
+    attempt = task.attempts + 1,
     return case decide(task.id, attempt) of
         Outcome::Complete -> Task { attempts: attempt, status: "done", ..task };
         Outcome::Retry(delay) -> Task { due_ms: now_ms + delay, attempts: attempt, ..task };
         Outcome::Failed(_) -> Task { attempts: attempt, status: "failed", ..task }
-    end;
-}
+    end
+.

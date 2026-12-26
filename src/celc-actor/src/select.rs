@@ -58,23 +58,24 @@ impl Expansion{
   let result=output.clone().unwrap_or_else(||plain("bool"));
   let task_prefix=if self.in_shell_entry{SHELL_TASK_PREFIX}else{"__cel_select_Task"};
   let actor=format!("{task_prefix}{id}");let helper=format!("{PREFIX}run{id}");
-  let mut handlers=Vec::new();let mut parameters=Vec::new();let mut values=Vec::new();let mut statements=String::new();
+  let mut handlers=Vec::new();let mut parameters=Vec::new();let mut values=Vec::new();let mut statements=Vec::new();
   for(index,branch)in branches.into_iter().enumerate(){
    let name=format!("Branch{index}");let params=branch.params.iter().enumerate().map(|(n,ty)|Parameter{name:format!("p{n}"),ty:ty.clone()}).collect::<Vec<_>>();
    let body=if output.is_some(){vec![S::Return(Some(branch.body))]}else{vec![S::Expr(branch.body),S::Return(Some(E::Boolean(true)))]};
    handlers.push(Function{name:name.clone(),type_params:vec![],type_bounds:vec![],where_clause:vec![],is_async:true,public:false,message_id:Some(index as u32+1),params,output:Some(result.clone()),body});
    let mut names=Vec::new();
    for(ty,arg)in branch.params.into_iter().zip(branch.args){let name=format!("input{}",parameters.len());names.push(name.clone());parameters.push(Parameter{name,ty});values.push(arg);}
-   statements.push_str(&format!("task{index}:ActorRef<{actor}>=await spawn_scoped({actor});reply{index}:Ref=await request(task{index},{actor}::{name}({}));\n",names.join(",")));
+   statements.push(format!("task{index}:ActorRef<{actor}>=await spawn_scoped({actor}), reply{index}:Ref=await request(task{index},{actor}::{name}({}))",names.join(",")));
   }
   let keys=(0..args.len()).map(|n|format!("reply{n}")).collect::<Vec<_>>().join(",");
-  statements.push_str(&format!("keys:Vec<Ref>=vec_from([{keys}]);selected:u64=0;case await wait_any(keys,18446744073709551615) of Ok(value) -> begin case value of Some(index) -> begin selected=index; end; None -> begin assert(false); end end end; Err(error) -> begin assert(false); end end\n"));
-  let stop=(0..args.len()).map(|n|format!("await cancel_request(reply{n});await stop(task{n},{actor});")).collect::<String>();
+  statements.push(format!("keys:Vec<Ref>=vec_from([{keys}]), selected:u64=0, case await wait_any(keys,18446744073709551615) of Ok(value) -> begin case value of Some(index) -> begin selected=index end; None -> begin assert(false) end end end; Err(error) -> begin assert(false) end end"));
+  let stop=(0..args.len()).map(|n|format!("await cancel_request(reply{n}), await stop(task{n},{actor}), ")).collect::<String>();
   // Parse a typed function scaffold, then replace its placeholder result type
   // with the exact recursive type. No user expression is string-interpolated.
-  for index in 0..args.len(){statements.push_str(&format!("if selected=={index} -> begin value:__SelectResult=await task_result(reply{index},{actor}::Branch{index});await adopt_scoped(task{index},{actor});{stop}{} end end\n",if output.is_some(){"return value;"}else{"return;"}));}
-  statements.push_str(&format!("assert(false);{}",if output.is_some(){format!("return await task_result(reply0,{actor}::Branch0);")}else{"return;".into()}));
-  let scaffold=format!("async fn {helper}(){}{{{statements}}}",if output.is_some(){"->__SelectResult"}else{""});
+  for index in 0..args.len(){statements.push(format!("if selected=={index} -> begin value:__SelectResult=await task_result(reply{index},{actor}::Branch{index}), await adopt_scoped(task{index},{actor}), {stop}{} end end",if output.is_some(){"return value"}else{"return"}));}
+  statements.push(format!("assert(false), {}",if output.is_some(){format!("return await task_result(reply0,{actor}::Branch0)")}else{"return".into()}));
+  let body_src=statements.join(",\n");
+  let scaffold=format!("async {helper}(){} ->\n{body_src}.",if output.is_some(){":__SelectResult"}else{""});
   let parsed=celc_parser::parse(&scaffold).map_err(|e|CodegenError(format!("select scaffold: {e:?}")))?;
   let Item::Function(mut function)=parsed.items.into_iter().next().unwrap()else{unreachable!()};
   fn replace(body:&mut [S],ty:&Type){for statement in body{match statement{S::Let{ty:Some(found),..}if found.name=="__SelectResult"=>*found=ty.clone(),S::If{then_body,else_body,..}=>{replace(then_body,ty);replace(else_body,ty);},_=>{}}}}

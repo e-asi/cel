@@ -23,9 +23,9 @@ main(): i64 ->
         Some(inner) -> begin
             case inner of
                 Ok(number) -> begin
-                    if number!=18446744073709551615  -> return 41 end
-                    if difference(12)!=5  -> return 42 end
-                    return 0;
+                    if number!=18446744073709551615  -> return 41 end,
+                    if difference(12)!=5  -> return 42 end,
+                    return 0
                 end;
                 Err(reason) -> return 43
             end

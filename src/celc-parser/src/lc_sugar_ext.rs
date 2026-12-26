@@ -120,12 +120,12 @@ impl Parser<'_> {
         })
     }
 
-    /// LC-14: Check whether current token starts a contextual `defer` statement.
-    pub(super) fn starts_defer_statement(&self) -> bool {
-        if !matches!(&self.current().kind, Kind::Ident(s) if s == "defer") {
+    /// LC-14: Check whether token at `pos` starts a contextual `defer` statement.
+    pub(super) fn starts_defer_statement_at(&self, pos: usize) -> bool {
+        if !matches!(self.tokens.get(pos).map(|t| &t.kind), Some(Kind::Ident(s)) if s == "defer") {
             return false;
         }
-        match self.tokens.get(self.pos + 1).map(|t| &t.kind) {
+        match self.tokens.get(pos + 1).map(|t| &t.kind) {
             None | Some(Kind::Eof) => false,
             Some(Kind::Symbol(s))
                 if matches!(
@@ -137,6 +137,9 @@ impl Parser<'_> {
             }
             _ => true,
         }
+    }
+    pub(super) fn starts_defer_statement(&self) -> bool {
+        self.starts_defer_statement_at(self.pos)
     }
 
     /// LC-14: Parse `defer { ... }` / `defer begin ... end` / `defer <expr>;`
@@ -732,9 +735,9 @@ mod cleanup_tests{
     #[test]
     fn cleanup_cannot_escape_the_enclosing_function_or_loop(){
         for source in [
-            "f(): i64 -> defer begin return 1; end, 2.",
+            "f(): i64 -> defer begin return 1 end, 2.",
             "f(): Option<i64> -> defer Some(1)?, Some(2).",
-            "f(): i64 -> defer begin break; end, 2.",
+            "f(): i64 -> defer begin break end, 2.",
         ]{
             let errors=parse(source).expect_err("escaping defer cleanup");
             assert!(errors.iter().any(|e|e.message.contains("defer cleanup cannot")),"{errors:?}");

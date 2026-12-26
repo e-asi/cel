@@ -299,8 +299,8 @@ mod sugar_tests {
     #[test]
     fn range_for_evaluates_start_before_end() {
         for src in [
-            "fn f() { for i in first()..second() { x = i } }",
-            "fn f() { for i in first()..=second() { x = i } }",
+            "f() -> for i in first()..second() { x = i } .",
+            "f() -> for i in first()..=second() { x = i } .",
         ] {
             let program = parse(src).expect("parse range for");
             let Item::Function(func) = &program.items[0] else { panic!("expected fn") };
@@ -318,14 +318,14 @@ mod sugar_tests {
 
     #[test]
     fn interpolation_decodes_hex_unicode_and_multiline_crlf() {
-        let src = r#"fn f(): String -> x = "ok", "\x41\u{03BB}-${x}-\${no}"."#;
+        let src = r#"f(): String -> x = "ok", "\x41\u{03BB}-${x}-\${no}"."#;
         let program = parse(src).expect("parse interpolation");
         let Item::Function(func) = &program.items[0] else { panic!("expected fn") };
         let dbg = format!("{:?}", func.body);
         assert!(dbg.contains("Aλ-"), "expected decoded hex+unicode prefix in {dbg}");
         assert!(dbg.contains("-${no}"), "expected escaped dollar in {dbg}");
 
-        let crlf = "fn f(): String -> x = \"1\", \"\"\"a\r\n${x}\r\nb\"\"\".";
+        let crlf = "f(): String -> x = \"1\", \"\"\"a\r\n${x}\r\nb\"\"\".";
         let program = parse(crlf).expect("parse multiline interpolation");
         let dbg = format!("{:?}", program.items[0]);
         assert!(!dbg.contains("\\r\\n"), "CRLF should normalize to LF: {dbg}");

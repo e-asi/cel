@@ -48,7 +48,7 @@ impl Parser<'_> {
         } else { None };
         self.expect("=")?;
         let expr = self.expression(0)?;
-        self.expect(";")?;
+        self.expect_decl_period("const declaration")?;
         let (ty, value) = self.fold_constant(&expr, ty.as_ref()).map_err(|message| Diagnostic {
             span: self.current().span.clone(), message,
         })?;
@@ -64,6 +64,17 @@ impl Parser<'_> {
     fn fold_constant(&self, expr: &Expr, expected: Option<&Type>) -> Result<(Type, Expr), String> {
         if let Expr::Group(inner) = expr {
             return self.fold_constant(inner, expected);
+        }
+        if let Expr::Unary { operator, operand } = expr {
+            if let Some(target) = crate::narrow::typed_int_literal_target(operator) {
+                if let Some(exp) = expected {
+                    if exp.name != target || !exp.arguments.is_empty() {
+                        return Err(format!("constant expects {}, got {target}", exp.name));
+                    }
+                }
+                let target_ty = kind(target);
+                return self.fold_constant(operand, Some(&target_ty));
+            }
         }
         let width = match expected {
             Some(ty) => WideInt::from_name(&ty.name),

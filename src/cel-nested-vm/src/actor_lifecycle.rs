@@ -1041,15 +1041,15 @@ mod name_registry_tests {
  fn idle_reclaim_runs_from_maintain_and_advances_cursor() {
   let source = r#"
 actor IdleWorker {
- state { n: u64 = 0; }
- on MakeTable() -> Result<u64, String> {
-  return std::table::new(8, 1024);
- }
- on Warm(tid: u64) -> u64 {
-  _ = std::table::get(tid, <<1>>);
-  state.n += 1;
-  return state.n;
- }
+ state { n: u64 = 0 }
+ MakeTable(): Result<u64, String> ->
+  return std::table::new(8, 1024)
+ .
+ Warm(tid: u64): u64 ->
+  _ = std::table::get(tid, <<1>>),
+  state.n += 1,
+  return state.n
+ .
 }
 "#;
   let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
@@ -1124,7 +1124,7 @@ actor IdleWorker {
 
  #[test]
  fn mass_exit_cleans_reverse_indices_and_retires_pg() {
-  let source = "actor PoolWorker { state { id: u64 = 0; } on Ping() -> u64 { return state.id; } }";
+  let source = "actor PoolWorker { state { id: u64 = 0 } Ping(): u64 -> return state.id . }";
   let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let catalog = Arc::new(crate::local_actor::Catalog::compile(&ast, Arc::new(CodeImage::new(1, [0; 32], 1, ()))).unwrap());
   let vm = Vm::new(2, 64).unwrap();

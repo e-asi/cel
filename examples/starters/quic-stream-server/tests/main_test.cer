@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_quic_stream_route(): Result<bool, String> ->
     {s1, b1} = quic_server:route_stream("/stream", "chunk-1"),

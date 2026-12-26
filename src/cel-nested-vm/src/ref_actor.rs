@@ -366,7 +366,7 @@ mod tests{
 
  #[test]
  fn ref_actor_sweep_cleans_dead_refs_and_preserves_live(){
-  let source="actor Echo{state{n:u64=0;}on Ping()->u64{return state.n;}}";
+  let source="actor Echo{state{n:u64=0}Ping():u64 -> return state.n.}";
   let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let catalog=Arc::new(crate::local_actor::Catalog::compile(&ast,Arc::new(CodeImage::new(1,[0;32],1,()))).unwrap());
   let vm=cel_runtime::Vm::new(1,16).unwrap();

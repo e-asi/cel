@@ -1,17 +1,17 @@
 actor Rows {
-    on Open()->u64 {
-        return case table:new() of Ok(t) -> t; Err(_) -> 0 end;
-    }
-    on Put(t:u64, keys:Vec<Binary>, vals:Vec<Binary>)->u64 {
-        return case table:put_many(t,keys,vals) of Ok(n) -> n; Err(_) -> 0 end;
-    }
-    on Get(t:u64, key:Binary)->bool {
-        return case table:get(t,clone(key)) of Ok(Some(v)) -> len(v)==8 andalso v[0]==key[0] andalso v[1]==key[1] andalso v[2]==key[2] andalso v[3]==key[3] andalso v[4]==key[4] andalso v[5]==key[5] andalso v[6]==key[6] andalso v[7]==key[7]; _ -> false end;
-    }
-    on Size(t:u64)->u64 {
-        return case table:size(t) of Ok(n) -> n; Err(_) -> 0 end;
-    }
-    on Clear(t:u64)->u64 {
-        return case table:clear(t) of Ok(n) -> n; Err(_) -> 0 end;
-    }
+    Open():u64 ->
+        return case table:new() of Ok(t) -> t; Err(_) -> 0 end
+    .
+    Put(t:u64, keys:Vec<Binary>, vals:Vec<Binary>):u64 ->
+        return case table:put_many(t,keys,vals) of Ok(n) -> n; Err(_) -> 0 end
+    .
+    Get(t:u64, key:Binary):bool ->
+        return case table:get(t,clone(key)) of Ok(Some(v)) -> len(v)==8 andalso v[0]==key[0] andalso v[1]==key[1] andalso v[2]==key[2] andalso v[3]==key[3] andalso v[4]==key[4] andalso v[5]==key[5] andalso v[6]==key[6] andalso v[7]==key[7]; _ -> false end
+    .
+    Size(t:u64):u64 ->
+        return case table:size(t) of Ok(n) -> n; Err(_) -> 0 end
+    .
+    Clear(t:u64):u64 ->
+        return case table:clear(t) of Ok(n) -> n; Err(_) -> 0 end
+    .
 }

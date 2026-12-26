@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn runs_two_awaits_without_blocking_actor_worker() {
-        let ast = parse("async fn work(n:i64)->i64 { answer:i64=await first(n); await second(answer); return answer; }").unwrap();
+        let ast = parse("async work(n:i64):i64 -> answer:i64=await first(n), await second(answer), return answer .").unwrap();
         let Item::Function(f) = &ast.items[0] else { panic!() };
         let plan = Arc::new(lower(f).unwrap());
         let runtime = Runtime::new(2, 4).unwrap();
@@ -900,7 +900,7 @@ mod tests {
 
     #[test]
     fn late_timer_registration_after_accepted_reply_does_not_consume_capacity(){
-        let ast=parse("async fn work()->i64 { x:i64=await wait(); return x; }").unwrap();
+        let ast=parse("async work():i64 -> x:i64=await wait(), return x .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let runtime=Runtime::new(1,8).unwrap();
@@ -920,7 +920,7 @@ mod tests {
     }
     #[test]
     fn successful_reply_cancels_its_tracked_timeout_without_stale_timer_capacity(){
-        let ast=parse("async fn work()->i64 { x:i64=await wait(); return x; }").unwrap();
+        let ast=parse("async work():i64 -> x:i64=await wait(), return x .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let runtime=Runtime::new(1,8).unwrap();
@@ -943,7 +943,7 @@ mod tests {
     }
     #[test]
     fn parent_exit_event_cancels_await_and_detaches_subscription_at_terminal(){
-        let ast=parse("async fn work()->i64 { x:i64=await never(); return x; }").unwrap();
+        let ast=parse("async work():i64 -> x:i64=await never(), return x .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let runtime=Runtime::new(2,8).unwrap();
@@ -966,7 +966,7 @@ mod tests {
     }
     #[test]
     fn late_parent_exit_watch_registration_after_fast_completion_is_immediately_detached(){
-        let ast=parse("async fn work()->i64 { return 7; }").unwrap();
+        let ast=parse("async work():i64 -> return 7 .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let runtime=Runtime::new(1,4).unwrap();
@@ -985,7 +985,7 @@ mod tests {
     }
     #[test]
     fn force_closed_private_continuation_cleans_up_timer_and_parent_subscription(){
-        let ast=parse("async fn work()->i64 { x:i64=await wait(); return x; }").unwrap();
+        let ast=parse("async work():i64 -> x:i64=await wait(), return x .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let runtime=Runtime::new(2,8).unwrap();
@@ -1011,7 +1011,7 @@ mod tests {
     }
     #[test]
     fn parent_already_exited_fires_immediate_cancellation_hook(){
-        let ast=parse("async fn work()->i64 { x:i64=await wait(); return x; }").unwrap();
+        let ast=parse("async work():i64 -> x:i64=await wait(), return x .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let runtime=Runtime::new(2,8).unwrap();
@@ -1036,7 +1036,7 @@ mod tests {
         let registry = ResidencyRegistry::new();
         let id = [3u8;32];
         registry.register(Arc::new(CodeImage::new(3,id,1,()))).unwrap();
-        let ast = parse("async fn work()->i64 { n:i64=await wait(); return n; }").unwrap();
+        let ast = parse("async work():i64 -> n:i64=await wait(), return n .").unwrap();
         let Item::Function(f) = &ast.items[0] else { panic!() };
         let plan = Arc::new(lower(f).unwrap());
         let runtime = Runtime::new(1, 3).unwrap();
@@ -1059,7 +1059,7 @@ mod tests {
     fn restored_waiting_source_does_not_reemit_effect(){
         use cel_lifecycle::{ResidencyRegistry,RetainReason};
         use cel_coro::{Budget,Continuation};
-        let ast=parse("async fn work(n:i64)->i64 { x:i64=await once(n); return x; }").unwrap();
+        let ast=parse("async work(n:i64):i64 -> x:i64=await once(n), return x .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!();};
         let plan=Arc::new(lower(f).unwrap());
         let (mut original,_outbox)=PlanMachine::new(plan.clone(),4,vec![Value::I64(3)]).unwrap();
@@ -1094,7 +1094,7 @@ mod tests {
         let registry=ResidencyRegistry::new();
         let release=[4u8;32];
         registry.register(Arc::new(CodeImage::new(1,release,1,()))).unwrap();
-        let ast=parse("async fn work(n:i64)->i64 { a:i64=await double(n); return a; }").unwrap();
+        let ast=parse("async work(n:i64):i64 -> a:i64=await double(n), return a .").unwrap();
         let Item::Function(f)=&ast.items[0] else{panic!()};
         let plan=Arc::new(lower(f).unwrap());
         let actor=ActorKey{durable_id:100,incarnation:1};
@@ -1124,7 +1124,7 @@ mod tests {
         let registry=ResidencyRegistry::new();
         let release=[91u8;32];
         registry.register(Arc::new(CodeImage::new(91,release,1,()))).unwrap();
-        let ast=parse("async fn work()->i64 { n:i64=await external(); return n; }").unwrap();
+        let ast=parse("async work():i64 -> n:i64=await external(), return n .").unwrap();
         let Item::Function(function)=&ast.items[0] else{panic!();};
         let plan=Arc::new(lower(function).unwrap());
         let runtime=Runtime::new(2,8).unwrap();
@@ -1162,7 +1162,7 @@ mod tests {
         let mut executor=EffectExecutor::new(1,1).unwrap();
         let handle=executor.handle();
         executor.shutdown();
-        let ast=parse("async fn work()->i64 { n:i64=await external(); return n; }").unwrap();
+        let ast=parse("async work():i64 -> n:i64=await external(), return n .").unwrap();
         let Item::Function(function)=&ast.items[0] else{panic!();};
         let runtime=Runtime::new(2,8).unwrap();
         let session=spawn_pinned_offloaded(&runtime,
@@ -1176,7 +1176,7 @@ mod tests {
     }
     #[test]
     fn cancellation_is_terminal() {
-        let ast = parse("async fn work()->i64 { n:i64=await wait(); return n; }").unwrap();
+        let ast = parse("async work():i64 -> n:i64=await wait(), return n .").unwrap();
         let Item::Function(f) = &ast.items[0] else { panic!() };
         let plan = Arc::new(lower(f).unwrap());
         let runtime = Runtime::new(1, 2).unwrap();
@@ -1213,7 +1213,7 @@ mod tests {
         let registry=Arc::new(ResidencyRegistry::new());
         let release=[93u8;32];
         registry.register(Arc::new(CodeImage::new(93,release,1,()))).unwrap();
-        let ast=parse("async fn work()->i64 { n:i64=await external(); return n; }").unwrap();
+        let ast=parse("async work():i64 -> n:i64=await external(), return n .").unwrap();
         let Item::Function(function)=&ast.items[0] else{panic!();};
         let plan=Arc::new(lower(function).unwrap());
         let runtime=Runtime::new(2,8).unwrap();

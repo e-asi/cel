@@ -673,7 +673,7 @@ impl Parser<'_> {
 
     fn starts_pattern_literal(&self) -> bool {
         self.at("true") || self.at("false") || matches!(&self.current().kind,
-            Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::Atom(_) | Kind::Symbol("-"))
+            Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::TypedInteger { .. } | Kind::Atom(_) | Kind::Symbol("-"))
             || (matches!(&self.current().kind, Kind::Ident(name) if self.constants.contains_key(name))
                 && !matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(Kind::Symbol("="))))
     }
@@ -730,7 +730,7 @@ impl Parser<'_> {
                 if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Symbol("-"))) {
                     tokens = &tokens[1..];
                 }
-                if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Integer(_) | Kind::UnsignedInteger(_))) {
+                if matches!(tokens.first().map(|token| &token.kind), Some(Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::TypedInteger { .. })) {
                     tokens = &tokens[1..];
                 } else {
                     return false;
@@ -2453,9 +2453,9 @@ mod tests {
 
     #[test]
     fn parses_when_guards_after_patterns() {
-        assert!(parse("fn f(xs: [i64; 1]) -> i64 {
+        assert!(parse("f(xs: [i64; 1]): i64 ->
             case xs of [head | rest] when head > 0 andalso len(rest) == 0 -> head; _ -> 0 end
-        }").is_ok());
+        .").is_ok());
         assert!(parse("fn f(x: i64) -> i64 { case x of _ when -> 0; _ -> 1 end }").is_err());
         assert!(parse("fn f(when: i64) -> i64 { 1 }").is_err());
     }
@@ -2465,7 +2465,7 @@ mod tests {
         for pattern in ["[head,]", "[head | tail | more]", "[head | 1]", "[head | [tail]",
             "{a, b", "Point {x: a, x: b}", "#{'key' := a, 'key' := b}", "#{1 := a, (1) := b}",
             "#{'key' => a}"] {
-            let source = format!("fn main()->i64 {{ case items of {pattern} -> 1; _ -> 0 end }}");
+            let source = format!("main(): i64 -> case items of {pattern} -> 1; _ -> 0 end.");
             assert!(parse(&source).is_err(), "accepted {pattern}");
         }
         assert!(parse("fn main()->i64 { __cel_list_pattern_tail = 1; 0 }").is_err());
@@ -2476,7 +2476,7 @@ mod tests {
     fn accepts_repeated_bindings_and_composite_patterns() {
         for pattern in ["[a, a]", "[[a], [a]]", "[a | [a]]", "Point {x: a, y: a}",
             "{Point {x: a}, #{'key' := a}}", "#{true := {a, a}}"] {
-            let source = format!("fn main()->i64 {{ case items of {pattern} -> 1; _ -> 0 end }}");
+            let source = format!("main(): i64 -> case items of {pattern} -> 1; _ -> 0 end.");
             assert!(parse(&source).is_ok(), "rejected {pattern}");
         }
     }
@@ -2484,17 +2484,17 @@ mod tests {
     #[test]
     fn parses_binary_segments_and_rejects_invalid_tail_positions() {
         for source in [
-            r#"fn main(){ <<1, "λ", byte, rest/binary>> = value; }"#,
-            r#"fn main(){ <<len:16/big, body:len/binary, rest/bytes>> = value; }"#,
-            r#"fn main(){ <<x:32/little-signed, f:64/float-big, cp/utf8>> = value; }"#,
-            r#"fn main(){ {"ready", c'λ', <<>>} = value; }"#,
-            "fn main(){ case value of <<>> -> 0; <<_, _/binary>> -> 1 end }",
+            r#"main() -> <<1, "λ", byte, rest/binary>> = value ."#,
+            r#"main() -> <<len:16/big, body:len/binary, rest/bytes>> = value ."#,
+            r#"main() -> <<x:32/little-signed, f:64/float-big, cp/utf8>> = value ."#,
+            r#"main() -> {"ready", c'λ', <<>>} = value ."#,
+            "main() -> case value of <<>> -> 0; <<_, _/binary>> -> 1 end .",
         ] {
             assert!(parse(source).is_ok(), "{source}");
         }
         for pattern in ["<<-1>>", "<<256>>", "<<true>>", "<<0/binary>>",
             "<<tail/binary, x>>", "<<_, tail/binary, _/binary>>", "<<c'x'>>"] {
-            let source = format!("fn main(){{ {pattern} = value; }}");
+            let source = format!("main() -> {pattern} = value.");
             assert!(parse(&source).is_err(), "accepted {source}");
         }
     }
@@ -2502,11 +2502,11 @@ mod tests {
     #[test]
     fn scheme_a_bitfields_utf16_utf32_and_alignment_diagnostics() {
         for ok_src in [
-            "fn main() -> Binary { return <<1:1, 0:3, 2:4, 1:1, 125:7>>; }",
-            "fn main(a: i64, b: u64) -> Binary { return <<a:4/signed, b:12/big, 0x123456:24/little, -42:48/signed>>; }",
-            r#"fn main(cp: u64) -> Binary { return <<"hi🚀"/utf16-little, cp/utf16-big, "中"/utf32-big, cp/utf32-little>>; }"#,
-            "fn main(raw: Binary) -> Binary { return <<lo:4, hi:4 || <<hi:4, lo:4>> <= raw>>; }",
-            "fn main(raw: Binary) -> u64 { case raw of <<f:4, n:12, body:n/binary, -3:4/signed, tag:4>> -> f + len(body) + tag; _ -> 0 end }",
+            "main(): Binary -> return <<1:1, 0:3, 2:4, 1:1, 125:7>> .",
+            "main(a: i64, b: u64): Binary -> return <<a:4/signed, b:12/big, 0x123456:24/little, -42:48/signed>> .",
+            r#"main(cp: u64): Binary -> return <<"hi🚀"/utf16-little, cp/utf16-big, "中"/utf32-big, cp/utf32-little>> ."#,
+            "main(raw: Binary): Binary -> return <<lo:4, hi:4 || <<hi:4, lo:4>> <= raw>> .",
+            "main(raw: Binary): u64 -> case raw of <<f:4, n:12, body:n/binary, -3:4/signed, tag:4>> -> f + len(body) + tag; _ -> 0 end .",
         ] {
             assert!(parse(ok_src).is_ok(), "unexpectedly rejected: {ok_src}");
         }
@@ -2543,7 +2543,7 @@ mod tests {
     #[test]
     fn list_patterns_support_more_than_60_prefix_elements() {
         let prefix = vec!["_"; 75].join(", ");
-        let source = |suffix: &str| format!("fn main()->i64 {{ case items of [{prefix} | {suffix}] -> 1; _ -> 0 end }}");
+        let source = |suffix: &str| format!("main(): i64 -> case items of [{prefix} | {suffix}] -> 1; _ -> 0 end.");
         assert!(parse(&source("[_]")).is_ok());
         assert!(parse(&source("[_, _]")).is_ok());
     }

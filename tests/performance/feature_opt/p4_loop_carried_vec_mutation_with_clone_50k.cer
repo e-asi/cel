@@ -1,12 +1,12 @@
-fn main() -> i64 {
-    v: Vec<u64> = vec:new();
-    k: u64 = 0;
+main(): i64 ->
+    v: Vec<u64> = vec:new(),
+    k: u64 = 0,
     while k < 256 {
         vec:push(v, k),
         k = k + 1
-    }
-    acc: u64 = 0;
-    i: u64 = 0;
+    },
+    acc: u64 = 0,
+    i: u64 = 0,
     while i < 50000 {
         idx = i % 256,
         prev = v[idx],
@@ -16,7 +16,7 @@ fn main() -> i64 {
         vec:push(v, prev + 1),
         acc = acc + prev + len(tag) + len(snap) - 256,
         i = i + 1
-    }
-    if acc > 0 -> begin return 50000; end end;
-    return 0;
-}
+    },
+    if acc > 0 -> begin return 50000 end end,
+    return 0
+.

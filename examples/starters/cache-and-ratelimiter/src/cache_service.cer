@@ -1,7 +1,7 @@
 //! 分片 TTL 缓存与限流模板：基于 `std/cache_table`（毫秒 TTL + 采样 LRU 淘汰 + 命中统计）。
 module cache_service.
-import cache_table;
-import binary;
+import cache_table.
+import binary.
 export [main/0, run_cache_demo/0].
 
 /// 写入带 TTL 的键并执行命中/未命中查询，返回 `{value, hits, misses}`。

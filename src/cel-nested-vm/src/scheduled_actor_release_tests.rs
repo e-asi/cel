@@ -1,7 +1,7 @@
 use super::*;
 fn catalog(version:u32)->Arc<Catalog>{
  let bump=if version==1{0}else{100};
- let source=format!("actor Counter{{state{{total:i64=0}} on Add(value:i64)->i64{{state.total+=value+{bump};return state.total;}} async on Hold(value:i64)->i64{{await std::time::sleep_ms(100);state.total+=value+{bump};return state.total;}}}}");
+ let source=format!("actor Counter{{state{{total:i64=0}} Add(value:i64):i64 -> state.total+=value+{bump},return state.total. async Hold(value:i64):i64 -> await std::time::sleep_ms(100),state.total+=value+{bump},return state.total.}}");
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(&source).unwrap()).unwrap();
  Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())
 }
@@ -58,7 +58,7 @@ fn code_change_publication_keeps_queued_calls_frozen_until_release_and_rolls_bac
 }
 #[test]
 fn frozen_online_control_cancellation_after_prepare_rejects_commit_without_partial_swap(){
- fn source(version:u32)->Arc<Catalog>{let ast=celc_actor::local_actor::prepare(&celc_parser::parse("actor Control{on Run()->u64{std::process::wait_shutdown();return 1;}}actor State{state{n:u64=7;}on Get()->u64{return state.n;}}").unwrap()).unwrap();Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())}
+ fn source(version:u32)->Arc<Catalog>{let ast=celc_actor::local_actor::prepare(&celc_parser::parse("actor Control{Run():u64 -> std::process::wait_shutdown(),return 1.}actor State{state{n:u64=7}Get():u64 -> return state.n.}").unwrap()).unwrap();Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())}
  let old=source(1);let next=source(2);let mut vm=Vm::new(1,32).unwrap();let service=Service::attach_local(&vm,Config{max_actors:8,service:Some(ServicePolicy{control_handlers:Default::default(),request_timeout:Duration::from_secs(1)}),..Default::default()},old.clone(),8,None).unwrap();
  let control=service.spawn(old.plans()["Control"].clone(),old.image(),8).unwrap();let state=service.spawn(old.plans()["State"].clone(),old.image(),8).unwrap();
  let call=control.try_call(1,vec![]).unwrap();let mut ticket=service.queue_catalog_upgrade(old.clone(),next,Duration::from_secs(2)).unwrap();prepared(&mut ticket);call.cancel();
@@ -67,7 +67,7 @@ fn frozen_online_control_cancellation_after_prepare_rejects_commit_without_parti
 }
 #[test]
 fn frozen_online_drain_timeout_wakes_ready_control_without_replaying_its_effects(){
- fn source(version:u32)->Arc<Catalog>{let ast=celc_actor::local_actor::prepare(&celc_parser::parse("actor Control{on Run()->u64{print(\"once\");std::time::sleep_ms(30);return 9;}}actor Work{on Hold()->u64{std::time::sleep_ms(200);return 1;}}").unwrap()).unwrap();Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())}
+ fn source(version:u32)->Arc<Catalog>{let ast=celc_actor::local_actor::prepare(&celc_parser::parse("actor Control{Run():u64 -> print(\"once\"),std::time::sleep_ms(30),return 9.}actor Work{Hold():u64 -> std::time::sleep_ms(200),return 1.}").unwrap()).unwrap();Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())}
  let old=source(1);let mut vm=Vm::new(1,32).unwrap();let service=Service::attach_local(&vm,Config{max_actors:8,service:Some(ServicePolicy{control_handlers:Default::default(),request_timeout:Duration::from_secs(1)}),..Default::default()},old.clone(),8,None).unwrap();
  let control=service.spawn(old.plans()["Control"].clone(),old.image(),8).unwrap();let work=service.spawn(old.plans()["Work"].clone(),old.image(),8).unwrap();
  let running=control.try_call(1,vec![]).unwrap();let held=work.try_call_with_options(1,vec![],Options::default()).unwrap();let until=Instant::now()+Duration::from_secs(1);while lock(&control.state).wait.is_none(){assert!(Instant::now()<until);std::thread::yield_now();}
@@ -158,8 +158,8 @@ fn eager_request_respects_caller_memory_limit_instead_of_target_default(){
 #[test]
 fn coordinated_upgrade_refreshes_new_direct_send_routes(){
  fn make(version:u32)->Arc<Catalog>{
-  let extra=if version==1{""}else{"on Deliver(target:ActorRef<Sink>)->u64{send(target,Sink::Push(7));return 1;}"};
-  let source=format!("actor Sink{{state{{n:u64=0;}}on Push(v:u64){{state.n+=v;}}on Read()->u64{{return state.n;}}}}actor Sender{{on Ping()->u64{{return 1;}}{extra}}}");
+  let extra=if version==1{""}else{" Deliver(target:ActorRef<Sink>):u64 -> send(target,Sink::Push(7)), return 1."};
+  let source=format!("actor Sink{{state{{n:u64=0}} Push(v:u64) -> state.n+=v. Read():u64 -> return state.n.}} actor Sender{{Ping():u64 -> return 1.{extra}}}");
   let ast=celc_actor::local_actor::prepare(&celc_parser::parse(&source).unwrap()).unwrap();
   Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())
  }

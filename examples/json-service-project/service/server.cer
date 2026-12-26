@@ -1,6 +1,6 @@
-module service.server;
-import domain.counter;
-import service.worker;
+module service.server.
+import domain.counter.
+import service.worker.
 
 actor Server {
     Run(address:String,connections:u64,lines:bool): Result<u64,String> ->

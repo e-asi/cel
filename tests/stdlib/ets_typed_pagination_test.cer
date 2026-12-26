@@ -1,61 +1,61 @@
 module ets_typed_pagination_test.
-import std.ets;
-import std.term;
+import std.ets.
+import std.term.
 
 make_row(k: u64, v: u64): Result<Term, String> -> begin
-    r0 = term:empty_tuple();
-    r1 = term:tuple_push(r0, term:uint(k))?;
-    return term:tuple_push(r1, term:uint(v));
+    r0 = term:empty_tuple(),
+    r1 = term:tuple_push(r0, term:uint(k))?,
+    return term:tuple_push(r1, term:uint(v))
 end.
 
 main(): Result<u64, String> -> begin
-    t = ets:new_ordered_set("u64,u64", 0)?;
-    i: u64 = 1;
+    t = ets:new_ordered_set("u64,u64", 0)?,
+    i: u64 = 1,
     while i <= 12 {
         row = make_row(i, i * 10)?,
         ets:insert(t, row)?,
         i += 1
-    }
+    },
 
     // 1. Typed versioned lookup + CAS
     vr = case ets:lookup_versioned_row(t, term:uint(5))? of
         Some(found) -> found;
-        None -> begin return Err("missing key 5"); end
-    end;
-    if vr.version == 0 -> begin return Err("expected version >= 1"); end end
-    row_ok = make_row(5, 555)?;
-    ok1 = ets:compare_exchange(t, vr.version, row_ok)?;
-    if not ok1 -> begin return Err("CAS with fresh version failed"); end end
-    row_stale = make_row(5, 999)?;
-    ok2 = ets:compare_exchange(t, vr.version, row_stale)?;
-    if ok2 -> begin return Err("CAS with stale version unexpectedly succeeded"); end end
+        None -> begin return Err("missing key 5") end
+    end,
+    if vr.version == 0 -> begin return Err("expected version >= 1") end end,
+    row_ok = make_row(5, 555)?,
+    ok1 = ets:compare_exchange(t, vr.version, row_ok)?,
+    if not ok1 -> begin return Err("CAS with fresh version failed") end end,
+    row_stale = make_row(5, 999)?,
+    ok2 = ets:compare_exchange(t, vr.version, row_stale)?,
+    if ok2 -> begin return Err("CAS with stale version unexpectedly succeeded") end end,
 
     // 2. Paginated select with continuation cursor (col1 >= 50 -> keys 5..=12 = 8 rows)
-    count: u64 = 0;
-    pages: u64 = 0;
-    cursor: u64 = 0;
-    done: bool = false;
+    count: u64 = 0,
+    pages: u64 = 0,
+    cursor: u64 = 0,
+    done: bool = false,
     while not done {
         page = ets:select_page(t, "col1 >= 50", 3, cursor)?,
         pages += 1,
         count += len(page.rows),
         case page.continuation of
-            Some(next) -> begin cursor = next; end;
-            None -> begin done = true; end
+            Some(next) -> begin cursor = next end;
+            None -> begin done = true end
         end
-    }
-    if count != 8 -> begin return Err("expected 8 matching rows across pages"); end end
-    if pages < 3 -> begin return Err("expected at least 3 pages for 8 rows with limit 3"); end end
+    },
+    if count != 8 -> begin return Err("expected 8 matching rows across pages") end end,
+    if pages < 3 -> begin return Err("expected at least 3 pages for 8 rows with limit 3") end end,
 
     // A typed continuation carries its table, filter and limit into the next call.
-    first = ets:select_rows(t, "col1 >= 50", 3)?;
-    if len(first.rows) != 3 -> begin return Err("expected three rows in the first typed page"); end end
+    first = ets:select_rows(t, "col1 >= 50", 3)?,
+    if len(first.rows) != 3 -> begin return Err("expected three rows in the first typed page") end end,
     continuation = case first.next of
         Some(next) -> next;
-        None -> begin return Err("expected a typed continuation"); end
-    end;
-    second = ets:select_rows(continuation)?;
-    if len(second.rows) != 3 -> begin return Err("expected three rows in the second typed page"); end end
-    ets:close(t)?;
-    return Ok(count);
+        None -> begin return Err("expected a typed continuation") end
+    end,
+    second = ets:select_rows(continuation)?,
+    if len(second.rows) != 3 -> begin return Err("expected three rows in the second typed page") end end,
+    ets:close(t)?,
+    return Ok(count)
 end.

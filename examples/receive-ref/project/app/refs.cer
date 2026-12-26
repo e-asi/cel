@@ -1,2 +1,2 @@
-module app.refs;
+module app.refs.
 issue(): Ref -> make_ref().

@@ -1,12 +1,12 @@
 module playground.
-import web_reply;
-import std.http;
-import std.http_client;
-import std.binary;
-import std.json;
-import std.lists;
-import std.string;
-import std.table;
+import web_reply.
+import std.http.
+import std.http_client.
+import std.binary.
+import std.json.
+import std.lists.
+import std.string.
+import std.table.
 export [submit/5, submit_keep_alive/6, submit_keep_alive_gated/7, run_api/4, run_api_gated/5].
 
 problem_json(message: String): Binary ->

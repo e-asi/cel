@@ -461,19 +461,19 @@ mod tests{
         let source=if version==1{
             r#"actor Counter{
                 state{count:u64=0}
-                on Put(value:u64)->u64{
-                    state.count=value;
-                    return state.count;
-                }
+                Put(value:u64):u64 ->
+                    state.count=value,
+                    return state.count
+                .
             }"#
         }else{
             r#"actor Counter{
-                state{count:u64=0 previous:u64=99}
-                on Put(value:u64)->u64{
-                    state.previous=state.count;
-                    state.count=value;
-                    return state.previous;
-                }
+                state{count:u64=0, previous:u64=99}
+                Put(value:u64):u64 ->
+                    state.previous=state.count,
+                    state.count=value,
+                    return state.previous
+                .
             }"#
         };
         let plan=Arc::new(ActorPlan::compile(

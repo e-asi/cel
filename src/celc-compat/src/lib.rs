@@ -154,22 +154,22 @@ mod tests{
  use celc_parser::parse;
  #[test]
  fn safe_additive_change(){
-  let a=parse("module x; actor A { state { gold:i64=0 } on Add(n:i64)->i64 { state.gold += n; return state.gold; } }").unwrap();
-  let b=parse("module x; actor A { state { gold:i64=0, energy:u64=100 } on Add(n:i64)->i64 { state.gold += n; return state.gold; } }").unwrap();
+  let a=parse("module x. actor A { state { gold:i64=0 } Add(n:i64):i64 -> state.gold += n, return state.gold . }").unwrap();
+  let b=parse("module x. actor A { state { gold:i64=0, energy:u64=100 } Add(n:i64):i64 -> state.gold += n, return state.gold . }").unwrap();
   let result=check(&a,&b,"A",1,2,Path::new("/tmp")).unwrap();
   assert_eq!(result.added_fields,vec![(2,"energy".into())]);
  }
  #[test]
  fn rejects_handler_id_reuse(){
-  let a=parse("module x; actor A { state { gold:i64=0 } on Add(n:i64)->i64 { return n; } }").unwrap();
-  let b=parse("module x; actor A { state { gold:i64=0 } on Take(n:i64)->i64 { return n; } }").unwrap();
+  let a=parse("module x. actor A { state { gold:i64=0 } Add(n:i64):i64 -> return n . }").unwrap();
+  let b=parse("module x. actor A { state { gold:i64=0 } Take(n:i64):i64 -> return n . }").unwrap();
   let errors=check(&a,&b,"A",1,2,Path::new("/tmp")).unwrap_err();
   assert!(errors.iter().any(|d|d.code=="ReusedHandlerId"));
  }
  #[test]
  fn rejects_old_field_id_reuse(){
-  let a=parse("module x; actor A { state { gold:i64=0 } }").unwrap();
-  let b=parse("module x; actor A { state { energy:i64=0 } }").unwrap();
+  let a=parse("module x. actor A { state { gold:i64=0 } }").unwrap();
+  let b=parse("module x. actor A { state { energy:i64=0 } }").unwrap();
   let errors=check(&a,&b,"A",1,2,Path::new("/tmp")).unwrap_err();
   assert!(errors.iter().any(|d|d.code=="ReusedFieldId"));
  }

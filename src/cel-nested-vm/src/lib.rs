@@ -1078,16 +1078,15 @@ mod tests{
  use celc_parser::parse;
  fn sample()->(Arc<Function>,HashMap<String,Signature>){
   let ast=parse(r#"
-   fn advance(counter:u64,latest:Option<Result<u64,bool>>,limit:u64)
-      ->Option<Result<u64,bool>>{
+   advance(counter:u64,latest:Option<Result<u64,bool>>,limit:u64):Option<Result<u64,bool>> ->
     while counter<limit{
      counter+=1,
-     if counter==2 -> begin continue; end end,
+     if counter==2 -> begin continue end end,
      latest=Some(Ok(counter)),
-     if counter==6 -> begin break; end end
-    }
-    return latest;
-   }
+     if counter==6 -> begin break end end
+    },
+    return latest
+   .
   "#).unwrap();
   let capture=HashMap::from([(
    "advance".into(),vec!["counter".into(),"latest".into()]
@@ -1132,7 +1131,7 @@ mod tests{
  }
  #[test]
  fn snapshot_slice_yields_keep_values_and_reject_dynamic_bounds(){
-  let source="fn work(values:[i64;3],start:i64,stop:i64)->[i64]{part=values[start..stop];part[0]+=10;part}";
+  let source="work(values:[i64;3],start:i64,stop:i64):[i64] -> part=values[start..stop],part[0]+=10,part.";
   let array=Value::Array(vec![Value::I64(1),Value::I64(2),Value::I64(3)]);
   assert_eq!(execute_sequence_source(source,&[array.clone(),Value::I64(1),Value::I64(3)]),
    Poll::Complete(Completed{reply:Some(Value::Slice(vec![Value::I64(12),Value::I64(3)])),state:vec![]}));
@@ -1143,7 +1142,7 @@ mod tests{
  }
  #[test]
  fn text_ranges_check_utf8_boundaries_and_concat_capacity(){
-  let source="fn work(text:String,start:i64,stop:i64)->String{str_slice(text,start,stop)}";
+  let source="work(text:String,start:i64,stop:i64):String -> str_slice(text,start,stop).";
   let text=Value::Text("你好\0".into());
   assert_eq!(execute_sequence_source(source,&[text.clone(),Value::I64(0),Value::I64(7)]),
    Poll::Complete(Completed{reply:Some(text.clone()),state:vec![]}));
@@ -1151,7 +1150,7 @@ mod tests{
    assert!(matches!(execute_sequence_source(source,&[text.clone(),Value::I64(start),Value::I64(end)]),
     Poll::Failed(Fault::InvalidValue(_))));
   }
-  let concat="fn work(a:String,b:String)->String{str_concat(a,b)}";
+  let concat="work(a:String,b:String):String -> str_concat(a,b).";
   assert_eq!(execute_sequence_source(concat,&[Value::Text("x".repeat(240)),Value::Text("y".into())]),
    Poll::Complete(Completed{reply:Some(Value::Text(format!("{}y","x".repeat(240)))),state:vec![]}));
  }
@@ -1160,16 +1159,16 @@ mod tests{
   let ast=parse(r#"
    struct Point{x:i64,y:i64}
    enum Action{Idle,Reset,Set(Point)}
-   fn update(state:Point)->i64{
-    action:Action=Action::Set(Point{y:state.y,x:state.x+1});
+   update(state:Point):i64 ->
+    action:Action=Action::Set(Point{y:state.y,x:state.x+1}),
     case action of
-     Action::Idle -> begin state.x=0; end;
-     Action::Reset -> begin state.y=0; end;
-     Action::Set(next) -> begin state=next; end
-    end
-    state.y+=1;
+     Action::Idle -> begin state.x=0 end;
+     Action::Reset -> begin state.y=0 end;
+     Action::Set(next) -> begin state=next end
+    end,
+    state.y+=1,
     state.x+state.y
-   }
+   .
   "#).unwrap();
   let captures=HashMap::from([("update".into(),vec!["state".into()])]);
   let function=Arc::new(nested::lower_with_captures(&ast,&captures).unwrap().remove(0));
@@ -1213,7 +1212,7 @@ mod tests{
  #[test]
  fn checked_arithmetic_fault_is_terminal_without_state_publication(){
   let ast=parse(
-   "fn inc(value:u64)->u64{value+=1;return value;}"
+   "inc(value:u64):u64 -> value+=1,return value."
   ).unwrap();
   let captures=HashMap::from([("inc".into(),vec!["value".into()])]);
   let function=Arc::new(nested::lower_with_captures(&ast,&captures)
@@ -1226,8 +1225,7 @@ mod tests{
  #[test]
  fn resumable_admission_rejects_external_calls_and_type_erasure(){
   let ast=parse(
-   "fn helper(v:u64)->u64{return v;} \
-    fn invoke(v:u64)->u64{return helper(v);}"
+   "helper(v:u64):u64 -> return v. invoke(v:u64):u64 -> return helper(v)."
   ).unwrap();
   let captures=HashMap::from([("invoke".into(),vec!["v".into()])]);
   let functions=nested::lower_with_captures(&ast,&captures).unwrap();

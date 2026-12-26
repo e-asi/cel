@@ -150,6 +150,12 @@ impl<'a> Generator<'a>{
     Ok((format!("({value})"),kind))
    }
    Expr::Unary{operator,operand}=>{
+    if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
+     return match target{
+      "i64"|"u64"=>self.expression(operand),
+      _=>reject("narrow/wide integer suffixes require managed Actor code generation"),
+     };
+    }
     let (value,kind)=self.expression(operand)?;
     match operator.as_str(){
      "-" if matches!(kind,Scalar::I64)=>{
@@ -696,7 +702,7 @@ mod tests{
  #[test]
  fn native_actor_backends_reject_array_index_and_slice_expressions(){
   for expression in ["[state.count][0]","[state.count][..]","state.count[0..1]"]{
-   let source=format!("actor Counter{{state{{count:u64=0}} Get()->u64{{return {expression};}}}}");
+   let source=format!("actor Counter{{state{{count:u64=0}} Get():u64 -> return {expression}.}}");
    let program=celc_parser::parse(&source).unwrap();
    let root=Path::new("/tmp/cel");
    let result=generate(&program,"Counter",1,root).map(|_|());
@@ -708,8 +714,7 @@ mod tests{
  #[test]
  fn actor_u64_max_default_preserves_all_64_bits(){
   let ast=parse(
-   "actor Counter { state { remaining:u64=18446744073709551615 } \
-    on Read()->u64 { return state.remaining; } }"
+   "actor Counter { state { remaining:u64=18446744073709551615 } Read():u64 -> return state.remaining . }"
   ).unwrap();
   let native=generate(&ast,"Counter",1,Path::new("/tmp")).unwrap();
   assert_eq!(
@@ -720,7 +725,7 @@ mod tests{
  }
  #[test]
  fn generates_native_actor_code_and_canonical_state(){
-  let ast=parse("module game; actor Player { state { gold:i64=0 } on Deposit(amount:i64)->i64 { state.gold += amount; return state.gold; } }").unwrap();
+  let ast=parse("module game. actor Player { state { gold:i64=0 } Deposit(amount:i64):i64 -> state.gold += amount, return state.gold . }").unwrap();
   let out=generate(&ast,"Player",1,Path::new("/some/cel")).unwrap();
   assert!(out.source.contains("cel_guest_v1"));
   assert!(out.source.contains("checked_add"));
@@ -735,16 +740,16 @@ mod tests{
   let ast=parse(r#"
    actor Counter {
     state { total:i64=0 }
-    on Run(limit:i64)->i64 {
-     i:i64=0;
+    Run(limit:i64):i64 ->
+     i:i64=0,
      while i<limit{
       i+=1,
-      if i==2 -> begin continue; end end,
-      if i==5 -> begin break; end end,
+      if i==2 -> begin continue end end,
+      if i==5 -> begin break end end,
       state.total+=i
-     }
-     return state.total;
-    }
+     },
+     return state.total
+    .
    }
   "#).unwrap();
   let guest=generate(&ast,"Counter",1,Path::new("/tmp")).unwrap();
@@ -754,19 +759,19 @@ mod tests{
  }
  #[test]
  fn generated_u64_checked_arithmetic(){
-  let ast=parse("actor Bank { state { balance:u64=100 } on AddOne()->u64 { state.balance += 1; return state.balance; } }").unwrap();
+  let ast=parse("actor Bank { state { balance:u64=100 } AddOne():u64 -> state.balance += 1, return state.balance . }").unwrap();
   let out=generate(&ast,"Bank",1,Path::new("/tmp")).unwrap();
   assert!(out.source.contains("checked_add(1u64)"));
  }
  #[test]
  fn refuses_unlowered_async_and_unknown_state(){
-  let ast=parse("actor X { state { n:i64=0 } async on Run()->i64 { return 3; } }").unwrap();
+  let ast=parse("actor X { state { n:i64=0 } async Run():i64 -> return 3 . }").unwrap();
   assert!(generate(&ast,"X",1,Path::new("/some/cel")).is_err());
  }
  #[test]
  fn bootstrap_actor_rejects_unlowered_match_with_a_diagnostic(){
   let ast=parse("actor X{state{n:i64=0}
-   on Read()->i64{case true of true -> begin return 1; end; false -> begin return 0; end end}}")
+   Read():i64 -> case true of true -> begin return 1 end; false -> begin return 0 end end.}")
    .unwrap();
   let error=match generate(&ast,"X",1,Path::new("/tmp")){
    Err(error)=>error,Ok(_)=>panic!("bootstrap match must fail closed"),
@@ -776,7 +781,7 @@ mod tests{
 
  #[test]
  fn generated_guest_refuses_overlapping_ffi_output_regions(){
-  let ast=parse("actor Bank { state { n:i64=0 } on Read()->i64 { return state.n; } }").unwrap();
+  let ast=parse("actor Bank { state { n:i64=0 } Read():i64 -> return state.n . }").unwrap();
   let out=generate(&ast,"Bank",1,Path::new("/tmp")).unwrap();
   assert!(out.source.contains("fn spans_overlap("));
   assert!(out.source.contains("descriptor_len"));

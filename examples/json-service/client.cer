@@ -4,7 +4,7 @@ actor Client {
         case dns:resolve(host,port) of Ok(values) -> addresses=values; Err(error) -> return Err(error) end,
         socket:u64=0,
         for address in addresses {
-            case tcp:connect(address) of Ok(value) -> begin socket=value;break; end; Err(error) -> begin end end
+            case tcp:connect(address) of Ok(value) -> begin socket=value,break end; Err(error) -> begin end end
         },
         if socket==0  ->  return Err("no resolved address connected")  end,
         fields:Map<String,Json>=map_new(),

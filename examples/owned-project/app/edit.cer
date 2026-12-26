@@ -1,5 +1,5 @@
-module app.edit;
-import app.model;
+module app.edit.
+import app.model.
 
 revise(value:app::model::Document): Document ->
     str_push(value.title," v2"),

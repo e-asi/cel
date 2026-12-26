@@ -1,6 +1,6 @@
 //! Cel 磁盘 Set 表，每个对象为 Term 元组。同键替换，写操作事务提交。
 module dets.
-import term;
+import term.
 export [Table, open_file/2, insert/2, lookup/2, lookup/3, delete/2, sync/1, close/1].
 
 /// 路径以 I/O 根目录为基准，keypos 是从 1 开始的主键字段。

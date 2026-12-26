@@ -2,203 +2,203 @@
 
 actor HttpConn {
     state {}
-    async on Serve(sock: u64, keepalive: u64) {
-        _ = tcp:set_nodelay(sock, true);
-        resp = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong">>;
-        resp_close = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
+    async Serve(sock: u64, keepalive: u64) ->
+        _ = tcp:set_nodelay(sock, true),
+        resp = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong">>,
+        resp_close = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>,
         while true {
             case tcp:recv(sock, 256) of
                 Ok(data) -> begin
                     if len(data) == 0 -> begin
-                        _ = tcp:close(sock);
-                        return;
-                    end end
+                        _ = tcp:close(sock),
+                        return
+                    end end,
                     if keepalive == 1 -> begin
                         case tcp:write(sock, clone(resp)) of
                             Ok(_) -> begin end;
                             Err(_) -> begin
-                                _ = tcp:close(sock);
-                                return;
+                                _ = tcp:close(sock),
+                                return
                             end
                         end
                     end; true -> begin
-                        _ = tcp:write(sock, resp_close);
-                        _ = tcp:close(sock);
-                        return;
+                        _ = tcp:write(sock, resp_close),
+                        _ = tcp:close(sock),
+                        return
                     end end
                 end;
                 Err(_) -> begin
-                    _ = tcp:close(sock);
-                    return;
+                    _ = tcp:close(sock),
+                    return
                 end
             end
         }
-    }
+    .
 }
 
 actor HttpServer {
     state {
-        listener: u64 = 0;
-        accept_ns: u64 = 0;
-        spawn_ns: u64 = 0;
-        transfer_ns: u64 = 0;
-        send_ns: u64 = 0;
-        conn_nodelay_ns: u64 = 0;
-        conn_read_ns: u64 = 0;
-        conn_write_ns: u64 = 0;
-        conn_close_ns: u64 = 0;
-        conn_done: u64 = 0;
+        listener: u64 = 0,
+        accept_ns: u64 = 0,
+        spawn_ns: u64 = 0,
+        transfer_ns: u64 = 0,
+        send_ns: u64 = 0,
+        conn_nodelay_ns: u64 = 0,
+        conn_read_ns: u64 = 0,
+        conn_write_ns: u64 = 0,
+        conn_close_ns: u64 = 0,
+        conn_done: u64 = 0
     }
-    async on Listen() -> Result<String, String> {
-        listener = tcp:listen("127.0.0.1:0")?;
-        state.listener = listener;
-        return tcp:sockname(listener);
-    }
-    async on AcceptN(count: u64, keepalive: u64) {
-        i: u64 = 0;
+    async Listen(): Result<String, String> ->
+        listener = tcp:listen("127.0.0.1:0")?,
+        state.listener = listener,
+        return tcp:sockname(listener)
+    .
+    async AcceptN(count: u64, keepalive: u64) ->
+        i: u64 = 0,
         while i < count {
             case tcp:accept(state.listener) of
                 Ok(conn) -> begin
-                    w = spawn(HttpConn);
-                    _ = await controlling_process(w, HttpConn, conn);
-                    send(w, HttpConn::Serve(conn, keepalive));
+                    w = spawn(HttpConn),
+                    _ = await controlling_process(w, HttpConn, conn),
+                    send(w, HttpConn::Serve(conn, keepalive))
                 end;
                 Err(_) -> begin
-                    return;
+                    return
                 end
             end,
             i += 1
-        }
-        _ = tcp:close(state.listener);
-    }
-    async on AcceptNTimed(count: u64, warmup: u64) {
-        i: u64 = 0;
+        },
+        _ = tcp:close(state.listener)
+    .
+    async AcceptNTimed(count: u64, warmup: u64) ->
+        i: u64 = 0,
         while i < count {
             t = time:monotonic_ns(),
             case tcp:accept(state.listener) of
                 Ok(conn) -> begin
-                    d_acc = time:monotonic_ns() - t;
-                    t = time:monotonic_ns();
-                    w = spawn(HttpConn);
-                    d_sp = time:monotonic_ns() - t;
-                    t = time:monotonic_ns();
-                    _ = await controlling_process(w, HttpConn, conn);
-                    d_tr = time:monotonic_ns() - t;
-                    t = time:monotonic_ns();
-                    send(w, HttpConn::Serve(conn, 0));
-                    d_sd = time:monotonic_ns() - t;
+                    d_acc = time:monotonic_ns() - t,
+                    t = time:monotonic_ns(),
+                    w = spawn(HttpConn),
+                    d_sp = time:monotonic_ns() - t,
+                    t = time:monotonic_ns(),
+                    _ = await controlling_process(w, HttpConn, conn),
+                    d_tr = time:monotonic_ns() - t,
+                    t = time:monotonic_ns(),
+                    send(w, HttpConn::Serve(conn, 0)),
+                    d_sd = time:monotonic_ns() - t,
                     if i >= warmup -> begin
-                        state.accept_ns += d_acc;
-                        state.spawn_ns += d_sp;
-                        state.transfer_ns += d_tr;
-                        state.send_ns += d_sd;
+                        state.accept_ns += d_acc,
+                        state.spawn_ns += d_sp,
+                        state.transfer_ns += d_tr,
+                        state.send_ns += d_sd
                     end end
                 end;
                 Err(_) -> begin
-                    return;
+                    return
                 end
             end,
             i += 1
-        }
-        _ = tcp:close(state.listener);
-        state.conn_done = count - warmup;
-    }
-    on AddConnTiming(nodelay_ns: u64, read_ns: u64, write_ns: u64, close_ns: u64) {
-        state.conn_nodelay_ns += nodelay_ns;
-        state.conn_read_ns += read_ns;
-        state.conn_write_ns += write_ns;
-        state.conn_close_ns += close_ns;
-        state.conn_done += 1;
-    }
-    on GetStat(idx: u64) -> u64 {
-        if idx == 0 -> begin return state.accept_ns; end end
-        if idx == 1 -> begin return state.spawn_ns; end end
-        if idx == 2 -> begin return state.transfer_ns; end end
-        if idx == 3 -> begin return state.send_ns; end end
-        if idx == 4 -> begin return state.conn_nodelay_ns; end end
-        if idx == 5 -> begin return state.conn_read_ns; end end
-        if idx == 6 -> begin return state.conn_write_ns; end end
-        if idx == 7 -> begin return state.conn_close_ns; end end
-        return state.conn_done;
-    }
+        },
+        _ = tcp:close(state.listener),
+        state.conn_done = count - warmup
+    .
+    AddConnTiming(nodelay_ns: u64, read_ns: u64, write_ns: u64, close_ns: u64) ->
+        state.conn_nodelay_ns += nodelay_ns,
+        state.conn_read_ns += read_ns,
+        state.conn_write_ns += write_ns,
+        state.conn_close_ns += close_ns,
+        state.conn_done += 1
+    .
+    GetStat(idx: u64): u64 ->
+        if idx == 0 -> begin return state.accept_ns end end,
+        if idx == 1 -> begin return state.spawn_ns end end,
+        if idx == 2 -> begin return state.transfer_ns end end,
+        if idx == 3 -> begin return state.send_ns end end,
+        if idx == 4 -> begin return state.conn_nodelay_ns end end,
+        if idx == 5 -> begin return state.conn_read_ns end end,
+        if idx == 6 -> begin return state.conn_write_ns end end,
+        if idx == 7 -> begin return state.conn_close_ns end end,
+        return state.conn_done
+    .
 }
 
 actor HttpLauncher {
     state {}
-    async on Start(expected_conns: u64, keepalive: u64) -> Result<String, String> {
-        srv = spawn(HttpServer);
-        addr = (call(srv, HttpServer::Listen()))?;
-        send(srv, HttpServer::AcceptN(expected_conns, keepalive));
-        return Ok(addr);
-    }
+    async Start(expected_conns: u64, keepalive: u64): Result<String, String> ->
+        srv = spawn(HttpServer),
+        addr = (call(srv, HttpServer::Listen()))?,
+        send(srv, HttpServer::AcceptN(expected_conns, keepalive)),
+        return Ok(addr)
+    .
 }
 
 actor HttpClient {
     state {
-        sock: u64 = 0;
-        cli_connect_ns: u64 = 0;
-        cli_nodelay_ns: u64 = 0;
-        cli_write_ns: u64 = 0;
-        cli_read_ns: u64 = 0;
-        cli_close_ns: u64 = 0;
+        sock: u64 = 0,
+        cli_connect_ns: u64 = 0,
+        cli_nodelay_ns: u64 = 0,
+        cli_write_ns: u64 = 0,
+        cli_read_ns: u64 = 0,
+        cli_close_ns: u64 = 0
     }
-    async on Connect(addr: String) -> Result<u64, String> {
-        sock = tcp:connect(addr)?;
-        _ = tcp:set_nodelay(sock, true)?;
-        state.sock = sock;
-        return Ok(1);
-    }
-    async on GetKeepAlive(iters: u64) -> Result<i64, String> {
-        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n">>;
-        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong">>;
-        total: i64 = 0;
-        i: u64 = 0;
+    async Connect(addr: String): Result<u64, String> ->
+        sock = tcp:connect(addr)?,
+        _ = tcp:set_nodelay(sock, true)?,
+        state.sock = sock,
+        return Ok(1)
+    .
+    async GetKeepAlive(iters: u64): Result<i64, String> ->
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n">>,
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\npong">>,
+        total: i64 = 0,
+        i: u64 = 0,
         while i < iters {
             _ = (tcp:write(state.sock, clone(req)))?,
             buf = tcp:recv(state.sock, 66)?,
-            if len(buf) == 0 -> begin return Err("unexpected eof"); end end,
+            if len(buf) == 0 -> begin return Err("unexpected eof") end end,
             while len(buf) < 66 {
                 chunk = (tcp:recv(state.sock, 66 - len(buf)))?,
-                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end,
+                if len(chunk) == 0 -> begin return Err("unexpected eof") end end,
                 buf = binary:concat(buf, chunk)?
             },
-            if len(buf) != 66 -> begin return Err("bad http response length"); end end,
+            if len(buf) != 66 -> begin return Err("bad http response length") end end,
             if binary:starts_with(buf, expected) == false -> begin
-                return Err("bad http response content");
+                return Err("bad http response content")
             end end,
             head = binary:read_i64(buf, 0, 32, true),
             body = binary:read_i64(buf, 62, 32, true),
             total += head + body,
             i += 1
-        }
-        return Ok(total);
-    }
-    async on GetShort(addr: String) -> Result<i64, String> {
-        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>;
-        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
-        sock = tcp:connect(addr)?;
-        _ = tcp:set_nodelay(sock, true)?;
-        _ = tcp:write(sock, req)?;
-        buf = tcp:recv(sock, 61)?;
+        },
+        return Ok(total)
+    .
+    async GetShort(addr: String): Result<i64, String> ->
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>,
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>,
+        sock = tcp:connect(addr)?,
+        _ = tcp:set_nodelay(sock, true)?,
+        _ = tcp:write(sock, req)?,
+        buf = tcp:recv(sock, 61)?,
         while len(buf) < 61 {
             chunk = (tcp:recv(sock, 61 - len(buf)))?,
-            if len(chunk) == 0 -> begin return Err("unexpected eof"); end end,
+            if len(chunk) == 0 -> begin return Err("unexpected eof") end end,
             buf = binary:concat(buf, chunk)?
-        }
-        _ = tcp:close(sock);
-        if len(buf) != 61 -> begin return Err("bad http response length"); end end
+        },
+        _ = tcp:close(sock),
+        if len(buf) != 61 -> begin return Err("bad http response length") end end,
         if binary:starts_with(buf, expected) == false -> begin
-            return Err("bad http response content");
-        end end
-        head = binary:read_i64(buf, 0, 32, true);
-        body = binary:read_i64(buf, 57, 32, true);
-        return Ok(head + body);
-    }
-    async on GetShortBatch(addr: String, iters: u64) -> Result<i64, String> {
-        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>;
-        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
-        total: i64 = 0;
-        i: u64 = 0;
+            return Err("bad http response content")
+        end end,
+        head = binary:read_i64(buf, 0, 32, true),
+        body = binary:read_i64(buf, 57, 32, true),
+        return Ok(head + body)
+    .
+    async GetShortBatch(addr: String, iters: u64): Result<i64, String> ->
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>,
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>,
+        total: i64 = 0,
+        i: u64 = 0,
         while i < iters {
             sock = (tcp:connect(clone(addr)))?,
             _ = tcp:set_nodelay(sock, true)?,
@@ -206,31 +206,31 @@ actor HttpClient {
             buf = tcp:recv(sock, 61)?,
             while len(buf) < 61 {
                 chunk = (tcp:recv(sock, 61 - len(buf)))?,
-                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end,
+                if len(chunk) == 0 -> begin return Err("unexpected eof") end end,
                 buf = binary:concat(buf, chunk)?
             },
             _ = tcp:close(sock),
-            if len(buf) != 61 -> begin return Err("bad http response length"); end end,
+            if len(buf) != 61 -> begin return Err("bad http response length") end end,
             if binary:starts_with(buf, expected) == false -> begin
-                return Err("bad http response content");
+                return Err("bad http response content")
             end end,
             head = binary:read_i64(buf, 0, 32, true),
             body = binary:read_i64(buf, 57, 32, true),
             total += head + body,
             i += 1
-        }
-        return Ok(total);
-    }
-    async on GetShortTimed(addr: String, iters: u64) -> Result<i64, String> {
-        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>;
-        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>;
-        state.cli_connect_ns = 0;
-        state.cli_nodelay_ns = 0;
-        state.cli_write_ns = 0;
-        state.cli_read_ns = 0;
-        state.cli_close_ns = 0;
-        total: i64 = 0;
-        i: u64 = 0;
+        },
+        return Ok(total)
+    .
+    async GetShortTimed(addr: String, iters: u64): Result<i64, String> ->
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n">>,
+        expected = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong">>,
+        state.cli_connect_ns = 0,
+        state.cli_nodelay_ns = 0,
+        state.cli_write_ns = 0,
+        state.cli_read_ns = 0,
+        state.cli_close_ns = 0,
+        total: i64 = 0,
+        i: u64 = 0,
         while i < iters {
             t = time:monotonic_ns(),
             sock = (tcp:connect(clone(addr)))?,
@@ -245,33 +245,33 @@ actor HttpClient {
             buf = tcp:recv(sock, 61)?,
             while len(buf) < 61 {
                 chunk = (tcp:recv(sock, 61 - len(buf)))?,
-                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end,
+                if len(chunk) == 0 -> begin return Err("unexpected eof") end end,
                 buf = binary:concat(buf, chunk)?
             },
             state.cli_read_ns += time:monotonic_ns() - t,
             t = time:monotonic_ns(),
             _ = tcp:close(sock),
             state.cli_close_ns += time:monotonic_ns() - t,
-            if len(buf) != 61 -> begin return Err("bad http response length"); end end,
+            if len(buf) != 61 -> begin return Err("bad http response length") end end,
             if binary:starts_with(buf, expected) == false -> begin
-                return Err("bad http response content");
+                return Err("bad http response content")
             end end,
             head = binary:read_i64(buf, 0, 32, true),
             body = binary:read_i64(buf, 57, 32, true),
             total += head + body,
             i += 1
-        }
-        return Ok(total);
-    }
-    on GetClientStat(idx: u64) -> u64 {
-        if idx == 0 -> begin return state.cli_connect_ns; end end
-        if idx == 1 -> begin return state.cli_nodelay_ns; end end
-        if idx == 2 -> begin return state.cli_write_ns; end end
-        if idx == 3 -> begin return state.cli_read_ns; end end
-        return state.cli_close_ns;
-    }
-    async on Close() -> u64 {
-        _ = tcp:close(state.sock);
-        return 1;
-    }
+        },
+        return Ok(total)
+    .
+    GetClientStat(idx: u64): u64 ->
+        if idx == 0 -> begin return state.cli_connect_ns end end,
+        if idx == 1 -> begin return state.cli_nodelay_ns end end,
+        if idx == 2 -> begin return state.cli_write_ns end end,
+        if idx == 3 -> begin return state.cli_read_ns end end,
+        return state.cli_close_ns
+    .
+    async Close(): u64 ->
+        _ = tcp:close(state.sock),
+        return 1
+    .
 }

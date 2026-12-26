@@ -51,27 +51,27 @@ fn run(source: &str) -> Outcome {
 #[test]
 fn owned_clone_is_an_independent_readable_snapshot() {
     let source = r#"
- fn main()->Result<u64,String>{
-  h:Owned<u64>=own_new(7)?;
-  c:Owned<u64>=clone(h);
-  a:u64=own_unbox(h)?;
-  b:u64=own_unbox(c)?;
-  return Ok(a*10+b);
- }"#;
+ main():Result<u64,String> ->
+  h:Owned<u64>=own_new(7)?,
+  c:Owned<u64>=clone(h),
+  a:u64=own_unbox(h)?,
+  b:u64=own_unbox(c)?,
+  return Ok(a*10+b)
+ ."#;
     assert_eq!(run(source).reply, Some(V::Ok(Box::new(V::U64(77)))));
 }
 
 #[test]
 fn jit_owned_vector_snapshots_detach_before_mutation() {
     let source = r#"
-    fn main()->Result<u64,String>{
-        v:Vec<u64>=vec_new(); vec_push(v,7);
-        first:Owned<Vec<u64>>=own_new(v)?;
-        second:Owned<Vec<u64>>=clone(first);
-        a:Vec<u64>=own_unbox(first)?; vec_push(a,8);
-        b:Vec<u64>=own_unbox(second)?;
-        return Ok(10*len(a)+len(b));
-    }"#;
+    main():Result<u64,String> ->
+        v:Vec<u64>=vec_new(), vec_push(v,7),
+        first:Owned<Vec<u64>>=own_new(v)?,
+        second:Owned<Vec<u64>>=clone(first),
+        a:Vec<u64>=own_unbox(first)?, vec_push(a,8),
+        b:Vec<u64>=own_unbox(second)?,
+        return Ok(10*len(a)+len(b))
+    ."#;
     let outcome = run(source);
     assert_eq!(outcome.stats.backend, "cranelift-jit");
     assert_eq!(outcome.reply, Some(V::Ok(Box::new(V::U64(21)))));
@@ -83,20 +83,20 @@ fn owned_nested_clone_is_an_independent_snapshot() {
     let source = r#"
  struct Node{v:u64,next:Owned<List>}
  enum List{End,Link(Node)}
- fn main()->Result<u64,String>{
-  tail:Owned<List>=own_new(List::End)?;
-  head:Owned<List>=own_new(List::Link(Node{v:9,next:tail}))?;
-  copy:Owned<List>=clone(head);
-  one:u64=sum(head)?;
-  two:u64=sum(copy)?;
-  return Ok(one*10+two);
- }
- fn sum(list:Owned<List>)->Result<u64,String>{
+ main():Result<u64,String> ->
+  tail:Owned<List>=own_new(List::End)?,
+  head:Owned<List>=own_new(List::Link(Node{v:9,next:tail}))?,
+  copy:Owned<List>=clone(head),
+  one:u64=sum(head)?,
+  two:u64=sum(copy)?,
+  return Ok(one*10+two)
+ .
+ sum(list:Owned<List>):Result<u64,String> ->
   case own_unbox(list)? of
    List::End -> Ok(0);
    List::Link(node) -> Ok(node.v+sum(node.next)?)
   end
- }"#;
+ ."#;
     assert_eq!(run(source).reply, Some(V::Ok(Box::new(V::U64(99)))));
 }
 
@@ -133,7 +133,7 @@ fn owned_handle_roundtrips_with_its_own_shape() {
 /// integers silently answers `false`.
 #[test]
 fn owned_content_equality_compares_logical_values_not_handles() {
-    let probe = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let probe = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let typed = evaluate(probe, Mode::Program, Options::default()).unwrap();
     let Some(S::Result(carrier, _)) = typed.result_type else { panic!("{:?}", typed.result_type) };
     let own_pack = heap_codec::owned_name(&S::U64, false).unwrap();
@@ -159,10 +159,10 @@ fn owned_content_equality_compares_logical_values_not_handles() {
 fn owned_box(value: u64) -> (S, V) {
     let source = format!(r#"
  struct Box64{{inner:Owned<u64>}}
- fn main()->Result<Owned<Box64>,String>{{
-  a:Owned<u64>=own_new({value})?;
-  return own_new(Box64{{inner:a}});
- }}"#);
+ main():Result<Owned<Box64>,String> ->
+  a:Owned<u64>=own_new({value})?,
+  return own_new(Box64{{inner:a}})
+ ."#);
     let e = evaluate(&source, Mode::Program, Options::default())
         .unwrap_or_else(|error| panic!("compile: {error:?}"));
     assert_eq!(e.outcome.error, None, "{:?}", e.outcome);
@@ -242,16 +242,16 @@ fn owned_handles_cannot_be_forged_from_a_guessable_index() {
 #[test]
 fn owned_syntax_equality_compares_logical_values_not_handles() {
     let source = r#"
- fn main()->Result<u64,String>{
-  a:Owned<u64>=own_new(7)?;
-  b:Owned<u64>=own_new(7)?;
-  c:Owned<u64>=own_new(9)?;
-  eq:u64=if a==b -> 1; _ -> 0 end;
-  ne:u64=if a!=b -> 1; _ -> 0 end;
-  eq2:u64=if a==c -> 1; _ -> 0 end;
-  ne2:u64=if a!=c -> 1; _ -> 0 end;
-  return Ok(eq*1000+ne*100+eq2*10+ne2);
- }"#;
+ main():Result<u64,String> ->
+  a:Owned<u64>=own_new(7)?,
+  b:Owned<u64>=own_new(7)?,
+  c:Owned<u64>=own_new(9)?,
+  eq:u64=if a==b -> 1; _ -> 0 end,
+  ne:u64=if a!=b -> 1; _ -> 0 end,
+  eq2:u64=if a==c -> 1; _ -> 0 end,
+  ne2:u64=if a!=c -> 1; _ -> 0 end,
+  return Ok(eq*1000+ne*100+eq2*10+ne2)
+ ."#;
     assert_eq!(run(source).reply, Some(V::Ok(Box::new(V::U64(1001)))));
 }
 
@@ -263,18 +263,18 @@ fn owned_syntax_equality_walks_nested_carriers() {
     let source = r#"
  struct Node{v:u64,next:Owned<List>}
  enum List{End,Link(Node)}
- fn main()->Result<u64,String>{
-  a:Owned<List>=build(3)?;
-  b:Owned<List>=build(3)?;
-  c:Owned<List>=build(4)?;
-  same:u64=if a==b -> 1; _ -> 0 end;
-  different:u64=if a!=c -> 1; _ -> 0 end;
-  return Ok(same*10+different);
- }
- fn build(v:u64)->Result<Owned<List>,String>{
-  tail:Owned<List>=own_new(List::End)?;
-  return Ok(own_new(List::Link(Node{v:v,next:tail}))?);
- }"#;
+ main():Result<u64,String> ->
+  a:Owned<List>=build(3)?,
+  b:Owned<List>=build(3)?,
+  c:Owned<List>=build(4)?,
+  same:u64=if a==b -> 1; _ -> 0 end,
+  different:u64=if a!=c -> 1; _ -> 0 end,
+  return Ok(same*10+different)
+ .
+ build(v:u64):Result<Owned<List>,String> ->
+  tail:Owned<List>=own_new(List::End)?,
+  return Ok(own_new(List::Link(Node{v:v,next:tail}))?)
+ ."#;
     assert_eq!(run(source).reply, Some(V::Ok(Box::new(V::U64(11)))));
 }
 
@@ -283,11 +283,11 @@ fn owned_syntax_equality_walks_nested_carriers() {
 #[test]
 fn owned_syntax_equality_rejects_a_foreign_payload_shape() {
     let source = r#"
- fn main()->Result<u64,String>{
-  a:Owned<u64>=own_new(7)?;
-  b:Owned<String>=own_new("oops")?;
-  return Ok(if a==b -> 1; _ -> 0 end);
- }"#;
+ main():Result<u64,String> ->
+  a:Owned<u64>=own_new(7)?,
+  b:Owned<String>=own_new("oops")?,
+  return Ok(if a==b -> 1; _ -> 0 end)
+ ."#;
     let error = match evaluate(source, Mode::Program, Options::default()) {
         Ok(_) => panic!("carriers of different shapes were compared"),
         Err(error) => error,
@@ -304,11 +304,11 @@ fn owned_syntax_equality_rejects_a_foreign_payload_shape() {
 fn ordinary_aggregate_equality_is_still_rejected() {
     let source = r#"
  struct P{x:u64}
- fn main()->Result<u64,String>{
-  a:P=P{x:7};
-  b:P=P{x:7};
-  return Ok(if a==b -> 1; _ -> 0 end);
- }"#;
+ main():Result<u64,String> ->
+  a:P=P{x:7},
+  b:P=P{x:7},
+  return Ok(if a==b -> 1; _ -> 0 end)
+ ."#;
     let error = match evaluate(source, Mode::Program, Options::default()) {
         Ok(_) => panic!("ordinary aggregate equality was accepted"),
         Err(error) => error,
@@ -323,7 +323,7 @@ fn ordinary_aggregate_equality_is_still_rejected() {
 /// integer, and must mint a fresh handle on the receiving side.
 #[test]
 fn owned_boundary_wire_roundtrip_carries_the_value_not_the_handle() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let shape = e.result_type.unwrap();
     let value = e.outcome.reply.unwrap();
@@ -357,7 +357,7 @@ fn owned_boundary_wire_roundtrip_carries_the_value_not_the_handle() {
 #[test]
 fn owned_actor_typed_wire_freezes_and_mints_a_fresh_handle() {
     use celc_actor::nested_contract;
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let Some(S::Result(carrier, _)) = e.result_type else { panic!("{:?}", e.result_type) };
     let V::Ok(inner) = e.outcome.reply.unwrap() else { panic!("reply") };
@@ -385,18 +385,18 @@ fn owned_actor_message_delivers_the_value_not_the_handle() {
     let source = r#"
  actor Probe{
   state {}
-  on Read(node:Owned<u64>)->u64{
-   return case own_unbox(node) of Ok(value)->value; Err(_)->0 end;
-  }
+  Read(node:Owned<u64>):u64 ->
+   return case own_unbox(node) of Ok(value)->value; Err(_)->0 end
+  .
  }
- fn main()->Result<u64,String>{
-  w=spawn(Probe);
-  node:Owned<u64>=own_new(7)?;
-  p=request(w,Probe::Read(node));
-  r=receive(p,Probe::Read,1000);
-  stop(w,Probe);
-  case r? of Some(value) -> begin return Ok(value); end; None -> begin return Err("timeout"); end end
- }"#;
+ main():Result<u64,String> ->
+  w=spawn(Probe),
+  node:Owned<u64>=own_new(7)?,
+  p=request(w,Probe::Read(node)),
+  r=receive(p,Probe::Read,1000),
+  stop(w,Probe),
+  case r? of Some(value) -> begin return Ok(value) end; None -> begin return Err("timeout") end end
+ ."#;
     assert_eq!(run(source).reply, Some(V::Ok(Box::new(V::U64(7)))));
 }
 
@@ -405,7 +405,7 @@ fn owned_actor_message_delivers_the_value_not_the_handle() {
 /// cell index does too, which made the two namespaces indistinguishable.
 #[test]
 fn owned_handles_carry_an_execution_namespace() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let V::Ok(inner) = e.outcome.reply.unwrap() else { panic!("reply") };
     let V::Record(fields) = *inner else { panic!("reply") };
@@ -424,7 +424,7 @@ fn owned_handles_carry_an_execution_namespace() {
 /// `inttoptr` on the other side.
 #[test]
 fn owned_boundary_rejects_a_native_arena_handle_explicitly() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let shape = e.result_type.unwrap();
     // A plausible `ptrtoint` of a malloc'd arena block on Windows user mode.
@@ -446,7 +446,7 @@ fn owned_boundary_rejects_a_native_arena_handle_explicitly() {
 /// checkpoint/Actor hop. Unpacking must thaw into a receiver-local handle.
 #[test]
 fn heap_of_owned_freezes_the_handle_into_a_portable_node() {
-    let probe = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let probe = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let typed = evaluate(probe, Mode::Program, Options::default()).unwrap();
     let Some(S::Result(carrier, _)) = typed.result_type else { panic!("{:?}", typed.result_type) };
 
@@ -481,7 +481,7 @@ fn heap_of_owned_freezes_the_handle_into_a_portable_node() {
 /// reply still exposes the raw handle as its only field.
 #[test]
 fn owned_carrier_is_identifiable_at_the_boundary() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let Some(S::Result(carrier, _)) = e.result_type else { panic!("{:?}", e.result_type) };
     let S::Struct { name, fields } = *carrier else { panic!("{carrier:?}") };
@@ -497,7 +497,7 @@ fn owned_carrier_is_identifiable_at_the_boundary() {
 /// generic corruption or silently accepted.
 #[test]
 fn legacy_wire_carrier_bytes_are_identified_and_refused() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let shape = e.result_type.unwrap();
     let value = e.outcome.reply.unwrap();
@@ -534,7 +534,7 @@ fn legacy_wire_carrier_bytes_are_identified_and_refused() {
 /// which inlines the logical descriptor instead of digesting it.
 #[test]
 fn legacy_v1_wire_carrier_bytes_are_identified_and_refused() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let shape = e.result_type.unwrap();
     let value = e.outcome.reply.unwrap();
@@ -562,7 +562,7 @@ fn legacy_v1_wire_carrier_bytes_are_identified_and_refused() {
 /// down or misreported.
 #[test]
 fn legacy_detection_does_not_reclassify_modern_or_plain_values() {
-    let source = "fn main()->Result<Owned<u64>,String>{return own_new(7);}";
+    let source = "main():Result<Owned<u64>,String> -> return own_new(7).";
     let e = evaluate(source, Mode::Program, Options::default()).unwrap();
     let shape = e.result_type.unwrap();
     let modern = celc_mir::value_wire::encode(&shape, &e.outcome.reply.unwrap()).unwrap();

@@ -1,5 +1,5 @@
 module app.
-import service.session;
+import service.session.
 open(address:String): Result<u64,String> -> tcp:listen(address).
 give_up(): Result<u64,String> -> time:sleep_ms(1000), Err("listener startup timed out").
 serve(session:ActorRef<Session>,listener:u64): Result<u64,String> ->

@@ -2691,11 +2691,11 @@ mod tcp_partial_write_tests {
   let source = r#"
 actor FsProbe {
     state {}
-    async on RoundTrip(path: String, payload: Binary) -> Result<u64, String> {
-        _ = (await std::fs::write(clone(path), clone(payload)))?;
-        data = (await std::fs::read(path, 4096))?;
-        return Ok(len(data));
-    }
+    async RoundTrip(path: String, payload: Binary): Result<u64, String> ->
+        _ = (await std::fs::write(clone(path), clone(payload)))?,
+        data = (await std::fs::read(path, 4096))?,
+        return Ok(len(data))
+    .
 }
 "#;
   let parsed = celc_parser::parse(source).unwrap();

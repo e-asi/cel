@@ -17,25 +17,25 @@ read_chunked(socket:u64,deadline:u64): Result<Binary,String> ->
         if wire_bytes>98304 -> return Err("chunked wire budget exceeded") end,
         binary_extend(batch,header),
         if size==0 -> begin
-            trailers:u64=0;blank:bool=false;
+            trailers:u64=0,blank:bool=false,
             while not blank{
                 line=read_line(socket,16384,deadline)?,
                 blank=len(line)==2,wire_bytes+=len(line),
                 if wire_bytes>1572864 -> return Err("chunked wire budget exceeded") end,
                 binary_extend(batch,line),
                 if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end,
-                if not blank -> begin trailers+=1;if trailers>1024 -> return Err("too many chunk trailers") end  end end
-            }
-            done=true;
+                if not blank -> begin trailers+=1,if trailers>1024 -> return Err("too many chunk trailers") end  end end
+            },
+            done=true
          end; _ -> begin
-            chunks+=1;if chunks>1048576 orelse size>1048576-decoded -> return Err("chunked body exceeds limits") end
-            decoded+=size;
-            data=tcp:recv_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?;
-            tail=tcp:recv_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?;
-            if tail[0]!=13 orelse tail[1]!=10 -> return Err("chunk data needs CRLF") end
-            wire_bytes+=len(data)+len(tail);
-            if wire_bytes>1572864 -> return Err("chunked wire budget exceeded") end
-            binary_extend(batch,data);binary_extend(batch,tail);
+            chunks+=1,if chunks>1048576 orelse size>1048576-decoded -> return Err("chunked body exceeds limits") end,
+            decoded+=size,
+            data=tcp:recv_exact_or_shutdown_timeout(socket,size,remaining(deadline)?)?,
+            tail=tcp:recv_exact_or_shutdown_timeout(socket,2,remaining(deadline)?)?,
+            if tail[0]!=13 orelse tail[1]!=10 -> return Err("chunk data needs CRLF") end,
+            wire_bytes+=len(data)+len(tail),
+            if wire_bytes>1572864 -> return Err("chunked wire budget exceeded") end,
+            binary_extend(batch,data),binary_extend(batch,tail),
             if len(batch)>=4096 -> vec_push(parts,batch),batch=<<>> end
          end end
     },
@@ -51,39 +51,39 @@ text_response(status:u64,text:String,close:bool): Result<Binary,String> ->
 json_response(status:u64,value:Json,close:bool): Result<Binary,String> ->
     response(status,"application/json; charset=utf-8",binary:from_utf8(json:stringify(value)),close).
 actor Records{
-    state{last:Option<Json>=None;requests:u64=0;}
+    state{last:Option<Json>=None,requests:u64=0}
     Handle(method:String,target:String,body:Binary,close:bool): Result<Binary,String> ->
         state.requests+=1,
         if str_eq(target,"/record") -> begin
             if str_eq(method,"PUT") -> begin
-                parsed=binary:to_utf8(body);
+                parsed=binary:to_utf8(body),
                 case parsed of
                     Ok(text) -> begin case json:parse(text) of
                         Ok(value) -> reply=json_response(200,value,close)?,state.last=Some(value),return Ok(reply);
                         Err(error) -> return text_response(400,"invalid JSON\n",close)
                     end end; Err(error) -> return text_response(400,"invalid UTF-8\n",close)
                 end
-             end end
+             end end,
             if str_eq(method,"GET") -> begin
                 case state.last of Some(value) -> return json_response(200,value,close); None -> return text_response(404,"no record\n",close) end
-             end end
-            if str_eq(method,"DELETE") -> state.last=None,return text_response(200,"cleared\n",close) end
-            return text_response(405,"method not allowed\n",close);
+             end end,
+            if str_eq(method,"DELETE") -> state.last=None,return text_response(200,"cleared\n",close) end,
+            return text_response(405,"method not allowed\n",close)
          end end,
         if str_eq(target,"/echo") -> begin
-            if str_eq(method,"POST") -> return response(200,"application/octet-stream",body,close) end
-            return text_response(405,"method not allowed\n",close);
+            if str_eq(method,"POST") -> return response(200,"application/octet-stream",body,close) end,
+            return text_response(405,"method not allowed\n",close)
          end end,
         if str_eq(target,"/shutdown") -> begin
-            if str_eq(method,"POST") -> return text_response(200,"shutting down\n",true) end
-            return text_response(405,"method not allowed\n",close);
+            if str_eq(method,"POST") -> return text_response(200,"shutting down\n",true) end,
+            return text_response(405,"method not allowed\n",close)
          end end,
         if not str_eq(method,"GET") -> return text_response(405,"method not allowed\n",close) end,
         if str_eq(target,"/") -> return text_response(200,"cel http service\n",close) end,
         if str_eq(target,"/health") -> return json_response(200,json:object(#{"ok"=>json:bool(true)}),close) end,
         if str_eq(target,"/stats") -> begin
-            present:bool=false;case state.last of Some(value) -> present=true; None -> begin end end
-            return json_response(200,json:object(#{"requests"=>json:uint(state.requests),"record"=>json:bool(present)}),close);
+            present:bool=false,case state.last of Some(value) -> present=true; None -> begin end end,
+            return json_response(200,json:object(#{"requests"=>json:uint(state.requests),"record"=>json:bool(present)}),close)
          end end,
         text_response(404,"not found\n",close).
 }
@@ -99,8 +99,8 @@ record_request(records:ActorRef<Records>,node:String,export:String,method:String
 record_reply(attempt:Result<Ref,String>,deadline:u64): Result<Binary,String> ->
     case attempt of
         Ok(pending) -> begin
-            wait_ms:u64=0;
-            case remaining(deadline) of Ok(ms) -> wait_ms=ms; Err(error) -> cancel_request(pending),return Err(error) end
+            wait_ms:u64=0,
+            case remaining(deadline) of Ok(ms) -> wait_ms=ms; Err(error) -> cancel_request(pending),return Err(error) end,
             case receive(pending,Records::Handle,wait_ms) of
                 Ok(result) -> begin case result of Some(value) -> return value; None -> cancel_request(pending),return Err("record handler timed out") end end;
                 Err(error) -> cancel_request(pending),return Err(error)
@@ -157,8 +157,8 @@ actor Worker{
         while not application:is_shutdown_requested(){
             socket:u64=0,
             case tcp:accept_or_shutdown(listener) of Ok(value) -> socket=value; Err(error) -> begin
-                if application:is_shutdown_requested() -> return Ok(count) end
-                application:request_shutdown();return Err(str_concat("accept failed: ",error));
+                if application:is_shutdown_requested() -> return Ok(count) end,
+                application:request_shutdown(),return Err(str_concat("accept failed: ",error))
             end end,
             conn=spawn_scoped(Conn),
             case controlling_process(conn,Conn,socket) of
@@ -189,9 +189,9 @@ actor Server{
                     if application:is_shutdown_requested() -> waiting=false; _ -> begin
                         case child_ready(members[worker_index],Worker,2000) of
                             Ok(ready) -> begin case ready of Some(replacement) -> begin
-                                receive(requests[worker_index],Worker::Run,0);
-                                pool[worker_index]=replacement;
-                                requests[worker_index]=request(replacement,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms));
+                                receive(requests[worker_index],Worker::Run,0),
+                                pool[worker_index]=replacement,
+                                requests[worker_index]=request(replacement,Worker::Run(listener,records,clone(node),clone(export),request_ms,write_ms))
                             end; None -> application:request_shutdown(),waiting=false end end;
                             Err(error) -> application:request_shutdown(),waiting=false
                         end

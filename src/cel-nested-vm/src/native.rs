@@ -368,7 +368,7 @@ mod tests{
  use cel_code_lifetime::CodeRegistry;
  fn example()->(Function,HashMap<String,Signature>){
   let ast=parse(
-   "fn echo(value:u64)->u64{return value;}"
+   "echo(value:u64):u64 -> return value."
   ).unwrap();
   let captures=HashMap::from([("echo".into(),vec!["value".into()])]);
   let f=nested::lower_with_captures(&ast,&captures).unwrap().remove(0);
@@ -456,7 +456,7 @@ mod tests{
  }
  #[test]
  fn invalid_native_output_fails_without_exposing_any_completed_state(){
-  let ast=parse("fn copy(flag:bool)->bool{return flag;}").unwrap();
+  let ast=parse("copy(flag:bool):bool -> return flag.").unwrap();
   let captures=HashMap::from([("copy".into(),vec!["flag".into()])]);
   let f=nested::lower_with_captures(&ast,&captures).unwrap().remove(0);
   let sig=HashMap::from([(f.name.clone(),f.signature.clone())]);

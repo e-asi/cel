@@ -472,23 +472,23 @@ mod tests{
  #[test]
  fn async_profile_rejects_records_and_qualified_enum_values(){
   for source in [
-   "async fn run(){value=Wrap{first:0,second:Inner{value:await fetch()}};}",
-   "async fn run(){await send(Wrap{value:7});}",
-   "async fn run(){Choice::Empty;}",
-   "async fn run(value:i64){case value of Choice::Empty -> begin return; end; _ -> begin return; end end}",
+   "async run() -> value=Wrap{first:0,second:Inner{value:await fetch()}}.",
+   "async run() -> await send(Wrap{value:7}).",
+   "async run() -> Choice::Empty.",
+   "async run(value:i64) -> case value of Choice::Empty -> begin return end; _ -> begin return end end.",
   ]{
    let ast=parse(source).unwrap();
    let Item::Function(function)=&ast.items[0] else{panic!("async function")};
    assert!(lower(function).is_err(),"unsupported aggregate admitted: {source}");
   }
-  let ast=parse("async fn run(){value=Outer{field:Inner{field:await fetch()}};}").unwrap();
+  let ast=parse("async run() -> value=Outer{field:Inner{field:await fetch()}}.").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!("async function")};
   assert!(contains_await(&function.body[0]),"record fields must be searched for await");
  }
  #[test]
  fn async_array_slice_profile_rejects_values_and_detects_nested_await(){
   for expression in ["[]","[1,2]","values[0]","values[..]","\"abc\"[1..2]"]{
-   let source=format!("async fn run(){{value={expression};}}");
+   let source=format!("async run() -> value={expression}.");
    let ast=parse(&source).unwrap();
    let Item::Function(function)=&ast.items[0] else{panic!("async function")};
    assert!(lower(function).is_err(),"unsupported sequence admitted: {source}");
@@ -497,19 +497,19 @@ mod tests{
    "[0,await get()]","values[await index()]","(await data())[0]",
    "values[await low()..high]","values[low..await high()]","(await data())[..]",
   ]{
-   let source=format!("async fn run(){{value={expression};}}");
+   let source=format!("async run() -> value={expression}.");
    let ast=parse(&source).unwrap();
    let Item::Function(function)=&ast.items[0] else{panic!("async function")};
    assert!(contains_await(&function.body[0]),"hidden sequence await: {source}");
    assert!(lower(function).is_err(),"unsupported sequence admitted: {source}");
   }
-  let ast=parse("async fn text()->String{return \"legacy\";}").unwrap();
+  let ast=parse("async text():String -> return \"legacy\".").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!("async function")};
   assert!(lower(function).is_ok(),"existing source-level String frame remains supported");
  }
  #[test]
  fn splits_async_into_resume_sites(){
-  let ast=parse("async fn work(id:i64)->i64 { n:i64 = await fetch(id); x:i64=n; await flush(x); return x; }").unwrap();
+  let ast=parse("async work(id:i64):i64 -> n:i64 = await fetch(id), x:i64=n, await flush(x), return x .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let plan=lower(f).unwrap();
   assert_eq!(plan.states.len(),3);
@@ -519,8 +519,8 @@ mod tests{
  }
  #[test]
  fn source_plan_fingerprint_is_stable_and_detects_changed_effects(){
-  let a=parse("async fn work(n:i64)->i64 { x:i64=await fetch(n); return x+1; }").unwrap();
-  let b=parse("async fn work(n:i64)->i64 { x:i64=await fetch(n); return x+2; }").unwrap();
+  let a=parse("async work(n:i64):i64 -> x:i64=await fetch(n), return x+1 .").unwrap();
+  let b=parse("async work(n:i64):i64 -> x:i64=await fetch(n), return x+2 .").unwrap();
   let Item::Function(a)=&a.items[0] else{panic!();};
   let Item::Function(b)=&b.items[0] else{panic!();};
   let first=lower(a).unwrap();let second=lower(b).unwrap();
@@ -529,7 +529,7 @@ mod tests{
  }
  #[test]
  fn refuses_nested_suspension(){
-  let ast=parse("async fn run()->i64 { if true  -> begin  await fetch();  end end  return 0; }").unwrap();
+  let ast=parse("async run():i64 -> if true  -> begin  await fetch()  end end,  return 0 .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   assert!(lower(f).is_err());
  }

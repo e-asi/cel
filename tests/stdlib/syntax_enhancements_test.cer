@@ -9,25 +9,25 @@ struct Player {
 
 actor Counter {
     state {
-        count: i64 = 0;
+        count: i64 = 0
     }
-    on Inc(delta: i64) {
-        state.count = state.count + delta;
-    }
-    on Get() -> i64 {
-        return state.count;
-    }
+    Inc(delta: i64) ->
+        state.count = state.count + delta
+    .
+    Get(): i64 ->
+        return state.count
+    .
 }
 
-fn lookup_score(id: i64) -> Option<i64> {
+lookup_score(id: i64): Option<i64> ->
     if id > 0 -> Some(id * 10); _ -> None end
-}
+.
 
-fn validate_score(v: i64) -> Result<i64, String> {
+validate_score(v: i64): Result<i64, String> ->
     if v <= 50 -> Ok(v + 1); _ -> Err("overflow") end
-}
+.
 
-fn score_pipeline(id: i64) -> i64 {
+score_pipeline(id: i64): i64 ->
     maybe
         Some(v) ?= lookup_score(id),
         Ok(res) ?= validate_score(v),
@@ -36,7 +36,7 @@ fn score_pipeline(id: i64) -> i64 {
         None -> -1;
         Err(_) -> -2
     end
-}
+.
 
 connect(host: i64): i64 -> connect(host, 8080).
 connect(host: i64, port: i64): i64 -> connect(host, port, 5).
@@ -51,10 +51,10 @@ factorial(0: i64): i64 -> 1;
 factorial(n: i64): i64 when n > 0 -> n * factorial(n - 1);
 factorial(_: i64): i64 -> 0.
 
-fn bump_counter(target: ActorRef<Counter>, delta: i64) -> i64 {
-    send target.Inc(delta);
-    return call target.Get();
-}
+bump_counter(target: ActorRef<Counter>, delta: i64): i64 ->
+    send target.Inc(delta),
+    return call target.Get()
+.
 
 test_lc08_struct_defaults_and_update(): bool ->
     p1 = Player { id: 7 },
@@ -134,18 +134,18 @@ struct Profile {
     addr: Addr,
 }
 
-fn configure_conn(host: i64, port: i64 = 8080, timeout: i64 = 5) -> i64 {
-    return host * 100000 + port * 10 + timeout;
-}
+configure_conn(host: i64, port: i64 = 8080, timeout: i64 = 5): i64 ->
+    return host * 100000 + port * 10 + timeout
+.
 
-fn defer_early_return(flag: bool) -> i64 {
-    defer { _ = 1 }
+defer_early_return(flag: bool): i64 ->
+    defer { _ = 1 },
     if flag -> begin
-        defer { _ = 2 }
-        return 42;
-    end end
-    return 7;
-}
+        defer { _ = 2 },
+        return 42
+    end end,
+    return 7
+.
 
 test_lc07_optional_chain_and_checked_cast(): bool ->
     p1: Option<Profile> = Some(Profile { addr: Addr { zip: 90210 } }),

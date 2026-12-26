@@ -64,9 +64,9 @@ main(): Result<bool, String> ->
     shed: bool = false,
     case r3 of
         Ok(extra) -> begin
-            r4 = try_request(slow, SlowWorker::Slow(80));
-            _ = receive(extra, SlowWorker::Slow, 2000);
-            case r4 of Err(msg) -> shed = true; Ok(e4) -> begin _ = receive(e4, SlowWorker::Slow, 2000); shed = false end end
+            r4 = try_request(slow, SlowWorker::Slow(80)),
+            _ = receive(extra, SlowWorker::Slow, 2000),
+            case r4 of Err(msg) -> shed = true; Ok(e4) -> begin _ = receive(e4, SlowWorker::Slow, 2000), shed = false end end
         end;
         Err(msg) -> shed = true
     end,

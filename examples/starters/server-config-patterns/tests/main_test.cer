@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 test_config_overlay(): Result<bool, String> ->
     case app_config:main() of

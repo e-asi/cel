@@ -14,7 +14,7 @@ struct User {
 
 actor Counter {
     state {
-        count: i64 = 0;
+        count: i64 = 0
     }
     Inc(delta: i64) ->
         state.count = state.count + delta.

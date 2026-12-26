@@ -5,11 +5,11 @@ enum Selection { Empty, Pick(Document) }
 
 actor Library {
  state {
-  documents:Vec<Document>=vec_new()
-  by_title:Map<String,Document>=#{}
-  last:Selection=Selection::Pick(Document{title:"boot",bytes:<<0,255>>})
-  label:String="图书库"
-  payload:Binary=<<0,255>>
+  documents:Vec<Document>=vec_new(),
+  by_title:Map<String,Document>=#{},
+  last:Selection=Selection::Pick(Document{title:"boot",bytes:<<0,255>>}),
+  label:String="图书库",
+  payload:Binary=<<0,255>>,
   counts:Vec<i64>=vec_from([1,2])
  }
 

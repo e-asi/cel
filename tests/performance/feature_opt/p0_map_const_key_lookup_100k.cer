@@ -1,10 +1,10 @@
-fn main() -> i64 {
-    m: Map<String, i64> = #{"alpha" => 1, "beta" => 2, "gamma" => 3, "delta" => 4};
-    acc = 0;
-    i = 0;
+main(): i64 ->
+    m: Map<String, i64> = #{"alpha" => 1, "beta" => 2, "gamma" => 3, "delta" => 4},
+    acc = 0,
+    i = 0,
     while i < 100000 {
         acc = acc + case maps:get(m, "gamma") of Some(v) -> v; None -> 0 end,
         i = i + 1
-    }
-    return acc;
-}
+    },
+    return acc
+.

@@ -8,7 +8,7 @@ main(): Result<bool, String> ->
     assert(apply1(|x| x * 2, 21) == 42),
     assert(apply1(|x: i64| x + 1, 41) == 42),
     assert(apply2(|a, b| a + b, 20, 22) == 42),
-    assert(apply1(|x| { y = x * 3; return y + 1; }, 5) == 16),
+    assert(apply1(|x| { y = x * 3, return y + 1 }, 5) == 16),
 
     // E4 with stdlib lists:map / lists:filter (comprehensions & pipes still work!)
     xs = vec_from([1, 2, 3, 4]),

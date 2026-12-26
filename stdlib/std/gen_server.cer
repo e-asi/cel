@@ -8,7 +8,7 @@
 //! 2. **传统 `actor Name { on Handler() }` 兼容调用**：
 //!    保留 `gen_server:call(actor, Actor::Handler(...))`、`cast`、`send_request` 与 `receive_response`。
 module gen_server.
-import process;
+import process.
 export_all.
 
 /// 传统 `actor` 同步调用返回值（向后兼容保留）。
@@ -73,7 +73,7 @@ struct CallResult<S> {
 }
 
 /// `handle_cast` / `handle_info` / `handle_continue` 返回类型别名（与 `CallResult<S>` 共享 `noreply*` / `stop` 构造器）。
-type CastResult<S> = CallResult<S>;
+type CastResult<S> = CallResult<S>.
 
 /// 非结构化 `Info::User` 消息载荷摘要。
 enum InfoPayload {

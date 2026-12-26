@@ -16,7 +16,7 @@ pub fn starts_maybe_block(tokens:&[Token])->bool{
         Kind::Symbol(sym)=>matches!(*sym,"["|"{"|"<<"|"#"),
         Kind::Keyword(kw)=>!matches!(*kw,"end"|"else"|"of"|"after"|"when"|"andalso"|"orelse"),
         Kind::Ident(id)=>!matches!(id.as_str(),"andalso"|"orelse"|"in"|"end"|"else"|"of"|"after"|"when"),
-        Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::Float(_)|Kind::String(_)|Kind::Atom(_)|Kind::Char(_)=>true,
+        Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::TypedInteger{..}|Kind::Float(_)|Kind::String(_)|Kind::Atom(_)|Kind::Char(_)=>true,
     }
 }
 

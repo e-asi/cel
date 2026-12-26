@@ -1,4 +1,4 @@
-module lab.network;
+module lab.network.
 
 actor TcpReader {
     state { received: u64 = 0 }
@@ -7,15 +7,15 @@ actor TcpReader {
         tcp:active(socket, tcp::ActivePacket::Raw, 4096).
 
     TcpEvent(socket: u64, kind: u64, data: Binary) ->
-        if kind == 0 -> begin state.received += len(data); end end.
+        if kind == 0 -> begin state.received += len(data) end end.
 }
 
 actor SampleNetwork {
     state {
-        listener: u64 = 0
-        address: String = ""
-        active: u64 = 0
-        pairs: Vec<{u64, u64}> = vec_new()
+        listener: u64 = 0,
+        address: String = "",
+        active: u64 = 0,
+        pairs: Vec<{u64, u64}> = vec_new(),
         ws_listener: u64 = 0
     }
 

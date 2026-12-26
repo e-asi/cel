@@ -3,28 +3,28 @@
 
 actor HeirHolder {
     state {
-        table_id: u64 = 0;
+        table_id: u64 = 0
     }
-    on GetSelfId() -> u64 {
-        return case std_cache_table:self_id() of Ok(id) -> id; Err(_) -> 0 end;
-    }
-    on ReadCached(t: u64) -> Option<Binary> {
-        return case std_cache_table:get(t, <<"session:1">>) of Ok(v) -> v; Err(_) -> None end;
-    }
+    GetSelfId(): u64 ->
+        return case std_cache_table:self_id() of Ok(id) -> id; Err(_) -> 0 end
+    .
+    ReadCached(t: u64): Option<Binary> ->
+        return case std_cache_table:get(t, <<"session:1">>) of Ok(v) -> v; Err(_) -> None end
+    .
 }
 
 actor CreatorActor {
     state {
-        created: u64 = 0;
+        created: u64 = 0
     }
-    on CreateAndSetHeir(heir_id: u64) -> u64 {
-        t = case std_cache_table:new(16, 4096) of Ok(h) -> h; Err(_) -> 0 end;
-        _ = std_cache_table:set_access(t, "public");
-        _ = std_cache_table:set_heir(t, heir_id);
-        _ = std_cache_table:put(t, <<"session:1">>, <<"alive">>);
-        state.created = t;
-        return t;
-    }
+    CreateAndSetHeir(heir_id: u64): u64 ->
+        t = case std_cache_table:new(16, 4096) of Ok(h) -> h; Err(_) -> 0 end,
+        _ = std_cache_table:set_access(t, "public"),
+        _ = std_cache_table:set_heir(t, heir_id),
+        _ = std_cache_table:put(t, <<"session:1">>, <<"alive">>),
+        state.created = t,
+        return t
+    .
 }
 
 test_zset_table_leaderboard_and_range(): bool ->
@@ -70,7 +70,7 @@ test_cache_table_ttl_lru_and_stats(): bool ->
     _ = std_cache_table:put(c, <<"k5">>, <<"eee">>),
     sz = case std_cache_table:size(c) of Ok(n) -> n; Err(_) -> 99 end,
     evicted_ok = case std_cache_table:stats(c) of
-        Ok(st) -> begin {hits, _, evictions, expirations} = st; hits >= 1 andalso evictions >= 2 andalso expirations >= 1 end;
+        Ok(st) -> begin {hits, _, evictions, expirations} = st, hits >= 1 andalso evictions >= 2 andalso expirations >= 1 end;
         Err(_) -> false
     end,
     _ = std_cache_table:close(c),
@@ -97,7 +97,7 @@ test_mem16_unified_table_memory_stats(): bool ->
     _ = std_cache_table:put(c, <<"k">>, <<"payload">>),
     ok_stats = case std_table:memory_stats() of
         Ok(st) -> begin
-            {tables, entries, live_bytes, reserved_bytes} = st;
+            {tables, entries, live_bytes, reserved_bytes} = st,
             tables >= 2 andalso entries >= 2 andalso live_bytes > 0 andalso reserved_bytes >= 8192
         end;
         Err(_) -> false

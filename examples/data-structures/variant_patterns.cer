@@ -1,5 +1,5 @@
 module variant_patterns.
-import list;
+import list.
 
 enum Event { Data(Map<atom, List<i64>>), Idle }
 struct Point { x: i64 }

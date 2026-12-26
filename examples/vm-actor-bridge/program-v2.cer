@@ -1,6 +1,6 @@
 actor Counter {
     state {
-        count:u64=0
+        count:u64=0,
         previous:u64=99
     }
     Put(next:u64): u64 ->

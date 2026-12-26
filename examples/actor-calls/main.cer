@@ -3,7 +3,7 @@ sum(value:u64): u64 ->
     value+sum(value-1).
 decorate(text:String): String -> str_concat(text,"!").
 actor Counter {
-    state { total:u64=0 label:String="" }
+    state { total:u64=0, label:String="" }
     Add(value:u64): u64 ->
         result=sum(value),
         state.total+=result,

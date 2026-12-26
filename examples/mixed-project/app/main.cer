@@ -1,5 +1,5 @@
-module app.main;
-import app.helpers;
+module app.main.
+import app.helpers.
 
 load(): Result<i64,bool> ->
     Ok(twice(20)).

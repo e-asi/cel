@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 test_hash_chain_tamper_detection(): Result<bool, String> ->
     case audit_log:main() of

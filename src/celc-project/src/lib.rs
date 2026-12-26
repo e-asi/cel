@@ -1697,7 +1697,7 @@ mod tests{
  #[test]
  fn short_and_legacy_imports_share_types_and_keep_builtin_dependencies() {
   let modules = BTreeMap::from([
-   ("app".into(), "module app. import decimal; import std.decimal; import bigint; main(): u64 -> value: Result<std_decimal::Decimal,String> = decimal:parse(\"1.5\"), bigint:local().".into()),
+   ("app".into(), "module app. import decimal. import std.decimal. import bigint. main(): u64 -> value: Result<std_decimal::Decimal,String> = decimal:parse(\"1.5\"), bigint:local().".into()),
    ("bigint".into(), "module bigint. export [local/0]. local(): u64 -> 42.".into()),
   ]);
   let (program, linked) = load_memory_image(&modules, "app", false).unwrap();
@@ -1735,13 +1735,13 @@ mod tests{
  fn imported_inherent_methods_preserve_the_receivers_nominal_type(){
   let root=folder();
   write(&root,"app.model",
-   "module app.model; struct Point<T> { x: T } enum Signal { Ready }
-    type View<T> = Point<T>; type Alias<T> = View<T>; type ReadySignal = Signal;
+   "module app.model. struct Point<T> { x: T } enum Signal { Ready }
+    type View<T> = Point<T>. type Alias<T> = View<T>. type ReadySignal = Signal.
     impl<T> Alias<T> { get(self): T -> self.x. }
     impl ReadySignal { get(self): u64 -> 2. }
     make(value: u64): Alias<u64> -> Point { x: value }.");
   write(&root,"app.main",
-   "module app.main; import app.model;
+   "module app.main. import app.model.
     main(): u64 -> app.model.make(40).get() + app::model::Signal::Ready.get().");
   let program=load(&root,"app.main").unwrap();
   let spec=celc_mir::monomorphize::specialize(&program).unwrap();
@@ -1751,10 +1751,10 @@ mod tests{
  #[test]
  fn inherent_impl_cannot_use_an_alias_to_extend_a_foreign_type(){
   let root=folder();
-  write(&root,"app.model","module app.model; struct Point { x: u64 } type View = Point;");
+  write(&root,"app.model","module app.model. struct Point { x: u64 } type View = Point.");
   write(&root,"app.main",
-   "module app.main; import app.model;
-    struct Point { x: u64 } type Alias = app::model::View;
+   "module app.main. import app.model.
+    struct Point { x: u64 } type Alias = app::model::View.
     impl Alias { get(self): u64 -> self.x. }
     main(): u64 -> 42.");
   let message="inherent impl must target a struct or enum declared in its module";
@@ -1767,8 +1767,8 @@ mod tests{
  #[test]
  fn native_project_entry_rejects_float_after_alias_resolution(){
   let root=folder();
-  write(&root,"app.types","module app.types; type Real = f64;");
-  write(&root,"app.main","module app.main; import app.types; main() :app::types::Real -> 42.5.");
+  write(&root,"app.types","module app.types. type Real = f64.");
+  write(&root,"app.main","module app.main. import app.types. main() :app::types::Real -> 42.5.");
   let managed=load_dynamic(&root,"app.main").unwrap();
   let Item::Function(main)=&managed.items[0] else{panic!("main")};
   assert_eq!(main.output.as_ref().unwrap().name,"f64");
@@ -1779,9 +1779,9 @@ mod tests{
  #[test]
  fn imported_aliases_resolve_their_targets_in_the_declaring_module(){
   let root=folder();
-  write(&root,"app.types","module app.types; type Id = u64; type Items<T> = Vec<T>;");
+  write(&root,"app.types","module app.types. type Id = u64. type Items<T> = Vec<T>.");
   write(&root,"app.main",
-   "module app.main; import app.types; type Id = bool; type Values = app::types::Items<app::types::Id>;
+   "module app.main. import app.types. type Id = bool. type Values = app::types::Items<app::types::Id>.
     main(): app::types::Id -> values: Values = vec_new(), vec_push(values, 42), values[0].");
   for program in [load(&root,"app.main"),load_dynamic(&root,"app.main")]{
    let program=program.unwrap();
@@ -1793,13 +1793,13 @@ mod tests{
  }
  #[test]
  fn standalone_lookup_rejects_non_bundled_and_indirect_imports(){
-  let missing=celc_parser::parse("import app.math; main(): i64 -> 0.").unwrap();
+  let missing=celc_parser::parse("import app.math. main(): i64 -> 0.").unwrap();
   let error=link_standard_imports(missing).unwrap_err();
   assert!(error.0.contains("app.math")&&error.0.contains("run-project"),"{error:?}");
 
   // D8: qualified calls work directly without explicit `import std.bigint;`.
   let indirect=celc_parser::parse(r#"
-   import std.decimal;
+   import std.decimal.
    main(): Result<std::bigint::BigInt, String> -> std.bigint.parse("42").
   "#).unwrap();
   assert!(link_standard_imports(indirect).is_ok());
@@ -1808,8 +1808,8 @@ mod tests{
  fn module_type_declarations_are_linked_with_nominal_names(){
   for declaration in ["struct Point{x:i64}","enum Choice{Empty,Value(i64)}"]{
    let root=folder();
-   write(&root,"app.api",&format!("module app.api; {declaration} fn value()->i64{{return 7;}}"));
-   write(&root,"app.main","module app.main;import app.api;fn main()->i64{return value();}");
+   write(&root,"app.api",&format!("module app.api. {declaration} value():i64 -> return 7."));
+   write(&root,"app.main","module app.main.import app.api.main():i64 -> return value().");
    let linked=load(&root,"app.main").unwrap();
    assert_eq!(linked.types.len(),1);
    assert!(declaration_name(&linked.types[0]).0.starts_with("__cel_type_"));
@@ -1819,14 +1819,14 @@ mod tests{
  #[test]
  fn project_links_sequence_and_text_native_abis(){
   for body in [
-   "fn helper(value:[u64;1])->[u64;1]{return value;} fn main()->i64{return 0;}",
-   "fn helper(value:[u64])->u64{return 0;} fn main()->i64{return 0;}",
-   "fn helper(value:String)->String{return value;} fn main()->i64{return 0;}",
-   "fn main()->i64{values=[1];return values[0];}",
-   "fn main()->i64{value=\"text\";return 0;}",
+   "helper(value:[u64;1]):[u64;1] -> return value. main():i64 -> return 0.",
+   "helper(value:[u64]):u64 -> return 0. main():i64 -> return 0.",
+   "helper(value:String):String -> return value. main():i64 -> return 0.",
+   "main():i64 -> values=[1],return values[0].",
+   "main():i64 -> value=\"text\",return 0.",
   ]{
    let root=folder();
-   write(&root,"app.main",&format!("module app.main;{body}"));
+   write(&root,"app.main",&format!("module app.main. {body}"));
    assert!(load(&root,"app.main").is_ok());
    fs::remove_dir_all(root).unwrap();
   }
@@ -1835,9 +1835,9 @@ mod tests{
  fn two_module_public_call_links_to_native_llvm_symbol(){
   let root=folder();
   write(&root,"app.math",
-   "module app.math; pub fn twice(x:i64)->i64{return x*2;}");
+   "module app.math. twice(x:i64):i64 -> return x*2.");
   write(&root,"app.main",
-   "module app.main; import app.math; fn main()->i64{return twice(21);}");
+   "module app.main. import app.math. main():i64 -> return twice(21).");
   let project=load(&root,"app.main").unwrap();
   assert_eq!(project.items.len(),2);
   assert!(project.imports.is_empty());
@@ -1849,10 +1849,9 @@ mod tests{
  fn imported_void_function_is_a_typed_statement_call(){
   let root=folder();
   write(&root,"app.util",
-   "module app.util; pub fn ping(x:i64){copied:i64=x;}");
+   "module app.util. ping(x:i64) -> copied:i64=x.");
   write(&root,"app.main",
-   "module app.main; import app.util; \
-    fn main()->i64{ping(8);return 0;}");
+   "module app.main. import app.util. main():i64 -> ping(8),return 0.");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("__cel_mod_3_app_4_util__ping"));
@@ -1862,12 +1861,11 @@ mod tests{
  fn module_mangling_disambiguates_dotted_and_underscored_paths(){
   let root=folder();
   write(&root,"app.math",
-   "module app.math; pub fn f(x:i64)->i64{return x+1;}");
+   "module app.math. f(x:i64):i64 -> return x+1.");
   write(&root,"app__math",
-   "module app__math; pub fn f(x:i64)->i64{return x+2;}");
+   "module app__math. f(x:i64):i64 -> return x+2.");
   write(&root,"app.main",
-   "module app.main; import app.math; import app__math; \
-    fn main()->i64{return app.math.f(2)+app__math.f(3);}");
+   "module app.main. import app.math. import app__math. main():i64 -> return app.math.f(2)+app__math.f(3).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("__cel_mod_3_app_4_math__f"));
@@ -1887,9 +1885,9 @@ mod tests{
  fn imported_scalar_generic_specializes_into_a_real_native_symbol(){
   let root=folder();
   write(&root,"app.util",
-   "module app.util; pub fn id<T>(x:T)->T{return x;}");
+   "module app.util. id<T>(x:T):T -> return x.");
   write(&root,"app.main",
-   "module app.main; import app.util; fn main()->i64{return id(21);}");
+   "module app.main. import app.util. main():i64 -> return id(21).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("__cel_mono___cel_mod_3_app_4_util__id__i64"));
@@ -1898,8 +1896,8 @@ mod tests{
  #[test]
  fn imported_default_adapters_link_in_declaration_scope(){
   let root=folder();
-  write(&root,"app.util","module app.util; fn seed()->i64{7} pub fn add(x:i64,y:i64=seed())->i64{x+y}");
-  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return add(35);}");
+  write(&root,"app.util","module app.util. seed():i64 -> 7. add(x:i64,y:i64=seed()):i64 -> x+y.");
+  write(&root,"app.main","module app.main. import app.util. main():i64 -> return add(35).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("add__cel_default_param_1"));
@@ -1908,8 +1906,8 @@ mod tests{
  #[test]
  fn imported_named_defaults_preserve_typed_generic_context(){
   let root=folder();
-  write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
-  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return app.util.choose(x=>42);}");
+  write(&root,"app.util","module app.util. choose<T>(x:T,y:Option<T>=None):T -> case y of Some(v)->v; None->x end.");
+  write(&root,"app.main","module app.main. import app.util. main():i64 -> return app.util.choose(x=>42).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("choose__cel_default_arity_1"));
@@ -1918,8 +1916,8 @@ mod tests{
  #[test]
  fn imported_generic_default_adapters_specialize(){
   let root=folder();
-  write(&root,"app.util","module app.util; pub fn choose<T>(x:T,y:Option<T>=None)->T{case y of Some(v)->v; None->x end}");
-  write(&root,"app.main","module app.main; import app.util; fn main()->i64{return choose(42);}");
+  write(&root,"app.util","module app.util. choose<T>(x:T,y:Option<T>=None):T -> case y of Some(v)->v; None->x end.");
+  write(&root,"app.main","module app.main. import app.util. main():i64 -> return choose(42).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("choose__cel_default_arity_1"));
@@ -1928,18 +1926,18 @@ mod tests{
  #[test]
  fn circular_import_private_symbol_and_ambiguous_import_fail(){
   let root=folder();
-  write(&root,"app.a","module app.a; import app.b; pub fn a()->i64{return 1;}");
-  write(&root,"app.b","module app.b; import app.a; pub fn b()->i64{return 2;}");
+  write(&root,"app.a","module app.a. import app.b. a():i64 -> return 1.");
+  write(&root,"app.b","module app.b. import app.a. b():i64 -> return 2.");
   assert!(load(&root,"app.a").is_err());
   // Functions are public by default now: a plain definition is
   // importable, so only circular and ambiguous imports stay fatal.
-  write(&root,"app.b","module app.b; fn secret()->i64{return 2;}");
-  write(&root,"app.a","module app.a; import app.b; fn main()->i64{return secret();}");
+  write(&root,"app.b","module app.b. secret():i64 -> return 2.");
+  write(&root,"app.a","module app.a. import app.b. main():i64 -> return secret().");
   assert!(load(&root,"app.a").is_ok());
-  write(&root,"app.b","module app.b; pub fn same()->i64{return 2;}");
-  write(&root,"app.c","module app.c; pub fn same()->i64{return 3;}");
+  write(&root,"app.b","module app.b. same():i64 -> return 2.");
+  write(&root,"app.c","module app.c. same():i64 -> return 3.");
   write(&root,"app.a",
-   "module app.a; import app.b; import app.c; fn main()->i64{return same();}");
+   "module app.a. import app.b. import app.c. main():i64 -> return same().");
   assert!(load(&root,"app.a").is_err());
   fs::remove_dir_all(root).unwrap();
  }
@@ -1947,13 +1945,12 @@ mod tests{
  fn tagged_constructors_are_not_resolved_as_imported_functions(){
   let root=folder();
   write(&root,"app.main",
-   "module app.main; fn main()->Option<i64>{return Some(7);}");
+   "module app.main. main():Option<i64> -> return Some(7).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("Option"));
   write(&root,"app.main",
-   "module app.main; fn Some(v:i64)->Option<i64>{return None();} \
-    fn main()->Option<i64>{return Some(7);}");
+   "module app.main. Some(v:i64):Option<i64> -> return None(). main():Option<i64> -> return Some(7).");
   assert!(load(&root,"app.main").is_err(),
    "reserved constructors cannot be shadowed by project exports");
   fs::remove_dir_all(root).unwrap();
@@ -1962,15 +1959,9 @@ mod tests{
  fn static_imported_tagged_function_uses_aggregate_llvm_abi(){
   let root=folder();
   write(&root,"app.api",
-   "module app.api; \
-    pub fn read()->Result<i64,bool>{return Ok(7);} \
-    pub fn relay(value:Result<i64,bool>)->Result<i64,bool>{return value;}");
+   "module app.api. read():Result<i64,bool> -> return Ok(7). relay(value:Result<i64,bool>):Result<i64,bool> -> return value.");
   write(&root,"app.main",
-   "module app.main; import app.api; \
-    fn main()->Result<i64,bool>{ \
-      incoming:Result<i64,bool>=read(); \
-      saved:Result<i64,bool>=relay(incoming); \
-      n:i64=saved?;return Ok(n+2);}");
+   "module app.main. import app.api. main():Result<i64,bool> -> incoming:Result<i64,bool>=read(), saved:Result<i64,bool>=relay(incoming), n:i64=saved?,return Ok(n+2).");
   let project=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&project).unwrap()).unwrap());
   assert!(mir.contains("__cel_mod_3_app_3_api__relay"));
@@ -1981,11 +1972,9 @@ mod tests{
  fn tagged_project_supports_mixed_scalar_return_signatures(){
   let root=folder();
   write(&root,"app.api",
-   "module app.api; pub fn twice(x:i64)->i64{return x+x;}");
+   "module app.api. twice(x:i64):i64 -> return x+x.");
   write(&root,"app.main",
-   "module app.main; import app.api; \
-    fn get()->Result<i64,bool>{return Ok(twice(21));} \
-    fn main()->Result<i64,bool>{n:i64=get()?;return Ok(twice(n));}");
+   "module app.main. import app.api. get():Result<i64,bool> -> return Ok(twice(21)). main():Result<i64,bool> -> n:i64=get()?,return Ok(twice(n)).");
   let linked=load(&root,"app.main").unwrap();
   let mir=format!("{:?}",celc_mir::nested::lower(&celc_mir::monomorphize::specialize(&linked).unwrap()).unwrap());
   assert!(mir.contains("__cel_mod_3_app_3_api__twice"));
@@ -1995,22 +1984,22 @@ mod tests{
  #[test]
  fn entry_must_be_a_concrete_parameterless_native_main(){
   let root=folder();
-  write(&root,"app.main","module app.main; fn helper()->i64{return 5;}");
+  write(&root,"app.main","module app.main. helper():i64 -> return 5.");
   assert!(load(&root,"app.main").is_err());
   write(&root,"app.main",
-   "module app.main; async fn main()->i64{return 0;}");
+   "module app.main. async main():i64 -> return 0.");
   assert!(load(&root,"app.main").is_err());
   write(&root,"app.main",
-   "module app.main; fn main<T>(a:T)->T{return a;}");
+   "module app.main. main<T>(a:T):T -> return a.");
   assert!(load(&root,"app.main").is_err());
   fs::remove_dir_all(root).unwrap();
  }
  #[test]
  fn path_module_mismatch_and_implicit_dependencies_fail(){
   let root=folder();
-  write(&root,"app.main","module app.other; fn main()->i64{return 0;}");
+  write(&root,"app.main","module app.other. main():i64 -> return 0.");
   assert!(load(&root,"app.main").is_err());
-  write(&root,"app.main","module app.main; fn main()->i64{return app.other.run();}");
+  write(&root,"app.main","module app.main. main():i64 -> return app.other.run().");
   assert!(load(&root,"app.main").is_err());
   fs::remove_dir_all(root).unwrap();
  }
@@ -2191,8 +2180,8 @@ mod linked_record_default_review_tests{
  #[test]
  fn record_defaults_and_update_use_declaring_module(){
   let modules=BTreeMap::from([
-   ("app.model".to_owned(),"module app.model; struct C { x: u64 = 7, y: u64 }".to_owned()),
-   ("app.main".to_owned(),"module app.main; import app.model; main(): u64 -> c = app::model::C { y: 3 }, d = app::model::C { y: 5, ..c }, d.x + d.y.".to_owned()),
+   ("app.model".to_owned(),"module app.model. struct C { x: u64 = 7, y: u64 }".to_owned()),
+   ("app.main".to_owned(),"module app.main. import app.model. main(): u64 -> c = app::model::C { y: 3 }, d = app::model::C { y: 5, ..c }, d.x + d.y.".to_owned()),
   ]);
   let program=load_in_memory_native(&modules,"app.main").unwrap();
   let spec=celc_mir::monomorphize::specialize(&program).unwrap();

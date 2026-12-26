@@ -953,7 +953,7 @@ mod tests {
         let mut session = Session::new(Config::default()).expect("shell session");
         let def = session
             .submit(
-                "actor Counter { state { n: u64 = 0 } on Inc() -> u64 { state.n += 1; return state.n; } }",
+                "actor Counter { state { n: u64 = 0 } Inc(): u64 -> state.n += 1, return state.n . }",
             )
             .expect("define actor");
         assert!(def.outcome.error.is_none());

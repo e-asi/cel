@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 test_summarize(): Result<bool, String> ->
     xs = lists:seq(1, 3),

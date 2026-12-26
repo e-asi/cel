@@ -1,6 +1,6 @@
-module service.acceptor;
-import service.worker;
-import domain.counter;
+module service.acceptor.
+import service.worker.
+import domain.counter.
 
 actor Acceptor {
     Run(listener:u64,workers:Vec<ActorRef<Worker>>,counter:ActorRef<Counter>,lines:bool) ->
@@ -8,7 +8,7 @@ actor Acceptor {
         while true {
             socket:u64=0,
             case tcp:accept_or_shutdown(listener) of
-                Ok(value) -> socket=value; Err(error) -> begin break; end
+                Ok(value) -> socket=value; Err(error) -> begin break end
             end,
             worker:ActorRef<Worker>=workers[next],
             next=(next+1)%len(workers),

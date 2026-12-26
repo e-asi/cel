@@ -1,9 +1,9 @@
 // Source-first multi-file example; runtime debugging is deferred.
-module app.main;
-import app.model;
-import app.edit;
-import app.shadow;
-import app.util;
+module app.main.
+import app.model.
+import app.edit.
+import app.shadow.
+import app.util.
 
 main(): i64 ->
     marker:app::shadow::Document=app::shadow::Document{code:7},

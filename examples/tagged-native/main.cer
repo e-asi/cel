@@ -1,4 +1,4 @@
-module examples.tagged_native;
+module examples.tagged_native.
 
 // Early native tagged Result<T,E> profile: exactly one
 // independently tagged result, NOT an integer sentinel.

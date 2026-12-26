@@ -1,19 +1,19 @@
 module main.
-import lab.actors;
-import lab.format;
-import lab.network;
-import lab.tables;
+import lab.actors.
+import lab.format.
+import lab.network.
+import lab.tables.
 
 actor ObserverLab {
     state {
-        groups: Vec<ActorRef<DemoSupervisor>> = vec_new()
-        idle_pools: Vec<ActorRef<IdlePool>> = vec_new()
-        idle_count: u64 = 0
-        tables: Option<ActorRef<SampleTables>> = None
-        network: Option<ActorRef<SampleNetwork>> = None
-        driver: Option<ActorRef<LoadDriver>> = None
-        rows: u64 = 0
-        pairs: u64 = 0
+        groups: Vec<ActorRef<DemoSupervisor>> = vec_new(),
+        idle_pools: Vec<ActorRef<IdlePool>> = vec_new(),
+        idle_count: u64 = 0,
+        tables: Option<ActorRef<SampleTables>> = None,
+        network: Option<ActorRef<SampleNetwork>> = None,
+        driver: Option<ActorRef<LoadDriver>> = None,
+        rows: u64 = 0,
+        pairs: u64 = 0,
         ws_address: String = ""
     }
 
@@ -56,22 +56,22 @@ actor ObserverLab {
         if current == count -> return Ok(current) end,
         // Bound the amount of Actor state copied at each spawn/stop effect.
         if count > current -> begin
-            used = current % 256;
-            if used == 0 -> begin vec_push(state.idle_pools, spawn(IdlePool)); end end
-            tail = state.idle_pools[len(state.idle_pools) - 1];
-            base = current - used;
-            target: u64 = if count > base + 256 -> 256; _ -> count - base end;
-            state.idle_count = base + call(tail, IdlePool::Resize(target));
+            used = current % 256,
+            if used == 0 -> begin vec_push(state.idle_pools, spawn(IdlePool)) end end,
+            tail = state.idle_pools[len(state.idle_pools) - 1],
+            base = current - used,
+            target: u64 = if count > base + 256 -> 256; _ -> count - base end,
+            state.idle_count = base + call(tail, IdlePool::Resize(target))
         end;
         _ -> begin
-            used = ((current - 1) % 256) + 1;
-            base = current - used;
-            tail = state.idle_pools[len(state.idle_pools) - 1];
-            target: u64 = if count < base -> 0; _ -> count - base end;
-            state.idle_count = base + call(tail, IdlePool::Resize(target));
+            used = ((current - 1) % 256) + 1,
+            base = current - used,
+            tail = state.idle_pools[len(state.idle_pools) - 1],
+            target: u64 = if count < base -> 0; _ -> count - base end,
+            state.idle_count = base + call(tail, IdlePool::Resize(target)),
             if target == 0 -> begin
-                stop(tail, IdlePool);
-                vec_pop(state.idle_pools);
+                stop(tail, IdlePool),
+                vec_pop(state.idle_pools)
             end end
         end end,
         Ok(state.idle_count).
@@ -132,9 +132,9 @@ actor ObserverLab {
                 if enabled -> begin
                     case state.network of
                         Some(network) -> begin
-                            driver = spawn(LoadDriver);
-                            state.driver = Some(driver);
-                            send(driver, LoadDriver::Run(state.groups[0], network));
+                            driver = spawn(LoadDriver),
+                            state.driver = Some(driver),
+                            send(driver, LoadDriver::Run(state.groups[0], network))
                         end;
                         None -> return Err("network did not start")
                     end
@@ -153,7 +153,7 @@ resize(lab: ActorRef<ObserverLab>, resource: atom, count: u64): Result<String, S
             'rows' -> call(lab, ObserverLab::Rows(count))?;
             _ -> call(lab, ObserverLab::Sockets(count))?
         end,
-        if size == count -> begin break; end end
+        if size == count -> begin break end end
     },
     label = case resource of 'actors' -> "idle Actors"; 'rows' -> "session rows"; _ -> "idle TCP pairs" end,
     n = number(count),
@@ -182,8 +182,8 @@ command(lab: ActorRef<ObserverLab>, input: Json): Result<String, String> ->
                     str_eq(op, "crash") -> return call(lab, ObserverLab::Crash());
                     str_eq(op, "pulse") -> return call(lab, ObserverLab::Pulse());
                     str_eq(op, "load_on") -> begin
-                        send(lab, ObserverLab::Load(true));
-                        return Ok("background load on");
+                        send(lab, ObserverLab::Load(true)),
+                        return Ok("background load on")
                     end;
                     str_eq(op, "load_off") -> return call(lab, ObserverLab::Load(false));
                     _ -> return Err("unknown fixture command")
@@ -211,13 +211,13 @@ actor Console {
 
     TcpEvent(socket: u64, kind: u64, frame: Binary) ->
         if kind != 0 -> begin
-            application:request_shutdown();
-            return;
+            application:request_shutdown(),
+            return
         end end,
         case state.lab of
             Some(lab) -> begin
-                result = frame_command(lab, frame);
-                reply = case result of Ok(text) -> "+${text}"; Err(error) -> "-${error}" end;
+                result = frame_command(lab, frame),
+                reply = case result of Ok(text) -> "+${text}"; Err(error) -> "-${error}" end,
                 case tcp:send_packet_timeout(socket, tcp::Packet::Packet4, binary:from_utf8(reply), 2000) of
                     Ok(bytes) -> begin end;
                     Err(error) -> application:request_shutdown()

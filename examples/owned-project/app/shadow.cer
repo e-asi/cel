@@ -1,4 +1,4 @@
-module app.shadow;
+module app.shadow.
 
 // This nominal type remains distinct from app.model.Document.
 struct Document { code:u64 }

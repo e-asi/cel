@@ -2,8 +2,8 @@ module wallet.
 
 actor Wallet {
     state {
-        balance:u64 = 100;
-        enabled:bool = true;
+        balance:u64 = 100,
+        enabled:bool = true
     }
 
     Deposit(amount:u64): u64 ->

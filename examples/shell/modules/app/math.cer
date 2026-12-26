@@ -1,5 +1,5 @@
-module app.math;
-import app.model;
+module app.math.
+import app.model.
 
 make_counter(label:String,value:i64): Counter ->
     Counter { label:label,value:value }.

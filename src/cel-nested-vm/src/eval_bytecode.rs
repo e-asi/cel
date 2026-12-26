@@ -2406,15 +2406,15 @@ mod tests {
     fn bytecode_quota_keeps_only_completed_output() {
         let p = compile(
             r#"
-            fn down(n: u64, acc: u64) -> u64 {
-                if n == 0 -> begin return acc; end end
-                return down(n - 1, acc + n);
-            }
-            fn main() -> u64 {
-                print_u64(7);
-                print_u64(down(10, 0));
-                return down(12, 40);
-            }
+            down(n: u64, acc: u64): u64 ->
+                if n == 0 -> begin return acc end end,
+                return down(n - 1, acc + n)
+            .
+            main(): u64 ->
+                print_u64(7),
+                print_u64(down(10, 0)),
+                return down(12, 40)
+            .
             "#,
         );
         let complete = agree(&p, "main", &[], Options::default());
@@ -2432,19 +2432,19 @@ mod tests {
     fn loop_arithmetic_matches_mir_and_prints() {
         let p = compile(
             r#"
-            fn mix(total: u64, value: u64) -> u64 {
-                return (total * 31 + value) % 1000003;
-            }
-            fn main() -> u64 {
-                total: u64 = 0;
-                i: u64 = 0;
+            mix(total: u64, value: u64): u64 ->
+                return (total * 31 + value) % 1000003
+            .
+            main(): u64 ->
+                total: u64 = 0,
+                i: u64 = 0,
                 while i < 40 {
                     total = mix(total, i * 7 + 3),
                     i += 1
-                }
-                print_u64(total);
-                return total;
-            }
+                },
+                print_u64(total),
+                return total
+            .
             "#,
         );
         let outcome = agree(&p, "main", &[], Options::default());
@@ -2456,22 +2456,22 @@ mod tests {
     fn float_and_signed_paths_match_mir() {
         let p = compile(
             r#"
-            fn main() -> u64 {
-                a: f64 = 0.5;
-                i: u64 = 0;
+            main(): u64 ->
+                a: f64 = 0.5,
+                i: u64 = 0,
                 while i < 32 {
                     a = a * 1.5 + 0.25,
                     i += 1
-                }
-                n: i64 = -100;
-                i = 0;
+                },
+                n: i64 = -100,
+                i = 0,
                 while i < 8 {
                     n = n * 3 + 7,
                     i += 1
-                }
-                if a > 1.0 -> begin return 1; end end
-                return 0;
-            }
+                },
+                if a > 1.0 -> begin return 1 end end,
+                return 0
+            .
             "#,
         );
         agree(&p, "main", &[], Options::default());
@@ -2482,16 +2482,16 @@ mod tests {
         let p = compile(
             r#"
             struct Point { x: u64, y: u64 }
-            fn size(point: Point) -> u64 { return point.x + point.y; }
-            fn main() -> u64 {
-                total: u64 = 0;
-                i: u64 = 0;
+            size(point: Point): u64 -> return point.x + point.y .
+            main(): u64 ->
+                total: u64 = 0,
+                i: u64 = 0,
                 while i < 9 {
                     total += size(Point { x: i, y: i * 2 }),
                     i += 1
-                }
-                return total;
-            }
+                },
+                return total
+            .
             "#,
         );
         let outcome = agree(&p, "main", &[], Options::default());
@@ -2503,22 +2503,22 @@ mod tests {
     fn sequence_reads_and_lengths_stay_on_the_fast_engine() {
         let p = compile(
             r#"
-            fn main() -> u64 {
-                values: Vec<u64> = vec_new();
-                i: u64 = 0;
+            main(): u64 ->
+                values: Vec<u64> = vec_new(),
+                i: u64 = 0,
                 while i < 16 {
                     vec_push(values, i * 3 + 1),
                     i += 1
-                }
-                total: u64 = 0;
-                j: u64 = 0;
-                n: u64 = len(values);
+                },
+                total: u64 = 0,
+                j: u64 = 0,
+                n: u64 = len(values),
                 while j < n {
                     total = total * 2 + values[j],
                     j += 1
-                }
-                return total + n;
-            }
+                },
+                return total + n
+            .
             "#,
         );
         let outcome = agree(&p, "main", &[], Options::default());
@@ -2529,12 +2529,12 @@ mod tests {
     fn out_of_bounds_reads_report_the_same_error_as_mir() {
         let p = compile(
             r#"
-            fn main() -> u64 {
-                values: Vec<u64> = vec_new();
-                vec_push(values, 7);
-                vec_push(values, 9);
-                return values[1] + values[5];
-            }
+            main(): u64 ->
+                values: Vec<u64> = vec_new(),
+                vec_push(values, 7),
+                vec_push(values, 9),
+                return values[1] + values[5]
+            .
             "#,
         );
         let outcome = agree(&p, "main", &[], Options::default());
@@ -2549,19 +2549,19 @@ mod tests {
     fn result_construction_and_matching_match_mir() {
         let p = compile(
             r#"
-            fn check(n: u64) -> Result<u64, u64> {
-                if n % 2 == 0 -> begin return Ok(n * 3); end end
-                return Err(n + 1);
-            }
-            fn main() -> u64 {
-                total: u64 = 0;
-                i: u64 = 0;
+            check(n: u64): Result<u64, u64> ->
+                if n % 2 == 0 -> begin return Ok(n * 3) end end,
+                return Err(n + 1)
+            .
+            main(): u64 ->
+                total: u64 = 0,
+                i: u64 = 0,
                 while i < 10 {
                     total += case check(i) of Ok(value) -> value; Err(code) -> code end,
                     i += 1
-                }
-                return total;
-            }
+                },
+                return total
+            .
             "#,
         );
         let outcome = agree(&p, "main", &[], Options::default());
@@ -2574,8 +2574,8 @@ mod tests {
         let p = compile(
             r#"
             struct Point { x: u64, y: u64 }
-            fn size(point: Point) -> u64 { return point.x + point.y; }
-            fn main(point: Point) -> u64 { return size(point); }
+            size(point: Point): u64 -> return point.x + point.y .
+            main(point: Point): u64 -> return size(point) .
             "#,
         );
         let outcome = agree(
@@ -2594,26 +2594,26 @@ mod tests {
         // stays on the bytecode engine instead of falling back.
         let p = compile(
             r#"
-            fn find(values: Vec<u64>, start: u64, x: u64) -> u64 {
-                pos = start;
-                while pos > 0 andalso values[pos - 1] > x { pos -= 1 }
-                return pos;
-            }
-            fn build(n: u64) -> u64 {
-                values: Vec<u64> = vec_new();
-                i: u64 = 0;
-                while i < n { vec_push(values, i * 3), i += 1 }
-                total: u64 = 0;
-                i = 0;
-                while i < len(values) { total = (total * 31 + values[i]) % 1000003, i += 1 }
-                return total + len(values);
-            }
-            fn main() -> u64 {
-                values: Vec<u64> = vec_new();
-                i: u64 = 0;
-                while i < 8 { vec_push(values, i), i += 1 }
-                return find(values, 6, 2) + build(5);
-            }
+            find(values: Vec<u64>, start: u64, x: u64): u64 ->
+                pos = start,
+                while pos > 0 andalso values[pos - 1] > x { pos -= 1 },
+                return pos
+            .
+            build(n: u64): u64 ->
+                values: Vec<u64> = vec_new(),
+                i: u64 = 0,
+                while i < n { vec_push(values, i * 3), i += 1 },
+                total: u64 = 0,
+                i = 0,
+                while i < len(values) { total = (total * 31 + values[i]) % 1000003, i += 1 },
+                return total + len(values)
+            .
+            main(): u64 ->
+                values: Vec<u64> = vec_new(),
+                i: u64 = 0,
+                while i < 8 { vec_push(values, i), i += 1 },
+                return find(values, 6, 2) + build(5)
+            .
             "#,
         );
         for entry in ["find", "build", "main"] {
@@ -2653,18 +2653,18 @@ mod tests {
             r#"
             struct Point { x: i64, y: u64, visible: bool, opacity: f32 }
             struct BoxedPoint { point: Point }
-            fn add(points: Vec<Point>, p: Point) -> Vec<Point> {
-                vec_push(points, p);
-                return points;
-            }
-            fn main(points: Vec<Point>) -> Vec<Point> {
-                p = points[0];
-                p.x = p.x - 1;
-                copy = add(points, p);
+            add(points: Vec<Point>, p: Point): Vec<Point> ->
+                vec_push(points, p),
+                return points
+            .
+            main(points: Vec<Point>): Vec<Point> ->
+                p = points[0],
+                p.x = p.x - 1,
+                copy = add(points, p),
                 // Construct a generic struct with a compact field and read it back.
-                wrapper = BoxedPoint { point: copy[1] };
-                return add(copy, wrapper.point);
-            }
+                wrapper = BoxedPoint { point: copy[1] },
+                return add(copy, wrapper.point)
+            .
             "#,
         );
         let element = Value::Record(vec![
@@ -2689,17 +2689,17 @@ mod tests {
         let p = compile(
             r#"
             struct Point { x: u64 }
-            fn bounds(i: u64) -> u64 {
-                points: Vec<Point> = vec_new();
-                vec_push(points, Point { x: 1 });
-                return points[i].x;
-            }
-            fn grow(n: u64) -> u64 {
-                points: Vec<Point> = vec_new();
-                i: u64 = 0;
-                while i < n { vec_push(points, Point { x: i }), i += 1 }
-                return len(points);
-            }
+            bounds(i: u64): u64 ->
+                points: Vec<Point> = vec_new(),
+                vec_push(points, Point { x: 1 }),
+                return points[i].x
+            .
+            grow(n: u64): u64 ->
+                points: Vec<Point> = vec_new(),
+                i: u64 = 0,
+                while i < n { vec_push(points, Point { x: i }), i += 1 },
+                return len(points)
+            .
             "#,
         );
         let result = agree(&p, "bounds", &[Value::U64(1)], Options::default());
@@ -2717,11 +2717,11 @@ mod tests {
     fn cancellation_stops_the_engine_before_completion() {
         let p = compile(
             r#"
-            fn main() -> u64 {
-                i: u64 = 0;
-                while i < 1000000 { i += 1 }
-                return i;
-            }
+            main(): u64 ->
+                i: u64 = 0,
+                while i < 1000000 { i += 1 },
+                return i
+            .
             "#,
         );
         assert!(p.supports_bytecode("main"));

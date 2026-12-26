@@ -1,18 +1,18 @@
-fn decode_s_bitfield(pkt: Binary) -> i64 {
+decode_s_bitfield(pkt: Binary): i64 ->
     return case pkt of
         <<-3:4/signed, s12:12/big-signed, s24:24/little-signed, s48:48/big-signed>> ->
             s12 + s24 + s48;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn main() -> i64 {
-    frame = <<(-3):4/signed, (-120):12/big-signed, (-50000):24/little-signed, 50125:48/big-signed>>;
-    i = 0;
-    acc: i64 = 0;
+main(): i64 ->
+    frame = <<(-3):4/signed, (-120):12/big-signed, (-50000):24/little-signed, 50125:48/big-signed>>,
+    i = 0,
+    acc: i64 = 0,
     while i < 200000 {
         acc += decode_s_bitfield(frame),
         i += 1
-    }
-    return acc;
-}
+    },
+    return acc
+.

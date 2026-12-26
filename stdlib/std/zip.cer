@@ -69,7 +69,7 @@ extract_text(archive: Binary, name: String): Result<Option<String>, String> ->
     found = extract_file(archive, name)?,
     case found of
         Some(raw) -> {
-            text = std::text::decode_utf8(raw)?;
+            text = std::text::decode_utf8(raw)?,
             Ok(Some(text))
         };
         None -> Ok(None)

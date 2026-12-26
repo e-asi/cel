@@ -1,4 +1,4 @@
-module app.model;
+module app.model.
 
 struct Counter { label:String, value:i64 }
 enum Reading { Missing, Count(Counter) }

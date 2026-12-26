@@ -1,5 +1,5 @@
 module main.
-import limits;
+import limits.
 
 main(): u16 ->
     {number, enabled} = limits.keep({limits.ANSWER, true}),

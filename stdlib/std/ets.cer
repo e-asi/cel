@@ -3,7 +3,7 @@
 //! 整行存储完整的 `struct` 或 `tuple` 对象（主键位于行内），支持复合元组主键、动态 `Term` 列、
 //! 编译期字段下标 `#StructType.field`、同键无写锁原子计数与标量列更新，以及分片内就地过滤下推。
 module ets.
-import term;
+import term.
 export_all.
 
 /// `lookup_versioned_row/2` 的类型化返回行：显式拆出单调版本号与整行 `Term`。
@@ -230,7 +230,7 @@ bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Opti
         Term::List(items) -> bind_sequence(items,value,bindings);
         Term::Tuple(items) -> bind_sequence(items,value,bindings);
         Term::Map(entries) -> {
-            pairs: Vec<{atom,Heap<Term>}> = [{key,item} || key := item <- entries];
+            pairs: Vec<{atom,Heap<Term>}> = [{key,item} || key := item <- entries],
             for pair in pairs {
                 {key,item} = pair,
                 found = term:get(value,key)?,
@@ -241,7 +241,7 @@ bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Opti
                         None -> return Ok(None)
                     end
                 end
-            }
+            },
             Ok(Some(bindings))
         };
         _ -> if crypto:hash_equals(term:term_to_binary(pattern)?,term:term_to_binary(value)?) ->

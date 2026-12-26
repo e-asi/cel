@@ -462,18 +462,18 @@ mod tests {
     #[test]
     fn an_unknown_or_reassigned_ref_requires_an_explicit_selector() {
         for source in [
-            "f(r:Ref)->Result<i64,String> { receive r of n -> Ok(n) after 10 -> Ok(0) end }",
-            "f()->Result<i64,String> { r=make_ref(); receive r of n -> Ok(n) after 10 -> Ok(0) end }",
-            "f(flag:bool,w:ActorRef<Worker>)->Result<i64,String> {
-                r=request(w,Worker::Double(21));
-                if flag -> r=request(w,Worker::Other()) end
+            "f(r:Ref):Result<i64,String> -> receive r of n -> Ok(n) after 10 -> Ok(0) end.",
+            "f():Result<i64,String> -> r=make_ref(), receive r of n -> Ok(n) after 10 -> Ok(0) end.",
+            "f(flag:bool,w:ActorRef<Worker>):Result<i64,String> ->
+                r=request(w,Worker::Double(21)),
+                if flag -> r=request(w,Worker::Other()) end,
                 receive r of n -> Ok(n) after 10 -> Ok(0) end
-            }",
+            .",
         ] {
             assert!(parse(source).unwrap_err().iter().any(|error| error.message.contains("cannot infer reply selector")));
         }
-        assert!(parse("f(r:Ref)->Result<i64,String> {
+        assert!(parse("f(r:Ref):Result<i64,String> ->
             receive r, Worker::Double of n -> Ok(n) after 10 -> Ok(0) end
-        }").is_ok());
+        .").is_ok());
     }
 }

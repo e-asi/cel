@@ -10,8 +10,8 @@ fn run(source:&str)->Execution{
 fn gen_server_call_preserves_reply_types_and_timeout() {
  let source=r#"
  actor Worker {
-  Echo(value: i64)->i64 { value }
-  Slow()->i64 { timer=make_ref(); receive(timer,Worker::Slow,30); 9 }
+  Echo(value: i64):i64 -> value .
+  Slow():i64 -> timer=make_ref(), receive(timer,Worker::Slow,30), 9 .
  }
  main(): bool ->
     worker = spawn(Worker),
@@ -59,18 +59,18 @@ fn receive_clauses_handle_timeout_and_then_receive_the_late_reply_in_an_actor(){
 fn receive_clauses_keep_request_failure_distinct_from_timeout(){
  let source=r#"
  actor Worker {
-  Fail()->i64 { assert(false); 0 }
+  Fail():i64 -> assert(false), 0 .
  }
- main()->i64 {
-  worker=spawn(Worker);
-  reference=request(worker,Worker::Fail());
-  alias=clone(reference);
+ main():i64 ->
+  worker=spawn(Worker),
+  reference=request(worker,Worker::Fail()),
+  alias=clone(reference),
   result=receive alias of
    _ -> 0;
-   Err(reason) -> begin assert(len(reason)>0); 42 end
-  after 1000 -> 1 end;
+   Err(reason) -> begin assert(len(reason)>0), 42 end
+  after 1000 -> 1 end,
   result
- }
+ .
  "#;
  assert_eq!(run(source).outcome.reply,Some(Value::I64(42)));
 }
@@ -86,41 +86,41 @@ fn receive_reply_guards_fall_through_without_running_nonmatching_guards() {
 fn receive_reply_patterns_keep_timeout_failure_and_business_err_separate() {
     let execution = run(r#"
         actor Worker {
-            Reply() -> Result<{i64, i64}, i64> { Err(42) }
-            Fail() -> Option<i64> { assert(false); None() }
+            Reply(): Result<{i64, i64}, i64> -> Err(42) .
+            Fail(): Option<i64> -> assert(false), None() .
         }
-        fn check(n: i64) -> bool {
-            std::time::sleep_ms(0);
+        check(n: i64): bool ->
+            std::time::sleep_ms(0),
             n > 0
-        }
-        fn unexpected(value: Result<{i64, i64}, i64>) -> bool {
-            assert(false);
+        .
+        unexpected(value: Result<{i64, i64}, i64>): bool ->
+            assert(false),
             true
-        }
-        fn main() -> Result<{i64, i64, i64}, String> {
-            worker = spawn(Worker);
-            reference = request(worker, Worker::Reply());
+        .
+        main(): Result<{i64, i64, i64}, String> ->
+            worker = spawn(Worker),
+            reference = request(worker, Worker::Reply()),
             value = receive reference of
                 Ok({a, a}) when check(a) -> 0;
                 Ok({a, b}) -> a + b;
                 Err(n) when check(n) -> n;
                 Err(_) -> 0
-            after 1000 -> -1 end;
+            after 1000 -> -1 end,
 
-            missing = make_ref();
+            missing = make_ref(),
             timeout = receive missing, Worker::Reply of
                 payload when unexpected(payload) -> -1;
                 _ -> -2
-            after 0 -> 2 end;
+            after 0 -> 2 end,
 
-            failed = request(worker, Worker::Fail());
+            failed = request(worker, Worker::Fail()),
             fault = receive failed of
                 Some(n) when n > 0 -> n;
                 _ -> -1;
-                Err(reason) -> begin assert(len(reason) > 0); 3 end
-            after 1000 -> -2 end;
+                Err(reason) -> begin assert(len(reason) > 0), 3 end
+            after 1000 -> -2 end,
             Ok({value, timeout, fault})
-        }
+        .
     "#);
     assert_eq!(execution.outcome.reply, Some(Value::Ok(Box::new(Value::Record(vec![
         Value::I64(42), Value::I64(2), Value::I64(3),
@@ -148,7 +148,7 @@ fn receive_reply_patterns_and_guards_are_checked_in_shell() {
             Some(n) when n == expected -> n;
             _ -> -1;
             Err(reason) -> -2
-        after 1000 -> -3 end;
+        after 1000 -> -3 end,
         answer
     "#;
     let execution = shell.submit(source).unwrap();
@@ -181,7 +181,7 @@ fn shell_actor_state_and_late_ref_replies_survive_submissions_and_reload() {
 
     for (increment, total) in [(20, 20), (22, 42)] {
         shell.submit(&format!("r = request(worker, Worker::Add({increment}))")).unwrap();
-        let failed = shell.submit("r = make_ref(); assert(false);").unwrap();
+        let failed = shell.submit("r = make_ref(), assert(false)").unwrap();
         assert!(failed.outcome.error.is_some());
         assert_eq!(shell.submit(&receive(1000)).unwrap().outcome.reply, Some(Value::I64(total)));
     }
@@ -203,11 +203,11 @@ fn shell_inline_actor_definitions_survive_loading_modules_and_redefinition() {
     let counter = |multiplier, initial| format!(r#"
         actor Counter {{
             state {{ total: i64 = {initial} }}
-            Add(amount: i64) -> i64 {{
-                scale = fn(n: i64) -> i64 {{ n * {multiplier} }};
-                state.total += scale(amount);
+            Add(amount: i64): i64 ->
+                scale = fn(n: i64): i64 -> n * {multiplier} end,
+                state.total += scale(amount),
                 state.total
-            }}
+            .
         }}
     "#);
     shell.submit(&counter(1, 0)).unwrap();
@@ -221,9 +221,9 @@ fn shell_inline_actor_definitions_survive_loading_modules_and_redefinition() {
     let first = shell.submit(receive).unwrap().outcome;
     assert_eq!(first.reply, Some(Value::I64(20)));
     assert_eq!(first.stats.backend, "cranelift-jit");
-    assert!(shell.submit("actor Counter { state { total: i64 = 0 } Add(amount: i64) -> bool { true } }").is_err());
-    assert!(shell.submit("actor Counter { state { total: i64 = 0, extra: i64 = 1 } Add(amount: i64) -> i64 { amount } }").is_err());
-    assert!(shell.submit("actor Broken { Reply() -> i64 { true } }").is_err());
+    assert!(shell.submit("actor Counter { state { total: i64 = 0 } Add(amount: i64): bool -> true . }").is_err());
+    assert!(shell.submit("actor Counter { state { total: i64 = 0, extra: i64 = 1 } Add(amount: i64): i64 -> amount . }").is_err());
+    assert!(shell.submit("actor Broken { Reply(): i64 -> true . }").is_err());
     assert!(!shell.definitions().contains(&"actor Broken"));
     shell.submit("r = request(counter, Counter::Add(1))").unwrap();
     assert_eq!(shell.submit(receive).unwrap().outcome.reply, Some(Value::I64(21)));
@@ -246,23 +246,23 @@ fn shell_redefinition_switches_queued_turns_and_preserves_the_parked_turn() {
     let counter = |factor| format!(r#"
         actor Counter {{
             state {{ total: i64 = 0 }}
-            Release(value: i64) -> i64 {{ value }}
-            Hold(latch: ActorRef<Latch>, token: Ref) -> i64 {{
-                send(latch, Latch::Mark());
+            Release(value: i64): i64 -> value .
+            Hold(latch: ActorRef<Latch>, token: Ref): i64 ->
+                send(latch, Latch::Mark()),
                 amount = receive token, Counter::Release of
                     value -> value;
                     Err(reason) -> -100
-                after 10000 -> -200 end;
-                state.total += amount * {factor};
+                after 10000 -> -200 end,
+                state.total += amount * {factor},
                 state.total
-            }}
-            Add(amount: i64) -> i64 {{
-                state.total += amount * {factor};
+            .
+            Add(amount: i64): i64 ->
+                state.total += amount * {factor},
                 state.total
-            }}
+            .
         }}
     "#);
-    shell.submit("actor Latch { state { ready: bool = false } Mark() { state.ready = true; } Seen() -> bool { state.ready } }").unwrap();
+    shell.submit("actor Latch { state { ready: bool = false } Mark() -> state.ready = true . Seen(): bool -> state.ready . }").unwrap();
     shell.submit(&counter(1)).unwrap();
     for source in ["latch = spawn(Latch)", "worker = spawn(Counter)", "token = make_ref()",
                    "parked = request(worker, Counter::Hold(latch, token))"] {
@@ -290,16 +290,16 @@ fn shell_state_migration_waits_for_the_current_handler_and_keeps_queued_replies(
     let source = r#"
         actor Counter {
             state { total: i64 = 0 }
-            Hold(latch: ActorRef<Latch>) -> i64 {
-                send(latch, Latch::Mark());
-                std::time::sleep_ms(1000);
-                state.total += 20;
+            Hold(latch: ActorRef<Latch>): i64 ->
+                send(latch, Latch::Mark()),
+                std::time::sleep_ms(1000),
+                state.total += 20,
                 state.total
-            }
-            Add(n: i64) -> i64 { state.total += n; state.total }
+            .
+            Add(n: i64): i64 -> state.total += n, state.total .
         }
     "#;
-    shell.submit("actor Latch { state { ready: bool = false } Mark() { state.ready = true; } Seen() -> bool { state.ready } }").unwrap();
+    shell.submit("actor Latch { state { ready: bool = false } Mark() -> state.ready = true . Seen(): bool -> state.ready . }").unwrap();
     shell.submit(source).unwrap();
     shell.submit("latch = spawn(Latch)").unwrap();
     shell.submit("worker = spawn(Counter)").unwrap();
@@ -314,7 +314,7 @@ fn shell_state_migration_waits_for_the_current_handler_and_keeps_queued_replies(
     shell.submit("queued = request(worker, Counter::Add(11))").unwrap();
     let next = source.replace("actor Counter", "actor Counter version 2")
         .replace("total: i64 = 0", "total: i64 = 0, bonus: i64 = 1")
-        .replace("state.total += n;", "state.total += n * 2 + state.bonus;");
+        .replace("state.total += n,", "state.total += n * 2 + state.bonus,");
     shell.submit(&next).unwrap();
     for (name, expected) in [("running", 20), ("queued", 43)] {
         let source = format!("receive {name} of value -> value; Err(reason) -> -1 after 2000 -> -2 end");
@@ -325,12 +325,12 @@ fn shell_state_migration_waits_for_the_current_handler_and_keeps_queued_replies(
 #[test]
 fn shell_redefinition_checks_live_generic_actors_without_a_saved_handle() {
     let mut shell = Session::new(Config::default()).unwrap();
-    shell.submit("actor Worker<T> { Echo(value: T) -> T { value } }").unwrap();
+    shell.submit("actor Worker<T> { Echo(value: T): T -> value . }").unwrap();
     shell.submit("worker = spawn(Worker::<i64>)").unwrap();
     shell.submit("pending = request(worker, Worker::<i64>::Echo(42))").unwrap();
     assert!(shell.drop_binding("worker"));
-    assert!(shell.submit("actor Worker<T> { Echo(value: T) -> bool { true } }").is_err());
-    shell.submit("actor Worker<T> { Echo(value: T) -> T { clone(value) } }").unwrap();
+    assert!(shell.submit("actor Worker<T> { Echo(value: T): bool -> true . }").is_err());
+    shell.submit("actor Worker<T> { Echo(value: T): T -> clone(value) . }").unwrap();
     let execution = shell.submit("receive pending of value -> value; Err(reason) -> -1 after 1000 -> -2 end").unwrap();
     assert_eq!(execution.outcome.reply, Some(Value::I64(42)));
 }
@@ -341,8 +341,8 @@ fn shell_state_migration_applies_defaults_and_explicit_type_changes() {
     shell.submit(r#"
         actor Counter {
             state { total: i64 = 0 }
-            Add(n: i64) -> i64 { state.total += n; state.total }
-            Read() -> {i64, i64} { {state.total, 0} }
+            Add(n: i64): i64 -> state.total += n, state.total .
+            Read(): {i64, i64} -> {state.total, 0} .
         }
     "#).unwrap();
     shell.submit("worker = spawn(Counter)").unwrap();
@@ -358,8 +358,8 @@ fn shell_state_migration_applies_defaults_and_explicit_type_changes() {
     shell.submit(r#"
         actor Counter version 2 {
             state { total: i64 = 100, bonus: i64 = 2 }
-            Add(n: i64) -> i64 { state.total += n; state.total }
-            Read() -> {i64, i64} { {state.total, state.bonus} }
+            Add(n: i64): i64 -> state.total += n, state.total .
+            Read(): {i64, i64} -> {state.total, state.bonus} .
         }
     "#).unwrap();
     assert_eq!(read(&mut shell), pair(20, 2));
@@ -367,10 +367,10 @@ fn shell_state_migration_applies_defaults_and_explicit_type_changes() {
     let next = r#"
         actor Counter version 3 {
             state { balance: Option<i64> = None(), bonus: i64 = 99 }
-            Add(n: i64) -> i64 { n }
-            Read() -> {i64, i64} {
+            Add(n: i64): i64 -> n .
+            Read(): {i64, i64} ->
                 case state.balance of Some(n) -> {n, state.bonus}; None -> {0, state.bonus} end
-            }
+            .
             code_change(2, old) ->
                 Ok(State { balance: Some(old.total), bonus: old.bonus + 3 }).
         }
@@ -388,7 +388,7 @@ fn shell_state_migration_applies_defaults_and_explicit_type_changes() {
 #[test]
 fn shell_state_migration_failure_rolls_back_every_actor() {
     let mut shell = Session::new(Config::default()).unwrap();
-    shell.submit("actor Account { state { total: i64 = 0 } Set(n: i64) { state.total = n; } Read() -> i64 { state.total } }").unwrap();
+    shell.submit("actor Account { state { total: i64 = 0 } Set(n: i64) -> state.total = n . Read(): i64 -> state.total . }").unwrap();
     for (name, value) in [("first", 20), ("second", -1)] {
         shell.submit(&format!("{name} = spawn(Account)")).unwrap();
         let execution = shell.submit(&format!("call({name}, Account::Set({value}))")).unwrap();
@@ -397,8 +397,8 @@ fn shell_state_migration_failure_rolls_back_every_actor() {
     let next = r#"
         actor Account version 2 {
             state { balance: i64 = 0 }
-            Set(n: i64) { state.balance = n; }
-            Read() -> i64 { state.balance }
+            Set(n: i64) -> state.balance = n .
+            Read(): i64 -> state.balance .
             code_change(1, old) ->
                 if
                     old.total < 0 -> Err("negative total");
@@ -423,10 +423,10 @@ fn source_code_change_migrates_live_actors_when_a_module_is_reloaded() {
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("accounts.cer");
     std::fs::write(&path, r#"
-        module accounts;
+        module accounts.
         actor Account {
             state { total: i64 = 0 }
-            Set(n: i64) { state.total = n; }
+            Set(n: i64) -> state.total = n .
             Read(): i64 -> state.total.
         }
     "#).unwrap();
@@ -435,7 +435,7 @@ fn source_code_change_migrates_live_actors_when_a_module_is_reloaded() {
     shell.submit("account = spawn(Account)").unwrap();
     shell.submit("call(account, Account::Set(42))").unwrap();
     std::fs::write(&path, r#"
-        module accounts;
+        module accounts.
         actor Account version 2 {
             state { balance: Option<i64> = None() }
             Read(): i64 -> case state.balance of Some(n) -> n; None -> 0 end.
@@ -496,17 +496,17 @@ fn direct_local_send_and_request_keep_each_child_output_once(){
  let execution=run(r#"
  actor Worker {
   state { total:u64=0 }
-  Add(value:u64) { state.total+=value; print("a"); }
-  Read()->u64 { print("b"); return state.total; }
+  Add(value:u64) -> state.total+=value, print("a") .
+  Read():u64 -> print("b"), return state.total .
  }
- main()->u64 {
-  worker=spawn(Worker);
-  send(worker,Worker::Add(1));
-  send(worker,Worker::Add(2));
-  value:u64=call(worker,Worker::Read());
-  print("c");
-  return value;
- }
+ main():u64 ->
+  worker=spawn(Worker),
+  send(worker,Worker::Add(1)),
+  send(worker,Worker::Add(2)),
+  value:u64=call(worker,Worker::Read()),
+  print("c"),
+  return value
+ .
  "#);
  assert_eq!(execution.outcome.reply,Some(Value::U64(3)));
  assert_eq!(execution.outcome.output,b"aabc");

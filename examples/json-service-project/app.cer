@@ -1,5 +1,5 @@
 module app.
-import service.server;
+import service.server.
 
 main(): Result<u64,String> ->
     server:ActorRef<service::server::Server>=spawn(service::server::Server),

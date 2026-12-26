@@ -74,7 +74,7 @@ main(): String -> stock(#{"stock" => 3, "aisle" => 2}).`
       summary: ["[] 匹配空链表。[head | tail] 匹配非空链表，把第一个数绑定到 head，剩余的链表绑定到 tail。每次递归都少处理一个元素，直到遇到 []。", "[] matches an empty list. [head | tail] matches a nonempty list, binding the first number to head and the remaining list to tail. Each recursive call consumes one element until [] supplies the base case."],
       exercise: ["[4, 5, 6] 返回 15。把输入改为 [8]，观察最后一步是 8 + 0。再试 []，函数直接返回 0。", "[4, 5, 6] returns 15. Try [8] and trace the last step, 8 + 0. With [], the function returns 0 immediately."],
       expected: "15",
-      source: `import std.list;
+      source: `import std.list.
 
 list_sum([]: List<i64>): i64 -> 0;
 list_sum([head | tail]: List<i64>): i64 ->
@@ -262,10 +262,10 @@ main(): String -> level(79).`,
           source: "deadline(now: u64, delay: u64): u64 ->\n    now + delay.\n\nmain(): u64 ->\n    deadline(1000, 250)."
         },
         deadlineBlock: {
-          title: ["用花括号写到期时间函数", "Calculate a deadline with a brace body"], file: "deadline_block.cer",
-          summary: ["用 Rust 风格的花括号组织函数体，末尾的加法表达式给出到期时间。把延迟改成 500，再运行一次。", "Write the function body in Rust-style braces and use the final sum as its result. Change the delay to 500 and run it again."],
+          title: ["用多子句匹配零延迟", "Match zero delay with multiple clauses"], file: "deadline_block.cer",
+          summary: ["多条同名子句用分号分隔、句点收尾：第一条直接匹配 0 延迟，第二条计算到期时间。把延迟改成 500，再运行一次。", "Separate clauses with a semicolon and end the function with a period: the first clause matches zero delay and the second adds the offset. Change the delay to 500 and run it again."],
           expected: "1250",
-          source: "deadline(now: u64, delay: u64) -> u64 {\n    now + delay\n}\n\nmain() -> u64 {\n    deadline(1000, 250)\n}"
+          source: "deadline(now: u64, 0: u64): u64 -> now;\ndeadline(now: u64, delay: u64): u64 ->\n    due = now + delay,\n    due.\n\nmain(): u64 ->\n    deadline(1000, 250)."
         },
         namedDefaults: {
           title: ["命名参数与默认值 · 比较两份报价","Named and default arguments · Compare two quotes"], file: "seat_quote.cer",
@@ -282,7 +282,7 @@ main(): {u64, u64} ->
           title: ["泛型函数 · 给空列表选个默认值", "Generic functions · Pick a default for an empty list"], file: "first_or.cer",
           summary: ["first_or<T> 要求列表元素、备用值和返回值使用同一类型 T。两次调用分别选出地区名和重试次数。把空列表改成 [1, 2]，重试次数就取首项 1。",
             "In first_or<T>, the list elements, fallback, and return value all have type T. Use it for both a region name and a retry count. Replace the empty list with [1, 2] to take the first count, 1."],
-          source: `import std.list;
+          source: `import std.list.
 
 first_or<T>(items: List<T>, fallback: T): T ->
     case items of
@@ -305,7 +305,7 @@ main(): {String, i64} ->
 
 main(): Vec<i64> ->
     count_pieces: Fn<i64, i64> = fn_ref(pieces, 12),
-    lists:map(count_pieces, lists:seq(1, 3)).`,
+    lists:map(lists:seq(1, 3), count_pieces).`,
           expected: "[12, 24, 36]"
         },
         structUpdate: {
@@ -523,7 +523,7 @@ main(): i64 ->
         [["docs/read/scheduler?section="+encodeURIComponent(t("worker-与时间片","workers-and-time-slices")),t("了解公平调度","How scheduling works")],
          ["docs/read/actor-guide",t("看 Actor 与监督","Actor supervision")]])}
       ${featureWithLinks("ƒ",t("简洁语法与模式匹配","Concise syntax and pattern matching"),
-        t("函数体可用 Erlang 风格的箭头或 Rust 风格的花括号，末尾表达式就是返回值。模式匹配让你按输入选择函数子句，也能在 case 里用 Ok(value) 取出结果、用 Err(reason) 取出错误原因。","Write functions with Erlang-style arrows or Rust-style braces. Both return the final expression. Patterns select a function clause by its input. In a case expression, Ok(value) binds the result and Err(reason) binds the error."),
+        t("函数体统一采用 Erlang 风格的箭头与 , / ; / . 层级标点，末尾表达式就是返回值。模式匹配让你按输入选择函数子句，也能在 case 里用 Ok(value) 取出结果、用 Err(reason) 取出错误原因。","Write functions with Erlang-style arrows and , / ; / . punctuation, where the final expression is the return value. Patterns select a function clause by its input. In a case expression, Ok(value) binds the result and Err(reason) binds the error."),
         [["docs/syntax",t("函数写法对照","Function styles")],
          ["docs/matching",t("模式匹配","Patterns")],
          ["docs/read/language-reference",t("完整语法参考","Full reference")]])}
@@ -1029,9 +1029,9 @@ main(): i64 ->
     const [documentKey, zhSection, enSection] = nextReading[topic];
     const furtherLink = href(`docs/read/${documentKey}?section=${encodeURIComponent(t(zhSection,enSection))}`);
     const bodies: Record<string, () => string> = {
-      syntax: () => article(t("同一个函数，两种写法","One function, two forms"),
-        para("两个程序都计算任务的到期时间。Erlang 风格用 : u64 声明返回类型，用 -> 开始函数体，以句点收尾。Rust 风格用 -> u64 声明返回类型，把函数体写在花括号中。两例都省略了 fn，末尾的加法表达式就是函数的结果。","Both programs calculate a task’s deadline. In the Erlang-style form, : u64 declares the return type, an arrow starts the body, and a period ends it. In the Rust-style form, -> u64 declares the return type and braces enclose the body. Both examples omit fn and return the final sum.")+
-        `<div class="syntax-comparison">${codeCard("deadline",t("Erlang 风格 · 箭头","Erlang-style arrow"))}${codeCard("deadlineBlock",t("Rust 风格 · 花括号","Rust-style braces"))}</div>`+
+      syntax: () => article(t("单子句与多子句箭头函数","Single-clause and multi-clause functions"),
+        para("两个程序都计算任务的到期时间。函数统一用 : u64 声明返回类型，用 -> 开始函数体，顺序语句用逗号串联，多条并列子句用分号分隔，整条定义以句点收尾，末尾表达式就是函数的结果。","Both programs calculate a task’s deadline. Declare the return type with : u64, start the body with ->, chain sequential steps with commas, separate clauses with semicolons, and end the definition with a period.")+
+        `<div class="syntax-comparison">${codeCard("deadline",t("单子句 · 箭头体","Single-clause arrow"))}${codeCard("deadlineBlock",t("多子句 · 逗号与分号","Multi-clause & comma steps"))}</div>`+
         para("任选一例在编辑器中运行，1000 加上 250 都会得到 1250。把延迟改成 500，再运行一次，结果应为 1500。","Run either example in the editor. Both add 250 to 1000 and return 1250. Change the delay to 500 and run it again to get 1500."))+
         article(t("值的类型","Value types"),para("u64 是无符号 64 位整数，i64 是有符号 64 位整数。bool 有 true 和 false 两个值，String 保存文本，Vec<T> 保存元素类型相同的序列。","Use u64 for unsigned 64-bit integers and i64 for signed 64-bit integers. The values of bool are true and false. String holds text, and Vec<T> holds a sequence with one element type.")),
       matching: () => functionHeadExamples(query.get("example"))+

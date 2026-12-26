@@ -191,7 +191,7 @@ fn vuln3_std_filename_join_requires_move_or_clone_and_isolates_return_handle() {
     // Previously READONLY_STD_PREFIXES blindly exempted `filename:*`, allowing `filename:join("", s)`
     // without moving `s` and returning `s`'s exact u64 handle so mutating `r` corrupted `s`.
     let uncloned = r#"
-        import filename;
+        import filename.
         main(): {String, String} ->
             s = str_concat("hel", "lo"),
             r = filename:join("", s),
@@ -206,7 +206,7 @@ fn vuln3_std_filename_join_requires_move_or_clone_and_isolates_return_handle() {
     );
 
     let cloned = r#"
-        import filename;
+        import filename.
         main(): {String, String} ->
             s = str_concat("hel", "lo"),
             r = filename:join("", clone(s)),
@@ -286,8 +286,8 @@ fn vuln5_and_vuln6_clone_elision_preserves_explicit_clones_on_live_roots_and_bor
 #[test]
 fn readonly_gfp_and_nll_case_views_allow_ergonomic_reads_and_block_mutations_or_escapes() {
     let valid = r#"
-        import string;
-        import vec;
+        import string.
+        import vec.
 
         recursive_total_len(xs: Vec<String>, idx: u64): u64 ->
             if idx >= len(xs) -> 0;
@@ -337,7 +337,7 @@ fn readonly_gfp_and_nll_case_views_allow_ergonomic_reads_and_block_mutations_or_
     for bad in [
         // 1. Mutate frozen Vec root `xs` inside `case xs` before reading view `h`
         r#"
-            import vec;
+            import vec.
             main(): u64 ->
                 xs: Vec<String> = vec:new(),
                 vec:push(xs, str_concat("al", "pha")),
@@ -708,16 +708,16 @@ fn p0_1_sibling_scope_type_collision_blocks_silent_corruption_and_cloned_call_is
 #[test]
 fn loop_carried_inplace_mutation_with_loop_temporaries_preserves_zero_clone() {
     let source = r#"
-        fn main() -> u64 {
-            v: Vec<u64> = vec:new();
-            k: u64 = 0;
+        main(): u64 ->
+            v: Vec<u64> = vec:new(),
+            k: u64 = 0,
             while k < 16 {
                 vec:push(v, k),
                 k = k + 1
-            }
-            m: Map<String, u64> = #{"a" => 1, "b" => 2, "c" => 3};
-            acc: u64 = 0;
-            i: u64 = 0;
+            },
+            m: Map<String, u64> = #{"a" => 1, "b" => 2, "c" => 3},
+            acc: u64 = 0,
+            i: u64 = 0,
             while i < 64 {
                 idx = i % 16,
                 prev = v[idx],
@@ -728,9 +728,9 @@ fn loop_carried_inplace_mutation_with_loop_temporaries_preserves_zero_clone() {
                 vec:push(v, prev + 1),
                 maps:put(m, "b", cur + 1),
                 i = i + 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
     "#;
 
     let got = run_all_three_engines_and_ab_clone_elision(source);

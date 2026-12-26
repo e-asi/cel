@@ -1,4 +1,4 @@
 actor Leaf {
-    state { v: u64 = 0; }
-    on Get() -> u64 { return state.v; }
+    state { v: u64 = 0 }
+    Get(): u64 -> return state.v .
 }

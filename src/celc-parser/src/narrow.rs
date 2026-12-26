@@ -72,3 +72,20 @@ pub fn checked_cast_target(operator: &str) -> Option<&str> {
         matches!(*t, "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128")
     })
 }
+
+/// Extract the explicit integer type name from a suffixed integer literal (`0u64`, `42i32`, etc.).
+pub fn typed_int_literal_target(operator: &str) -> Option<&'static str> {
+    Some(match operator {
+        "lit:i8" => "i8",
+        "lit:u8" => "u8",
+        "lit:i16" => "i16",
+        "lit:u16" => "u16",
+        "lit:i32" => "i32",
+        "lit:u32" => "u32",
+        "lit:i64" => "i64",
+        "lit:u64" => "u64",
+        "lit:i128" => "i128",
+        "lit:u128" => "u128",
+        _ => return None,
+    })
+}

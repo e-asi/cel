@@ -1,6 +1,6 @@
 module limits.
 
-const ANSWER: u16 = 40 + 2;
+const ANSWER: u16 = 40 + 2.
 
 keep(value: {u16, bool}): {u16, bool} ->
     value.

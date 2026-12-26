@@ -1,24 +1,24 @@
-fn packet(word: u64) -> Binary {
-    tag = word band 255;
-    body: Binary = <<tag, 201, 17>>;
-    return <<202, 3, word:16/little, body/binary>>;
-}
+packet(word: u64): Binary ->
+    tag = word band 255,
+    body: Binary = <<tag, 201, 17>>,
+    return <<202, 3, word:16/little, body/binary>>
+.
 
-fn decode_packet(data: Binary) -> u64 {
+decode_packet(data: Binary): u64 ->
     return case data of
         <<202, length, word:16/little, body:length/binary>> when length == 3 ->
             word + body[0] * 3 + body[1] * 5 + body[2] * 7;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn binary_match(n: u64, seed: u64) -> u64 {
-    first = packet(seed);
-    second = packet(seed + 1);
-    bad_tag: Binary = <<203, 3, 0, 0, 1, 201, 17>>;
-    bad_length: Binary = <<202, 4, 0, 0, 1, 201, 17>>;
-    i: u64 = 0;
-    total: u64 = 0;
+binary_match(n: u64, seed: u64): u64 ->
+    first = packet(seed),
+    second = packet(seed + 1),
+    bad_tag: Binary = <<203, 3, 0, 0, 1, 201, 17>>,
+    bad_length: Binary = <<202, 4, 0, 0, 1, 201, 17>>,
+    i: u64 = 0,
+    total: u64 = 0,
     while i < n {
         value = case (i + seed) band 3 of
             0 -> decode_packet(first);
@@ -28,75 +28,75 @@ fn binary_match(n: u64, seed: u64) -> u64 {
         end,
         total += value,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn digest_bytes(data: Binary) -> u64 {
-    total: u64 = len(data);
-    i: u64 = 0;
+digest_bytes(data: Binary): u64 ->
+    total: u64 = len(data),
+    i: u64 = 0,
     while i < len(data) {
         total = mix(total, data[i]),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn binary_construct(n: u64, seed: u64) -> u64 {
-    i: u64 = 0;
-    total: u64 = 0;
+binary_construct(n: u64, seed: u64): u64 ->
+    i: u64 = 0,
+    total: u64 = 0,
     while i < n {
         data = packet((i * 257 + seed) band 65535),
         total = mix(total, digest_bytes(data)),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn binary_append_byte(n: u64, seed: u64) -> u64 {
-    data: Binary = <<>>;
-    i: u64 = 0;
+binary_append_byte(n: u64, seed: u64): u64 ->
+    data: Binary = <<>>,
+    i: u64 = 0,
     while i < n {
         byte = (i + seed) band 255,
         data = <<data/binary, byte>>,
         i += 1
-    }
-    return digest_bytes(data);
-}
+    },
+    return digest_bytes(data)
+.
 
-fn binary_append_chunk(n: u64, seed: u64) -> u64 {
-    data: Binary = <<>>;
-    i: u64 = 0;
+binary_append_chunk(n: u64, seed: u64): u64 ->
+    data: Binary = <<>>,
+    i: u64 = 0,
     while i < n {
         word = (i * 257 + seed) band 65535,
         other = word bxor 65535,
         data = <<data/binary, word:16/little, other:16/big>>,
         i += 1
-    }
-    return digest_bytes(data);
-}
+    },
+    return digest_bytes(data)
+.
 
-fn bitfield_packet(word24: u64) -> Binary {
-    tag = word24 band 255;
-    body: Binary = <<tag, 201, 17>>;
-    return <<13:4, 3:4, word24:24/little, body/binary>>;
-}
+bitfield_packet(word24: u64): Binary ->
+    tag = word24 band 255,
+    body: Binary = <<tag, 201, 17>>,
+    return <<13:4, 3:4, word24:24/little, body/binary>>
+.
 
-fn decode_bitfield_packet(data: Binary) -> u64 {
+decode_bitfield_packet(data: Binary): u64 ->
     return case data of
         <<13:4, length:4, word24:24/little, body:length/binary>> when length == 3 ->
             word24 + body[0] * 3 + body[1] * 5 + body[2] * 7;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn bitfield_match(n: u64, seed: u64) -> u64 {
-    first = bitfield_packet((seed * 257) band 16777215);
-    second = bitfield_packet(((seed + 1) * 257) band 16777215);
-    bad_tag: Binary = <<227, 0, 0, 0, 1, 201, 17>>;
-    bad_length: Binary = <<212, 0, 0, 0, 1, 201, 17>>;
-    i: u64 = 0;
-    total: u64 = 0;
+bitfield_match(n: u64, seed: u64): u64 ->
+    first = bitfield_packet((seed * 257) band 16777215),
+    second = bitfield_packet(((seed + 1) * 257) band 16777215),
+    bad_tag: Binary = <<227, 0, 0, 0, 1, 201, 17>>,
+    bad_length: Binary = <<212, 0, 0, 0, 1, 201, 17>>,
+    i: u64 = 0,
+    total: u64 = 0,
     while i < n {
         value = case (i + seed) band 3 of
             0 -> decode_bitfield_packet(first);
@@ -106,17 +106,17 @@ fn bitfield_match(n: u64, seed: u64) -> u64 {
         end,
         total += value,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn bitfield_construct(n: u64, seed: u64) -> u64 {
-    i: u64 = 0;
-    total: u64 = 0;
+bitfield_construct(n: u64, seed: u64): u64 ->
+    i: u64 = 0,
+    total: u64 = 0,
     while i < n {
         data = bitfield_packet((i * 65793 + seed) band 16777215),
         total = mix(total, digest_bytes(data)),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.

@@ -1,46 +1,46 @@
-module scheduler;
-import jobs;
+module scheduler.
+import jobs.
 export [Scheduler, Clock].
 
 actor Scheduler {
     state { tasks: Vec<Task> = vec:new() }
 
-    Submit(id: u64, due_ms: i64) -> Result<bool, String> {
-        if id == 0 -> return Err("id must be positive"); end
+    Submit(id: u64, due_ms: i64): Result<bool, String> ->
+        if id == 0 -> return Err("id must be positive") end,
         case index_of(clone(state.tasks), id) of
             Some(_) -> return Err("duplicate id");
             None -> begin end
-        end
-        if len(state.tasks) >= 64 -> return Err("queue is full"); end
-        vec:push(state.tasks, Task { id: id, due_ms: due_ms, attempts: 0, status: "pending" });
-        return Ok(true);
-    }
+        end,
+        if len(state.tasks) >= 64 -> return Err("queue is full") end,
+        vec:push(state.tasks, Task { id: id, due_ms: due_ms, attempts: 0, status: "pending" }),
+        return Ok(true)
+    .
 
-    Restore(tasks: Vec<Task>) -> bool {
-        state.tasks = tasks;
-        return true;
-    }
+    Restore(tasks: Vec<Task>): bool ->
+        state.tasks = tasks,
+        return true
+    .
 
-    Cancel(id: u64) -> bool {
+    Cancel(id: u64): bool ->
         case index_of(clone(state.tasks), id) of
             None -> return false;
             Some(index) -> begin
-                task = clone(state.tasks[index]);
-                if not active(clone(task)) -> return false; end
-                state.tasks[index] = Task { status: "cancelled", ..task };
-                return true;
+                task = clone(state.tasks[index]),
+                if not active(clone(task)) -> return false end,
+                state.tasks[index] = Task { status: "cancelled", ..task },
+                return true
             end
         end
-    }
+    .
 
-    Tick(now_ms: i64) {
-        index: u64 = 0;
+    Tick(now_ms: i64) ->
+        index: u64 = 0,
         while index < len(state.tasks) {
-            task = clone(state.tasks[index]);
-            state.tasks[index] = advance(task, now_ms);
-            index += 1;
+            task = clone(state.tasks[index]),
+            state.tasks[index] = advance(task, now_ms),
+            index += 1
         }
-    }
+    .
 
     Tasks(): Vec<Task> -> clone(state.tasks).
 }
@@ -48,16 +48,16 @@ actor Scheduler {
 actor Clock {
     state { running: bool = true }
 
-    Pulse(scheduler: ActorRef<Scheduler>) {
-        if not state.running -> return; end
-        now = std_time:unix_ms();
-        send(scheduler, Scheduler::Tick(now));
-        me = self(Clock);
-        send_after(25, me, Clock::Pulse(scheduler));
-    }
+    Pulse(scheduler: ActorRef<Scheduler>) ->
+        if not state.running -> return end,
+        now = std_time:unix_ms(),
+        send(scheduler, Scheduler::Tick(now)),
+        me = self(Clock),
+        send_after(25, me, Clock::Pulse(scheduler))
+    .
 
-    Halt() -> bool {
-        state.running = false;
-        return true;
-    }
+    Halt(): bool ->
+        state.running = false,
+        return true
+    .
 }

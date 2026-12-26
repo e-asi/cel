@@ -59,7 +59,7 @@ fn main() {
         }
     }
     let observer_cer =
-        format!("module std_observer_assets; pub fn page()->String{{return \"{literal}\";}}");
+        format!("module std_observer_assets.\npage(): String -> \"{literal}\".\n");
     let observer_cer_path = out_dir.join("observer_assets.cer");
     fs::write(&observer_cer_path, &observer_cer).expect("emit Observer .cer module");
     precompile_std_ccm(

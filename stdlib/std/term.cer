@@ -288,10 +288,10 @@ char(value: char): Term -> Term::Char(value).
 as_char(term: Term): Option<char> ->
     case term of Term::Char(value) -> Some(value); _ -> None end.
 
-type BaseToken = {u64, u64, i64, f64, atom, String, Binary};
-type NarrowToken = {u64, i8, u8, i16, u16, i32, u32};
-type WideToken = {u64, i128, u128, f32, char};
-type WireToken = Result<BaseToken, Result<NarrowToken, WideToken>>;
+type BaseToken = {u64, u64, i64, f64, atom, String, Binary}.
+type NarrowToken = {u64, i8, u8, i16, u16, i32, u32}.
+type WideToken = {u64, i128, u128, f32, char}.
+type WireToken = Result<BaseToken, Result<NarrowToken, WideToken>>.
 
 base_token(fields: BaseToken): WireToken -> Ok(fields).
 narrow_token(fields: NarrowToken): WireToken -> Err(Ok(fields)).
@@ -332,9 +332,9 @@ flatten_container(term: Term): Result<Vec<WireToken>, String> ->
         Term::List(items) -> flatten_sequence(8, items);
         Term::Tuple(items) -> flatten_sequence(9, items);
         Term::Map(entries) -> {
-            tokens: Vec<WireToken> = vec:new();
-            vec:push(tokens, token(10, len(entries)));
-            pairs: Vec<{atom, Heap<Term>}> = [{key, child} || key := child <- entries];
+            tokens: Vec<WireToken> = vec:new(),
+            vec:push(tokens, token(10, len(entries))),
+            pairs: Vec<{atom, Heap<Term>}> = [{key, child} || key := child <- entries],
             for pair in pairs {
                 {key, boxed} = pair,
                 vec:push(tokens, base_token({5, 0, 0, 0.0, key, "", <<>>})),
@@ -342,11 +342,11 @@ flatten_container(term: Term): Result<Vec<WireToken>, String> ->
                 case split_term(item) of
                     WireNode::Scalar(t) -> vec:push(tokens, t);
                     WireNode::Container(container) -> {
-                        sub = flatten_container(container)?;
-                        vec_extend(tokens, sub);
+                        sub = flatten_container(container)?,
+                        vec_extend(tokens, sub)
                     }
                 end
-            }
+            },
             Ok(tokens)
         };
         _ -> Err("expected Term container")
@@ -360,8 +360,8 @@ flatten_sequence(kind: u64, items: Vec<Heap<Term>>): Result<Vec<WireToken>, Stri
         case split_term(item) of
             WireNode::Scalar(t) -> vec:push(tokens, t);
             WireNode::Container(container) -> {
-                sub = flatten_container(container)?;
-                vec_extend(tokens, sub);
+                sub = flatten_container(container)?,
+                vec_extend(tokens, sub)
             }
         end
     },

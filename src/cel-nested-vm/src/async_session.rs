@@ -322,7 +322,7 @@ mod tests {
     fn sixty_four_values_survive_timer_and_return_independently() {
         let names = (0..64).map(|index| format!("v{index}")).collect::<Vec<_>>();
         let parameters = names.iter().map(|name| format!("{name}:i64")).collect::<Vec<_>>().join(",");
-        let source = format!("async fn entry({parameters})->i64 {{ v0+=1; await std::time::sleep_ms(0); return v0; }}");
+        let source = format!("async entry({parameters}):i64 -> v0+=1, await std::time::sleep_ms(0), return v0.");
         let program = program(&source, &names.iter().map(String::as_str).collect::<Vec<_>>());
         let values = (0..64).map(Value::I64).collect::<Vec<_>>();
         let returned = program.run(&values, Options::default());
@@ -335,8 +335,7 @@ mod tests {
         assert_eq!(values[0], Value::I64(0));
     }
 
-    const CALLS: &str = "async fn helper(n:i64)->i64 { print(\"inner\"); await std::time::sleep_ms(0); return n+1; } \
-        async fn entry(n:i64)->i64 { print(\"before\"); answer:i64=await helper(n); print(\"after\"); return answer; }";
+    const CALLS: &str = "async helper(n:i64):i64 -> print(\"inner\"), await std::time::sleep_ms(0), return n+1 . async entry(n:i64):i64 -> print(\"before\"), answer:i64=await helper(n), print(\"after\"), return answer .";
 
     #[test]
     fn calls_share_output_and_fuel_without_replaying_previous_segments() {
@@ -360,8 +359,7 @@ mod tests {
         let failure = calls.run(&[Value::I64(4)], Options { max_memory_bytes: 1, ..Options::default() });
         assert_eq!(failure.outcome.error, Some(Error::MemoryExceeded));
         assert!(failure.bindings.is_empty());
-        let recursive = program("async fn again(value:i64)->i64 { return await again(value); } \
-            async fn entry(value:i64)->i64 { return await again(value); }", &["value"]);
+        let recursive = program("async again(value:i64):i64 -> return await again(value) . async entry(value:i64):i64 -> return await again(value) .", &["value"]);
         let failure = recursive.run(&[Value::I64(4)], Options { max_depth: 4, ..Options::default() });
         assert_eq!(failure.outcome.error, Some(Error::DepthExceeded));
         assert!(failure.outcome.stats.max_depth <= 4);
@@ -370,7 +368,7 @@ mod tests {
 
     #[test]
     fn deadline_and_cancellation_discard_waiting_submission() {
-        let timer = program("async fn entry(value:i64) { await std::time::sleep_ms(1000); }", &["value"]);
+        let timer = program("async entry(value:i64) -> await std::time::sleep_ms(1000) .", &["value"]);
         let deadline = timer.run(&[Value::I64(1)], Options { deadline: Some(Instant::now() + Duration::from_millis(20)), ..Options::default() });
         assert_eq!(deadline.outcome.error, Some(Error::DeadlineExceeded));
         assert!(deadline.bindings.is_empty());
@@ -386,7 +384,7 @@ mod tests {
 
     #[test]
     fn constructor_rejects_mutated_unknown_effect_and_timer_signature() {
-        let valid = plan("async fn entry() { await std::time::sleep_ms(0); }", &[]);
+        let valid = plan("async entry() -> await std::time::sleep_ms(0) .", &[]);
         let mut unknown = valid.clone();
         let session::Exit::Await { callee, .. } = &mut unknown.functions.get_mut("entry").unwrap().segments[0].exit else { panic!("await expected"); };
         *callee = "std::fs::read_text".into();
@@ -398,7 +396,7 @@ mod tests {
     }
     #[test]
     fn shared_effects_require_exact_registered_signatures_and_a_host(){
-        let mut graph=plan("async fn entry(){await std::time::sleep_ms(0);}",&[]);
+        let mut graph=plan("async entry() -> await std::time::sleep_ms(0).",&[]);
         let session::Exit::Await{callee,..}=&mut graph.functions.get_mut("entry").unwrap().segments[0].exit else{panic!("await expected")};
         let effect="__cel_local_op_ref_cancel_request_0";*callee=effect.into();
         assert!(Program::new(graph.clone()).is_err());
@@ -419,8 +417,7 @@ mod tests {
 
     #[test]
     fn structured_loops_preserve_state_and_do_not_grow_parent_depth() {
-        let graph = program("async fn step(n:i64)->i64{await std::time::sleep_ms(0);return n+1;} \
-            async fn entry(n:i64)->i64{total=0;while n<5{n+=1,if n==2 -> begin continue; end end, next=await step(n),total+=next,if total>10 -> begin break; end end }return total;}", &["n"]);
+        let graph = program("async step(n:i64):i64 -> await std::time::sleep_ms(0),return n+1. async entry(n:i64):i64 -> total=0,while n<5{n+=1,if n==2 -> begin continue end end, next=await step(n),total+=next,if total>10 -> begin break end end },return total.", &["n"]);
         let returned = graph.run(&[Value::I64(0)], Options::default());
         assert_eq!(returned.outcome.error, None);
         assert_eq!(returned.outcome.reply, Some(Value::I64(11)));
@@ -430,8 +427,7 @@ mod tests {
     }
     #[test]
     fn for_await_reads_snapshot_and_early_return_skips_unselected_output() {
-        let graph = program("async fn entry()->u64{texts:Vec<String>=vec_new();vec_push(texts,\"a\");vec_push(texts,\"bb\");count:u64=0; \
-            for text in texts{await std::time::sleep_ms(0),count+=len(text),vec_clear(texts)}if count==3 -> begin return count; end end print(\"wrong\");await std::time::sleep_ms(0);return 0;}", &[]);
+        let graph = program("async entry():u64 -> texts:Vec<String>=vec_new(),vec_push(texts,\"a\"),vec_push(texts,\"bb\"),count:u64=0, for text in texts{await std::time::sleep_ms(0),count+=len(text),vec_clear(texts)},if count==3 -> begin return count end end, print(\"wrong\"),await std::time::sleep_ms(0),return 0.", &[]);
         let returned = graph.run(&[], Options::default());
         assert_eq!(returned.outcome.error, None);
         assert_eq!(returned.outcome.reply, Some(Value::U64(3)));
@@ -439,7 +435,7 @@ mod tests {
     }
     #[test]
     fn infinite_async_loop_is_bounded_by_cancellation() {
-        let graph = program("async fn entry(value:i64){while true{await std::time::sleep_ms(0),value+=1}}", &["value"]);
+        let graph = program("async entry(value:i64) -> while true{await std::time::sleep_ms(0),value+=1}.", &["value"]);
         let cancel = Arc::new(AtomicBool::new(false));
         let trigger = Arc::clone(&cancel);
         let thread = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(20)); trigger.store(true, Ordering::Release); });
@@ -451,7 +447,7 @@ mod tests {
     }
     #[test]
     fn continued_output_limit_failure_preserves_existing_stdout() {
-        let ast = celc_parser::parse("fn entry() {}").unwrap();
+        let ast = celc_parser::parse("entry() -> {}.").unwrap();
         let plan = celc_mir::nested::session::lower(&ast, "entry", &[]).unwrap();
         let program = SessionProgram::new(plan).unwrap();
         let failed = program.run_with_output(&[], Options { max_output_bytes: 2, ..Options::default() }, b"prior".to_vec());

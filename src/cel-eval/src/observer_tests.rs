@@ -110,11 +110,11 @@ async fn resident_observer_shares_the_cli_listener_and_observes_its_own_vm() {
     };
     let plan = crate::resident::Plan::compile(
         r#"actor Probe{
-           on Open()->Result<String,String>{return observer:start(0);}
-           on Close()->Result<bool,String>{return observer:stop();}
-           on Ping()->u64{return 42;}
-           async on Listen()->Result<u64,String>{return await std::net::tcp_listen("127.0.0.1:0");}
-           async on Protocol()->Result<u64,String>{return await std::ws::listen("127.0.0.1:0","","");}
+           Open():Result<String,String> -> return observer:start(0).
+           Close():Result<bool,String> -> return observer:stop().
+           Ping():u64 -> return 42.
+           async Listen():Result<u64,String> -> return await std::net::tcp_listen("127.0.0.1:0").
+           async Protocol():Result<u64,String> -> return await std::ws::listen("127.0.0.1:0","","").
         }"#,
         "Probe",
         config,
@@ -323,13 +323,13 @@ async fn packaged_page_authentication_and_live_cursor() {
     )
     .unwrap();
     let ast =
-        celc_parser::parse("actor Leaf{state{v:u64=0;}on Get()->u64{return state.v;}}").unwrap();
+        celc_parser::parse("actor Leaf{state{v:u64=0}Get():u64 -> return state.v.}").unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Leaf", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     for _ in 0..55 {
         service.spawn(plan.clone(), image.clone(), 0).unwrap();
     }
-    let module = "module std_observer_assets; pub fn page()->String{return \"packaged-ui\";}";
+    let module = "module std_observer_assets. page():String -> return \"packaged-ui\".";
     let server = listen(
         "127.0.0.1:0".parse().unwrap(),
         service.observer(),
@@ -402,7 +402,7 @@ async fn v2_rich_views_sorting_detail_state_trace_filter_and_stop_actor() {
     )
     .unwrap();
     let ast = celc_parser::parse(
-        "actor Counter{state{count:u64=42;label:String=\"alpha\";}on Inc(n:u64)->u64{state.count+=n;return state.count;}}",
+        "actor Counter{state{count:u64=42,label:String=\"alpha\"}Inc(n:u64):u64 -> state.count+=n,return state.count.}",
     )
     .unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
@@ -526,7 +526,7 @@ async fn crash_dump_view_and_export_action() {
 
     let mut vm = Vm::new(2, 64).unwrap();
     let service = Service::attach(&vm, Config::default()).unwrap();
-    let ast = celc_parser::parse("actor Counter{state{count:u64=1;}on Inc(n:u64)->u64{state.count+=n;return state.count;}}").unwrap();
+    let ast = celc_parser::parse("actor Counter{state{count:u64=1}Inc(n:u64):u64 -> state.count+=n,return state.count.}").unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     let _actor = service.spawn(plan, image, 0).unwrap();
@@ -578,7 +578,7 @@ async fn crash_dump_view_and_export_action() {
 async fn metrics_endpoints_require_auth_and_export_prometheus_and_json() {
     let mut vm = Vm::new(2, 64).unwrap();
     let service = Service::attach(&vm, Config::default()).unwrap();
-    let ast = celc_parser::parse("actor Counter{state{count:u64=1;}on Inc(n:u64)->u64{state.count+=n;return state.count;}}").unwrap();
+    let ast = celc_parser::parse("actor Counter{state{count:u64=1}Inc(n:u64):u64 -> state.count+=n,return state.count.}").unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());
     let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
     let _actor = service.spawn(plan, image, 0).unwrap();

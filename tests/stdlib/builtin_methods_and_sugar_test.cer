@@ -1,7 +1,7 @@
 //! 内置类型固有方法（Vec/Map/Binary/String）、短闭包、多子句返回类型继承、
 //! 字符串插值与 `struct ... codec` 端到端回归测试。
 module builtin_methods_and_sugar_test.
-import test;
+import test.
 
 struct Point codec {
     x: i64,

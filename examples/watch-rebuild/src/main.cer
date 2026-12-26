@@ -2,7 +2,7 @@
 //! 运行示例：
 //!   cel run-project examples/watch-rebuild/src main --allow-port cel
 module main.
-import port;
+import port.
 export [main/0].
 
 async main(): Result<Binary, String> ->

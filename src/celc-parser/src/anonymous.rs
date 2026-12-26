@@ -30,6 +30,7 @@ impl Parser<'_> {
             }
             self.expect("]")?;
         }
+        let open_paren = self.current().span.start;
         self.expect("(")?;
         let mut params = Vec::new();
         let mut inferred = Vec::new();
@@ -44,19 +45,37 @@ impl Parser<'_> {
             if !self.eat(",") { break; }
         }
         self.expect(")")?;
+        let close_paren_end = self.prev_token_end(open_paren);
         for p in &params {
             if !names.insert(p.name.clone()) {
                 return self.fail("anonymous parameter shadows a capture");
             }
         }
         let colon = self.eat(":");
-        let shorthand = colon || self.at("->") && !self.legacy_function_arrow();
-        let output = if colon { self.output_type()? } else if shorthand {
+        let legacy_arrow = self.at("->") && self.legacy_function_arrow();
+        let shorthand = colon || (self.at("->") && !legacy_arrow);
+        let output = if colon {
+            self.output_type()?
+        } else if shorthand {
             inferred.push(LAMBDA_OUTPUT.into());
             Some(Type { name: LAMBDA_OUTPUT.into(), arguments: Vec::new() })
+        } else if Self::is_migrating() {
+            if !inferred.is_empty() {
+                return self.fail("inferred anonymous parameters require fn (...) -> ... end");
+            }
+            if self.at("->") {
+                let arrow_span = self.current().span.clone();
+                let out = self.return_type()?;
+                self.record_migration_edit(close_paren_end..arrow_span.end, ":");
+                out
+            } else {
+                self.record_migration_edit(close_paren_end..close_paren_end, ": void");
+                None
+            }
         } else {
-            if !inferred.is_empty() { return self.fail("inferred anonymous parameters require fn (...) -> ... end"); }
-            self.return_type()?
+            return self.fail(
+                "anonymous closures use `fn (params) -> body end` or `fn (params): Ret -> body end`, not `{ ... }`",
+            );
         };
         let tail = if output.is_some() { BlockTail::Return } else { BlockTail::Discard };
         let saved_loops = std::mem::take(&mut self.loop_stack);
@@ -64,14 +83,14 @@ impl Parser<'_> {
             self.expect("->")?;
             self.arrow_body("end", tail)
         } else {
-            self.block_tail(tail)
+            self.migrating_function_block_body(tail, "end")
         };
         self.loop_stack = saved_loops;
         let body = body_res?;
         self.finish_anonymous(captures, values, params, inferred, output, body)
     }
 
-    /// E4: short non-capturing closure `|x| expr`, `|x: i64| expr`, `|a, b| { ... }`.
+    /// E4: short non-capturing closure `|x| expr`, `|x: i64| expr`, `|a, b| { y = a + b, y }`.
     pub(super) fn short_lambda(&mut self) -> Result<Expr, Diagnostic> {
         self.expect("|")?;
         if self.at("|") {
@@ -105,8 +124,12 @@ impl Parser<'_> {
             Some(Type { name: LAMBDA_OUTPUT.into(), arguments: Vec::new() })
         };
         let saved_loops = std::mem::take(&mut self.loop_stack);
-        let body_res = if self.at("{") {
-            self.block_tail(BlockTail::Return)
+        let body_res = if self.at("{") && self.is_brace_statement_block() {
+            if Self::is_migrating() && !self.is_brace_statement_block_without_semis(self.pos) {
+                self.migrating_brace_to_begin_block(BlockTail::Return)
+            } else {
+                self.comma_brace_block_tail(BlockTail::Return)
+            }
         } else {
             self.expression(0).map(|e| vec![Statement::Return(Some(e))])
         };

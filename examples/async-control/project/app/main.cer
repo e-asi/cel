@@ -1,5 +1,5 @@
-module app.main;
-import app.steps;
+module app.main.
+import app.steps.
 
 main(): i64 ->
     total=0,

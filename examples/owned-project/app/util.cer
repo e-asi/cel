@@ -1,4 +1,4 @@
-module app.util;
+module app.util.
 
 identity<T>(value:T): T -> value.
 window(values:[i64;3]): [i64] -> values[1..3].

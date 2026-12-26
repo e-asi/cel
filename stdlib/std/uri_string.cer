@@ -35,9 +35,9 @@ percent_encode(text: String): String ->
         if is_unreserved(b) ->
             binary:push(out, b)
         ; _ -> begin
-            binary:push(out, 37);
-            binary:push(out, hex_byte(b / 16));
-            binary:push(out, hex_byte(b % 16));
+            binary:push(out, 37),
+            binary:push(out, hex_byte(b / 16)),
+            binary:push(out, hex_byte(b % 16))
         end end,
         i += 1
     },
@@ -55,23 +55,23 @@ percent_decode(text: String): Result<String, String> ->
     while i < n {
         b = bytes[i],
         if b == 37 -> begin
-            if i + 2 >= n -> return Err("truncated percent escape") end
-            h1 = from_hex_byte(bytes[i + 1]);
-            h2 = from_hex_byte(bytes[i + 2]);
+            if i + 2 >= n -> return Err("truncated percent escape") end,
+            h1 = from_hex_byte(bytes[i + 1]),
+            h2 = from_hex_byte(bytes[i + 2]),
             case h1 of
                 Some(v1) ->
                     case h2 of
                         Some(v2) -> {
-                            binary:push(out, v1 * 16 + v2);
-                            i += 3;
+                            binary:push(out, v1 * 16 + v2),
+                            i += 3
                         };
-                        None -> { return Err("invalid percent escape"); }
+                        None -> { return Err("invalid percent escape") }
                     end;
-                None -> { return Err("invalid percent escape"); }
+                None -> { return Err("invalid percent escape") }
             end
         end; _ -> begin
-            binary:push(out, b);
-            i += 1;
+            binary:push(out, b),
+            i += 1
         end end
     },
     std::text::decode_utf8(out).
@@ -83,16 +83,16 @@ parse(uri: String): Map<String, String> ->
     // 1. fragment (#...)
     case string:find(rest, "#") of
         Some(pos) -> {
-            maps:put(out, "fragment", string:slice(clone(rest), pos + 1, string:len(rest)));
-            rest = string:slice(rest, 0, pos);
+            maps:put(out, "fragment", string:slice(clone(rest), pos + 1, string:len(rest))),
+            rest = string:slice(rest, 0, pos)
         };
         None -> {}
     end,
     // 2. query (?...)
     case string:find(rest, "?") of
         Some(pos) -> {
-            maps:put(out, "query", string:slice(clone(rest), pos + 1, string:len(rest)));
-            rest = string:slice(rest, 0, pos);
+            maps:put(out, "query", string:slice(clone(rest), pos + 1, string:len(rest))),
+            rest = string:slice(rest, 0, pos)
         };
         None -> {}
     end,
@@ -100,12 +100,12 @@ parse(uri: String): Map<String, String> ->
     case string:find(rest, ":") of
         Some(pos) -> {
             if pos > 0 -> begin
-                prefix = string:slice(rest, 0, pos);
-                slash = string:find(prefix, "/");
+                prefix = string:slice(rest, 0, pos),
+                slash = string:find(prefix, "/"),
                 case slash of
                     None -> {
-                        maps:put(out, "scheme", prefix);
-                        rest = string:slice(rest, pos + 1, string:len(rest));
+                        maps:put(out, "scheme", prefix),
+                        rest = string:slice(rest, pos + 1, string:len(rest))
                     };
                     Some(_) -> {}
                 end
@@ -118,30 +118,30 @@ parse(uri: String): Map<String, String> ->
         after_slashes = string:slice(rest, 2, string:len(rest)),
         auth = case string:find(after_slashes, "/") of
             Some(pos) -> {
-                rest = string:slice(clone(after_slashes), pos, string:len(after_slashes));
+                rest = string:slice(clone(after_slashes), pos, string:len(after_slashes)),
                 string:slice(after_slashes, 0, pos)
             };
             None -> {
-                rest = "";
+                rest = "",
                 after_slashes
             }
         end,
         hostport = case string:find(auth, "@") of
-            Some(pos) -> {
-                maps:put(out, "userinfo", string:slice(auth, 0, pos));
+            Some(pos) -> begin
+                maps:put(out, "userinfo", string:slice(auth, 0, pos)),
                 string:slice(auth, pos + 1, string:len(auth))
-            };
+            end;
             None -> auth
         end,
         bracketed = string:starts_with(hostport, "["),
         delimiter = if bracketed -> "]:"; _ -> ":" end,
         case string:find(hostport, delimiter) of
             Some(start) -> {
-                pos = if bracketed -> start + 1; _ -> start end;
-                maps:put(out, "host", string:slice(hostport, 0, pos));
-                maps:put(out, "port", string:slice(hostport, pos + 1, string:len(hostport)));
+                pos = if bracketed -> start + 1; _ -> start end,
+                maps:put(out, "host", string:slice(hostport, 0, pos)),
+                maps:put(out, "port", string:slice(hostport, pos + 1, string:len(hostport)))
             };
-            None -> { maps:put(out, "host", hostport); }
+            None -> begin maps:put(out, "host", hostport) end
         end
      end,
     // 5. path
@@ -152,40 +152,40 @@ parse(uri: String): Map<String, String> ->
 recompose(parts: Map<String, String>): String ->
     out = "",
     case maps:get(parts, "scheme") of
-        Some(s) -> { out = string:concat(out, string:concat(s, ":")); };
+        Some(s) -> { out = string:concat(out, string:concat(s, ":")) };
         None -> {}
     end,
     has_host = maps:has(parts, "host"),
     if has_host -> begin
-        out = string:concat(out, "//");
+        out = string:concat(out, "//"),
         case maps:get(parts, "userinfo") of
-            Some(u) -> { out = string:concat(out, string:concat(u, "@")); };
+            Some(u) -> { out = string:concat(out, string:concat(u, "@")) };
             None -> {}
-        end
+        end,
         case maps:get(parts, "host") of
-            Some(h) -> { out = string:concat(out, h); };
+            Some(h) -> { out = string:concat(out, h) };
             None -> {}
-        end
+        end,
         case maps:get(parts, "port") of
-            Some(p) -> { out = string:concat(out, string:concat(":", p)); };
+            Some(p) -> { out = string:concat(out, string:concat(":", p)) };
             None -> {}
         end
     end end,
     case maps:get(parts, "path") of
         Some(p) -> {
             if has_host andalso string:len(p) > 0 andalso not string:starts_with(p, "/") ->
-                begin out = string:concat(out, "/"); end
-            end;
-            out = string:concat(out, p);
+                begin out = string:concat(out, "/") end
+            end,
+            out = string:concat(out, p)
         };
         None -> {}
     end,
     case maps:get(parts, "query") of
-        Some(q) -> { out = string:concat(out, string:concat("?", q)); };
+        Some(q) -> { out = string:concat(out, string:concat("?", q)) };
         None -> {}
     end,
     case maps:get(parts, "fragment") of
-        Some(f) -> { out = string:concat(out, string:concat("#", f)); };
+        Some(f) -> { out = string:concat(out, string:concat("#", f)) };
         None -> {}
     end,
     out.
@@ -222,23 +222,23 @@ percent_decode_binary(bytes: Binary): Result<String, String> ->
     while i < n {
         b = bytes[i],
         if b == 37 -> begin
-            if i + 2 >= n -> return Err("truncated percent escape") end
-            h1 = from_hex_byte(bytes[i + 1]);
-            h2 = from_hex_byte(bytes[i + 2]);
+            if i + 2 >= n -> return Err("truncated percent escape") end,
+            h1 = from_hex_byte(bytes[i + 1]),
+            h2 = from_hex_byte(bytes[i + 2]),
             case h1 of
                 Some(v1) ->
                     case h2 of
                         Some(v2) -> {
-                            binary:push(out, v1 * 16 + v2);
-                            i += 3;
+                            binary:push(out, v1 * 16 + v2),
+                            i += 3
                         };
-                        None -> { return Err("invalid percent escape"); }
+                        None -> { return Err("invalid percent escape") }
                     end;
-                None -> { return Err("invalid percent escape"); }
+                None -> { return Err("invalid percent escape") }
             end
         end; _ -> begin
-            binary:push(out, b);
-            i += 1;
+            binary:push(out, b),
+            i += 1
         end end
     },
     std::text::decode_utf8(out).
@@ -257,14 +257,14 @@ dissect_query(query: String): Result<Vec<{String, String}>, String> ->
         is_end = i == n,
         if not is_end -> is_end = bytes[i] == 38 end,
         if is_end -> begin
-            k = percent_decode_binary(kbuf)?;
-            v = if in_val -> percent_decode_binary(vbuf)?; _ -> "" end;
-            vec:push(out, {k, v});
-            kbuf = binary:new();
-            vbuf = binary:new();
-            in_val = false;
+            k = percent_decode_binary(kbuf)?,
+            v = if in_val -> percent_decode_binary(vbuf)?; _ -> "" end,
+            vec:push(out, {k, v}),
+            kbuf = binary:new(),
+            vbuf = binary:new(),
+            in_val = false
         end; _ -> begin
-            b = bytes[i];
+            b = bytes[i],
             if not in_val andalso b == 61 ->
                 in_val = true
             ; in_val ->

@@ -1,5 +1,5 @@
-module app.main;
-import app.math;
+module app.main.
+import app.math.
 
 // The imported module provides both shifted and twice.
 main(): i64 ->

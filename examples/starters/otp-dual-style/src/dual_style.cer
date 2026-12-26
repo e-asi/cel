@@ -1,7 +1,7 @@
 //! OTP 双风格对照模板：同一模块内并排展示 Erlang 箭头风格（`Handler(): T -> ...`）与 Rust 块风格（`on Handler() -> T { ... }`）及 `std/supervisor` 统一监督。
 module dual_style.
-import supervisor;
-import os;
+import supervisor.
+import os.
 export [main/0, run_dual_style_demo/0].
 
 /// 风格 A：Erlang 箭头风格 Actor（简洁消息处理器）。
@@ -24,37 +24,37 @@ actor RustStyleCounter {
         total: i64 = 0
     }
 
-    on Inc(n: i64) -> i64 {
-        state.total = state.total + n;
-        return state.total;
-    }
+    Inc(n: i64): i64 ->
+        state.total = state.total + n,
+        return state.total
+    .
 
-    on Get() -> i64 {
-        return state.total;
-    }
+    Get(): i64 ->
+        return state.total
+    .
 }
 
 /// 统一监督树：同时拉起 Erlang 风格与 Rust 风格子 Actor 并验证二者互操作结果一致。
 actor DualSupervisor {
-    on Run() -> {i64, i64} {
-        supervisor:configure(DualSupervisor, supervisor:default_flags());
-        c_erl = supervisor:start_child(ErlangStyleCounter, supervisor:permanent_child("erl-counter"));
-        c_rust = supervisor:start_child(RustStyleCounter, supervisor:permanent_child("rust-counter"));
-        r_erl = child(c_erl, ErlangStyleCounter);
-        r_rust = child(c_rust, RustStyleCounter);
-        _ = await call(r_erl, ErlangStyleCounter::Inc(21));
-        _ = await call(r_rust, RustStyleCounter::Inc(21));
-        v_erl = await call(r_erl, ErlangStyleCounter::Get());
-        v_rust = await call(r_rust, RustStyleCounter::Get());
-        _ = supervisor:stop(DualSupervisor);
-        return {v_erl, v_rust};
-    }
+    Run(): {i64, i64} ->
+        supervisor:configure(DualSupervisor, supervisor:default_flags()),
+        c_erl = supervisor:start_child(ErlangStyleCounter, supervisor:permanent_child("erl-counter")),
+        c_rust = supervisor:start_child(RustStyleCounter, supervisor:permanent_child("rust-counter")),
+        r_erl = child(c_erl, ErlangStyleCounter),
+        r_rust = child(c_rust, RustStyleCounter),
+        _ = await call(r_erl, ErlangStyleCounter::Inc(21)),
+        _ = await call(r_rust, RustStyleCounter::Inc(21)),
+        v_erl = await call(r_erl, ErlangStyleCounter::Get()),
+        v_rust = await call(r_rust, RustStyleCounter::Get()),
+        _ = supervisor:stop(DualSupervisor),
+        return {v_erl, v_rust}
+    .
 }
 
-async fn run_dual_style_demo() -> {i64, i64} {
-    sup: ActorRef<DualSupervisor> = await spawn(DualSupervisor);
-    return await call(sup, DualSupervisor::Run());
-}
+async run_dual_style_demo(): {i64, i64} ->
+    sup: ActorRef<DualSupervisor> = await spawn(DualSupervisor),
+    return await call(sup, DualSupervisor::Run())
+.
 
 async main(): Result<String, String> ->
     _ = os:args(),

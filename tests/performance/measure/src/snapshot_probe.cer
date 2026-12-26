@@ -1,62 +1,62 @@
 //! Managed counterpart of the OrderedMap/OTP existing-key update probe.
 module snapshot_probe.
-import measure_args;
+import measure_args.
 export [Sample, main/0].
 
 struct Sample { elapsed_ns: u64, checksum: u64 }
 
-fn required(x: Option<u64>) -> u64 {
-    return case x of Some(v) -> v; None -> begin assert(false); 0 end end;
-}
+required(x: Option<u64>): u64 ->
+    return case x of Some(v) -> v; None -> begin assert(false), 0 end end
+.
 
-fn sample(n: u64, count: u64, retain: bool) -> Sample {
-    m: Map<u64,u64> = maps:new();
-    i: u64 = 0;
-    while i < n { maps:put(m, i, i), i += 1 }
-    i = 0;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
+sample(n: u64, count: u64, retain: bool): Sample ->
+    m: Map<u64,u64> = maps:new(),
+    i: u64 = 0,
+    while i < n { maps:put(m, i, i), i += 1 },
+    i = 0,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
     while i < count {
         k = i % n,
         v = i + n + 1,
         old: u64 = 0,
         case retain of
             true -> begin
-                before = clone(m);
-                maps:put(m, k, v);
-                old = required(maps:get(before, k));
+                before = clone(m),
+                maps:put(m, k, v),
+                old = required(maps:get(before, k))
             end;
             false -> begin
-                old = required(maps:get(m, k));
-                maps:put(m, k, v);
+                old = required(maps:get(m, k)),
+                maps:put(m, k, v)
             end
         end,
         sum += old + required(maps:get(m, k)),
         i += 1
-    }
-    elapsed = time:monotonic_ns() - start;
-    extra: u64 = 0;
-    if count > n -> begin extra = count - n; end end
-    assert(sum == count * (count - 1) + count * (n + 1) + extra);
-    assert(len(m) == n);
-    i = 0;
+    },
+    elapsed = time:monotonic_ns() - start,
+    extra: u64 = 0,
+    if count > n -> begin extra = count - n end end,
+    assert(sum == count * (count - 1) + count * (n + 1) + extra),
+    assert(len(m) == n),
+    i = 0,
     while i < n {
         want = i,
-        if i < count -> begin want = i + ((count - 1 - i) / n) * n + n + 1; end end,
+        if i < count -> begin want = i + ((count - 1 - i) / n) * n + n + 1 end end,
         assert(required(maps:get(m, i)) == want),
         i += 1
-    }
-    return Sample { elapsed_ns: elapsed, checksum: sum };
-}
+    },
+    return Sample { elapsed_ns: elapsed, checksum: sum }
+.
 
-fn main() -> Result<Sample,String> {
-    args = os:args();
-    if len(args) != 3 -> return Err("expected unique|retained SIZE UPDATES") end
-    mode = clone(args[0]);
-    if mode != "unique" andalso mode != "retained" -> return Err("unknown mode") end
-    n = measure_args:number(args[1], 1024)?;
-    updates = measure_args:number(args[2], 16384)?;
-    retain = mode == "retained";
-    _ = sample(n, 2 * n, retain);
-    return Ok(sample(n, updates, retain));
-}
+main(): Result<Sample,String> ->
+    args = os:args(),
+    if len(args) != 3 -> return Err("expected unique|retained SIZE UPDATES") end,
+    mode = clone(args[0]),
+    if mode != "unique" andalso mode != "retained" -> return Err("unknown mode") end,
+    n = measure_args:number(args[1], 1024)?,
+    updates = measure_args:number(args[2], 16384)?,
+    retain = mode == "retained",
+    _ = sample(n, 2 * n, retain),
+    return Ok(sample(n, updates, retain))
+.

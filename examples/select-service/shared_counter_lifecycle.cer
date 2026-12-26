@@ -1,5 +1,5 @@
 module shared_counter_lifecycle.
-import service.shared_counter;
+import service.shared_counter.
 
 main(): Result<u64,String> ->
     counter = new_counter(10)?,

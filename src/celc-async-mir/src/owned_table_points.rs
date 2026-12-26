@@ -868,19 +868,19 @@ mod tests {
 
     #[test]
     fn managed_point_loops_preserve_the_original_result_and_control_flow() {
-        let source = ast::parse(r#"async fn entry(t:u64, n:u64)->Result<u64,String>{
-            i:u64=0;
+        let source = ast::parse(r#"async entry(t:u64, n:u64):Result<u64,String> ->
+            i:u64=0,
             while i<n {
                 key=<<i:64/big>>,
                 assert((await std::table::put(t,clone(key),clone(key)))?),
                 v=(await std::table::get(t,key))?,
-                case v of Some(bytes)->begin assert(len(bytes)==8); end;
-                    None->begin return Err("missing"); end end,
+                case v of Some(bytes)->begin assert(len(bytes)==8) end;
+                    None->begin return Err("missing") end end,
                 assert((await std::table::remove(t,<<i:64/big>>))?),
                 i+=1
-            }
-            return Ok(i);
-        }"#).unwrap();
+            },
+            return Ok(i)
+        ."#).unwrap();
         let original = lower_program(&source, "entry").unwrap();
         assert!(original.entry().segments().iter().any(|s| matches!(&s.exit, SegmentExit::Await { callee, .. } if callee == "std::table::get")));
         let managed = lower_managed_program(&source, "entry").unwrap();
@@ -896,15 +896,15 @@ mod tests {
 
     #[test]
     fn named_table_lookup_preserves_point_loop_after_the_await() {
-        let source=ast::parse(r#"async fn entry(a:u64,b:u64)->Result<u64,String>{
-            t=case (await std::table::whereis("bench"))? of Some(h)->h; None->0 end;
-            i:u64=a;
+        let source=ast::parse(r#"async entry(a:u64,b:u64):Result<u64,String> ->
+            t=case (await std::table::whereis("bench"))? of Some(h)->h; None->0 end,
+            i:u64=a,
             while i<b {
                 assert((await std::table::put(t,<<i:64/big>>,<<i:64/big>>))?),
                 i+=1
-            }
-            return Ok(i-a);
-        }"#).unwrap();
+            },
+            return Ok(i-a)
+        ."#).unwrap();
         let managed=lower_managed_program(&source,"entry").unwrap();
         let segments=managed.entry().segments();
         assert_eq!(segments.len(), 1);
@@ -919,22 +919,22 @@ mod tests {
     #[test]
     fn deferred_async_cleanup_keeps_atomic_loops_inside_segments() {
         let source = ast::parse(r#"
-            async fn close_all(handles:Vec<u64>) {
-                i:u64=0;
+            async close_all(handles:Vec<u64>) ->
+                i:u64=0,
                 while i<len(handles) { _ = await std::atomic::close(handles[i]), i+=1 }
-            }
-            async fn entry(handles:Vec<u64>)->Result<u64,String> {
-                defer { await close_all(clone(handles)) }
-                i:u64=0;
+            .
+            async entry(handles:Vec<u64>):Result<u64,String> ->
+                defer { await close_all(clone(handles)) },
+                i:u64=0,
                 while i<len(handles) {
                     (await std::atomic::store_u64(handles[i],i+1))?,
                     i+=1
-                }
-                sum:u64=0;
-                i=0;
-                while i<len(handles) { sum += (await std::atomic::load_u64(handles[i]))?, i+=1 }
-                return Ok(sum);
-            }
+                },
+                sum:u64=0,
+                i=0,
+                while i<len(handles) { sum += (await std::atomic::load_u64(handles[i]))?, i+=1 },
+                return Ok(sum)
+            .
         "#).unwrap();
         let typed = crate::builtins::inject(&source).unwrap();
         let mut source = celc_mir::monomorphize::nominal::prepare(&typed).unwrap();
@@ -956,31 +956,31 @@ mod tests {
 
     #[test]
     fn managed_points_keep_unrelated_awaits_and_reject_reserved_source_names() {
-        let source = ast::parse("async fn entry(t:u64,k:Binary)->Result<Option<Binary>,String>{accepted = await std::net::tcp_accept(t); return await std::table::get(t,k);}").unwrap();
+        let source = ast::parse("async entry(t:u64,k:Binary):Result<Option<Binary>,String> -> accepted = await std::net::tcp_accept(t), return await std::table::get(t,k).").unwrap();
         let managed = lower_managed_program(&source, "entry").unwrap();
         let waits: Vec<_> = managed.entry().segments().iter().filter_map(|s| match &s.exit {
             SegmentExit::Await { callee, .. } => Some(callee.as_str()), _ => None,
         }).collect();
         assert_eq!(waits, ["std::net::tcp_accept"]);
-        let forged = ast::parse("fn __cel_owned_async_table_get()->bool{true} async fn entry()->bool{return __cel_owned_async_table_get();}").unwrap();
+        let forged = ast::parse("__cel_owned_async_table_get():bool -> true. async entry():bool -> return __cel_owned_async_table_get().").unwrap();
         assert!(lower_managed_program(&forged, "entry").is_err());
     }
 
     #[test]
     fn helper_only_table_point_entry_inlines_into_single_segment() {
         let source = ast::parse(r#"
-            async fn get_batch(t:u64, a:u64, b:u64)->Result<u64,String>{
-                i:u64=a;
+            async get_batch(t:u64, a:u64, b:u64):Result<u64,String> ->
+                i:u64=a,
                 while i<b {
                     v=(await std::table::get(t,<<i:64/big>>))?,
-                    case v of Some(_)->begin end; None->begin return Err("missing"); end end,
+                    case v of Some(_)->begin end; None->begin return Err("missing") end end,
                     i+=1
-                }
-                return Ok(i-a);
-            }
-            async fn entry(t:u64, a:u64, b:u64)->u64{
-                return case await get_batch(t,a,b) of Ok(n)->n; Err(_)->0 end;
-            }
+                },
+                return Ok(i-a)
+            .
+            async entry(t:u64, a:u64, b:u64):u64 ->
+                return case await get_batch(t,a,b) of Ok(n)->n; Err(_)->0 end
+            .
         "#).unwrap();
         let managed = lower_managed_program(&source, "entry").unwrap();
         let plan = managed.entry();

@@ -1,177 +1,177 @@
-fn mix(a: u64, b: u64) -> u64 { return (a * 33 + b) % 1000000007; }
+mix(a: u64, b: u64): u64 -> return (a * 33 + b) % 1000000007 .
 
 actor Worker0 {
-    state { acc: u64 = 0; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 0, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker1 {
-    state { acc: u64 = 1; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 1, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker2 {
-    state { acc: u64 = 2; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 2, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker3 {
-    state { acc: u64 = 3; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 3, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker4 {
-    state { acc: u64 = 4; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 4, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker5 {
-    state { acc: u64 = 5; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 5, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker6 {
-    state { acc: u64 = 6; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 6, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }
 
 actor Worker7 {
-    state { acc: u64 = 7; count: u64 = 0; }
-    on Step(x: u64) -> u64 {
-        i: u64 = 0;
-        total: u64 = state.acc;
+    state { acc: u64 = 7, count: u64 = 0 }
+    Step(x: u64): u64 ->
+        i: u64 = 0,
+        total: u64 = state.acc,
         while i < 16 {
             if (x + i) % 3 == 0 -> begin
-                total = mix(total, x + i * 7);
+                total = mix(total, x + i * 7)
             end; true -> begin
-                total = mix(total, x + (i + 1) * 13);
+                total = mix(total, x + (i + 1) * 13)
             end end,
             i += 1
-        }
-        state.acc = total;
-        state.count += 1;
-        return total;
-    }
-    on Stats() -> u64 {
-        return state.acc + state.count;
-    }
+        },
+        state.acc = total,
+        state.count += 1,
+        return total
+    .
+    Stats(): u64 ->
+        return state.acc + state.count
+    .
 }

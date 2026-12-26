@@ -1128,7 +1128,20 @@ impl<'program> Lower<'program>{
     let dest=self.reg(expected.clone())?;self.op(Op::Const{dest,value:Value::Text(value.clone())})?;Ok(dest)
    }
    Expr::Array(elements)=>{
-    let ValueShape::Array(child,count)=expected else{return fail("array literal requires an array type");};
+    if let ValueShape::Vector(child)=expected{
+     expected.layout().map_err(|e|Error(e.0))?;
+     let capacity=self.expr(&Expr::UnsignedInteger(elements.len() as u64),&ValueShape::U64)?;
+     let mut source=self.reg(expected.clone())?;
+     self.op(Op::VecNew{dest:source,capacity})?;
+     for item in elements{
+      let value=self.expr(item,child)?;
+      let dest=self.reg(expected.clone())?;
+      self.op(Op::VecPush{dest,source,value})?;
+      source=dest;
+     }
+     return Ok(source);
+    }
+    let ValueShape::Array(child,count)=expected else{return fail("array literal requires an array or Vec type");};
     if elements.len()!=*count{return fail("array literal length differs from declared type");}
     expected.layout().map_err(|e|Error(e.0))?;
     let elements=elements.iter().map(|expr|self.expr(expr,child)).collect::<Result<Vec<_>>>()?;
@@ -1221,6 +1234,11 @@ impl<'program> Lower<'program>{
      return Ok(dest);
     }
     if operator=="try"{return self.try_value(operand,expected);}
+    if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
+     let shape=fixed_int_shape(target)?;
+     if &shape!=expected{return fail(format!("typed integer literal `{target}` does not match expected type"));}
+     return self.expr(operand,&shape);
+    }
     if let Some(target)=celc_parser::narrow::checked_cast_target(operator){
      return self.checked_int_cast(operand,target,expected);
     }
@@ -1632,7 +1650,7 @@ impl<'program> Lower<'program>{
   Ok(chosen)
  }
  fn operand_kind(left:&Expr,lhs:Option<ValueShape>,rhs:Option<ValueShape>)->Option<ValueShape>{
-  if Self::positive_literal(left)||matches!(rhs,Some(ValueShape::Narrow(_)))&&integer_literal(left).is_some()||
+  if Self::positive_literal(left)&&matches!(rhs,Some(ValueShape::U64))||matches!(rhs,Some(ValueShape::Narrow(_)))&&integer_literal(left).is_some()||
    matches!(rhs,Some(ValueShape::Wide(_)))&&celc_parser::wide::is_literal(left)||
    matches!(rhs,Some(ValueShape::Float(_)))&&celc_parser::float::is_literal_expression(left){
    rhs.or(lhs)
@@ -1678,7 +1696,9 @@ impl<'program> Lower<'program>{
      None=>self.infer(operand),
     },
     other=>{
-     if let Some(target)=celc_parser::narrow::checked_cast_target(other){
+     if let Some(target)=celc_parser::narrow::typed_int_literal_target(other){
+      fixed_int_shape(target)
+     }else if let Some(target)=celc_parser::narrow::checked_cast_target(other){
       Ok(ValueShape::Option(Box::new(fixed_int_shape(target)?)))
      }else{
       fail("cannot infer nested unary expression")
@@ -1702,7 +1722,12 @@ impl<'program> Lower<'program>{
    Expr::Atom(_)=>Ok(ValueShape::Atom),
    Expr::Array(elements)=>{
     let first=elements.first().ok_or_else(||Error("empty array requires an explicit element type".into()))?;
-    Ok(ValueShape::Array(Box::new(self.infer(first)?),elements.len()))
+    let child=self.infer(first)?;
+    if child.is_copy_value(){
+     Ok(ValueShape::Array(Box::new(child),elements.len()))
+    }else{
+     Ok(ValueShape::Vector(Box::new(child)))
+    }
    }
    Expr::MapLiteral(pairs)=>{
     let (key,value)=pairs.first().ok_or_else(||Error("empty Map requires an expected Map<K,V> type".into()))?;
@@ -1906,6 +1931,10 @@ impl<'program> Lower<'program>{
  fn try_eval_const_expr(expr:&Expr,expected:&ValueShape)->Option<Value>{
   match (expr,expected){
    (Expr::Group(inner),_)=>Self::try_eval_const_expr(inner,expected),
+   (Expr::Unary{operator,operand},_) if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>{
+    let shape=fixed_int_shape(celc_parser::narrow::typed_int_literal_target(operator)?).ok()?;
+    (&shape==expected).then(||Self::try_eval_const_expr(operand,expected))?
+   }
    (Expr::Integer(n),ValueShape::I64)=>Some(Value::I64(*n)),
    (Expr::Integer(n),ValueShape::U64) if *n>=0=>Some(Value::U64(*n as u64)),
    (Expr::Integer(n),ValueShape::Narrow(kind))=>narrow_literal(*kind,i128::from(*n)),
@@ -2340,7 +2369,7 @@ impl<'program> Lower<'program>{
    match e{
     Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Boolean(_)|Expr::Float(_)|Expr::Char(_)|Expr::Atom(_)|Expr::String(_)|Expr::Variable(_)=>true,
     Expr::Group(v)=>expr(v),
-    Expr::Unary{operator,operand}=>matches!(operator.as_str(),"-"|"!"|"bnot")&&expr(operand),
+    Expr::Unary{operator,operand}=>(matches!(operator.as_str(),"-"|"!"|"bnot")||celc_parser::narrow::typed_int_literal_target(operator).is_some())&&expr(operand),
     Expr::Binary{operator,left,right}=>matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor"|"bsl"|"bsr")&&expr(left)&&expr(right),
     _=>false,
    }
@@ -2449,7 +2478,7 @@ impl<'program> Lower<'program>{
     Expr::Variable(v)=>allowed.contains(&v.as_str()),
     Expr::Group(inner)=>is_pure_local_expr(inner,allowed),
     // Arithmetic needs a separate typed totality proof before fusion.
-    Expr::Unary{operator,operand}=>matches!(operator.as_str(),"-"|"!"|"bnot")&&is_pure_local_expr(operand,allowed),
+    Expr::Unary{operator,operand}=>(matches!(operator.as_str(),"-"|"!"|"bnot")||celc_parser::narrow::typed_int_literal_target(operator).is_some())&&is_pure_local_expr(operand,allowed),
     Expr::Binary{operator,left,right}=>{
      matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor")
       &&is_pure_local_expr(left,allowed)&&is_pure_local_expr(right,allowed)
@@ -2515,6 +2544,19 @@ impl<'program> Lower<'program>{
   fn bounds(shape:&ValueShape)->Option<(i128,i128)>{
    let (lo,hi)=fixed_int_bounds(shape)?;Some((lo,i128::try_from(hi).ok()?))
   }
+  if let Expr::Unary{operator,operand}=expr{
+   if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
+    let shape=fixed_int_shape(target).ok()?;
+    let (lo,hi)=bounds(&shape)?;
+    let val=match operand.as_ref(){
+     Expr::Integer(v)=>i128::from(*v),
+     Expr::UnsignedInteger(v)=>i128::from(*v),
+     Expr::WideInteger(v)=>i128::try_from(*v).ok()?,
+     _=>return None,
+    };
+    return (val>=lo&&val<=hi).then_some((shape,(val,val)));
+   }
+  }
   let (kind,left,right)=match expr{
    Expr::Group(v)|Expr::Unary{operator:_,operand:v}=>{
     let a=self.scalar_range(v)?;
@@ -2575,7 +2617,9 @@ impl<'program> Lower<'program>{
    Expr::Group(v)=>self.proven_scalar_total(v),
    Expr::Unary{operator,operand}=>match operator.as_str(){
     "-" => self.scalar_range(expr).is_some(),
-    "!"|"bnot"=>self.proven_scalar_total(operand),_=>false,
+    "!"|"bnot"=>self.proven_scalar_total(operand),
+    op if celc_parser::narrow::typed_int_literal_target(op).is_some()=>true,
+    _=>false,
    },
    Expr::Binary{operator,left,right}=>match operator.as_str(){
     "+"|"-"|"*"|"/"|"%"=>self.scalar_range(expr).is_some(),
@@ -3581,9 +3625,13 @@ fn lower_profiles(
  ));
  let expanded=if has_templates||crate::monomorphize::nominal::needed(program){
   Some(crate::monomorphize::specialize(program).map_err(|e|Error(e.0))?)
- }else{None};
+ }else{
+  celc_parser::local_infer::normalize_program(program)
+ };
  let program=expanded.as_ref().unwrap_or(program);
  if expanded.is_some(){celc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;}
+ let dce=celc_parser::dead_bindings::eliminate_program_with_retained(program,retained);
+ let program=dce.as_ref().unwrap_or(program);
  let shape_cache=ShapeCache::default();
  let signatures=signature_table(program,&shape_cache)?;
  for name in captures.keys(){
@@ -3749,9 +3797,9 @@ mod tests{
  #[test]
  fn mutual_tail_cycles_lower_to_typed_edges_instead_of_calls(){
   let program=parse(r#"
-   fn first(n:u64){if n>0 -> second(n-1,true) end}
-   fn second(n:u64,ready:bool){if ready andalso n>0 -> first(n-1) end}
-   fn main(){first(100000);}
+   first(n:u64) -> if n>0 -> second(n-1,true) end.
+   second(n:u64,ready:bool) -> if ready andalso n>0 -> first(n-1) end.
+   main() -> first(100000).
   "#).unwrap();
   assert!(crate::needs_recursive_values(&program));
   let functions=lower(&program).unwrap();
@@ -3767,27 +3815,27 @@ mod tests{
  fn arrays_snapshot_slices_and_text_operations_lower_to_typed_values(){
   let program=parse(r#"
    struct Bucket{values:[u64;3]}
-   fn position()->i64{return 1;}
-   fn replacement()->u64{return 9;}
-   fn snapshot()->[u64]{
-    bucket:Bucket=Bucket{values:[1,2,3]};
-    bucket.values[position()]+=replacement();
-    view:[u64]=bucket.values[0..2];
-    bucket.values[0]=7;
-    return view;
-   }
-   fn text(value:String)->String{
-    joined:String=str_concat(value,"中");
-    return joined[0..str_len(joined)];
-   }
-   fn main()->u64{
-    view:[u64]=snapshot();
-    value:String=text("你");
-    print(value);
-    print_bool(str_eq(value,"你中"));
-    print_bool(value!="");
-    return len(view)+str_len(value);
-   }
+   position():i64 -> return 1.
+   replacement():u64 -> return 9.
+   snapshot():[u64] ->
+    bucket:Bucket=Bucket{values:[1,2,3]},
+    bucket.values[position()]+=replacement(),
+    view:[u64]=bucket.values[0..2],
+    bucket.values[0]=7,
+    return view
+   .
+   text(value:String):String ->
+    joined:String=str_concat(value,"中"),
+    return joined[0..str_len(joined)]
+   .
+   main():u64 ->
+    view:[u64]=snapshot(),
+    value:String=text("你"),
+    print(value),
+    print_bool(str_eq(value,"你中")),
+    print_bool(value!=""),
+    return len(view)+str_len(value)
+   .
   "#).unwrap();
   let functions=lower(&program).unwrap();
   let snapshot=functions.iter().find(|f|f.name=="snapshot").unwrap();
@@ -3805,26 +3853,26 @@ mod tests{
  #[test]
  fn sequence_operations_reject_wrong_elements_bounds_sources_and_intrinsic_shadowing(){
   for source in [
-   "fn main(){a:[u64;2]=[1];}",
-   "fn main(){a:[u64;2]=[1,true];}",
-   "fn main(){a:[u64;2]=[1,2];n:u64=a[true];}",
-   "fn main(){text:String=\"abc\";n:u64=text[0];}",
-   "fn main(){a:[u64;2]=[1,2];s:[u64]=a[true..1];}",
-   "fn main(){str_slice(7,0,1);}",
-   "fn main(){str_concat(\"a\",false);}",
-   "fn main(){len(7);}",
-   "fn main(){str_len([1,2]);}",
-   "fn len(value:u64)->u64{return value;}",
-   "fn str_eq(a:u64,b:u64)->bool{return true;}",
+   "main() -> a:[u64;2]=[1].",
+   "main() -> a:[u64;2]=[1,true].",
+   "main() -> a:[u64;2]=[1,2],n:u64=a[true].",
+   "main() -> text:String=\"abc\",n:u64=text[0].",
+   "main() -> a:[u64;2]=[1,2],s:[u64]=a[true..1].",
+   "main() -> str_slice(7,0,1).",
+   "main() -> str_concat(\"a\",false).",
+   "main() -> len(7).",
+   "main() -> str_len([1,2]).",
+   "len(value:u64):u64 -> return value.",
+   "str_eq(a:u64,b:u64):bool -> return true.",
   ]{
    assert!(lower(&parse(source).unwrap()).is_err(),"accepted {source}");
   }
-  let large=format!("fn main(){{print(\"{}\");}}","x".repeat(crate::sum_layout::MAX_HEAP_BYTES+1));
+  let large=format!("main() -> print(\"{}\").","x".repeat(crate::sum_layout::MAX_HEAP_BYTES+1));
   assert!(lower(&parse(&large).unwrap()).is_ok());
  }
  #[test]
  fn zero_length_arrays_and_inferred_sequence_literals_keep_exact_shapes(){
-  let functions=lower(&parse("fn empty()->[u64;0]{a:[u64;0]=[];return a;} fn main()->u64{a=[1,2];s=a[..];return len(empty())+len(s);}").unwrap()).unwrap();
+  let functions=lower(&parse("empty():[u64;0] -> a:[u64;0]=[],return a. main():u64 -> a=[1,2],s=a[..],return len(empty())+len(s).").unwrap()).unwrap();
   assert_eq!(functions[0].signature.result,Some(ValueShape::Array(Box::new(ValueShape::U64),0)));
   assert!(functions[0].blocks.iter().flat_map(|b|&b.operations).any(|op|
    matches!(op,Op::Array{elements,..} if elements.is_empty())));
@@ -3835,26 +3883,26 @@ mod tests{
    struct Inner{count:u64,active:bool}
    struct Outer{inner:Inner,tag:u64}
    enum Choice{Empty,Point(Outer),Number(u64)}
-   fn first()->u64{return 3;}
-   fn second()->Inner{return Inner{active:true,count:7};}
-   fn make()->Outer{return Outer{tag:first(),inner:second()};}
-   fn run(flag:bool)->Choice{
-    value:Outer=make();
-    if flag -> begin value.inner.count+=2; end; _ -> begin
-     value=Outer{inner:Inner{count:9,active:false},tag:8};
-     end end
-    n:u64=0;
-    while n<2{value.inner.count+=1,n+=1}
-    return Choice::Point(value);
-   }
-   fn inspect(value:Choice)->u64{
+   first():u64 -> return 3.
+   second():Inner -> return Inner{active:true,count:7}.
+   make():Outer -> return Outer{tag:first(),inner:second()}.
+   run(flag:bool):Choice ->
+    value:Outer=make(),
+    if flag -> begin value.inner.count+=2 end; _ -> begin
+     value=Outer{inner:Inner{count:9,active:false},tag:8}
+     end end,
+    n:u64=0,
+    while n<2{value.inner.count+=1,n+=1},
+    return Choice::Point(value)
+   .
+   inspect(value:Choice):u64 ->
     case value of
-     Choice::Empty -> begin return 0; end;
-     Choice::Point(point) -> begin return point.inner.count; end;
-     Choice::Number(number) -> begin return number; end
+     Choice::Empty -> begin return 0 end;
+     Choice::Point(point) -> begin return point.inner.count end;
+     Choice::Number(number) -> begin return number end
     end
-   }
-   fn main()->u64{return inspect(run(true));}
+   .
+   main():u64 -> return inspect(run(true)).
   "#;
   let functions=lower(&parse(source).unwrap()).unwrap();
   let make=functions.iter().find(|f|f.name=="make").unwrap();
@@ -3879,18 +3927,18 @@ mod tests{
  #[test]
  fn named_aggregate_profile_rejects_wrong_nominal_types_fields_and_patterns(){
   for source in [
-   "struct A{x:u64} struct B{x:u64} fn bad()->A{return B{x:1};}",
-   "struct A{x:u64,y:bool} fn bad()->A{return A{x:1};}",
+   "struct A{x:u64} struct B{x:u64} bad():A -> return B{x:1}.",
+   "struct A{x:u64,y:bool} bad():A -> return A{x:1}.",
    "struct A{x:u64,y:bool} fn bad()->A{return A{x:1,x:2};}",
-   "struct A{x:u64} fn bad()->A{return A{y:1};}",
-   "struct A{x:u64} fn bad(){a:A=A{x:1};a.x=false;}",
-   "struct A{x:u64} fn bad(){a:A=A{x:1};a.y=2;}",
-   "struct A{x:u64} fn bad()->bool{a:A=A{x:1};return a==a;}",
-   "enum A{Empty,Value(u64)} enum B{Empty,Value(u64)} fn bad()->A{return B::Empty;}",
-   "enum A{Empty,Value(u64)} fn bad()->A{return A::Value(false);}",
-   "enum A{Empty,Value(u64)} fn bad()->A{return A::Value;}",
-   "enum A{Empty,Value(u64)} fn bad(a:A)->u64{case a of A::Empty -> begin return 0; end end}",
-   "enum A{Empty,Value(u64)} fn bad(a:A)->u64{case a of A::Empty -> begin return 0; end; A::Empty -> begin return 1; end; A::Value(x) -> begin return x; end end}",
+   "struct A{x:u64} bad():A -> return A{y:1}.",
+   "struct A{x:u64} bad() -> a:A=A{x:1},a.x=false.",
+   "struct A{x:u64} bad() -> a:A=A{x:1},a.y=2.",
+   "struct A{x:u64} bad():bool -> a:A=A{x:1},return a==a.",
+   "enum A{Empty,Value(u64)} enum B{Empty,Value(u64)} bad():A -> return B::Empty.",
+   "enum A{Empty,Value(u64)} bad():A -> return A::Value(false).",
+   "enum A{Empty,Value(u64)} bad():A -> return A::Value.",
+   "enum A{Empty,Value(u64)} bad(a:A):u64 -> case a of A::Empty -> begin return 0 end end.",
+   "enum A{Empty,Value(u64)} bad(a:A):u64 -> case a of A::Empty -> begin return 0 end; A::Empty -> begin return 1 end; A::Value(x) -> begin return x end end.",
   ]{
    if let Ok(program)=parse(source){
     assert!(lower(&program).is_err(),"accepted {source}");
@@ -3902,22 +3950,22 @@ mod tests{
   let source=r#"
    struct Point{x:u64}
    enum Choice{Empty,Value(Point),Count(u64)}
-   fn run(value:Choice)->u64{
-    point:Point=Point{x:0};
-    selected:Choice=Choice::Empty;
+   run(value:Choice):u64 ->
+    point:Point=Point{x:0},
+    selected:Choice=Choice::Empty,
     case value of
-     Choice::Empty -> begin point.x=1;selected=Choice::Count(2); end;
-     Choice::Value(inner) -> begin point=inner;selected=Choice::Value(inner); end;
-     Choice::Count(number) -> begin return number; end
-    end
-    print_u64(point.x);
+     Choice::Empty -> begin point.x=1,selected=Choice::Count(2) end;
+     Choice::Value(inner) -> begin point=inner,selected=Choice::Value(inner) end;
+     Choice::Count(number) -> begin return number end
+    end,
+    print_u64(point.x),
     case selected of
-     Choice::Empty -> begin return 0; end;
-     Choice::Value(inner) -> begin return inner.x; end;
-     Choice::Count(number) -> begin return number; end
+     Choice::Empty -> begin return 0 end;
+     Choice::Value(inner) -> begin return inner.x end;
+     Choice::Count(number) -> begin return number end
     end
-   }
-   fn main()->u64{return run(Choice::Empty);}
+   .
+   main():u64 -> return run(Choice::Empty).
   "#;
   let functions=lower(&parse(source).unwrap()).unwrap();
   let run=&functions[0];
@@ -3926,26 +3974,26 @@ mod tests{
   ).collect::<Vec<_>>();
   assert!(phis.iter().any(|kind|matches!(kind,ValueShape::Struct{..})));
   assert!(phis.iter().any(|kind|matches!(kind,ValueShape::Enum{..})));
-  let leaked=source.replace("print_u64(point.x);","print_u64(inner.x);");
+  let leaked=source.replace("print_u64(point.x)","print_u64(inner.x)");
   assert!(lower(&parse(&leaked).unwrap()).is_err());
  }
  #[test]
  fn numeric_output_intrinsics_are_typed_reserved_unit_calls(){
-  let program=parse("struct Point{x:i64,flag:bool} fn main(){p:Point=Point{x:-3,flag:true};print_i64(p.x);print_u64(18446744073709551615);print_bool(p.flag);}").unwrap();
+  let program=parse("struct Point{x:i64,flag:bool} main() -> p:Point=Point{x:-3,flag:true},print_i64(p.x),print_u64(18446744073709551615),print_bool(p.flag).").unwrap();
   let functions=lower(&program).unwrap();
   let names=functions[0].blocks.iter().flat_map(|b|&b.operations).filter_map(|op|
    match op{Op::CallUnit{name,..}=>Some(name.as_str()),_=>None}
   ).collect::<Vec<_>>();
   assert_eq!(names,["print_i64","print_u64","print_bool"]);
   for source in [
-   "fn print_u64(value:u64){}",
-   "fn main(){print_i64(true);}",
-   "fn main()->i64{return print_i64(1);}",
+   "print_u64(value:u64) -> {}.",
+   "main() -> print_i64(true).",
+   "main():i64 -> return print_i64(1).",
   ]{assert!(lower(&parse(source).unwrap()).is_err());}
  }
  #[test]
  fn verifier_rejects_forged_record_field_and_update_instructions(){
-  let program=parse("struct Point{x:u64,active:bool} fn main()->u64{p:Point=Point{x:7,active:true};p.x=9;return p.x;}").unwrap();
+  let program=parse("struct Point{x:u64,active:bool} main():u64 -> p:Point=Point{x:7,active:true},p.x=9,return p.x.").unwrap();
   let functions=lower(&program).unwrap();
   let all=symbols(&functions);
   let function=&functions[0];
@@ -3982,9 +4030,9 @@ mod tests{
  }
  #[test]
  fn record_and_qualified_enum_locals_can_infer_their_nominal_type(){
-  let program=parse("struct Point{x:u64} enum Choice{Empty,Value(Point)} fn main()->u64{p=Point{x:7};c=Choice::Value(p);case c of Choice::Empty -> begin return 0; end; Choice::Value(inner) -> begin return inner.x; end end}").unwrap();
+  let program=parse("struct Point{x:u64} enum Choice{Empty,Value(Point)} main():u64 -> p=Point{x:7},c=Choice::Value(p),case c of Choice::Empty -> begin return 0 end; Choice::Value(inner) -> begin return inner.x end end.").unwrap();
   assert!(lower(&program).is_ok());
-  let untyped=parse("fn main(){value=Some(1);}").unwrap();
+  let untyped=parse("main() -> value=Some(1).").unwrap();
   assert!(lower(&untyped).is_err());
  }
  fn symbols(functions:&[Function])->HashMap<String,Signature>{
@@ -3993,15 +4041,15 @@ mod tests{
  #[test]
  fn implicit_tail_returns_preserve_recursive_and_scalar_result_types(){
   let program=parse(r#"
-   fn wrap(value:u64)->Option<Result<u64,bool>>{Some(Ok(value))}
-   fn forward(value:u64)->Option<Result<u64,bool>>{wrap(value)}
-   fn local(value:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
-    result:Option<Result<u64,bool>>=value;
+   wrap(value:u64):Option<Result<u64,bool>> -> Some(Ok(value)).
+   forward(value:u64):Option<Result<u64,bool>> -> wrap(value).
+   local(value:Option<Result<u64,bool>>):Option<Result<u64,bool>> ->
+    result:Option<Result<u64,bool>>=value,
     result
-   }
-   fn difference(value:u64)->u64{value-7}
-   fn empty()->Option<Result<u64,bool>>{None}
-   fn explicit_empty()->Option<Result<u64,bool>>{return None;}
+   .
+   difference(value:u64):u64 -> value-7.
+   empty():Option<Result<u64,bool>> -> None.
+   explicit_empty():Option<Result<u64,bool>> -> return None.
   "#).unwrap();
   let functions=lower(&program).unwrap();
   let table=symbols(&functions);
@@ -4031,11 +4079,10 @@ mod tests{
  #[test]
  fn implicit_tail_return_captures_updated_actor_state(){
   let program=parse(r#"
-   fn update(current:Option<Result<u64,bool>>,next:Option<Result<u64,bool>>)
-      ->Option<Result<u64,bool>>{
-    current=next;
+   update(current:Option<Result<u64,bool>>,next:Option<Result<u64,bool>>):Option<Result<u64,bool>> ->
+    current=next,
     current
-   }
+   .
   "#).unwrap();
   let captures=HashMap::from([("update".into(),vec!["current".into()])]);
   let f=lower_with_captures(&program,&captures).unwrap().remove(0);
@@ -4045,24 +4092,23 @@ mod tests{
  }
  #[test]
  fn nested_blocks_do_not_inherit_function_tail_return(){
-  let program=parse(r#"
-   fn helper()->i64{return 7;}
-   fn value(flag:bool)->Option<Result<i64,bool>>{
-    if flag -> begin helper(); end; _ -> begin helper(); end end
-    {helper();}
-    Some(Ok(7))
-   }
-  "#).unwrap();
-  let functions=lower(&program).unwrap();
+   let program=parse(r#"
+    helper():i64 -> return 7.
+    value(flag:bool):Option<Result<i64,bool>> ->
+     if flag -> begin helper() end; _ -> begin helper() end end,
+     begin helper() end,
+     Some(Ok(7)).
+   "#).unwrap();
+   let functions=lower(&program).unwrap();
   let f=&functions[1];
   // Discarded calls in the branches/block must all join the one tail
   // return, rather than returning the helper's i64 as a recursive sum.
   assert_eq!(f.blocks.iter().filter(|b|matches!(b.exit,Some(Exit::Return(_)))).count(),1);
   for source in [
-   "fn wrong()->Option<Result<i64,bool>>{Some(Ok(true))}",
-   "fn wrong_none()->Result<i64,bool>{None}",
-   "fn missing()->Option<Result<i64,bool>>{{}}",
-   "fn unreachable()->Option<Result<i64,bool>>{return None();None()}",
+   "wrong():Option<Result<i64,bool>> -> Some(Ok(true)).",
+   "wrong_none():Result<i64,bool> -> None.",
+   "missing():Option<Result<i64,bool>> -> {}.",
+   "unreachable():Option<Result<i64,bool>> -> return None(),None().",
   ]{
    assert!(lower(&parse(source).unwrap()).is_err(),"accepted {source}");
   }
@@ -4070,7 +4116,7 @@ mod tests{
  #[test]
  fn captured_actor_state_return_uses_live_ssa_versions_on_each_branch(){
   let program=parse(
-   "fn save(current:Option<Result<u64,bool>>,active:bool,     next:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{     current=next; if active  -> begin return current; end;      _ -> begin return Some(Err(false)); end end }"
+   "save(current:Option<Result<u64,bool>>,active:bool,     next:Option<Result<u64,bool>>):Option<Result<u64,bool>> ->     current=next, if active  -> begin return current end;      _ -> begin return Some(Err(false)) end end ."
   ).unwrap();
   let captures=HashMap::from([(
    "save".to_owned(),vec!["current".to_owned(),"active".to_owned()]
@@ -4098,7 +4144,7 @@ mod tests{
  #[test]
  fn forged_actor_capture_returns_are_rejected(){
   let program=parse(
-   "fn update(value:Option<u64>)->Option<u64>{return value;}"
+   "update(value:Option<u64>):Option<u64> -> return value."
   ).unwrap();
   let captures=HashMap::from([(
    "update".into(),vec!["value".into()]
@@ -4138,21 +4184,21 @@ mod tests{
  #[test]
  fn recursive_constructor_pattern_and_cross_function_call_lower_to_typed_ssa(){
   let source=r#"
-   fn choose(v:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
+   choose(v:Option<Result<u64,bool>>):Option<Result<u64,bool>> ->
     case v of
      Some(inner) -> begin
       case inner of
-       Ok(number) -> begin return Some(Ok(number)); end;
-       Err(reason) -> begin return Some(Err(reason)); end
+       Ok(number) -> begin return Some(Ok(number)) end;
+       Err(reason) -> begin return Some(Err(reason)) end
       end
      end;
-     None -> begin return None(); end
+     None -> begin return None() end
     end
-   }
-   fn main()->Option<Result<u64,bool>>{
-    value:Option<Result<u64,bool>>=Some(Ok(18446744073709551615));
-    return choose(value);
-   }
+   .
+   main():Option<Result<u64,bool>> ->
+    value:Option<Result<u64,bool>>=Some(Ok(18446744073709551615)),
+    return choose(value)
+   .
   "#;
   let lowered=lower(&parse(source).unwrap()).unwrap();
   let signatures=symbols(&lowered);
@@ -4170,16 +4216,16 @@ mod tests{
  #[test]
  fn if_merge_creates_real_phi_for_recursive_sum_registers(){
   let source=r#"
-   fn build_result(flag:bool)->Option<Result<u64,bool>>{
-    value:Option<Result<u64,bool>>=None();
+   build_result(flag:bool):Option<Result<u64,bool>> ->
+    value:Option<Result<u64,bool>>=None(),
     if flag -> begin
-     value=Some(Ok(7));
+     value=Some(Ok(7))
      end; _ -> begin
-     value=Some(Err(true));
-     end end
-    return value;
-   }
-   fn main()->Option<Result<u64,bool>>{return build_result(true);}
+     value=Some(Err(true))
+     end end,
+    return value
+   .
+   main():Option<Result<u64,bool>> -> return build_result(true).
   "#;
   let lowered=lower(&parse(source).unwrap()).unwrap();
   let build_result=lowered.iter().find(|f|f.name=="build_result").unwrap();
@@ -4196,15 +4242,15 @@ mod tests{
  #[test]
  fn checked_math_and_short_circuit_bool_lower_to_typed_ssa(){
   let src=r#"
-   fn evaluate(x:i64,y:i64)->Option<Result<i64,bool>>{
-    total:i64=x+y*2;
+   evaluate(x:i64,y:i64):Option<Result<i64,bool>> ->
+    total:i64=x+y*2,
     if total>=0 andalso not (x==y) -> begin
-     return Some(Ok(total/2));
+     return Some(Ok(total/2))
      end; _ -> begin
-     return Some(Err(false));
+     return Some(Err(false))
      end end
-   }
-   fn main()->Option<Result<i64,bool>>{return evaluate(9,1);}
+   .
+   main():Option<Result<i64,bool>> -> return evaluate(9,1).
   "#;
   let functions=lower(&parse(src).unwrap()).unwrap();
   let evaluate=functions.iter().find(|f|f.name=="evaluate").unwrap();
@@ -4221,18 +4267,18 @@ mod tests{
  #[test]
  fn nested_while_break_continue_keep_loop_carried_scalar_and_sum_versions(){
   let src=r#"
-   fn iterate(limit:u64)->Option<Result<u64,bool>>{
-    counter:u64=0;
-    value:Option<Result<u64,bool>>=None();
+   iterate(limit:u64):Option<Result<u64,bool>> ->
+    counter:u64=0,
+    value:Option<Result<u64,bool>>=None(),
     while counter<limit{
      counter+=1,
-     if counter==2 -> begin continue; end end,
+     if counter==2 -> begin continue end end,
      value=Some(Ok(counter)),
-     if counter==5 -> begin break; end end
-    }
-    return value;
-   }
-   fn main()->Option<Result<u64,bool>>{return iterate(9);}
+     if counter==5 -> begin break end end
+    },
+    return value
+   .
+   main():Option<Result<u64,bool>> -> return iterate(9).
   "#;
   let functions=lower(&parse(src).unwrap()).unwrap();
   let func=functions.iter().find(|f|f.name=="iterate").unwrap();
@@ -4247,15 +4293,15 @@ mod tests{
  #[test]
  fn nested_while_supports_condition_with_short_circuit_and_early_return(){
   let src=r#"
-   fn run(limit:u64)->Option<Result<u64,bool>>{
-    index:u64=0;
+   run(limit:u64):Option<Result<u64,bool>> ->
+    index:u64=0,
     while index<limit andalso index<10{
-     if index==4 -> begin return Some(Err(true)); end end,
+     if index==4 -> begin return Some(Err(true)) end end,
      index+=1
-    }
-    return Some(Ok(index));
-   }
-   fn main()->Option<Result<u64,bool>>{return run(8);}
+    },
+    return Some(Ok(index))
+   .
+   main():Option<Result<u64,bool>> -> return run(8).
   "#;
   let functions=lower(&parse(src).unwrap()).unwrap();
   let func=functions.iter().find(|f|f.name=="run").unwrap();
@@ -4267,11 +4313,11 @@ mod tests{
  #[test]
  fn positive_integer_literals_in_comparisons_adopt_u64_variable_type(){
   let source=r#"
-   fn test(n:u64)->Option<Result<u64,bool>>{
-    if (1+n)<10 -> begin return Some(Ok(n)); end;
-     _ -> begin return Some(Err(false)); end end
-   }
-   fn main()->Option<Result<u64,bool>>{return test(8);}
+   test(n:u64):Option<Result<u64,bool>> ->
+    if (1+n)<10 -> begin return Some(Ok(n)) end;
+     _ -> begin return Some(Err(false)) end end
+   .
+   main():Option<Result<u64,bool>> -> return test(8).
   "#;
   let lowered=lower(&parse(source).unwrap()).unwrap();
   let function=lowered.iter().find(|f|f.name=="test").unwrap();
@@ -4283,11 +4329,11 @@ mod tests{
  #[test]
  fn nested_numeric_profile_rejects_mixed_signedness_and_wrong_unary_types(){
   for source in [
-   "fn main()->Option<Result<u64,bool>>{x:u64=7;y:i64=-1;z:u64=x+y;return Some(Ok(z));}",
-   "fn main()->Option<Result<u64,bool>>{x:u64=7;z:u64=-x;return Some(Ok(z));}",
-   "fn main()->Option<Result<u64,bool>>{x:bool=true;z:bool=x<false;return Some(Ok(7));}",
-   "fn main()->Option<Result<u64,bool>>{break;return Some(Ok(7));}",
-   "fn main()->Option<Result<u64,bool>>{continue;return Some(Ok(7));}",
+   "main():Option<Result<u64,bool>> -> x:u64=7,y:i64=-1,z:u64=x+y,return Some(Ok(z)).",
+   "main():Option<Result<u64,bool>> -> x:u64=7,z:u64=-x,return Some(Ok(z)).",
+   "main():Option<Result<u64,bool>> -> x:bool=true,z:bool=x<false,return Some(Ok(7)).",
+   "main():Option<Result<u64,bool>> -> break,return Some(Ok(7)).",
+   "main():Option<Result<u64,bool>> -> continue,return Some(Ok(7)).",
   ]{
    assert!(lower(&parse(source).unwrap()).is_err(),"{source}");
   }
@@ -4295,7 +4341,7 @@ mod tests{
  #[test]
  fn forged_recursive_abi_and_ssa_are_rejected(){
   let functions=lower(&parse(
-   "fn main()->Option<Result<u64,bool>>{return Some(Ok(7));}"
+   "main():Option<Result<u64,bool>> -> return Some(Ok(7))."
   ).unwrap()).unwrap();
   let table=symbols(&functions);
   let mut forged=functions[0].clone();
@@ -4315,10 +4361,10 @@ mod tests{
  #[test]
  fn nested_profile_fails_closed_on_bad_signatures_or_paths(){
   for source in [
-   "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
-   "fn main()->Option<Result<u64,bool>>{return Some(Err(7));}",
-   "fn main()->Option<Result<u64,bool>>{return None(7);}",
-   "fn main()->Option<Result<u64,bool>>{x:Option<Result<u64,bool>>=None();return x;}",
+   "main():Option<Result<u64,bool>> -> return Some(Ok(false)).",
+   "main():Option<Result<u64,bool>> -> return Some(Err(7)).",
+   "main():Option<Result<u64,bool>> -> return None(7).",
+   "main():Option<Result<u64,bool>> -> x:Option<Result<u64,bool>>=None(),return x.",
   ]{
    let parsed=parse(source).unwrap();
    if source.contains("x:"){
@@ -4327,25 +4373,25 @@ mod tests{
    assert!(lower(&parsed).is_err(),"{source}");
   }
   assert!(lower(&parse(
-   "fn f(value:Option<Result<u64,bool>>)->u64{case value of Some(inner) -> begin return 1; end end}"
+   "f(value:Option<Result<u64,bool>>):u64 -> case value of Some(inner) -> begin return 1 end end."
   ).unwrap()).is_err());
   assert!(lower(&parse(
-   "fn f(value:Option<Result<u64,bool>>)->u64{case value of None -> begin return 0; end; Some(inner) -> begin return 1; end; _ -> begin return 2; end end}"
+   "f(value:Option<Result<u64,bool>>):u64 -> case value of None -> begin return 0 end; Some(inner) -> begin return 1 end; _ -> begin return 2 end end."
   ).unwrap()).is_err());
  }
  #[test]
  fn unit_helpers_are_not_represented_as_fake_ssa_values(){
   let source=r#"
-   fn touch(x:Option<Result<u64,bool>>){
+   touch(x:Option<Result<u64,bool>>) ->
     case x of
-     Some(inner) -> begin return; end;
-     None -> begin return; end
+     Some(inner) -> begin return end;
+     None -> begin return end
     end
-   }
-   fn main(){
-    value:Option<Result<u64,bool>>=Some(Ok(7));
-    touch(value);
-   }
+   .
+   main() ->
+    value:Option<Result<u64,bool>>=Some(Ok(7)),
+    touch(value)
+   .
   "#;
   let functions=lower(&parse(source).unwrap()).unwrap();
   let main=functions.iter().find(|f|f.name=="main").unwrap();

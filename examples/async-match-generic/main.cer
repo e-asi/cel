@@ -23,10 +23,10 @@ main(): i64 ->
     result: Result<Vec<i64>, String> = Ok(vec_from([2, 3])),
     case echo(result) of
         Ok(items) -> begin
-            total = 0;
+            total = 0,
             for item in items {
                 total += echo(item)
-            }
+            },
             twice(total)
         end;
         Err(message) -> print(message), -1

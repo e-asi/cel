@@ -648,8 +648,8 @@ mod tests {
 
     #[test]
     fn branching_subtrees_preserve_depth_limits_and_exact_reductions() {
-        let source = "fn fork(n:u64)->u64 {
-            if n<2 -> begin return n; end end return fork(n-1)+fork(n-2); }";
+        let source = "fork(n:u64):u64 ->
+            if n<2 -> begin return n end end, return fork(n-1)+fork(n-2) .";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for (n, answer) in [(0, 0), (2, 1), (9, 34), (17, 1597)] {
             let args = [Value::U64(n)];
@@ -676,10 +676,10 @@ mod tests {
 
     #[test]
     fn reverse_scan_preserves_bounds_comparison_and_fuel_across_refills() {
-        let source = "fn scan(xs:Vec<i64>,p:u64,key:i64)->u64 {
-               while p>0 andalso xs[p-1]>=key {p-=1} return p;}
-            fn control(xs:Vec<i64>,p:u64,key:i64)->u64 {
-               while p>0 andalso key<=xs[p-1] {p-=1} return p;}";
+        let source = "scan(xs:Vec<i64>,p:u64,key:i64):u64 ->
+               while p>0 andalso xs[p-1]>=key {p-=1}, return p.
+            control(xs:Vec<i64>,p:u64,key:i64):u64 ->
+               while p>0 andalso key<=xs[p-1] {p-=1}, return p.";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let n = 20_000;
         let xs = Value::Vector { elements: (0..n).map(|i| Value::I64(i as i64 - 10_000)).collect(), capacity: n };
@@ -699,8 +699,8 @@ mod tests {
 
     #[test]
     fn ordinary_fuel_matches_for_real_heap_and_native_frames() {
-        let source = "fn sum(n:u64)->u64 { if n==0 -> begin return 0; end end return n+sum(n-1); }
-            fn loop_sum(n:u64)->u64 {i:u64=0; a:u64=0; while i<n { a+=i, i+=1 } return a;}";
+        let source = "sum(n:u64):u64 -> if n==0 -> begin return 0 end end, return n+sum(n-1) .
+            loop_sum(n:u64):u64 -> i:u64=0, a:u64=0, while i<n { a+=i, i+=1 }, return a.";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for name in ["sum", "loop_sum"] {
             program.prepare_jit(name).unwrap();
@@ -720,13 +720,13 @@ mod tests {
     #[test]
     fn loops_only_share_a_reduction_with_an_unconditional_guest_call() {
         let source = r#"
-            fn step(i:u64)->u64 { return i+1; }
-            fn covered(n:u64)->u64 { i:u64=0; while i<n { i=step(i) } return i; }
-            fn optional(n:u64,call:bool)->u64 {
-                i:u64=0; while i<n {
-                    if call -> begin i=step(i); end; _ -> begin i+=1; end end
-                } return i;
-            }
+            step(i:u64):u64 -> return i+1 .
+            covered(n:u64):u64 -> i:u64=0, while i<n { i=step(i) }, return i .
+            optional(n:u64,call:bool):u64 ->
+                i:u64=0, while i<n {
+                    if call -> begin i=step(i) end; _ -> begin i+=1 end end
+                }, return i
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for (entry, flag, reductions) in [("covered", None, 1), ("optional", Some(false), 1),
@@ -753,10 +753,10 @@ mod tests {
 
     #[test]
     fn value_calls_and_host_aggregate_results_pay_for_the_actual_input() {
-        let source = "fn hex(b:Binary)->String {return std::binary::hex_encode(b);}
-             fn size(b:Binary)->u64 {return len(b);}
-             fn echo(xs:Vec<u64>)->Vec<u64> {return xs;}
-             fn pass(xs:Vec<u64>)->Vec<u64> {return echo(xs);}";
+        let source = "hex(b:Binary):String -> return std::binary::hex_encode(b).
+             size(b:Binary):u64 -> return len(b).
+             echo(xs:Vec<u64>):Vec<u64> -> return xs.
+             pass(xs:Vec<u64>):Vec<u64> -> return echo(xs).";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for n in [0, 257] {
             for (name, arg) in [("hex", Value::Bytes(vec![3; n].into())), ("size", Value::Bytes(vec![3; n].into())),
@@ -780,8 +780,8 @@ mod tests {
 
     #[test]
     fn collection_work_does_not_change_the_price_of_an_ordinary_call() {
-        let source = "fn sum(n:u64)->u64 {if n==0 -> begin return 0; end end return n+sum(n-1);}
-            fn mixed(n:u64)->u64 {xs:Vec<u64>=vec_new();vec_push(xs,7);return len(xs)+sum(n);}";
+        let source = "sum(n:u64):u64 -> if n==0 -> begin return 0 end end, return n+sum(n-1).
+            mixed(n:u64):u64 -> xs:Vec<u64>=vec_new(),vec_push(xs,7),return len(xs)+sum(n).";
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         for name in ["sum", "mixed"] { program.prepare_jit(name).unwrap(); }
         let delta = |name: &str, heap: bool| {
@@ -802,13 +802,13 @@ mod tests {
     #[test]
     fn slice_with_index_runs_on_native_stack_and_matches_resumable() {
         let source = r#"
-            main() -> i64 {
-                xs = [1, 2, 3, 4];
-                view = xs[1..3];
-                alias = view;
-                view[0] = 11;
-                return view[0] + alias[0] + xs[1];
-            }
+            main(): i64 ->
+                xs = [1, 2, 3, 4],
+                view = xs[1..3],
+                alias = view,
+                view[0] = 11,
+                return view[0] + alias[0] + xs[1]
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let native = program.run("main", &[], Options::default());
@@ -822,19 +822,19 @@ mod tests {
     #[test]
     fn session_program_dispatches_eligible_helper_to_native_stack() {
         let source = r#"
-            fn sum(n: u64) -> u64 {
-                i: u64 = 0;
-                acc: u64 = 0;
+            sum(n: u64): u64 ->
+                i: u64 = 0,
+                acc: u64 = 0,
                 while i < n {
                     acc = acc + i,
                     i = i + 1
-                }
-                return acc;
-            }
-            fn main() -> u64 {
-                x: u64 = sum(200);
-                return x;
-            }
+                },
+                return acc
+            .
+            main(): u64 ->
+                x: u64 = sum(200),
+                return x
+            .
         "#;
         let funcs = nested::lower(&celc_parser::parse(source).unwrap()).unwrap();
         let main_fn = funcs.iter().find(|f| f.name == "main").unwrap();
@@ -867,28 +867,28 @@ mod tests {
     #[test]
     fn resumable_caller_dispatches_eligible_callee_to_native_stack() {
         let source = r#"
-            fn work(n: u64) -> u64 {
-                i: u64 = 0;
-                acc: u64 = 0;
+            work(n: u64): u64 ->
+                i: u64 = 0,
+                acc: u64 = 0,
                 while i < n {
                     acc = acc + i,
                     i = i + 1
-                }
-                print_u64(acc);
-                return acc;
-            }
-            fn recurse(n: u64) -> u64 {
-                if n == 0 -> begin return 0; end end
-                return 1 + recurse(n - 1);
-            }
-            fn entry(n: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                return work(n) + len(trace) - len(trace);
-            }
-            fn entry_depth(n: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                return recurse(n) + len(trace) - len(trace);
-            }
+                },
+                print_u64(acc),
+                return acc
+            .
+            recurse(n: u64): u64 ->
+                if n == 0 -> begin return 0 end end,
+                return 1 + recurse(n - 1)
+            .
+            entry(n: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                return work(n) + len(trace) - len(trace)
+            .
+            entry_depth(n: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                return recurse(n) + len(trace) - len(trace)
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let mixed = program.run("entry", &[Value::U64(100)], Options::default());
@@ -911,23 +911,23 @@ mod tests {
     #[test]
     fn native_caller_bridges_ineligible_callee_and_keeps_hot_path_native() {
         let source = r#"
-            fn cold_helper(x: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                print_u64(x);
-                return x + len(trace) - len(trace) + 7;
-            }
-            fn hot_entry(trigger: bool, n: u64) -> u64 {
-                i: u64 = 0;
-                acc: u64 = 0;
+            cold_helper(x: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                print_u64(x),
+                return x + len(trace) - len(trace) + 7
+            .
+            hot_entry(trigger: bool, n: u64): u64 ->
+                i: u64 = 0,
+                acc: u64 = 0,
                 while i < n {
                     acc = acc + i,
                     i = i + 1
-                }
+                },
                 if trigger -> begin
-                    return cold_helper(acc);
-                end end
-                return acc;
-            }
+                    return cold_helper(acc)
+                end end,
+                return acc
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
 
@@ -966,24 +966,24 @@ mod tests {
     #[test]
     fn native_to_resumable_to_native_roundtrip_matches_oracle() {
         let source = r#"
-            fn native_leaf(n: u64) -> u64 {
-                i: u64 = 0;
-                acc: u64 = 0;
+            native_leaf(n: u64): u64 ->
+                i: u64 = 0,
+                acc: u64 = 0,
                 while i < n {
                     acc = acc + i,
                     i = i + 1
-                }
-                return acc;
-            }
-            fn resumable_mid(n: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                v: u64 = native_leaf(n);
-                print_u64(v);
-                return v + len(trace) - len(trace) + 1;
-            }
-            fn native_root(n: u64) -> u64 {
-                return resumable_mid(n) * 2;
-            }
+                },
+                return acc
+            .
+            resumable_mid(n: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                v: u64 = native_leaf(n),
+                print_u64(v),
+                return v + len(trace) - len(trace) + 1
+            .
+            native_root(n: u64): u64 ->
+                return resumable_mid(n) * 2
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let out = program.run("native_root", &[Value::U64(100)], Options::default());
@@ -998,17 +998,17 @@ mod tests {
     #[test]
     fn sync_resumable_uses_scalar_kernel_for_hot_loop_and_matches_mir() {
         let source = r#"
-            fn resumable_hot(n: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                data: [u64; 4] = [3, 5, 7, 11];
-                i: u64 = 0;
-                acc: u64 = 0;
+            resumable_hot(n: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                data: [u64; 4] = [3, 5, 7, 11],
+                i: u64 = 0,
+                acc: u64 = 0,
                 while i < n {
                     acc = acc + data[i % 4] + i,
                     i = i + 1
-                }
-                return acc + len(trace) - len(trace);
-            }
+                },
+                return acc + len(trace) - len(trace)
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let out = program.run("resumable_hot", &[Value::U64(10_000)], Options::default());
@@ -1041,17 +1041,17 @@ mod tests {
     #[test]
     fn sync_resumable_scalar_kernel_preserves_arithmetic_faults() {
         let source = r#"
-            fn resumable_fault(n: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                i: u64 = 0;
-                acc: u64 = 0;
+            resumable_fault(n: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                i: u64 = 0,
+                acc: u64 = 0,
                 while i < n {
                     d: u64 = n - 1 - i,
                     acc = acc + (100 / d),
                     i = i + 1
-                }
-                return acc + len(trace) - len(trace);
-            }
+                },
+                return acc + len(trace) - len(trace)
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let out = program.run("resumable_fault", &[Value::U64(20)], Options::default());
@@ -1063,19 +1063,19 @@ mod tests {
     #[test]
     fn mixed_jit_bridge_preserves_outer_native_stacktrace_frames() {
         let source = r#"
-            fn cold_leaf(x: u64) -> String {
-                trace: String = std::debug::stacktrace();
+            cold_leaf(x: u64): String ->
+                trace: String = std::debug::stacktrace(),
                 if x == 0 -> begin
-                    return trace;
-                end end
-                return trace;
-            }
-            fn native_mid(x: u64) -> String {
-                return cold_leaf(x + 1);
-            }
-            fn main(x: u64) -> String {
-                return native_mid(x + 1);
-            }
+                    return trace
+                end end,
+                return trace
+            .
+            native_mid(x: u64): String ->
+                return cold_leaf(x + 1)
+            .
+            main(x: u64): String ->
+                return native_mid(x + 1)
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let out = program.run("main", &[Value::U64(1)], Options::default());
@@ -1094,21 +1094,21 @@ mod tests {
     #[test]
     fn sync_resumable_scalar_kernel_accounts_for_buffered_output_memory() {
         let source = r#"
-            fn resumable_with_output(n: u64) -> u64 {
-                trace: String = std::debug::stacktrace();
-                i: u64 = 0;
+            resumable_with_output(n: u64): u64 ->
+                trace: String = std::debug::stacktrace(),
+                i: u64 = 0,
                 while i < 64 {
                     print("0123456789abcdef"),
                     i = i + 1
-                }
-                v: Vec<u64> = vec_new();
-                j: u64 = 0;
+                },
+                v: Vec<u64> = vec_new(),
+                j: u64 = 0,
                 while j < n {
                     vec_push(v, j),
                     j = j + 1
-                }
-                return len(v) + len(trace) - len(trace);
-            }
+                },
+                return len(v) + len(trace) - len(trace)
+            .
         "#;
         let program = Program::new(nested::lower(&celc_parser::parse(source).unwrap()).unwrap()).unwrap();
         let baseline = program.run("resumable_with_output", &[Value::U64(128)], Options::default());
@@ -1151,17 +1151,17 @@ mod tests {
 
         // 1. Return value + stdout output in scalar loop with branches.
         let loop_src = r#"
-            fn main(n: i64) -> i64 {
-                acc: i64 = 0;
-                i: i64 = 0;
+            main(n: i64): i64 ->
+                acc: i64 = 0,
+                i: i64 = 0,
                 while i < n {
-                    if i == 2 -> begin print("two:"); end end,
+                    if i == 2 -> begin print("two:") end end,
                     acc = acc + i * 3,
                     i = i + 1
-                }
-                print("done");
-                return acc;
-            }
+                },
+                print("done"),
+                return acc
+            .
         "#;
         let ok = assert_all_match(loop_src, "main", &[Value::I64(6)], Options::default());
         assert_eq!(ok.reply, Some(Value::I64(45)));
@@ -1169,10 +1169,10 @@ mod tests {
 
         // 2. Division by zero fault + pre-fault stdout prefix.
         let div0_src = r#"
-            fn main(d: i64) -> i64 {
-                print("before-div:");
-                return 100 / d;
-            }
+            main(d: i64): i64 ->
+                print("before-div:"),
+                return 100 / d
+            .
         "#;
         let div0 = assert_all_match(div0_src, "main", &[Value::I64(0)], Options::default());
         assert!(matches!(div0.error, Some(Error::Runtime(_))), "got {:?}", div0.error);
@@ -1180,10 +1180,10 @@ mod tests {
 
         // 3. Checked overflow fault + pre-fault stdout prefix.
         let ovf_src = r#"
-            fn main(x: i64) -> i64 {
-                print("before-ovf:");
-                return x + 1;
-            }
+            main(x: i64): i64 ->
+                print("before-ovf:"),
+                return x + 1
+            .
         "#;
         let ovf = assert_all_match(ovf_src, "main", &[Value::I64(i64::MAX)], Options::default());
         assert!(matches!(ovf.error, Some(Error::Runtime(_))), "got {:?}", ovf.error);
@@ -1191,12 +1191,12 @@ mod tests {
 
         // 4. Vector out-of-bounds fault + pre-fault stdout prefix.
         let oob_src = r#"
-            fn main() -> i64 {
-                v: Vec<i64> = vec_new();
-                vec_push(v, 7);
-                print("before-oob:");
-                return v[5];
-            }
+            main(): i64 ->
+                v: Vec<i64> = vec_new(),
+                vec_push(v, 7),
+                print("before-oob:"),
+                return v[5]
+            .
         "#;
         let oob = assert_all_match(oob_src, "main", &[], Options::default());
         assert_eq!(oob.error.as_ref().map(Error::code), Some("E_INVALID_VALUE"), "got {:?}", oob.error);
@@ -1204,11 +1204,11 @@ mod tests {
 
         // 5. Recursion DepthExceeded parity.
         let depth_src = r#"
-            fn rec(n: u64) -> u64 {
-                if n == 0 -> begin return 0; end end
-                return 1 + rec(n - 1);
-            }
-            fn main(n: u64) -> u64 { return rec(n); }
+            rec(n: u64): u64 ->
+                if n == 0 -> begin return 0 end end,
+                return 1 + rec(n - 1)
+            .
+            main(n: u64): u64 -> return rec(n) .
         "#;
         let dep = assert_all_match(
             depth_src,
@@ -1220,9 +1220,9 @@ mod tests {
 
         // 6. Stacktrace parity across call chain.
         let trace_src = r#"
-            fn leaf() -> String { return std::debug::stacktrace(); }
-            fn mid() -> String { return leaf(); }
-            fn main() -> String { return mid(); }
+            leaf(): String -> return std::debug::stacktrace() .
+            mid(): String -> return leaf() .
+            main(): String -> return mid() .
         "#;
         let tr = assert_all_match(trace_src, "main", &[], Options::default());
         let Some(Value::Text(t)) = tr.reply else { panic!("expected String trace") };

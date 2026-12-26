@@ -1,16 +1,16 @@
-fn main() -> i64 {
-    v: Vec<f64> = vec:new();
-    i = 0;
+main(): i64 ->
+    v: Vec<f64> = vec:new(),
+    i = 0,
     while i < 100000 {
         vec:push(v, 1.5),
         i = i + 1
-    }
-    s = 0.0;
-    j = 0;
+    },
+    s = 0.0,
+    j = 0,
     while j < 100000 {
         s = s + v[j],
         j = j + 1
-    }
-    if s > 149999.0 andalso s < 150001.0 -> begin return 150000; end end;
-    return 0;
-}
+    },
+    if s > 149999.0 andalso s < 150001.0 -> begin return 150000 end end,
+    return 0
+.

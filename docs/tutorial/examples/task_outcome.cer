@@ -1,32 +1,32 @@
 enum Outcome { Complete, Retry(i64), Failed(String) }
 
-perform(id: u64, attempt: u64) -> Result<u64, String> {
-    if id == 2 andalso attempt == 1 -> return Err("temporary failure"); end
-    if id == 3 -> return Err("task failed"); end
-    return Ok(id);
-}
+perform(id: u64, attempt: u64): Result<u64, String> ->
+    if id == 2 andalso attempt == 1 -> return Err("temporary failure") end,
+    if id == 3 -> return Err("task failed") end,
+    return Ok(id)
+.
 
-decide(id: u64, attempt: u64) -> Outcome {
-    result = perform(id, attempt);
+decide(id: u64, attempt: u64): Outcome ->
+    result = perform(id, attempt),
     return case result of
         Ok(_) -> Outcome::Complete;
         Err(reason) -> if attempt < 2 -> Outcome::Retry(50); _ -> Outcome::Failed(reason) end
-    end;
-}
+    end
+.
 
-describe(outcome: Outcome) -> String {
+describe(outcome: Outcome): String ->
     return case outcome of
         Outcome::Complete -> "done";
         Outcome::Retry(_) -> "retry";
         Outcome::Failed(reason) -> reason
-    end;
-}
+    end
+.
 
-main() -> Vec<String> {
-    outcomes: Vec<String> = vec:new();
-    vec:push(outcomes, describe(decide(1, 1)));
-    vec:push(outcomes, describe(decide(2, 1)));
-    vec:push(outcomes, describe(decide(2, 2)));
-    vec:push(outcomes, describe(decide(3, 2)));
-    return outcomes;
-}
+main(): Vec<String> ->
+    outcomes: Vec<String> = vec:new(),
+    vec:push(outcomes, describe(decide(1, 1))),
+    vec:push(outcomes, describe(decide(2, 1))),
+    vec:push(outcomes, describe(decide(2, 2))),
+    vec:push(outcomes, describe(decide(3, 2))),
+    return outcomes
+.

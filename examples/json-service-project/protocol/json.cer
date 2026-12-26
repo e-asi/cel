@@ -1,5 +1,5 @@
-module protocol.json;
-import domain.counter;
+module protocol.json.
+import domain.counter.
 
 failure(message:String): Binary ->
     fields:Map<String,Json>=map_new(),

@@ -1,33 +1,33 @@
 //! Per-VM module discovery and versioned loading.
-module code;
-import term;
+module code.
+import term.
 /// 将配置的代码根下的目录移至当前 VM 模块搜索路径的开头。
-pub async fn add_patha(directory:String)->Result<bool,String>{return await std::code::add_patha(directory);}
+async add_patha(directory:String):Result<bool,String> -> return await std::code::add_patha(directory).
 /// 将配置的代码根下的目录移至当前 VM 模块搜索路径的末尾。
-pub async fn add_pathz(directory:String)->Result<bool,String>{return await std::code::add_pathz(directory);}
+async add_pathz(directory:String):Result<bool,String> -> return await std::code::add_pathz(directory).
 /// 从当前 VM 的模块搜索路径中移除指定目录。
-pub async fn del_path(directory:String)->Result<bool,String>{return await std::code::del_path(directory);}
+async del_path(directory:String):Result<bool,String> -> return await std::code::del_path(directory).
 /// 按查找顺序返回当前 VM 的模块搜索目录。
-pub async fn get_path()->Result<Vec<String>,String>{return await std::code::get_path();}
+async get_path():Result<Vec<String>,String> -> return await std::code::get_path().
 /// 查找模块来源，返回文件路径、内置标准库标识或包内来源标识。
-pub async fn which(module_name:String)->Result<String,String>{return await std::code::which(module_name);}
+async which(module_name:String):Result<String,String> -> return await std::code::which(module_name).
 /// 检查模块是否已链接到当前入口或已由当前 VM 动态加载。
-pub async fn is_loaded(module_name:String)->Result<bool,String>{return await std::code::is_loaded(module_name);}
+async is_loaded(module_name:String):Result<bool,String> -> return await std::code::is_loaded(module_name).
 /// 列出当前入口已链接及动态加载的模块和依赖。
-pub async fn all_loaded()->Result<Vec<String>,String>{return await std::code::all_loaded();}
+async all_loaded():Result<Vec<String>,String> -> return await std::code::all_loaded().
 /// 确保命名模块已加载，尚未加载时查找源码并校验依赖。
-pub async fn ensure_loaded(module_name:String)->Result<String,String>{return await std::code::ensure_loaded(module_name);}
+async ensure_loaded(module_name:String):Result<String,String> -> return await std::code::ensure_loaded(module_name).
 /// 重新读取模块和依赖，通过校验后发布新版本供后续动态调用。
-pub async fn load_file(module_name:String)->Result<String,String>{return await std::code::load_file(module_name);}
+async load_file(module_name:String):Result<String,String> -> return await std::code::load_file(module_name).
 /// 按模块 atom、函数 atom 和 Term 参数向量动态调用公开函数，返回其 Term 结果。
-pub fn apply(module_name:atom,function_name:atom,arguments:Vec<Term>)->Result<Term,String>{return std::code::apply(module_name,function_name,arguments);}
+apply(module_name:atom,function_name:atom,arguments:Vec<Term>):Result<Term,String> -> return std::code::apply(module_name,function_name,arguments).
 /// 检查模块是否导出指定名称且参数个数为 arity 的函数。
-pub async fn function_exported(module_name:String,function_name:String,arity:u64)->Result<bool,String>{return await std::code::function_exported(module_name,function_name,arity);}
+async function_exported(module_name:String,function_name:String,arity:u64):Result<bool,String> -> return await std::code::function_exported(module_name,function_name,arity).
 /// 列出模块公开的函数标识，每个标识含函数名与参数个数。
-pub async fn exports(module_name:String)->Result<Vec<String>,String>{return await std::code::exports(module_name);}
+async exports(module_name:String):Result<Vec<String>,String> -> return await std::code::exports(module_name).
 /// 用给定的模块名编译内存中的源码，成功后将该版本发布到当前 VM。
-pub async fn load_source(module_name:String,source:String)->Result<String,String>{return await std::code::load_source(module_name,source);}
+async load_source(module_name:String,source:String):Result<String,String> -> return await std::code::load_source(module_name,source).
 /// 尝试清理模块的旧代码映像，仍有活动引用时返回 false。
-pub async fn soft_purge(module_name:String)->Result<bool,String>{return await std::code::soft_purge(module_name);}
+async soft_purge(module_name:String):Result<bool,String> -> return await std::code::soft_purge(module_name).
 /// 在限额内执行纯同步表达式并返回序列化结果文本，Actor 和异步程序不受此入口支持。
-pub async fn eval(source:String)->Result<String,String>{return await std::code::eval(source);}
+async eval(source:String):Result<String,String> -> return await std::code::eval(source).

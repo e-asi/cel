@@ -8,7 +8,7 @@ start(scope: atom): Result<bool,String> -> std::pg::start(scope).
 
 /// 可一次加入或退出一个本地 Actor ID，或一组可含重复项的 ID。
 trait Members {
-    ids(value: Self): Result<Vec<u64>,String>;
+    ids(value: Self): Result<Vec<u64>,String>.
 }
 
 impl Members for u64 {

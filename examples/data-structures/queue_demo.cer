@@ -1,5 +1,5 @@
 module queue_demo.
-import queue;
+import queue.
 
 main(): u64 ->
     queue: queue::Queue<u64> = queue:new(),

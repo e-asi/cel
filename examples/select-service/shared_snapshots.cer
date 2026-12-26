@@ -1,5 +1,5 @@
 module shared_snapshots.
-import service.shared_values;
+import service.shared_values.
 
 main(): Result<String,String> ->
     cell = store("before")?,

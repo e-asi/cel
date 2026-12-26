@@ -12,12 +12,12 @@ fn drain(source:&str,timeout:bool){
  let rejected=session.request("Run()").err().unwrap();assert!(rejected.iter().any(|error|error.code=="E_SHUTTING_DOWN"));session.shutdown();assert!(session.is_stopped());thread.join().unwrap();
 }
 #[test]
-fn frozen_deploy_cooperative_resident_shutdown_drains_and_rejects_later_calls(){drain("actor Worker{on Run()->u64{std::process::wait_shutdown();return 9;}}",false);}
+fn frozen_deploy_cooperative_resident_shutdown_drains_and_rejects_later_calls(){drain("actor Worker{Run():u64 -> std::process::wait_shutdown(),return 9.}",false);}
 #[test]
-fn frozen_deploy_resident_shutdown_deadline_cancels_parked_work(){drain("actor Worker{on Run()->u64{std::time::sleep_ms(60000);return 9;}}",true);}
+fn frozen_deploy_resident_shutdown_deadline_cancels_parked_work(){drain("actor Worker{Run():u64 -> std::time::sleep_ms(60000),return 9.}",true);}
 #[test]
 fn frozen_deploy_resident_diagnostics_check_only_validates_without_starting(){
  let mut config=Config::default();config.runtime.check_only=true;config.runtime.service_status_interval=Some(Duration::from_millis(100));
- assert!(Plan::compile("actor Worker{on Run(){}}","Worker",config.clone()).unwrap().check_only());
- config.runtime.shutdown_grace=Duration::ZERO;assert!(Plan::compile("actor Worker{on Run(){}}","Worker",config).is_err());
+ assert!(Plan::compile("actor Worker{Run() -> {}.}","Worker",config.clone()).unwrap().check_only());
+ config.runtime.shutdown_grace=Duration::ZERO;assert!(Plan::compile("actor Worker{Run() -> {}.}","Worker",config).is_err());
 }

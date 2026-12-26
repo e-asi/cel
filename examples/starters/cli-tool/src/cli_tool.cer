@@ -1,6 +1,6 @@
 //! 生产级 CLI 运维工具模板：命令行参数解析、`os:getenv` 环境读取、`--json` 结构化输出与错误码处理。
 module cli_tool.
-import os;
+import os.
 export [main/0, summarize/1, count_items/1, format_output/3].
 
 summarize(xs: Vec<i64>): i64 ->

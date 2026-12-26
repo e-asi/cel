@@ -22,12 +22,12 @@ sparse_code(8053) -> 88;
 sparse_code(9067) -> 99;
 sparse_code(_) -> -2.
 
-async fn async_lookup(x: i64, y: i64) -> i64 {
-    return dense_code(x) + sparse_code(y);
-}
+async async_lookup(x: i64, y: i64): i64 ->
+    return dense_code(x) + sparse_code(y)
+.
 
-async fn test_async_const_table_dispatch() -> bool {
-    a = await async_lookup(4, 5017);
-    b = await async_lookup(99, 9999);
-    return a == 105 andalso b == -3;
-}
+async test_async_const_table_dispatch(): bool ->
+    a = await async_lookup(4, 5017),
+    b = await async_lookup(99, 9999),
+    return a == 105 andalso b == -3
+.

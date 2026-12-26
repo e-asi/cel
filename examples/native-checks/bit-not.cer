@@ -1,4 +1,4 @@
-const MASK: u16 = bnot 0;
+const MASK: u16 = bnot 0.
 
 invert_byte(value: u8): u8 -> bnot value.
 invert_signed(value: i8): i8 -> bnot value.

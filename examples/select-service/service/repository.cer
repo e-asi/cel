@@ -1,9 +1,9 @@
-module service.repository;
+module service.repository.
 export [Repository, open_repository/2, lookup/2, close_repository/1].
-import protocol.versioned;
+import protocol.versioned.
 
 actor Repository<T>{
-    state{values:Map<String,Versioned<T>>=map_new();revision:u64=0;}
+    state{values:Map<String,Versioned<T>>=map_new(),revision:u64=0}
     Put(key:String,value:T): u64 ->
         state.revision+=1,
         map_put(state.values,key,versioned(value,state.revision)),

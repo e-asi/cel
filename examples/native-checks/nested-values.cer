@@ -9,11 +9,11 @@ inspect(value:Option<Result<u64,bool>>): i64 ->
         Some(inner) -> begin
             case inner of
                 Ok(number) -> begin
-                    copy:u64=identity(number);
-                    if copy==18446744073709551615 -> return 0 end
-                    return 31;
+                    copy:u64=identity(number),
+                    if copy==18446744073709551615 -> return 0 end,
+                    return 31
                 end;
-                Err(reason) -> begin if reason -> return 1 end return 32; end
+                Err(reason) -> begin if reason -> return 1 end, return 32 end
             end
         end;
         None -> return 2
@@ -30,7 +30,7 @@ main(): i64 ->
     },
     case latest of
         Some(inner) -> begin case inner of
-            Ok(number) -> begin if number==4 -> return 0 end return 36; end;
+            Ok(number) -> begin if number==4 -> return 0 end, return 36 end;
             Err(reason) -> return 37
         end end;
         None -> return 38

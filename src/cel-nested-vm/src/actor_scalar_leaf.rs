@@ -940,9 +940,7 @@ mod tests {
     #[test]
     fn unsigned_update_preserves_other_fields_and_rolls_back_arithmetic_fault() {
         let source = celc_parser::parse(
-            "actor Room { state { total:u64=0, done:u64=0 } \
-             on Push(v:u64) { state.total += v; } \
-             on Reverse(v:u64) { state.total = v - state.total; } }",
+            "actor Room { state { total:u64=0, done:u64=0 } Push(v:u64) -> state.total += v . Reverse(v:u64) -> state.total = v - state.total . }",
         )
         .unwrap();
         let plan = Plan::compile(&source, "Room", 1).unwrap();
@@ -1948,49 +1946,49 @@ mod direct_send_leaf_tests {
     fn direct_send_leaf_matches_ring_and_mesh_handlers() {
         let src = r#"
 actor RingLatch {
-    state { done: u64 = 0; }
-    on Mark(v: u64) { state.done = 1; }
+    state { done: u64 = 0 }
+    Mark(v: u64) -> state.done = 1 .
 }
 actor RingNode {
     state {
-        next: Option<ActorRef<RingNode>> = None;
-        latch: Option<ActorRef<RingLatch>> = None;
+        next: Option<ActorRef<RingNode>> = None,
+        latch: Option<ActorRef<RingLatch>> = None
     }
-    on Token(hops: u64) {
+    Token(hops: u64) ->
         if hops == 0 -> begin
             case state.latch of
-                Some(l) -> begin send(l, RingLatch::Mark(0)); end;
+                Some(l) -> begin send(l, RingLatch::Mark(0)) end;
                 None -> begin end
             end
         end; _ -> begin
             case state.next of
-                Some(n) -> begin send(n, RingNode::Token(hops - 1)); end;
+                Some(n) -> begin send(n, RingNode::Token(hops - 1)) end;
                 None -> begin end
             end
         end end
-    }
+    .
 }
 actor MeshLatch {
-    state { sum: u64 = 0; }
-    on Done(v: u64) { state.sum += v; }
+    state { sum: u64 = 0 }
+    Done(v: u64) -> state.sum += v .
 }
 actor MeshNode {
     state {
-        sum: u64 = 0;
-        count: u64 = 0;
-        expected: u64 = 0;
-        latch: Option<ActorRef<MeshLatch>> = None;
+        sum: u64 = 0,
+        count: u64 = 0,
+        expected: u64 = 0,
+        latch: Option<ActorRef<MeshLatch>> = None
     }
-    on Msg(v: u64) {
-        state.sum += v;
-        state.count += 1;
+    Msg(v: u64) ->
+        state.sum += v,
+        state.count += 1,
         if state.count == state.expected -> begin
             case state.latch of
-                Some(l) -> begin send(l, MeshLatch::Done(state.sum)); end;
+                Some(l) -> begin send(l, MeshLatch::Done(state.sum)) end;
                 None -> begin end
             end
         end end
-    }
+    .
 }
 "#;
         let program = celc_parser::parse(src).expect("parse");

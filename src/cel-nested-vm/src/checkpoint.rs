@@ -433,8 +433,7 @@ mod tests{
   assert!(format!("{error:?}").contains("legacy Owned"),"{error:?}");
  }
  fn function()->(Arc<Function>,HashMap<String,Signature>){
-  let source="fn inc(count:u64)->u64{\
-   while count<9{count+=1}return count;}";
+  let source="inc(count:u64):u64 -> while count<9{count+=1},return count.";
   let ast=parse(source).unwrap();
   let captures=HashMap::from([("inc".to_owned(),vec!["count".to_owned()])]);
   let mut functions=nested::lower_with_captures(&ast,&captures).unwrap();

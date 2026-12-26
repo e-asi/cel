@@ -1,5 +1,5 @@
 module list_patterns.
-import list;
+import list.
 
 length<T>(items: List<T>): u64 ->
     case items of
@@ -32,7 +32,7 @@ main(): Result<String, String> ->
             rest = case tail of
                 [next | _] -> next;
                 [] -> ""
-            end;
+            end,
             str_concat(head, rest)
         end;
         [] -> ""

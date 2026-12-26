@@ -8,7 +8,7 @@ export_all.
 
 /// 可转换为标准 `ExitReason` 的退出原因契约（支持单引号 `'atom'` 与 `ExitReason` 枚举）。
 trait IntoExitReason {
-    into_exit_reason(value: Self): ExitReason;
+    into_exit_reason(value: Self): ExitReason.
 }
 
 impl IntoExitReason for ExitReason {

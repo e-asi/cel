@@ -1,39 +1,39 @@
-fn comprehend(input: Vec<u64>) -> Vec<u64> {
-    return [x * 3 + 1 || x <- input, x % 2 == 0];
-}
+comprehend(input: Vec<u64>): Vec<u64> ->
+    return [x * 3 + 1 || x <- input, x % 2 == 0]
+.
 
-fn manual_for(input: Vec<u64>) -> Vec<u64> {
-    out: Vec<u64> = vec:new();
+manual_for(input: Vec<u64>): Vec<u64> ->
+    out: Vec<u64> = vec:new(),
     for x in input begin
-        if x % 2 == 0 -> begin vec:push(out, x * 3 + 1); end end
-    end
-    return out;
-}
+        if x % 2 == 0 -> begin vec:push(out, x * 3 + 1) end end
+    end,
+    return out
+.
 
-fn fold(input: Vec<u64>) -> u64 {
-    sum: u64 = 0;
+fold(input: Vec<u64>): u64 ->
+    sum: u64 = 0,
     for x in input begin
-        if x % 2 == 0 -> begin sum += x * 3 + 1; end end
-    end
-    return sum;
-}
+        if x % 2 == 0 -> begin sum += x * 3 + 1 end end
+    end,
+    return sum
+.
 
-fn make_input(n: u64) -> Vec<u64> {
-    input: Vec<u64> = vec:with_capacity(n);
-    i: u64 = 0;
+make_input(n: u64): Vec<u64> ->
+    input: Vec<u64> = vec:with_capacity(n),
+    i: u64 = 0,
     while i < n begin
-        vec:push(input, i);
-        i += 1;
-    end
-    return input;
-}
+        vec:push(input, i),
+        i += 1
+    end,
+    return input
+.
 
-fn verify_output(output: Vec<u64>, n: u64) -> bool {
-    if len(output) != n / 2 -> begin return false; end end
-    i: u64 = 0;
+verify_output(output: Vec<u64>, n: u64): bool ->
+    if len(output) != n / 2 -> begin return false end end,
+    i: u64 = 0,
     for x in output begin
-        if x != i * 6 + 1 -> begin return false; end end
-        i += 1;
-    end
-    return true;
-}
+        if x != i * 6 + 1 -> begin return false end end,
+        i += 1
+    end,
+    return true
+.

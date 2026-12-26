@@ -228,6 +228,12 @@ impl PlanMachine{
     format!("unknown local {name}")),
    Expr::Group(inner)=>self.eval(inner),
    Expr::Unary{operator,operand}=>{
+    if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
+     return match target{
+      "i64"|"u64"=>self.eval(operand),
+      _=>Err("narrow/wide integer suffixes require recursive value execution".into()),
+     };
+    }
     let value=self.eval(operand)?;
     match (operator.as_str(),value){
      ("-",Value::I64(n))=>n.checked_neg().map(Value::I64)
@@ -427,7 +433,7 @@ mod tests{
  use cel_coro::Frame;
  #[test]
  fn full_width_unsigned_literal_survives_async_vm_execution(){
-  let ast=parse("async fn work()->u64{return 18446744073709551615;}").unwrap();
+  let ast=parse("async work():u64 -> return 18446744073709551615.").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(function).unwrap());
   let (mut machine,_)=PlanMachine::new(plan,1,vec![]).unwrap();
@@ -436,7 +442,7 @@ mod tests{
  }
  #[test]
  fn unsigned_frame_literals_are_coerced_only_when_nonnegative(){
-  let ast=parse("async fn work(balance:u64)->u64 { result:u64=balance+1; return result; }").unwrap();
+  let ast=parse("async work(balance:u64):u64 -> result:u64=balance+1, return result .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(function).unwrap());
   let (mut machine,_)=PlanMachine::new(plan,1,vec![Value::U64(7)]).unwrap();
@@ -445,7 +451,7 @@ mod tests{
  }
  #[test]
  fn wrong_correlated_reply_does_not_consume_waiting_state(){
-  let ast=parse("async fn work()->i64 { n:i64=await query(); return n; }").unwrap();
+  let ast=parse("async work():i64 -> n:i64=await query(), return n .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(f).unwrap());
   let (mut machine,_outbox)=PlanMachine::new(plan,23,vec![]).unwrap();
@@ -463,7 +469,7 @@ mod tests{
  }
  #[test]
  fn canonical_waiting_frame_roundtrip_without_pointers(){
-  let ast=parse("async fn work(id:i64)->i64 { n:i64=await fetch(id); return n; }").unwrap();
+  let ast=parse("async work(id:i64):i64 -> n:i64=await fetch(id), return n .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(function).unwrap());
   let (mut machine,outbox)=PlanMachine::new(plan.clone(),19,vec![Value::I64(5)]).unwrap();
@@ -483,8 +489,8 @@ mod tests{
  }
  #[test]
  fn refuses_same_shape_frame_with_changed_execution_plan(){
-  let first=parse("async fn work(n:i64)->i64 { x:i64=await fetch(n); return x; }").unwrap();
-  let second=parse("async fn work(n:i64)->i64 { x:i64=await fetch(n); return x+1; }").unwrap();
+  let first=parse("async work(n:i64):i64 -> x:i64=await fetch(n), return x .").unwrap();
+  let second=parse("async work(n:i64):i64 -> x:i64=await fetch(n), return x+1 .").unwrap();
   let Item::Function(old)=&first.items[0] else{panic!();};
   let Item::Function(new)=&second.items[0] else{panic!();};
   let (mut machine,_)=PlanMachine::new(Arc::new(lower(old).unwrap()),3,
@@ -496,7 +502,7 @@ mod tests{
  }
  #[test]
  fn restored_plan_machine_works_in_resumed_waiting_frame(){
-  let ast=parse("async fn ask()->i64 { n:i64=await fetch(); return n; }").unwrap();
+  let ast=parse("async ask():i64 -> n:i64=await fetch(), return n .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(f).unwrap());
   let (mut machine,_)=PlanMachine::new(plan.clone(),27,vec![]).unwrap();
@@ -514,7 +520,7 @@ mod tests{
  }
  #[test]
  fn malformed_waiting_frame_rejected(){
-  let ast=parse("async fn work()->i64 { n:i64=await read(); return n; }").unwrap();
+  let ast=parse("async work():i64 -> n:i64=await read(), return n .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(function).unwrap());
   let fake=Value::Record(BTreeMap::from([
@@ -528,7 +534,7 @@ mod tests{
  }
  #[test]
  fn nonblocking_await_reply_resume(){
-  let ast=parse("async fn work(id:i64)->i64 { answer:i64=await fetch(id); return answer; }").unwrap();
+  let ast=parse("async work(id:i64):i64 -> answer:i64=await fetch(id), return answer .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   let plan=Arc::new(lower(function).unwrap());
   let (machine,outbox)=PlanMachine::new(plan,7,vec![Value::I64(5)]).unwrap();

@@ -5,28 +5,28 @@
 //! - Large Binary chunk assembly + slicing (`large_binary_chunk_concat`)
 //! - Stdlib codecs (`codecs_zlib_roundtrip`, `codecs_crypto_sha256`, `codecs_re_match`, `codecs_json_parse`)
 
-fn mix(total: u64, value: u64) -> u64 {
-    return (total * 33 + value) % 1000000007;
-}
+mix(total: u64, value: u64): u64 ->
+    return (total * 33 + value) % 1000000007
+.
 
-fn fp_matmul_hash(n: u64, seed: u64) -> u64 {
-    size = n * n;
-    a: Vec<f64> = vec:with_capacity(size);
-    b: Vec<f64> = vec:with_capacity(size);
-    va: f64 = 0.25;
-    vb: f64 = 0.5;
-    i: u64 = 0;
+fp_matmul_hash(n: u64, seed: u64): u64 ->
+    size = n * n,
+    a: Vec<f64> = vec:with_capacity(size),
+    b: Vec<f64> = vec:with_capacity(size),
+    va: f64 = 0.25,
+    vb: f64 = 0.5,
+    i: u64 = 0,
     while i < size {
-        if (i + seed) % 2 == 0 -> begin va = va + 0.125; end; _ -> begin va = va + 0.25; end end,
-        if va >= 8.0 -> begin va = va - 8.0; end end,
-        if (i + seed) % 3 == 0 -> begin vb = vb + 0.25; end; _ -> begin vb = vb + 0.125; end end,
-        if vb >= 8.0 -> begin vb = vb - 8.0; end end,
+        if (i + seed) % 2 == 0 -> begin va = va + 0.125 end; _ -> begin va = va + 0.25 end end,
+        if va >= 8.0 -> begin va = va - 8.0 end end,
+        if (i + seed) % 3 == 0 -> begin vb = vb + 0.25 end; _ -> begin vb = vb + 0.125 end end,
+        if vb >= 8.0 -> begin vb = vb - 8.0 end end,
         vec:push(a, va),
         vec:push(b, vb),
         i += 1
-    }
-    hits: u64 = 0;
-    r: u64 = 0;
+    },
+    hits: u64 = 0,
+    r: u64 = 0,
     while r < n {
         c: u64 = 0,
         while c < n {
@@ -36,85 +36,85 @@ fn fp_matmul_hash(n: u64, seed: u64) -> u64 {
                 sum = sum + a[r * n + k] * b[k * n + c],
                 k += 1
             },
-            if sum > 300.0 -> begin hits += 1; end end,
+            if sum > 300.0 -> begin hits += 1 end end,
             c += 1
         },
         r += 1
-    }
-    return hits;
-}
+    },
+    return hits
+.
 
-fn resp_parser(n: u64, seed: u64) -> u64 {
+resp_parser(n: u64, seed: u64): u64 ->
     // Parse N frames of "*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n" (37 bytes each).
-    frame = string:to_bytes("*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n");
-    flen = len(frame);
-    total: u64 = seed % 1000000007;
-    iter: u64 = 0;
+    frame = string:to_bytes("*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n"),
+    flen = len(frame),
+    total: u64 = seed % 1000000007,
+    iter: u64 = 0,
     while iter < n {
         pos: u64 = 0,
         if pos < flen andalso frame[pos] == 42 -> begin
-            pos += 1;
-            argc: u64 = 0;
+            pos += 1,
+            argc: u64 = 0,
             while pos < flen andalso frame[pos] != 13 {
                 argc = argc * 10 + (frame[pos] - 48),
                 pos += 1
-            }
-            pos += 2;
-            arg_i: u64 = 0;
+            },
+            pos += 2,
+            arg_i: u64 = 0,
             while arg_i < argc andalso pos < flen {
                 if frame[pos] == 36 -> begin
-                    pos += 1;
-                    blen: u64 = 0;
+                    pos += 1,
+                    blen: u64 = 0,
                     while pos < flen andalso frame[pos] != 13 {
                         blen = blen * 10 + (frame[pos] - 48),
                         pos += 1
-                    }
-                    pos += 2;
-                    bi: u64 = 0;
+                    },
+                    pos += 2,
+                    bi: u64 = 0,
                     while bi < blen andalso pos < flen {
                         total = mix(total, frame[pos]),
                         pos += 1,
                         bi += 1
-                    }
-                    pos += 2;
+                    },
+                    pos += 2
                 end end,
                 arg_i += 1
             }
         end end,
         iter += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn large_map_cow_iter(n: u64, seed: u64) -> u64 {
-    m: Map<u64, u64> = maps:new();
-    i: u64 = 0;
+large_map_cow_iter(n: u64, seed: u64): u64 ->
+    m: Map<u64, u64> = maps:new(),
+    i: u64 = 0,
     while i < n {
         maps:put(m, i, (i * 13 + seed) % 65521),
         i += 1
-    }
-    snap = clone(m);
-    j: u64 = 0;
+    },
+    snap = clone(m),
+    j: u64 = 0,
     while j < n {
         k = (j * 29 + seed) % n,
         prev = maps:get(m, k) ?? 0,
         maps:put(m, k, (prev + j + 7) % 65521),
         j += 1
-    }
-    total: u64 = 0;
-    q: u64 = 0;
+    },
+    total: u64 = 0,
+    q: u64 = 0,
     while q < n {
         v1 = maps:get(snap, q) ?? 0,
         v2 = maps:get(m, q) ?? 0,
         total = mix(total, (v1 + v2) % 65521),
         q += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn large_binary_chunk_concat(n: u64, seed: u64) -> u64 {
-    buf: Binary = <<>>;
-    i: u64 = 0;
+large_binary_chunk_concat(n: u64, seed: u64): u64 ->
+    buf: Binary = <<>>,
+    i: u64 = 0,
     while i < n {
         b0 = (i + seed) band 255,
         b1 = (i * 3 + seed) band 255,
@@ -125,20 +125,20 @@ fn large_binary_chunk_concat(n: u64, seed: u64) -> u64 {
         binary:push(buf, b2),
         binary:push(buf, b3),
         i += 1
-    }
-    total: u64 = len(buf);
-    idx: u64 = 0;
+    },
+    total: u64 = len(buf),
+    idx: u64 = 0,
     while idx < len(buf) {
         total = mix(total, buf[idx]),
         idx += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn codecs_zlib_roundtrip(n: u64, seed: u64) -> Result<u64, String> {
-    raw = string:to_bytes("cel-zlib-bench-payload-0123456789-abcdef-0123456789-abcdef-0123456789-abcdef-");
-    big: Binary = <<>>;
-    k: u64 = 0;
+codecs_zlib_roundtrip(n: u64, seed: u64): Result<u64, String> ->
+    raw = string:to_bytes("cel-zlib-bench-payload-0123456789-abcdef-0123456789-abcdef-0123456789-abcdef-"),
+    big: Binary = <<>>,
+    k: u64 = 0,
     while k < 16 {
         j: u64 = 0,
         while j < len(raw) {
@@ -146,65 +146,65 @@ fn codecs_zlib_roundtrip(n: u64, seed: u64) -> Result<u64, String> {
             j += 1
         },
         k += 1
-    }
-    total: u64 = seed % 1000000007;
-    i: u64 = 0;
+    },
+    total: u64 = seed % 1000000007,
+    i: u64 = 0,
     while i < n {
         z = zlib:compress(big)?,
         uz = zlib:uncompress(z)?,
         total = mix(total, zlib:crc32(uz)),
         i += 1
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 
-fn codecs_crypto_sha256(n: u64, seed: u64) -> Result<u64, String> {
-    key = string:to_bytes("cel-bench-hmac-secret-key-2026");
-    msg = string:to_bytes("cel-crypto-bench-message-payload-0123456789-abcdefghijklmnopqrstuvwxyz");
-    total: u64 = seed % 1000000007;
-    i: u64 = 0;
+codecs_crypto_sha256(n: u64, seed: u64): Result<u64, String> ->
+    key = string:to_bytes("cel-bench-hmac-secret-key-2026"),
+    msg = string:to_bytes("cel-crypto-bench-message-payload-0123456789-abcdefghijklmnopqrstuvwxyz"),
+    total: u64 = seed % 1000000007,
+    i: u64 = 0,
     while i < n {
         d = crypto:sha256(msg)?,
         mac = crypto:hmac_sha256(key, msg)?,
         total = mix(total, d[0] + mac[0]),
         i += 1
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 
-fn codecs_re_match(n: u64, seed: u64) -> Result<u64, String> {
-    subj = "2026-12-16T01:23:45Z INFO http_server req_id=987654 status=200 latency_ms=12";
-    total: u64 = seed % 1000000007;
-    i: u64 = 0;
+codecs_re_match(n: u64, seed: u64): Result<u64, String> ->
+    subj = "2026-12-16T01:23:45Z INFO http_server req_id=987654 status=200 latency_ms=12",
+    total: u64 = seed % 1000000007,
+    i: u64 = 0,
     while i < n {
         rep = re:replace_all(subj, "[0-9]+", "N")?,
         total = mix(total, len(rep)),
         i += 1
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 
-fn codecs_json_parse(n: u64, seed: u64) -> Result<u64, String> {
-    payload = "{\"service\":\"cel-gateway\",\"ok\":true,\"status\":200,\"tags\":[\"actor\",\"jit\",\"ets\"],\"metrics\":{\"p50\":12,\"p99\":48,\"qps\":125000}}";
-    total: u64 = seed % 1000000007;
-    i: u64 = 0;
+codecs_json_parse(n: u64, seed: u64): Result<u64, String> ->
+    payload = "{\"service\":\"cel-gateway\",\"ok\":true,\"status\":200,\"tags\":[\"actor\",\"jit\",\"ets\"],\"metrics\":{\"p50\":12,\"p99\":48,\"qps\":125000}}",
+    total: u64 = seed % 1000000007,
+    i: u64 = 0,
     while i < n {
         doc = json:parse(payload)?,
         ks = json:keys(doc),
         total = mix(total, if option:is_some(ks) -> 1; _ -> 0 end),
         i += 1
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 
-fn main() -> u64 {
-    a = fp_matmul_hash(24, 7);
-    b = resp_parser(2000, 7);
-    c = large_map_cow_iter(2048, 7);
-    d = large_binary_chunk_concat(4096, 7);
-    z = case codecs_zlib_roundtrip(50, 7) of Ok(v) -> v; _ -> 0 end;
-    cr = case codecs_crypto_sha256(500, 7) of Ok(v) -> v; _ -> 0 end;
-    rg = case codecs_re_match(500, 7) of Ok(v) -> v; _ -> 0 end;
-    js = case codecs_json_parse(500, 7) of Ok(v) -> v; _ -> 0 end;
-    return mix(mix(mix(a, b), mix(c, d)), mix(mix(z, cr), mix(rg, js)));
-}
+main(): u64 ->
+    a = fp_matmul_hash(24, 7),
+    b = resp_parser(2000, 7),
+    c = large_map_cow_iter(2048, 7),
+    d = large_binary_chunk_concat(4096, 7),
+    z = case codecs_zlib_roundtrip(50, 7) of Ok(v) -> v; _ -> 0 end,
+    cr = case codecs_crypto_sha256(500, 7) of Ok(v) -> v; _ -> 0 end,
+    rg = case codecs_re_match(500, 7) of Ok(v) -> v; _ -> 0 end,
+    js = case codecs_json_parse(500, 7) of Ok(v) -> v; _ -> 0 end,
+    return mix(mix(mix(a, b), mix(c, d)), mix(mix(z, cr), mix(rg, js)))
+.

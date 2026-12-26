@@ -1,6 +1,6 @@
 //! 多环境配置叠加与密钥注入模板：基于 `std/config`（base + env overlay + 必填校验）。
 module app_config.
-import config;
+import config.
 export [main/0, load_effective/2].
 
 /// 将基础配置与环境覆盖合并，并读取最终 `{env, port, tls_enabled}`。

@@ -75,7 +75,7 @@ pub const MAX_SOURCE_BYTES:usize=celc_lexer::MAX_SOURCE_BYTES;
 const MAX_SOURCE_TOKENS:usize=celc_lexer::MAX_SOURCE_TOKENS;
 const MAX_SOURCE_NESTING:usize=256;
 const SNIPPET_ENTRY:&str=celc_project::EVAL_SNIPPET_ENTRY;
-const SNIPPET_PREFIX:&str="fn __cel_eval_entry(){\n";
+const SNIPPET_PREFIX:&str="__cel_eval_entry() ->\n";
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Mode{Program,Snippet}
@@ -133,6 +133,7 @@ pub struct Runtime{
  /// Explicitly share the finite invocation's fuel across local Actors.
  pub async_snippet:bool,pub actor:Option<ActorEntry>,pub io:Option<cel_nested_vm::std_io::Config>,
  pub check_only:bool,
+ pub warn_unused:bool,
  pub max_actors:usize,pub mailbox_capacity:usize,pub schedulers:usize,
  pub node:Option<cel_distributed::rpc_node::Config>,
  pub process:cel_nested_vm::process::Context,
@@ -141,7 +142,7 @@ pub struct Runtime{
  pub shutdown_grace:std::time::Duration,pub handle_signals:bool,
 }
 pub fn default_schedulers()->usize{std::thread::available_parallelism().map(usize::from).unwrap_or(1)}
-impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,package_ccm_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,max_actors:1_048_576,mailbox_capacity:0,schedulers:default_schedulers(),node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false}}}
+impl Default for Runtime{fn default()->Self{Self{code_modules:Default::default(),package_modules:None,package_ccm_modules:None,application:None,code_path:Default::default(),code_root:None,observer:None,service_status_interval:None,schema_version:1,service_update:None,service:None,async_snippet:false,actor:None,io:None,check_only:false,warn_unused:false,max_actors:1_048_576,mailbox_capacity:0,schedulers:default_schedulers(),node:None,process:Default::default(),shutdown_grace:std::time::Duration::from_secs(5),handle_signals:false}}}
 /// Trusted long-running entry with explicitly selected control handlers.
 #[derive(Clone,Debug)]
 pub struct ServiceConfig{pub control_handlers:Vec<String>,pub request_timeout:std::time::Duration}
@@ -246,8 +247,8 @@ fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:R
   parse_checked_program(source,file)?
  }else{
   check_source(source)?;
-  let prefix=if runtime.async_snippet{"async fn __cel_eval_entry(){\n"}else{SNIPPET_PREFIX};
-  let wrapped=format!("{prefix}{source}\n}}");
+  let prefix=if runtime.async_snippet{"async __cel_eval_entry() ->\n"}else{SNIPPET_PREFIX};
+  let wrapped=format!("{prefix}{source}\n.");
   let offset=prefix.len();
   let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:offset,snippet:true};
   let (ast,_)=celc_parser::parse_source(&wrapped,context,&[],&Default::default())
@@ -257,11 +258,23 @@ fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:R
    }).collect::<Vec<_>>())?;
   ast
  };
+ let unused_warnings=if runtime.warn_unused{
+  celc_hir::check_unused_vars(&ast).into_iter().map(Diagnostic::from_hir).collect::<Vec<_>>()
+ }else{Vec::new()};
  let (ast,names)=if mode==Mode::Program{
   runtime.code_path.directories(runtime.code_root.as_deref()).and_then(|paths|celc_project::link_code_image(ast,paths))
  }else{celc_project::link_standard_snippet(ast)}.map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
  runtime.code_modules=names.into();
- dispatch(ast,mode,options,runtime)
+ let result=dispatch(ast,mode,options,runtime);
+ if result.is_ok()&&!unused_warnings.is_empty(){
+  for w in &unused_warnings{
+   match &w.location{
+    Some(loc)=>eprintln!("{file}:{}:{}: warning[{}]: {}",loc.line,loc.column,w.code,w.message),
+    None=>eprintln!("{file}: warning[{}]: {}",w.code,w.message),
+   }
+  }
+ }
+ result
 }
 fn parse_checked_program(source:&str,file:&str)->Result<Program>{
  let tokens=source_tokens(source)?;
@@ -474,7 +487,10 @@ pub(crate) fn check_linked_program(mut ast:Program)->Result<()>{
  }
 }
 pub(crate) fn check_linked_jit(ast:Program)->std::result::Result<(),String>{
- check_linked_program(ast).map_err(|errors|errors.into_iter().map(|e|format!("{}: {}",e.code,e.message)).collect::<Vec<_>>().join("\n"))
+ check_linked_program(ast).map_err(|errors|errors.into_iter().map(|e|match e.location{
+  Some(loc)=>format!("{}:{}: {}: {}",loc.line,loc.column,e.code,e.message),
+  None=>format!("{}: {}",e.code,e.message),
+ }).collect::<Vec<_>>().join("\n"))
 }
 pub fn explain_jit_source(source:&str,file:&str,runtime:Runtime)->Result<Vec<cel_nested_vm::eval::JitExplanation>>{
  let ast=parse_checked_program(source,file)?;

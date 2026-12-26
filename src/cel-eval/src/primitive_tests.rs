@@ -83,9 +83,9 @@ fn remainder_assignment_uses_remainder_faults_and_keeps_failed_shell_bindings() 
         assert_eq!(run(source).outcome.error, Some(Error::Runtime(Fault::Arithmetic)));
     }
     let mut shell = Session::new(Config::default()).unwrap();
-    shell.submit("numbers: [u64; 1] = [42];").unwrap();
-    assert!(shell.submit("numbers[0] %= false;").is_err());
-    let failed = shell.submit("numbers[0] %= 0;").unwrap();
+    shell.submit("numbers: [u64; 1] = [42]").unwrap();
+    assert!(shell.submit("numbers[0] %= false").is_err());
+    let failed = shell.submit("numbers[0] %= 0").unwrap();
     assert_eq!(failed.outcome.error, Some(Error::Runtime(Fault::Arithmetic)));
     assert_eq!(shell.submit("numbers[0]").unwrap().outcome.reply, Some(Value::U64(42)));
 }
@@ -94,7 +94,7 @@ fn remainder_assignment_uses_remainder_faults_and_keeps_failed_shell_bindings() 
 fn list_patterns_require_bundled_list_and_exhaustive_arms() {
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.list").unwrap();
-    shell.submit("empty: List<u64> = std.list.new();").unwrap();
+    shell.submit("empty: List<u64> = std.list.new()").unwrap();
 
     for (source, code) in [
         ("case clone(empty) of [] -> 0 end", "NonExhaustiveMatch"),
@@ -104,7 +104,7 @@ fn list_patterns_require_bundled_list_and_exhaustive_arms() {
         assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == code), "{diagnostics:?}");
     }
 
-    let result = shell.submit("array: [u64; 0] = []; len(array)").unwrap();
+    let result = shell.submit("array: [u64; 0] = [], len(array)").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::U64(0)));
     let result = shell.submit("case clone(empty) of [_ | _] -> 1; _ -> 42 end").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::I64(42)));
@@ -114,11 +114,11 @@ fn list_patterns_require_bundled_list_and_exhaustive_arms() {
 fn list_literals_keep_array_defaults_and_reject_invalid_tails() {
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.list").unwrap();
-    shell.submit("array = [1, 2];").unwrap();
+    shell.submit("array = [1, 2]").unwrap();
     for source in [
-        "bad: List<u8> = [1, 256];",
-        "bad: List<i64> = [1, true];",
-        "bad: [i64; 2] = [1 | [2]];",
+        "bad: List<u8> = [1, 256]",
+        "bad: List<i64> = [1, true]",
+        "bad: [i64; 2] = [1 | [2]]",
         "bad = [1 | clone(array)];",
         "bad = [1 | 2];",
     ] {
@@ -148,7 +148,7 @@ fn list_prefix_patterns_cover_all_lengths() {
 fn list_literal_patterns_use_scalar_pattern_types_and_detect_unreachable_arms() {
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.list").unwrap();
-    shell.submit("bytes: List<u8> = [1, 2];").unwrap();
+    shell.submit("bytes: List<u8> = [1, 2]").unwrap();
     for source in [
         "case clone(bytes) of [-1, _] -> 0; _ -> 1 end",
         "case clone(bytes) of [256, _] -> 0; _ -> 1 end",
@@ -168,7 +168,7 @@ fn list_literal_patterns_use_scalar_pattern_types_and_detect_unreachable_arms() 
 fn nested_bracket_patterns_follow_types_and_scope_bindings_to_the_selected_branch() {
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.list").unwrap();
-    shell.submit("arrays: List<[i64; 2]> = [[1, 2]];").unwrap();
+    shell.submit("arrays: List<[i64; 2]> = [[1, 2]]").unwrap();
     for source in [
         "case [[1, 2]] of [[1, x] | x] -> x; _ -> 0 end",
         "case [[1, 2]] of [[1, x]] -> x; _ -> x end",
@@ -188,23 +188,23 @@ fn nested_bracket_patterns_follow_types_and_scope_bindings_to_the_selected_branc
 #[test]
 fn bracket_patterns_match_arrays_vecs_and_slices_without_list_modules() {
     let execution = run(r#"
-        fn sum(xs: [u64; 2]) -> u64 { case xs of [a, b] -> a + b end }
-        fn main() -> u64 {
-            []: [u64; 0] = [];
-            xs: [u64; 2] = [20, 22];
-            [head | rest] = xs;
-            assert(rest[0] == 22);
-            [from_slice | empty_slice] = rest;
-            [] = empty_slice;
-            vec: Vec<u64> = vec_from(xs);
-            [from_vec | remaining] = clone(vec);
-            vec_push(remaining, 1);
-            assert(len(remaining) == 2);
-            assert(from_vec == head);
-            [a, b] = vec;
-            assert(a + b == head + from_slice);
+        sum(xs: [u64; 2]): u64 -> case xs of [a, b] -> a + b end .
+        main(): u64 ->
+            []: [u64; 0] = [],
+            xs: [u64; 2] = [20, 22],
+            [head | rest] = xs,
+            assert(rest[0] == 22),
+            [from_slice | empty_slice] = rest,
+            [] = empty_slice,
+            vec: Vec<u64> = vec_from(xs),
+            [from_vec | remaining] = clone(vec),
+            vec_push(remaining, 1),
+            assert(len(remaining) == 2),
+            assert(from_vec == head),
+            [a, b] = vec,
+            assert(a + b == head + from_slice),
             sum(xs)
-        }
+        .
     "#);
     assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
     let mut shell = Session::new(Config::default()).unwrap();
@@ -220,8 +220,8 @@ fn bracket_patterns_match_arrays_vecs_and_slices_without_list_modules() {
         let result = shell.submit(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
         assert_eq!(result.outcome.reply, Some(Value::I64(42)), "{source}: {:?}", result.outcome.error);
     }
-    shell.submit("owned: Vec<String> = vec_new(); vec_push(owned, \"ready\"); vec_push(owned, \"tail\");").unwrap();
-    let result = shell.submit(r#"["ready" | rest] = clone(owned); [word] = clone(rest); word"#).unwrap();
+    shell.submit("owned: Vec<String> = vec_new(), vec_push(owned, \"ready\"), vec_push(owned, \"tail\")").unwrap();
+    let result = shell.submit(r#"["ready" | rest] = clone(owned), [word] = clone(rest), word"#).unwrap();
     assert_eq!(result.outcome.reply, Some(Value::Text("tail".into())));
     assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["owned", "rest", "word"]);
     let failed = shell.submit("[word, pending] = clone(rest)").unwrap();
@@ -242,22 +242,22 @@ fn bracket_patterns_match_arrays_vecs_and_slices_without_list_modules() {
 fn bracket_patterns_use_typed_sequences_with_std_list_and_after_await() {
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.list").unwrap();
-    shell.submit("xs: {Option<[i64; 2]>, List<i64>} = {Some([20, 22]), [42]};").unwrap();
+    shell.submit("xs: {Option<[i64; 2]>, List<i64>} = {Some([20, 22]), [42]}").unwrap();
     let result = shell.submit("case clone(xs) of {Some([a, b]), [sum]} -> a + b == sum; _ -> false end").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::Bool(true)));
-    let result = shell.submit("[first, last]: [i64; 2] = [20, 22]; first + last").unwrap();
+    let result = shell.submit("[first, last]: [i64; 2] = [20, 22], first + last").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::I64(42)));
 
     let execution = run(r#"
-        async fn input() -> Vec<u64> {
-            std::time::sleep_ms(0);
-            data: Vec<u64> = vec_from([20, 22]);
+        async input(): Vec<u64> ->
+            std::time::sleep_ms(0),
+            data: Vec<u64> = vec_from([20, 22]),
             data
-        }
-        async fn main() -> u64 {
-            [head | rest] = await input();
+        .
+        async main(): u64 ->
+            [head | rest] = await input(),
             case rest of [last] -> head + last; _ -> 0 end
-        }
+        .
     "#);
     assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
 }
@@ -314,13 +314,13 @@ fn repeated_bindings_compare_lists_across_heads_and_tails() {
 fn structural_patterns_work_without_standard_modules() {
     let program = run("
         struct Point { x: i64, y: i64 }
-        fn main() -> i64 {
-            value = {Point { x: 42, y: 0 }, #{'reading' => 42, 'ignored' => 1}};
+        main(): i64 ->
+            value = {Point { x: 42, y: 0 }, #{'reading' => 42, 'ignored' => 1}},
             case value of
                 {Point { x: n }, #{'reading' := n}} -> n;
                 _ -> 0
             end
-        }
+        .
     ");
     assert_eq!(program.outcome.reply, Some(Value::I64(42)));
 
@@ -362,7 +362,7 @@ fn narrow_integer_widths_and_checked_arithmetic() {
     ] {
         let name = kind.name();
         let limits = run(&format!(
-            "fn main() -> {{{name}, {name}}} {{ low: {name} = {low}; {{low, {high}}} }}"
+            "main(): {{{name}, {name}}} -> low: {name} = {low}, {{low, {high}}} ."
         ));
         let Some(ValueShape::Struct { fields, .. }) = limits.result_type else { panic!("expected tuple") };
         let shape = &fields[0].1;
@@ -376,26 +376,26 @@ fn narrow_integer_widths_and_checked_arithmetic() {
         assert_eq!(shape.decode(&shape.encode(&value).unwrap()).unwrap(), value);
         assert!(limits.outcome.error.is_none(), "{name}");
 
-        let result = run(&format!("fn main() -> {name} {{ x: {name} = {high}; x + 1 }}"));
+        let result = run(&format!("main(): {name} -> x: {name} = {high}, x + 1 ."));
         assert!(result.outcome.error.is_some(), "{name} overflow");
-        assert!(evaluate(&format!("fn main() -> {name} {{ 4294967296 }}"),
+        assert!(evaluate(&format!("main(): {name} -> 4294967296 ."),
             Mode::Program, Options::default()).is_err(), "{name} literal range");
     }
-    let result = run("fn main()->i8 { x:i8=-128; case x of -128 -> 42; _ -> 0 end }");
+    let result = run("main():i8 -> x:i8=-128, case x of -128 -> 42; _ -> 0 end .");
     assert_eq!(result.outcome.reply, Some(Value::I64(42)));
 }
 
 #[test]
 fn erlang_bitwise_operators_run_in_files_and_shell() {
     let result = run(r#"
-        const HIGH: u64 = 1 bsl 63;
+        const HIGH: u64 = 1 bsl 63.
         mask(n: u64): u64 -> (n bsr 63) bor (42 band 62) bxor 1.
         main(): u64 -> mask(HIGH).
     "#);
     assert_eq!(result.outcome.reply, Some(Value::U64(42)), "{:?}", result.outcome.error);
 
     let mut shell = Session::new(Config::default()).unwrap();
-    shell.submit("flags: u16 = 0b1010;").unwrap();
+    shell.submit("flags: u16 = 0b1010").unwrap();
     for (source, expected) in [
         ("flags band 6", Value::U64(2)),
         ("flags bor 5", Value::U64(15)),
@@ -403,8 +403,8 @@ fn erlang_bitwise_operators_run_in_files_and_shell() {
         ("flags bsl 2", Value::U64(40)),
         ("flags bsr 2", Value::U64(2)),
         ("2 + 6 band 3 bsl 2", Value::I64(16)),
-        ("x: i8 = 1 bsl 7; x bsr 7", Value::I64(-1)),
-        ("y: u8 = 255 bsl 1; y", Value::U64(254)),
+        ("x: i8 = 1 bsl 7, x bsr 7", Value::I64(-1)),
+        ("y: u8 = 255 bsl 1, y", Value::U64(254)),
         ("case <<1 bsl 3, 10 bxor 3>> of <<8, n>> -> n; _ -> 0 end", Value::U64(9)),
     ] {
         let outcome = shell.submit(source).unwrap().outcome;
@@ -417,7 +417,7 @@ fn erlang_bitwise_operators_run_in_files_and_shell() {
         let outcome = shell.submit(source).unwrap().outcome;
         assert!(outcome.error.is_some(), "accepted out-of-range shift {source}");
     }
-    let wide = run("const TOP: u128 = 1 bsl 127; main(): u128 -> TOP bsr 127.");
+    let wide = run("const TOP: u128 = 1 bsl 127. main(): u128 -> TOP bsr 127.");
     assert_eq!(wide.outcome.reply, Some(Value::Wide(celc_mir::sum_layout::WideValue::U128(1))));
     let suspended = run("main(): i64 -> std::time::sleep_ms(1), (5 bsl 3) bor 2.");
     assert_eq!(suspended.outcome.reply, Some(Value::I64(42)), "{:?}", suspended.outcome.error);
@@ -426,7 +426,7 @@ fn erlang_bitwise_operators_run_in_files_and_shell() {
 #[test]
 fn erlang_boolean_operators_short_circuit_in_files_and_shell() {
     let file = run(r#"
-        fn hazard() -> bool { print("hazard"); return 1 / 0 == 0; }
+        hazard(): bool -> print("hazard"), return 1 / 0 == 0 .
         main(): bool ->
             false andalso hazard() orelse (not false orelse hazard()).
     "#);
@@ -523,7 +523,7 @@ fn bit_not_preserves_integer_width_across_files_and_shell() {
     use celc_mir::sum_layout::WideValue;
 
     let file = run(r#"
-        const MASK: u8 = bnot 1;
+        const MASK: u8 = bnot 1.
         main(): u8 ->
             input: u8 = bnot 0,
             std::time::sleep_ms(1),
@@ -543,20 +543,20 @@ fn bit_not_preserves_integer_width_across_files_and_shell() {
         ("i32", Value::I64(-1)), ("i64", Value::I64(-1)),
         ("i128", Value::Wide(WideValue::I128(-1))),
     ] {
-        shell.submit(&format!("{kind}zero: {kind} = 0;")).unwrap();
+        shell.submit(&format!("{kind}zero: {kind} = 0")).unwrap();
         let outcome = shell.submit(&format!("bnot {kind}zero")).unwrap().outcome;
         assert_eq!(outcome.reply, Some(expected), "{kind}: {:?}", outcome.error);
     }
     for (source, expected) in [
         ("bnot 1 band 7", Value::I64(6)),
         ("bnot bnot -42", Value::I64(-42)),
-        ("mask: u64 = bnot (0); mask", Value::U64(u64::MAX)),
-        ("signed: i8 = bnot -128; signed", Value::I64(127)),
+        ("mask: u64 = bnot (0), mask", Value::U64(u64::MAX)),
+        ("signed: i8 = bnot -128, signed", Value::I64(127)),
     ] {
         let outcome = shell.submit(source).unwrap().outcome;
         assert_eq!(outcome.reply, Some(expected), "{source}: {:?}", outcome.error);
     }
-    for source in ["bnot true", "bnot 1.5", "bnot 'flag'", "bnot = 1", "const FLAG = bnot true;"] {
+    for source in ["bnot true", "bnot 1.5", "bnot 'flag'", "bnot = 1", "const FLAG = bnot true."] {
         assert!(shell.submit(source).is_err(), "accepted {source}");
     }
 }
@@ -564,23 +564,23 @@ fn bit_not_preserves_integer_width_across_files_and_shell() {
 #[test]
 fn constants_and_nested_tuple_bindings_survive_suspension() {
     let result = run(r#"
-        const BASE: u16 = 40;
-        const ANSWER: u16 = BASE + 2;
-        fn packet() -> {u16, {String, bool}} { {ANSWER, {"ready", true}} }
-        fn main() -> {u16, String} {
-            {answer, {label, _}} = packet();
-            std::time::sleep_ms(1);
+        const BASE: u16 = 40.
+        const ANSWER: u16 = BASE + 2.
+        packet(): {u16, {String, bool}} -> {ANSWER, {"ready", true}} .
+        main(): {u16, String} ->
+            {answer, {label, _}} = packet(),
+            std::time::sleep_ms(1),
             {answer, label}
-        }
+        .
     "#);
     assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Text("ready".into())])));
-    let array = run("const COUNT = 1 + 1; fn main()->i64 {xs: [i64; COUNT] = [21, 42]; xs[1]}");
+    let array = run("const COUNT = 1 + 1. main():i64 -> xs: [i64; COUNT] = [21, 42], xs[1].");
     assert_eq!(array.outcome.reply, Some(Value::I64(42)));
     for source in [
         "const N = 1 / 0; fn main(){}",
         "const N = std::time::sleep_ms(1); fn main(){}",
         "const N = 1; fn main(){ N = 2; }",
-        "fn main(){ {a, b} = {1, 2, 3}; }",
+        "main() -> {a, b} = {1, 2, 3} .",
     ] {
         assert!(evaluate(source, Mode::Program, Options::default()).is_err(), "{source}");
     }
@@ -589,25 +589,25 @@ fn constants_and_nested_tuple_bindings_survive_suspension() {
 #[test]
 fn assignment_declares_once_and_updates_visible_bindings() {
     let execution = run("
-        fn adjust(initial: u64) -> u64 {
-            initial = initial + 1;
-            n: u64 = initial;
-            begin n = n + 10; block_local = 0; end
-            if true -> n: u64 = n + 10 end
-            for step in [1, 2] { loop_local = step, n += 1 }
-            {n, other}: {u64, u64} = {n, 7};
+        adjust(initial: u64): u64 ->
+            initial = initial + 1,
+            n: u64 = initial,
+            begin n = n + 10, block_local = 0 end,
+            if true -> n: u64 = n + 10 end,
+            for step in [1, 2] { loop_local = step, n += 1 },
+            {n, other}: {u64, u64} = {n, 7},
             n
-        }
-        fn main() -> u64 { adjust(19) }
+        .
+        main(): u64 -> adjust(19) .
     ");
     assert_eq!(execution.outcome.reply, Some(Value::U64(42)), "{:?}", execution.outcome.error);
     for source in [
         "fn main() { let n = 0; }",
-        "fn main() { n = n + 1; }",
-        "fn main() { n += 1; }",
-        "fn main() { n: u64 = 0; n: bool = true; }",
-        "fn main() -> i64 { begin local = 42; end local }",
-        "fn main() -> i64 { if true -> local = 42 end local }",
+        "main() -> n = n + 1 .",
+        "main() -> n += 1 .",
+        "main() -> n: u64 = 0, n: bool = true .",
+        "main(): i64 -> begin local = 42 end, local .",
+        "main(): i64 -> if true -> local = 42 end, local .",
     ] {
         assert!(evaluate(source, Mode::Program, Options::default()).is_err(), "accepted {source}");
     }
@@ -617,7 +617,7 @@ fn assignment_declares_once_and_updates_visible_bindings() {
     shell.submit("n = n + 2").unwrap();
     assert!(shell.submit("let old = 0").is_err());
     assert!(shell.submit("n: bool = true").is_err());
-    let failure = shell.submit("n = 1; new_name = 2; assert(false);").unwrap();
+    let failure = shell.submit("n = 1, new_name = 2, assert(false)").unwrap();
     assert!(failure.outcome.error.is_some());
     let result = shell.submit("n").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::U64(42)));
@@ -627,16 +627,16 @@ fn assignment_declares_once_and_updates_visible_bindings() {
 #[test]
 fn string_and_char_literal_patterns_work_in_cases_and_assignments() {
     let program = run(r#"
-        fn main() -> i64 {
-            "ready\0" = "ready\0";
-            c'\n' = c'\n';
-            {"ready", c'λ', answer} = {"ready", c'λ', 42};
+        main(): i64 ->
+            "ready\0" = "ready\0",
+            c'\n' = c'\n',
+            {"ready", c'λ', answer} = {"ready", c'λ', 42},
             case "你好\0" of
                 "你好" -> 0;
                 "你好\0" -> case c'λ' of c'你' -> 0; c'λ' -> answer; _ -> 0 end;
                 _ -> 0
             end
-        }
+        .
     "#);
     assert_eq!(program.outcome.reply, Some(Value::I64(42)), "{:?}", program.outcome.error);
 
@@ -669,21 +669,21 @@ fn string_and_char_literal_patterns_work_in_cases_and_assignments() {
 #[test]
 fn binary_patterns_guard_bounds_and_bind_prefixes_and_tails() {
     let program = run(r#"
-        fn input() -> Binary {
-            print("once");
+        input(): Binary ->
+            print("once"),
             <<206, 187, 20, 22>>
-        }
-        fn main() -> u64 {
+        .
+        main(): u64 ->
             result: u64 = case input() of
                 <<"λ", a, a>> -> 0;
                 <<"λ", a, b, rest/binary>> -> a + b;
                 _ -> 0
-            end;
-            <<20, last, empty/binary>> = <<20, 22>>;
-            <<>> = empty;
-            assert(last == 22);
+            end,
+            <<20, last, empty/binary>> = <<20, 22>>,
+            <<>> = empty,
+            assert(last == 22),
             result
-        }
+        .
     "#);
     assert_eq!(program.outcome.reply, Some(Value::U64(42)), "{:?}", program.outcome.error);
     assert_eq!(program.outcome.output, b"once");
@@ -702,7 +702,7 @@ fn binary_patterns_guard_bounds_and_bind_prefixes_and_tails() {
         assert!(matches!(result.outcome.reply, Some(Value::I64(42) | Value::U64(42))),
             "{source}: {:?}", result.outcome);
     }
-    let binding = shell.submit("<<first, rest/binary>> = <<42, 0, 255>>; {first, clone(rest)}").unwrap();
+    let binding = shell.submit("<<first, rest/binary>> = <<42, 0, 255>>, {first, clone(rest)}").unwrap();
     assert_eq!(binding.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bytes(vec![0, 255].into())])));
     for source in [
         "<<pending, first, _/binary>> = <<1>>",
@@ -728,28 +728,28 @@ fn binary_patterns_guard_bounds_and_bind_prefixes_and_tails() {
 #[test]
 fn binary_patterns_work_in_async_code_and_actor_handlers() {
     let async_result = run(r#"
-        async fn input() -> Binary { std::time::sleep_ms(0); <<42, 0, 255>> }
-        async fn main() -> u64 {
-            packet = await input();
-            Some(<<head, body/binary>>) = Some(packet);
+        async input(): Binary -> std::time::sleep_ms(0), <<42, 0, 255>> .
+        async main(): u64 ->
+            packet = await input(),
+            Some(<<head, body/binary>>) = Some(packet),
             case Some(body) of Some(<<0, 255>>) -> head; Some(_) -> 0; None -> 0 end
-        }
+        .
     "#);
     assert_eq!(async_result.outcome.reply, Some(Value::U64(42)), "{:?}", async_result.outcome.error);
     let actor_result = run(r#"
         actor Decoder {
-            on Read(packet: Binary) -> u64 {
+            Read(packet: Binary): u64 ->
                 case packet of <<word, word, value>> -> value; _ -> 0 end
-            }
+            .
         }
-        fn main() -> u64 {
-            decoder = spawn(Decoder);
-            reference = request(decoder, Decoder::Read(<<7, 7, 42>>));
+        main(): u64 ->
+            decoder = spawn(Decoder),
+            reference = request(decoder, Decoder::Read(<<7, 7, 42>>)),
             case receive(reference, Decoder::Read, 1000) of
                 Ok(Some(value)) -> value;
                 _ -> 0
             end
-        }
+        .
     "#);
     assert_eq!(actor_result.outcome.reply, Some(Value::U64(42)), "{:?}", actor_result.outcome.error);
 }
@@ -757,15 +757,15 @@ fn binary_patterns_work_in_async_code_and_actor_handlers() {
 #[test]
 fn case_guards_use_bindings_and_run_only_after_the_pattern_matches() {
     let execution = run(r#"
-        fn input() -> [i64; 2] {
-            print("input;");
+        input(): [i64; 2] ->
+            print("input;"),
             [-3, 42]
-        }
-        fn check(label: String, accepted: bool) -> bool {
-            print(label);
+        .
+        check(label: String, accepted: bool): bool ->
+            print(label),
             accepted
-        }
-        fn main() -> i64 {
+        .
+        main(): i64 ->
             case input() of
                 [0 | _] when check("literal;", true) -> 0;
                 [n, n] when check("repeat;", true) -> 0;
@@ -773,7 +773,7 @@ fn case_guards_use_bindings_and_run_only_after_the_pattern_matches() {
                 [head | rest] when check("true;", head < 0 andalso len(rest) == 1) -> rest[0];
                 [_, n] -> n
             end
-        }
+        .
     "#);
     assert_eq!(execution.outcome.reply, Some(Value::I64(42)), "{:?}", execution.outcome.error);
     assert_eq!(execution.outcome.output, b"input;false;true;");
@@ -818,12 +818,12 @@ fn case_guards_use_bindings_and_run_only_after_the_pattern_matches() {
 #[test]
 fn case_guards_keep_variant_order_and_can_suspend() {
     let execution = run(r#"
-        fn check(label: String, accepted: bool) -> bool {
-            print(label);
-            std::time::sleep_ms(0);
+        check(label: String, accepted: bool): bool ->
+            print(label),
+            std::time::sleep_ms(0),
             accepted
-        }
-        fn main() -> i64 {
+        .
+        main(): i64 ->
             case Some(42) of
                 None when check("wrong-tag;", true) -> 0;
                 Some(n) when check("first;", n < 0) -> 0;
@@ -832,7 +832,7 @@ fn case_guards_keep_variant_order_and_can_suspend() {
                 Some(_) -> 0;
                 None -> 0
             end
-        }
+        .
     "#);
     assert_eq!(execution.outcome.reply, Some(Value::I64(42)), "{:?}", execution.outcome.error);
     assert_eq!(execution.outcome.output, b"first;wildcard;last;");
@@ -843,19 +843,19 @@ fn recursive_variant_patterns_keep_branch_order_and_binding_scope() {
     let program = run("
         struct Point { x: i64, y: i64 }
         enum Event { Data(Result<Option<{i64, i64}>, Point>), Empty }
-        fn main() -> i64 {
-            wrapped: Result<Option<{i64, i64}>, Point> = Ok(Some({20, 22}));
+        main(): i64 ->
+            wrapped: Result<Option<{i64, i64}>, Point> = Ok(Some({20, 22})),
             result = case Event::Data(wrapped) of
                 Event::Data(Ok(Some({a, a}))) -> 0;
                 Event::Data(Ok(Some({a, b}))) -> a + b;
                 Event::Data(Err(Point {x})) -> x;
                 Event::Data(_) -> 0;
                 Event::Empty -> 0
-            end;
-            pair = case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end;
-            assert(pair == result);
+            end,
+            pair = case Some({20, 22}) of Some({a, b}) -> a + b; None -> 0 end,
+            assert(pair == result),
             result
-        }
+        .
     ");
     assert_eq!(program.outcome.reply, Some(Value::I64(42)), "{:?}", program.outcome.error);
 
@@ -871,7 +871,7 @@ fn recursive_variant_patterns_keep_branch_order_and_binding_scope() {
             Some(Some({a, b})) -> a + b;
             None -> 0 end",
         "case Some(true) of Some(false) -> 0; Some(true) -> 42; None -> 0 end",
-        "result: Result<Point, String> = Ok(Point {x: 42});
+        "result: Result<Point, String> = Ok(Point {x: 42}),
          case clone(result) of Ok(Point {x}) -> x; Err(_) -> 0 end",
         "case {Some(42), Some(42)} of {Some(n), Some(n)} -> n; _ -> 0 end",
         "case {Some(1), Some(2)} of {Some(n), Some(n)} -> 0; _ -> 42 end",
@@ -900,28 +900,28 @@ fn recursive_variant_patterns_keep_branch_order_and_binding_scope() {
 fn pattern_assignments_join_validation_and_shell_publication() {
     let program = run("
         struct Point { x: i64 }
-        fn input() -> Option<{i64, i64, i64}> {
-            print(\"once\");
+        input(): Option<{i64, i64, i64}> ->
+            print(\"once\"),
             Some({20, 20, 22})
-        }
-        fn main() -> i64 {
-            x = 0;
-            Some({x, x, y}) = input();
-            {x, y} = {y, x};
-            Ok(Point {x: z}): Result<Point, String> = Ok(Point {x: x + y});
+        .
+        main(): i64 ->
+            x = 0,
+            Some({x, x, y}) = input(),
+            {x, y} = {y, x},
+            Ok(Point {x: z}): Result<Point, String> = Ok(Point {x: x + y}),
             z
-        }
+        .
     ");
     assert_eq!(program.outcome.reply, Some(Value::I64(42)), "{:?}", program.outcome.error);
     assert_eq!(program.outcome.output, b"once");
     let fields = ["\"wide\""; 32].join(", ");
     let large_tuple = run(&format!(
-        "fn main() -> i64 {{ {{n, _, _, _}} = {{42, {{{fields}}}, {{{fields}}}, {{{fields}}}}}; n }}"
+        "main(): i64 -> {{n, _, _, _}} = {{42, {{{fields}}}, {{{fields}}}, {{{fields}}}}}, n ."
     ));
     assert_eq!(large_tuple.outcome.reply, Some(Value::I64(42)));
     for source in [
-        "fn main() { {a, a} = {1, 2}; }",
-        "fn main() { value: Option<{i64, i64}> = None(); Some({_, _}) = value; }",
+        "main() -> {a, a} = {1, 2} .",
+        "main() -> value: Option<{i64, i64}> = None(), Some({_, _}) = value .",
     ] {
         assert!(run(source).outcome.error.is_some(), "{source}");
     }
@@ -929,7 +929,7 @@ fn pattern_assignments_join_validation_and_shell_publication() {
     let mut shell = Session::new(Config::default()).unwrap();
     shell.load_module("std.list").unwrap();
     shell.submit("Some([n, n]) = Some([42, 42])").unwrap();
-    shell.submit("{a, b} = {20, 22};").unwrap();
+    shell.submit("{a, b} = {20, 22}").unwrap();
     for source in [
         "Some({a, b, pending, pending}) = Some({1, 2, 3, 4})",
         "#{ 'missing' := a, 'read' := pending } = #{'read' => 0}",
@@ -938,7 +938,7 @@ fn pattern_assignments_join_validation_and_shell_publication() {
         assert!(failed.outcome.error.is_some(), "{source}");
     }
     assert_eq!(shell.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["n", "a", "b"]);
-    let result = shell.submit("{a, b} = {b, a}; {n, a, b}").unwrap();
+    let result = shell.submit("{a, b} = {b, a}, {n, a, b}").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::I64(42), Value::I64(22), Value::I64(20)])));
     let result = shell.submit("case true of true -> Some({value, b}) = Some({22, 20}), value + b; false -> 0 end").unwrap();
     assert_eq!(result.outcome.reply, Some(Value::I64(42)));
@@ -949,12 +949,12 @@ fn pattern_assignments_join_validation_and_shell_publication() {
 fn shell_retains_constants_and_user_tuple_bindings() {
     for check_only in [false, true] {
         let mut session = Session::new(Config { check_only, ..Config::default() }).unwrap();
-        session.submit("const ANSWER: u8 = 40 + 2;").unwrap();
-        session.submit("{value, ok} = {ANSWER, true};").unwrap();
+        session.submit("const ANSWER: u8 = 40 + 2.").unwrap();
+        session.submit("{value, ok} = {ANSWER, true}").unwrap();
         assert_eq!(session.bindings().iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["value", "ok"]);
         assert_eq!(session.definitions(), ["const ANSWER"]);
-        assert!(session.submit("ANSWER = 0;").is_err());
-        assert!(session.submit("const ANSWER: u8 = 0;").is_err());
+        assert!(session.submit("ANSWER = 0").is_err());
+        assert!(session.submit("const ANSWER: u8 = 0.").is_err());
         let answer = session.submit("{value, ok}").unwrap();
         assert!(answer.result_type.unwrap().is_tuple());
         if !check_only {
@@ -974,14 +974,14 @@ fn module_can_export_a_constant_and_use_structural_tuple_types() {
 fn actor_messages_keep_narrow_integer_and_tuple_shapes() {
     let result = run(r#"
         actor Worker {
-            Next(value: u16) -> {u16, bool} { {value + 1, true} }
+            Next(value: u16): {u16, bool} -> {value + 1, true} .
         }
-        fn main() -> {u16, bool} {
-            worker = spawn(Worker);
-            answer = call(worker, Worker::Next(41));
-            stop(worker, Worker);
+        main(): {u16, bool} ->
+            worker = spawn(Worker),
+            answer = call(worker, Worker::Next(41)),
+            stop(worker, Worker),
             answer
-        }
+        .
     "#);
     assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::U64(42), Value::Bool(true)])));
     let shape = result.result_type.unwrap();
@@ -993,13 +993,13 @@ fn actor_messages_keep_narrow_integer_and_tuple_shapes() {
 #[test]
 fn ordinary_actor_run_bounds_captured_output() {
     let source = r#"
-        actor Worker { on Log() -> u64 { print("123456"); return 1; } }
-        fn main() -> u64 {
-            worker=spawn(Worker);
-            a=call(worker, Worker::Log());
-            b=call(worker, Worker::Log());
-            return a+b;
-        }
+        actor Worker { Log(): u64 -> print("123456"), return 1 . }
+        main(): u64 ->
+            worker=spawn(Worker),
+            a=call(worker, Worker::Log()),
+            b=call(worker, Worker::Log()),
+            return a+b
+        .
     "#;
     let max_output_bytes = 8;
     let result = evaluate(source, Mode::Program, Options { max_output_bytes, ..Default::default() }).unwrap();
@@ -1011,15 +1011,15 @@ fn ordinary_actor_run_bounds_captured_output() {
 fn ordinary_actor_reports_include_direct_handler_fuel_and_steps() {
     let source = |count| format!(r#"
         actor Worker {{
-            state {{ total:u64=0; }}
-            on Work(n:u64) {{ i:u64=0; while i<n {{ state.total+=1, i+=1 }} }}
-            on Total()->u64 {{ return state.total; }}
+            state {{ total:u64=0 }}
+            Work(n:u64) -> i:u64=0, while i<n {{ state.total+=1, i+=1 }} .
+            Total():u64 -> return state.total .
         }}
-        fn main()->u64 {{
-            worker=spawn(Worker);
-            send(worker,Worker::Work({count}));
-            return call(worker,Worker::Total());
-        }}
+        main():u64 ->
+            worker=spawn(Worker),
+            send(worker,Worker::Work({count})),
+            return call(worker,Worker::Total())
+        .
     "#);
     let low = run(&source(0)).outcome;
     let high = run(&source(10_000)).outcome;
@@ -1037,25 +1037,25 @@ fn ordinary_actor_reports_include_direct_handler_fuel_and_steps() {
 #[test]
 fn atomic_u64_points_preserve_values_and_host_errors() {
     let source = r#"
-        fn main() -> Result<bool,String> {
-            unsigned = std::atomic::new_u64(3)?;
-            signed = std::atomic::new_i64(9)?;
-            assert(std::atomic::fetch_add_u64(unsigned, 4)? == 3);
-            assert(std::atomic::load_u64(unsigned)? == 7);
-            assert(std::atomic::store_u64(unsigned, 18446744073709551615)?);
-            assert(std_result:is_err(std::atomic::fetch_add_u64(unsigned, 1)));
-            assert(std::atomic::load_u64(unsigned)? == 18446744073709551615);
-            assert(std_result:is_err(std::atomic::load_u64(signed)));
-            assert(std_result:is_err(std::atomic::store_u64(signed, 0)));
-            assert(std_result:is_err(std::atomic::fetch_add_u64(signed, 1)));
-            assert(std::atomic::load_i64(signed)? == 9);
-            assert(std::atomic::close(unsigned)?);
-            assert(std_result:is_err(std::atomic::load_u64(unsigned)));
-            assert(std_result:is_err(std::atomic::store_u64(unsigned, 0)));
-            assert(std_result:is_err(std::atomic::fetch_add_u64(unsigned, 1)));
-            assert(std::atomic::close(signed)?);
-            return Ok(true);
-        }
+        main(): Result<bool,String> ->
+            unsigned = std::atomic::new_u64(3)?,
+            signed = std::atomic::new_i64(9)?,
+            assert(std::atomic::fetch_add_u64(unsigned, 4)? == 3),
+            assert(std::atomic::load_u64(unsigned)? == 7),
+            assert(std::atomic::store_u64(unsigned, 18446744073709551615)?),
+            assert(std_result:is_err(std::atomic::fetch_add_u64(unsigned, 1))),
+            assert(std::atomic::load_u64(unsigned)? == 18446744073709551615),
+            assert(std_result:is_err(std::atomic::load_u64(signed))),
+            assert(std_result:is_err(std::atomic::store_u64(signed, 0))),
+            assert(std_result:is_err(std::atomic::fetch_add_u64(signed, 1))),
+            assert(std::atomic::load_i64(signed)? == 9),
+            assert(std::atomic::close(unsigned)?),
+            assert(std_result:is_err(std::atomic::load_u64(unsigned))),
+            assert(std_result:is_err(std::atomic::store_u64(unsigned, 0))),
+            assert(std_result:is_err(std::atomic::fetch_add_u64(unsigned, 1))),
+            assert(std::atomic::close(signed)?),
+            return Ok(true)
+        .
     "#;
     let outcome = run(source).outcome;
     assert_eq!(outcome.error, None);
@@ -1065,62 +1065,62 @@ fn atomic_u64_points_preserve_values_and_host_errors() {
 #[test]
 fn atomic_loop_defer_closes_handles_on_success_and_propagated_error() {
     let source = r#"
-        fn close_all(handles: Vec<u64>, progress: u64) -> void {
-            for handle in handles { _ = std::atomic::close(handle) }
-            _ = std::atomic::fetch_add_u64(progress, 1);
-        }
-        fn write_all(handles: Vec<u64>, progress: u64) -> Result<u64,String> {
-            defer { close_all(clone(handles), progress) }
-            i: u64 = 0;
+        close_all(handles: Vec<u64>, progress: u64): void ->
+            for handle in handles { _ = std::atomic::close(handle) },
+            _ = std::atomic::fetch_add_u64(progress, 1)
+        .
+        write_all(handles: Vec<u64>, progress: u64): Result<u64,String> ->
+            defer { close_all(clone(handles), progress) },
+            i: u64 = 0,
             while i < len(handles) {
                 _ = std::atomic::store_u64(handles[i], i + 1)?,
                 _ = std::atomic::fetch_add_u64(progress, 10),
                 i += 1
-            }
-            return Ok(i);
-        }
-        fn read_all(handles: Vec<u64>, progress: u64) -> Result<u64,String> {
-            defer { close_all(clone(handles), progress) }
-            i: u64 = 0;
-            sum: u64 = 0;
+            },
+            return Ok(i)
+        .
+        read_all(handles: Vec<u64>, progress: u64): Result<u64,String> ->
+            defer { close_all(clone(handles), progress) },
+            i: u64 = 0,
+            sum: u64 = 0,
             while i < len(handles) {
                 sum += std::atomic::load_u64(handles[i])?,
                 _ = std::atomic::fetch_add_u64(progress, 10),
                 i += 1
-            }
-            return Ok(sum);
-        }
-        fn main() -> Result<bool,String> {
-            progress = std::atomic::new_u64(0)?;
-            a = std::atomic::new_u64(0)?;
-            b = std::atomic::new_u64(0)?;
-            good: Vec<u64> = vec_from([a, b]);
-            assert(write_all(good, progress)? == 2);
-            assert(std::atomic::load_u64(progress)? == 21);
-            assert(std_result:is_err(std::atomic::load_u64(a)));
-            assert(std_result:is_err(std::atomic::load_u64(b)));
+            },
+            return Ok(sum)
+        .
+        main(): Result<bool,String> ->
+            progress = std::atomic::new_u64(0)?,
+            a = std::atomic::new_u64(0)?,
+            b = std::atomic::new_u64(0)?,
+            good: Vec<u64> = vec_from([a, b]),
+            assert(write_all(good, progress)? == 2),
+            assert(std::atomic::load_u64(progress)? == 21),
+            assert(std_result:is_err(std::atomic::load_u64(a))),
+            assert(std_result:is_err(std::atomic::load_u64(b))),
 
-            c = std::atomic::new_u64(0)?;
-            closed = std::atomic::new_u64(0)?;
-            d = std::atomic::new_u64(0)?;
-            assert(std::atomic::close(closed)?);
-            bad: Vec<u64> = vec_from([c, closed, d]);
-            result = write_all(bad, progress);
-            assert(case result of Err(message) -> len(message) > 0; Ok(_) -> false end);
-            assert(std::atomic::load_u64(progress)? == 32);
-            assert(std_result:is_err(std::atomic::load_u64(c)));
-            assert(std_result:is_err(std::atomic::load_u64(d)));
+            c = std::atomic::new_u64(0)?,
+            closed = std::atomic::new_u64(0)?,
+            d = std::atomic::new_u64(0)?,
+            assert(std::atomic::close(closed)?),
+            bad: Vec<u64> = vec_from([c, closed, d]),
+            result = write_all(bad, progress),
+            assert(case result of Err(message) -> len(message) > 0; Ok(_) -> false end),
+            assert(std::atomic::load_u64(progress)? == 32),
+            assert(std_result:is_err(std::atomic::load_u64(c))),
+            assert(std_result:is_err(std::atomic::load_u64(d))),
 
-            e = std::atomic::new_u64(1)?;
-            f = std::atomic::new_u64(2)?;
-            bad_read: Vec<u64> = vec_from([e, closed, f]);
-            read = read_all(bad_read, progress);
-            assert(case read of Err(message) -> len(message) > 0; Ok(_) -> false end);
-            assert(std::atomic::load_u64(progress)? == 43);
-            assert(std_result:is_err(std::atomic::load_u64(e)));
-            assert(std_result:is_err(std::atomic::load_u64(f)));
-            return Ok(true);
-        }
+            e = std::atomic::new_u64(1)?,
+            f = std::atomic::new_u64(2)?,
+            bad_read: Vec<u64> = vec_from([e, closed, f]),
+            read = read_all(bad_read, progress),
+            assert(case read of Err(message) -> len(message) > 0; Ok(_) -> false end),
+            assert(std::atomic::load_u64(progress)? == 43),
+            assert(std_result:is_err(std::atomic::load_u64(e))),
+            assert(std_result:is_err(std::atomic::load_u64(f))),
+            return Ok(true)
+        .
     "#;
     let outcome = run(source).outcome;
     assert_eq!(outcome.error, None);
@@ -1131,29 +1131,29 @@ fn atomic_loop_defer_closes_handles_on_success_and_propagated_error() {
 fn t33_bounded_native_helper_enforces_exact_fuel_and_competing_actor_progress() {
     // Competing fast Actor must make progress alongside a heavy looping Actor (bounded timeslice yield).
     let competing_source = r#"
-        fn spin(n: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
-            while i < n { acc += (i % 8), i += 1 }
-            return acc;
-        }
+        spin(n: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
+            while i < n { acc += (i % 8), i += 1 },
+            return acc
+        .
         actor Heavy {
-            state { done: u64 = 0; }
-            on Run(n: u64) { state.done = spin(n); }
-            on Done() -> u64 { return state.done; }
+            state { done: u64 = 0 }
+            Run(n: u64) -> state.done = spin(n) .
+            Done(): u64 -> return state.done .
         }
         actor Fast {
-            on Ping(x: u64) -> u64 { return x + 1; }
+            Ping(x: u64): u64 -> return x + 1 .
         }
-        fn main() -> u64 {
-            h = spawn(Heavy);
-            f = spawn(Fast);
-            send(h, Heavy::Run(20000));
-            p1 = call(f, Fast::Ping(10));
-            p2 = call(f, Fast::Ping(p1));
-            d = call(h, Heavy::Done());
-            return p2 + (d % 2);
-        }
+        main(): u64 ->
+            h = spawn(Heavy),
+            f = spawn(Fast),
+            send(h, Heavy::Run(20000)),
+            p1 = call(f, Fast::Ping(10)),
+            p2 = call(f, Fast::Ping(p1)),
+            d = call(h, Heavy::Done()),
+            return p2 + (d % 2)
+        .
     "#;
     let res = evaluate(
         competing_source,
@@ -1169,28 +1169,28 @@ fn t33_bounded_native_helper_enforces_exact_fuel_and_competing_actor_progress() 
 #[test]
 fn atoms_keep_their_type_in_constants_tuples_and_case() {
     let execution = run(r#"
-        const READY: atom = 'ready';
-        const DIFFERENT = READY != 'busy';
-        fn main() -> {atom, i64, bool} {
-            ready = 42;
-            packet: {atom, i64} = {READY, ready};
-            {tag, value} = packet;
-            answer = case tag of 'ready' -> value; 'busy' -> 0; _ -> -1 end;
+        const READY: atom = 'ready'.
+        const DIFFERENT = READY != 'busy'.
+        main(): {atom, i64, bool} ->
+            ready = 42,
+            packet: {atom, i64} = {READY, ready},
+            {tag, value} = packet,
+            answer = case tag of 'ready' -> value; 'busy' -> 0; _ -> -1 end,
             {tag, answer, tag == 'ready' andalso tag != 'busy' andalso DIFFERENT}
-        }
+        .
     "#);
     assert_eq!(execution.outcome.reply, Some(Value::Record(vec![
         Value::Atom("ready".into()), Value::I64(42), Value::Bool(true),
     ])));
-    let execution = run("fn main() -> atom { case 'unknown' of 'ready' -> 'ready'; _ -> 'fallback' end }");
+    let execution = run("main(): atom -> case 'unknown' of 'ready' -> 'ready'; _ -> 'fallback' end .");
     assert_eq!(execution.outcome.reply, Some(Value::Atom("fallback".into())));
     for source in [
-        r#"fn main() -> String { 'ready' }"#,
-        r#"fn main() -> bool { 'ready' == "ready" }"#,
-        "fn main() -> bool { 'a' < 'b' }",
-        "fn main() -> i64 { case 1 of 'ready' -> 1; _ -> 0 end }",
-        "fn main() -> i64 { case 'ready' of 'ready' -> 1; 'ready' -> 2; _ -> 0 end }",
-        "fn main() -> i64 { case 'ready' of 'ready' -> 1 end }",
+        r#"main(): String -> 'ready' ."#,
+        r#"main(): bool -> 'ready' == "ready" ."#,
+        "main(): bool -> 'a' < 'b' .",
+        "main(): i64 -> case 1 of 'ready' -> 1; _ -> 0 end .",
+        "main(): i64 -> case 'ready' of 'ready' -> 1; 'ready' -> 2; _ -> 0 end .",
+        "main(): i64 -> case 'ready' of 'ready' -> 1 end .",
         "fn main() -> atom { 'unterminated }",
     ] {
         assert!(evaluate(source, Mode::Program, Options::default()).is_err(), "{source}");
@@ -1201,9 +1201,9 @@ fn atoms_keep_their_type_in_constants_tuples_and_case() {
 fn shell_retains_atom_bindings_and_compares_literal_patterns() {
     for check_only in [false, true] {
         let mut session = Session::new(Config { check_only, ..Config::default() }).unwrap();
-        session.submit("ready = 42;").unwrap();
-        session.submit("{tag, value} = {'ready', ready};").unwrap();
-        session.submit("fn same(tag: atom) -> bool { tag == 'ready' }").unwrap();
+        session.submit("ready = 42").unwrap();
+        session.submit("{tag, value} = {'ready', ready}").unwrap();
+        session.submit("same(tag: atom): bool -> tag == 'ready' .").unwrap();
         let tag = session.submit("tag").unwrap();
         assert_eq!(tag.result_type, Some(ValueShape::Atom));
         let matched = session.submit("case tag of 'ready' -> value; _ -> -1 end").unwrap();
@@ -1443,32 +1443,32 @@ fn generic_owned_example_preserves_numeric_bool_stdout() {
 #[test]
 fn w3_stdlib_collections_and_large_list_stay_on_native_stack() {
     let source = r#"
-import std.queue;
-import std.ordsets;
+import std.queue.
+import std.ordsets.
 
-fn main() -> Result<u64, String> {
-    xs: std_list::List<u64> = std_list:new();
-    i: u64 = 0;
+main(): Result<u64, String> ->
+    xs: std_list::List<u64> = std_list:new(),
+    i: u64 = 0,
     while i < 2048 {
         xs = std_list:cons(i, xs)?,
         i += 1
-    }
-    sum: u64 = 0;
+    },
+    sum: u64 = 0,
     while true {
         case xs of
-            [] -> begin break; end;
-            [h | t] -> begin sum += h; xs = t; end
+            [] -> begin break end;
+            [h | t] -> begin sum += h, xs = t end
         end
-    }
-    q: queue::Queue<u64> = queue:new();
-    j: u64 = 0;
+    },
+    q: queue::Queue<u64> = queue:new(),
+    j: u64 = 0,
     while j < 512 {
         q = queue:in_back(q, j),
         j += 1
-    }
-    s = ordsets:from_list(vec_from([5, 1, 3, 1, 9, 7]));
-    return Ok(sum + queue:size(q) + ordsets:size(s));
-}
+    },
+    s = ordsets:from_list(vec_from([5, 1, 3, 1, 9, 7])),
+    return Ok(sum + queue:size(q) + ordsets:size(s))
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None);
@@ -1488,25 +1488,25 @@ fn actor_constructor_parameters_initialize_state_before_first_message() {
     let source = r#"
 actor Counter(base: i64, label: String) {
     state {
-        total: i64 = base;
-        name: String = label;
+        total: i64 = base,
+        name: String = label
     }
-    on Add(delta: i64) -> i64 {
-        state.total = state.total + delta;
-        return state.total;
-    }
-    on Name() -> String {
-        return clone(state.name);
-    }
+    Add(delta: i64): i64 ->
+        state.total = state.total + delta,
+        return state.total
+    .
+    Name(): String ->
+        return clone(state.name)
+    .
 }
-fn main() -> i64 {
-    c = spawn(Counter(40, "worker"));
-    got = call(c, Counter::Add(2));
-    nm = call(c, Counter::Name());
-    assert(str_eq(nm, "worker"));
-    stop(c, Counter);
-    return got;
-}
+main(): i64 ->
+    c = spawn(Counter(40, "worker")),
+    got = call(c, Counter::Add(2)),
+    nm = call(c, Counter::Name()),
+    assert(str_eq(nm, "worker")),
+    stop(c, Counter),
+    return got
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1516,45 +1516,45 @@ fn main() -> i64 {
 #[test]
 fn typed_std_table_helpers_roundtrip_scalars_and_strings() {
     let source = r#"
-import std.table;
-fn main() -> Result<i64, String> {
-    t = std_table:new()?;
-    assert(std_table:put_str(t, "greeting", "hello")?);
-    assert(std_table:put_u64(t, "port", 8080)?);
-    assert(std_table:put_i64(t, "delta", -12)?);
-    assert(std_table:put_bool(t, "enabled", true)?);
-    assert(std_table:put_u64_by_u64(t, 7, 54)?);
-    assert(std_table:put_str_by_u64(t, 9, "nine")?);
+import std.table.
+main(): Result<i64, String> ->
+    t = std_table:new()?,
+    assert(std_table:put_str(t, "greeting", "hello")?),
+    assert(std_table:put_u64(t, "port", 8080)?),
+    assert(std_table:put_i64(t, "delta", -12)?),
+    assert(std_table:put_bool(t, "enabled", true)?),
+    assert(std_table:put_u64_by_u64(t, 7, 54)?),
+    assert(std_table:put_str_by_u64(t, 9, "nine")?),
     case std_table:get_str(t, "greeting")? of
-        Some(s) -> begin assert(str_eq(s, "hello")); end;
-        None -> begin assert(false); end
-    end
+        Some(s) -> begin assert(str_eq(s, "hello")) end;
+        None -> begin assert(false) end
+    end,
     case std_table:get_u64(t, "port")? of
-        Some(p) -> begin assert(p == 8080); end;
-        None -> begin assert(false); end
-    end
+        Some(p) -> begin assert(p == 8080) end;
+        None -> begin assert(false) end
+    end,
     d: i64 = case std_table:get_i64(t, "delta")? of
         Some(v) -> v;
         None -> 0
-    end;
+    end,
     case std_table:get_bool(t, "enabled")? of
-        Some(b) -> begin assert(b); end;
-        None -> begin assert(false); end
-    end
+        Some(b) -> begin assert(b) end;
+        None -> begin assert(false) end
+    end,
     u: u64 = case std_table:get_u64_by_u64(t, 7)? of
         Some(v) -> v;
         None -> 0
-    end;
+    end,
     case std_table:get_str_by_u64(t, 9)? of
-        Some(s) -> begin assert(str_eq(s, "nine")); end;
-        None -> begin assert(false); end
-    end
-    assert(std_table:remove_str(t, "greeting")?);
-    assert(std_table:remove_u64(t, 7)?);
-    assert(std_table:close(t)?);
-    assert(u == 54);
-    return Ok(54 + d);
-}
+        Some(s) -> begin assert(str_eq(s, "nine")) end;
+        None -> begin assert(false) end
+    end,
+    assert(std_table:remove_str(t, "greeting")?),
+    assert(std_table:remove_u64(t, 7)?),
+    assert(std_table:close(t)?),
+    assert(u == 54),
+    return Ok(54 + d)
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1564,31 +1564,31 @@ fn main() -> Result<i64, String> {
 #[test]
 fn map_pattern_supports_dynamic_parenthesized_expression_keys() {
     let source = r#"
-fn lookup(m: Map<String, i64>, k: String) -> i64 {
+lookup(m: Map<String, i64>, k: String): i64 ->
     case m of
         #{k := v} -> v;
         _ -> 0
     end
-}
-fn main() -> i64 {
-    m: Map<String, i64> = #{"alpha" => 20, "beta" => 22};
-    k1: String = "alpha";
-    k2: String = "beta";
-    k3: String = "missing";
-    a = lookup(clone(m), k1);
+.
+main(): i64 ->
+    m: Map<String, i64> = #{"alpha" => 20, "beta" => 22},
+    k1: String = "alpha",
+    k2: String = "beta",
+    k3: String = "missing",
+    a = lookup(clone(m), k1),
     b = case m of
         #{k3 := v} -> v;
         #{k2 := v} -> v;
         _ -> 0
-    end;
-    k_ab = str_concat("a", "b");
+    end,
+    k_ab = str_concat("a", "b"),
     c = case #{"ab" => 7} of
         #{k_ab := v} -> v;
         _ -> 0
-    end;
-    assert(c == 7);
-    return a + b;
-}
+    end,
+    assert(c == 7),
+    return a + b
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1598,30 +1598,30 @@ fn main() -> i64 {
 #[test]
 fn first_class_function_values_work_in_vec_and_map_dispatch_tables() {
     let source = r#"
-fn add(a: i64, b: i64) -> i64 { return a + b; }
-fn sub(a: i64, b: i64) -> i64 { return a - b; }
-fn main() -> i64 {
-    offset: i64 = 10;
-    table: Vec<Fn<i64, i64, i64>> = vec_new();
-    vec_push(table, fn_ref(add));
-    vec_push(table, fn_ref(sub));
-    r1 = table[0](10, 12);
-    r2 = table[1](30, 10);
+add(a: i64, b: i64): i64 -> return a + b .
+sub(a: i64, b: i64): i64 -> return a - b .
+main(): i64 ->
+    offset: i64 = 10,
+    table: Vec<Fn<i64, i64, i64>> = vec_new(),
+    vec_push(table, fn_ref(add)),
+    vec_push(table, fn_ref(sub)),
+    r1 = table[0](10, 12),
+    r2 = table[1](30, 10),
 
     routes = #{
         'add' => fn_ref(add),
         'sub' => fn_ref(sub),
-        'bump' => fn [offset: i64](a: i64, b: i64) -> i64 { return a + b + offset; }
-    };
+        'bump' => fn [offset: i64](a: i64, b: i64): i64 -> return a + b + offset end
+    },
     r3 = case map_get(routes, 'bump') of
         Some(f) -> f(5, 5);
         None -> 0
-    end;
-    assert(r1 == 22);
-    assert(r2 == 20);
-    assert(r3 == 20);
-    return r1 + r2;
-}
+    end,
+    assert(r1 == 22),
+    assert(r2 == 20),
+    assert(r3 == 20),
+    return r1 + r2
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1633,18 +1633,18 @@ fn trait_methods_support_independent_generic_parameters() {
     let source = r#"
 struct Boxed { base: i64 }
 trait PassThrough {
-    fn pass<U>(self: Self, x: U) -> U;
+    pass<U>(self: Self, x: U): U.
 }
 impl PassThrough for Boxed {
-    fn pass<U>(self: Self, x: U) -> U { return x; }
+    pass<U>(self: Self, x: U): U -> return x .
 }
-fn main() -> i64 {
-    b = Boxed { base: 10 };
-    n = PassThrough::pass(b, 42);
-    s = PassThrough::pass(b, "ok");
-    assert(str_eq(s, "ok"));
-    return n;
-}
+main(): i64 ->
+    b = Boxed { base: 10 },
+    n = PassThrough::pass(b, 42),
+    s = PassThrough::pass(b, "ok"),
+    assert(str_eq(s, "ok")),
+    return n
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1654,27 +1654,27 @@ fn main() -> i64 {
 #[test]
 fn const_bounds_work_in_range_and_case_patterns() {
     let source = r#"
-const LOW = 10;
-const HIGH = 20;
-const SPECIAL = 42;
+const LOW = 10.
+const HIGH = 20.
+const SPECIAL = 42.
 
-fn classify(n: i64) -> i64 {
+classify(n: i64): i64 ->
     return case n of
         SPECIAL -> 3;
         LOW..=HIGH -> 2;
         0..LOW -> 1;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn main() -> i64 {
-    assert(classify(5) == 1);
-    assert(classify(10) == 2);
-    assert(classify(20) == 2);
-    assert(classify(42) == 3);
-    assert(classify(99) == 0);
-    return 42;
-}
+main(): i64 ->
+    assert(classify(5) == 1),
+    assert(classify(10) == 2),
+    assert(classify(20) == 2),
+    assert(classify(42) == 3),
+    assert(classify(99) == 0),
+    return 42
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1684,25 +1684,25 @@ fn main() -> i64 {
 #[test]
 fn anonymous_functions_auto_capture_enclosing_locals() {
     let source = r#"
-fn apply(f: Fn<i64, i64>, x: i64) -> i64 {
-    return f(x);
-}
+apply(f: Fn<i64, i64>, x: i64): i64 ->
+    return f(x)
+.
 
-fn main() -> i64 {
-    offset = 10;
-    factor = 3;
-    add_offset = fn (x: i64) -> i64 { return x + offset; };
-    scale: Fn<i64, i64> = fn (x) -> x * factor end;
-    mixed = fn [a: i64 = 2](x: i64) -> i64 { return x + a + offset; };
-    handlers: Vec<Fn<i64, i64>> = vec_from([add_offset, scale, mixed]);
-    r1 = apply(handlers[0], 5);
-    r2 = apply(handlers[1], 4);
-    r3 = apply(handlers[2], 3);
-    assert(r1 == 15);
-    assert(r2 == 12);
-    assert(r3 == 15);
-    return r1 + r2 + r3;
-}
+main(): i64 ->
+    offset = 10,
+    factor = 3,
+    add_offset = fn (x: i64): i64 -> return x + offset end,
+    scale: Fn<i64, i64> = fn (x) -> x * factor end,
+    mixed = fn [a: i64 = 2](x: i64): i64 -> return x + a + offset end,
+    handlers: Vec<Fn<i64, i64>> = vec_from([add_offset, scale, mixed]),
+    r1 = apply(handlers[0], 5),
+    r2 = apply(handlers[1], 4),
+    r3 = apply(handlers[2], 3),
+    assert(r1 == 15),
+    assert(r2 == 12),
+    assert(r3 == 15),
+    return r1 + r2 + r3
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1712,20 +1712,20 @@ fn main() -> i64 {
 #[test]
 fn await_expressions_lift_in_arguments_conditions_and_short_circuit() {
     let source = r#"
-async fn fetch(v: i64) -> i64 { return v; }
-async fn check(flag: bool) -> bool { return flag; }
-fn sum2(a: i64, b: i64) -> i64 { return a + b; }
+async fetch(v: i64): i64 -> return v .
+async check(flag: bool): bool -> return flag .
+sum2(a: i64, b: i64): i64 -> return a + b .
 
-async fn main() -> i64 {
-    total = sum2(await fetch(20), await fetch(12));
+async main(): i64 ->
+    total = sum2(await fetch(20), await fetch(12)),
     if await check(true) andalso await check(true) -> begin
-        total = total + await fetch(10);
-    end end;
+        total = total + await fetch(10)
+    end end,
     if await check(false) andalso await check(true) -> begin
-        total = 0;
-    end end;
-    return total;
-}
+        total = 0
+    end end,
+    return total
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1735,20 +1735,20 @@ async fn main() -> i64 {
 #[test]
 fn turbofish_generic_calls_and_fn_ref_specialize_explicitly() {
     let source = r#"
-fn id<T>(x: T) -> T { return x; }
-fn make_none<T>() -> Option<T> { return None; }
+id<T>(x: T): T -> return x .
+make_none<T>(): Option<T> -> return None .
 
-fn main() -> i64 {
-    a = id::<i64>(20);
-    f = fn_ref(id::<i64>);
-    b = f(22);
-    none_val = make_none::<i64>();
+main(): i64 ->
+    a = id::<i64>(20),
+    f = fn_ref(id::<i64>),
+    b = f(22),
+    none_val = make_none::<i64>(),
     c = case none_val of
         Some(v) -> v;
         None -> 0
-    end;
-    return a + b + c;
-}
+    end,
+    return a + b + c
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1759,15 +1759,15 @@ fn main() -> i64 {
 fn zero_field_structs_work_in_values_and_patterns() {
     let source = r#"
 struct Marker {}
-fn inspect(m: Marker) -> i64 {
+inspect(m: Marker): i64 ->
     return case m of
         Marker {} -> 42
-    end;
-}
-fn main() -> i64 {
-    m = Marker {};
-    return inspect(m);
-}
+    end
+.
+main(): i64 ->
+    m = Marker {},
+    return inspect(m)
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1779,23 +1779,23 @@ fn trait_generic_methods_support_independent_where_clauses() {
     let source = r#"
 struct Runner { seed: i64 }
 trait Score {
-    fn score(self: Self) -> i64;
+    score(self: Self): i64.
 }
 impl Score for i64 {
-    fn score(self: Self) -> i64 { return self; }
+    score(self: Self): i64 -> return self .
 }
 trait Combine {
-    fn combine<U>(self: Self, item: U) -> i64 where U: Score;
+    combine<U>(self: Self, item: U): i64 where U: Score.
 }
 impl Combine for Runner {
-    fn combine<U>(self: Self, item: U) -> i64 where U: Score {
-        return self.seed + Score::score(item);
-    }
+    combine<U>(self: Self, item: U): i64 where U: Score ->
+        return self.seed + Score::score(item)
+    .
 }
-fn main() -> i64 {
-    r = Runner { seed: 10 };
-    return Combine::combine(r, 32);
-}
+main(): i64 ->
+    r = Runner { seed: 10 },
+    return Combine::combine(r, 32)
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1806,14 +1806,14 @@ fn main() -> i64 {
 fn struct_disjoint_field_moves_do_not_require_clone() {
     let source = r#"
 struct Pair { left: String, right: String }
-fn take(s: String) -> String { return s; }
-fn main() -> i64 {
-    p = Pair { left: "hello ", right: "world" };
-    a = take(p.left);
-    b = take(p.right);
-    assert(str_eq(str_concat(a, b), "hello world"));
-    return 42;
-}
+take(s: String): String -> return s .
+main(): i64 ->
+    p = Pair { left: "hello ", right: "world" },
+    a = take(p.left),
+    b = take(p.right),
+    assert(str_eq(str_concat(a, b), "hello world")),
+    return 42
+.
 "#;
     let exec = run(source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);
@@ -1825,11 +1825,11 @@ fn owned_async_frame_supports_more_than_64_carried_values_beyond_256_bytes() {
     let mut lets = String::new();
     let mut adds = String::new();
     for i in 0..70 {
-        lets.push_str(&format!("    v{i}: i64 = 1;\n"));
-        adds.push_str(&format!("    total = total + v{i};\n"));
+        lets.push_str(&format!("    v{i}: i64 = 1,\n"));
+        adds.push_str(&format!("    total = total + v{i},\n"));
     }
     let source = format!(
-        "async fn ping() -> i64 {{ return 2; }}\nasync fn main() -> i64 {{\n{lets}    total = await ping();\n{adds}    return total;\n}}\n"
+        "async ping(): i64 -> return 2 .\nasync main(): i64 ->\n{lets}    total = await ping(),\n{adds}    return total\n.\n"
     );
     let exec = run(&source);
     assert_eq!(exec.outcome.error, None, "{:?}", exec.outcome);

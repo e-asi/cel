@@ -1024,7 +1024,7 @@ fn prepare_stage(program:&Program,ready:bool,signatures_only:bool,previous:Optio
   crate::proc_lower::pre_monomorphize(&mut result)?;
   receive_calls::prepare(&mut result)?;
  }
- let mut result=if result.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty())){celc_mir::monomorphize::specialize(&result).map_err(|error|CodegenError(error.0))?}else{result};
+ let mut result=if result.items.iter().any(|i|matches!(i,Item::Function(f)if !f.type_params.is_empty()))||celc_mir::monomorphize::nominal::needed(&result){celc_mir::monomorphize::specialize(&result).map_err(|error|CodegenError(error.0))?}else{celc_parser::local_infer::normalize_program(&result).unwrap_or(result)};
  if crate::proc_lower::uses_proc_runtime(&result)||crate::proc_lower::has_source_proc_ops(&result){
   crate::proc_lower::post_specialize(&mut result)?;
   receive_calls::prepare(&mut result)?;

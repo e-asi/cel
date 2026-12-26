@@ -16,7 +16,7 @@
 | [src/protocol.cer](examples/scheduler-project/src/protocol.cer) | 把来自 TCP 连接的命令翻译成 Actor 消息。 |
 | [tests/scheduler_test.cer](examples/scheduler-project/tests/scheduler_test.cer) | 用固定的时间和数据验证规则。 |
 
-文件头的 `module jobs;` 给模块命名，`export [...]` 声明其他模块可调用的接口。`advance/2` 中的 2 是参数个数。`import jobs;` 让 `scheduler` 使用导出的任务类型和转换函数。运行时选择 `main` 模块的 `main/0` 作为入口。
+文件头的 `module jobs.` 给模块命名，`export [...].` 声明其他模块可调用的接口。`advance/2` 中的 2 是参数个数。`import jobs.` 让 `scheduler` 使用导出的任务类型和转换函数。运行时选择 `main` 模块的 `main/0` 作为入口。
 
 以下命令在仓库根目录执行。操作系统命令用 Windows PowerShell，后续的 `cel` 命令也从仓库根目录执行。
 

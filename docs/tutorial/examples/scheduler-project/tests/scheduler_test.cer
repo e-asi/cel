@@ -1,50 +1,50 @@
-import jobs;
-import scheduler;
-import snapshot;
+import jobs.
+import scheduler.
+import snapshot.
 
-pending(id: u64) -> Task {
-    return Task { id: id, due_ms: 1250, attempts: 0, status: "pending" };
-}
+pending(id: u64): Task ->
+    return Task { id: id, due_ms: 1250, attempts: 0, status: "pending" }
+.
 
-test_due_boundary() -> bool {
-    before = advance(pending(1), 1249);
-    at = advance(pending(1), 1250);
+test_due_boundary(): bool ->
+    before = advance(pending(1), 1249),
+    at = advance(pending(1), 1250),
     return before.attempts == 0 andalso str_eq(before.status, "pending")
-        andalso at.attempts == 1 andalso str_eq(at.status, "done");
-}
+        andalso at.attempts == 1 andalso str_eq(at.status, "done")
+.
 
-test_retry_waits_until_new_deadline() -> bool {
-    first = advance(pending(2), 1250);
-    before = advance(clone(first), 1299);
-    second = advance(clone(first), 1300);
+test_retry_waits_until_new_deadline(): bool ->
+    first = advance(pending(2), 1250),
+    before = advance(clone(first), 1299),
+    second = advance(clone(first), 1300),
     return first.due_ms == 1300 andalso first.attempts == 1
         andalso before.attempts == 1 andalso str_eq(before.status, "pending")
-        andalso second.attempts == 2 andalso str_eq(second.status, "done");
-}
+        andalso second.attempts == 2 andalso str_eq(second.status, "done")
+.
 
-test_failure_stops_retrying() -> bool {
-    first = advance(pending(3), 1250);
-    second = advance(first, 1300);
-    later = advance(second, 1500);
-    return later.attempts == 2 andalso str_eq(later.status, "failed");
-}
+test_failure_stops_retrying(): bool ->
+    first = advance(pending(3), 1250),
+    second = advance(first, 1300),
+    later = advance(second, 1500),
+    return later.attempts == 2 andalso str_eq(later.status, "failed")
+.
 
-test_cancelled_task_does_not_run() -> Result<bool, String> {
-    service = spawn(Scheduler);
-    call(service, Scheduler::Submit(1, 1250))?;
-    first = call(service, Scheduler::Cancel(1));
-    second = call(service, Scheduler::Cancel(1));
-    call(service, Scheduler::Tick(1250));
-    tasks = call(service, Scheduler::Tasks());
-    stop(service, Scheduler);
-    task = clone(tasks[0]);
-    return Ok(first andalso not second andalso task.attempts == 0 andalso str_eq(task.status, "cancelled"));
-}
+test_cancelled_task_does_not_run(): Result<bool, String> ->
+    service = spawn(Scheduler),
+    call(service, Scheduler::Submit(1, 1250))?,
+    first = call(service, Scheduler::Cancel(1)),
+    second = call(service, Scheduler::Cancel(1)),
+    call(service, Scheduler::Tick(1250)),
+    tasks = call(service, Scheduler::Tasks()),
+    stop(service, Scheduler),
+    task = clone(tasks[0]),
+    return Ok(first andalso not second andalso task.attempts == 0 andalso str_eq(task.status, "cancelled"))
+.
 
-test_snapshot_rejects_new_version() -> Result<bool, String> {
-    document = std_json:parse("{\"version\":2,\"tasks\":[]}")?;
+test_snapshot_rejects_new_version(): Result<bool, String> ->
+    document = std_json:parse("{\"version\":2,\"tasks\":[]}")?,
     return Ok(case decode(document) of
         Ok(_) -> false;
         Err(reason) -> str_eq(reason, "unsupported snapshot version")
-    end);
-}
+    end)
+.

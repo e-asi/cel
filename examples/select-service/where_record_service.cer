@@ -1,8 +1,8 @@
 module where_record_service.
-import protocol.typed_codec;
-import protocol.json_record;
-import protocol.record_contract;
-import service.record_gateway;
+import protocol.typed_codec.
+import protocol.json_record.
+import protocol.record_contract.
+import service.record_gateway.
 
 main(): Result<String,String> ->
     text:String="{\"name\":\"demo\",\"count\":3}",

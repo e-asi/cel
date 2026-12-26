@@ -1,18 +1,18 @@
-module net.pool;
-import net.connection;
+module net.pool.
+import net.connection.
 
 struct Lease{pool:Ref,index:u64,token:u64,worker:ActorRef<Connection>}
 actor Pool {
     state {
-        slots:Vec<Option<ChildRef<Connection>>>=vec_new()
-        busy:Vec<bool>=vec_new()
-        tokens:Vec<u64>=vec_new()
-        touched:Vec<u64>=vec_new()
-        identity:Option<Ref>=None
-        next:u64=1
-        closing:bool=false
-        address:String=""
-        connect_ms:u64=500
+        slots:Vec<Option<ChildRef<Connection>>>=vec_new(),
+        busy:Vec<bool>=vec_new(),
+        tokens:Vec<u64>=vec_new(),
+        touched:Vec<u64>=vec_new(),
+        identity:Option<Ref>=None,
+        next:u64=1,
+        closing:bool=false,
+        address:String="",
+        connect_ms:u64=500,
         idle_ms:u64=1000
     }
     Init(address:String,capacity:u64,connect_ms:u64,idle_ms:u64): Result<bool,String> ->
@@ -31,22 +31,22 @@ actor Pool {
         index:u64=0,
         while index<len(state.slots){
             if not state.busy[index] -> begin
-                spec:Option<ChildRef<Connection>>=state.slots[index];
+                spec:Option<ChildRef<Connection>>=state.slots[index],
                 case spec of Some(value) -> begin end; None -> 
                     child=supervise_start(Connection::Init(clone(state.address),state.connect_ms),"permanent",8,10000,3000),
                     filled:Option<ChildRef<Connection>>=Some(child),state.slots[index]=filled,spec=Some(child)
-                end
+                end,
                 case spec of Some(child) -> begin
-                    worker:Option<ActorRef<Connection>>=None;
+                    worker:Option<ActorRef<Connection>>=None,
                     case child_ready(child,Connection,3500) of
                         Ok(value) -> worker=value; Err(error) -> unsupervise(child,Connection),empty:Option<ChildRef<Connection>>=None,state.slots[index]=empty,return Err(error)
-                    end
+                    end,
                     case worker of Some(target) -> begin
-                        token:u64=state.next;state.next+=1;
+                        token:u64=state.next,state.next+=1,
                         case try_request(target,Connection::Grant(token)) of
                             Ok(reply) -> begin case receive(reply,Connection::Grant,3500) of
                                 Ok(value) -> begin case value of Some(granted) -> begin case granted of
-                                    Ok(changed) -> begin state.busy[index]=true;state.tokens[index]=token;
+                                    Ok(changed) -> begin state.busy[index]=true,state.tokens[index]=token,
                                         case state.identity of Some(identity) -> return Ok(Lease{pool:identity,index:index,token:token,worker:target}); None -> return Err("pool is uninitialized") end
                                     end; Err(error) -> return Err(error)
                                 end end; None -> cancel_request(reply),return Err("lease grant timed out") end end;

@@ -1,19 +1,19 @@
 struct Marker {}
-trait Score { fn score(self: Self) -> i64; }
-impl Score for i64 { fn score(self: Self) -> i64 { return self; } }
-trait Combine { fn combine<U>(self: Self, item: U) -> i64 where U: Score; }
+trait Score { score(self: Self): i64. }
+impl Score for i64 { score(self: Self): i64 -> return self . }
+trait Combine { combine<U>(self: Self, item: U): i64 where U: Score. }
 impl Combine for Marker {
-    fn combine<U>(self: Self, item: U) -> i64 where U: Score {
-        return Score::score(item);
-    }
+    combine<U>(self: Self, item: U): i64 where U: Score ->
+        return Score::score(item)
+    .
 }
-fn main() -> i64 {
-    m = Marker {};
-    acc = 0;
-    i = 0;
+main(): i64 ->
+    m = Marker {},
+    acc = 0,
+    i = 0,
     while i < 200000 {
         acc = acc + Combine::combine(m, 2),
         i = i + 1
-    }
-    return acc;
-}
+    },
+    return acc
+.

@@ -66,88 +66,88 @@ sparse_code(8053) -> 88;
 sparse_code(9067) -> 99;
 sparse_code(_) -> -2.
 
-fn route_method(m: String) -> i64 {
+route_method(m: String): i64 ->
     return case m of
         "GET" -> 1;
         "POST" -> 2;
         "PUT" -> 3;
         "DELETE" -> 4;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn walk_list_triples(xs: std_list::List<i64>) -> i64 {
-    cur = xs;
-    acc: i64 = 0;
+walk_list_triples(xs: std_list::List<i64>): i64 ->
+    cur = xs,
+    acc: i64 = 0,
     while true {
         case cur of
             [a, b, c | rest] -> begin
-                acc += a + b * 2 + c * 3;
-                cur = rest;
+                acc += a + b * 2 + c * 3,
+                cur = rest
             end;
             [a, b | rest] -> begin
-                acc += a + b * 2;
-                cur = rest;
+                acc += a + b * 2,
+                cur = rest
             end;
             [a | rest] -> begin
-                acc += a;
-                cur = rest;
+                acc += a,
+                cur = rest
             end;
-            [] -> begin return acc; end
+            [] -> begin return acc end
         end
-    }
-    return acc;
-}
+    },
+    return acc
+.
 
-fn parse_tlv_isolated(stream: Binary) -> u64 {
-    cur = stream;
-    acc: u64 = 0;
+parse_tlv_isolated(stream: Binary): u64 ->
+    cur = stream,
+    acc: u64 = 0,
     while true {
         case cur of
             <<0xBEEF:16/big, cmd:8, n:16/big, body:n/binary, rest/binary>> -> begin
-                acc += cmd + len(body);
-                cur = rest;
+                acc += cmd + len(body),
+                cur = rest
             end;
-            <<>> -> begin return acc; end;
-            _ -> begin return acc; end
+            <<>> -> begin return acc end;
+            _ -> begin return acc end
         end
-    }
-    return acc;
-}
+    },
+    return acc
+.
 
-fn test_scalar_const_table_dense_and_open_hash() -> bool {
+test_scalar_const_table_dense_and_open_hash(): bool ->
     return dense_code(4) + sparse_code(5017) == 105
-        andalso dense_code(99) + sparse_code(9999) == -3;
-}
+        andalso dense_code(99) + sparse_code(9999) == -3
+.
 
-fn test_string_const_and_dynamic_dispatch() -> bool {
-    dyn_post = "PO" + "ST";
-    dyn_miss = "GE" + "TX";
+test_string_const_and_dynamic_dispatch(): bool ->
+    dyn_post = "PO" + "ST",
+    dyn_miss = "GE" + "TX",
     return route_method("GET") == 1
         andalso route_method(dyn_post) == 2
         andalso route_method("DELETE") == 4
-        andalso route_method(dyn_miss) == 0;
-}
+        andalso route_method(dyn_miss) == 0
+.
 
-fn test_multi_element_list_prefix_direct_scan() -> bool {
-    xs: std_list::List<i64> = std_list:new();
-    j: i64 = 7;
+test_multi_element_list_prefix_direct_scan(): bool ->
+    xs: std_list::List<i64> = std_list:new(),
+    j: i64 = 7,
     while j > 0 {
         case std_list:cons(j, xs) of
-            Ok(next) -> begin xs = next; end;
-            Err(_) -> begin return false; end
+            Ok(next) -> begin xs = next end;
+            Err(_) -> begin return false end
         end,
         j -= 1
-    }
+    },
     // [1,2,3] -> 1+4+9=14; [4,5,6] -> 4+10+18=32; [7] -> 7; total = 53
-    return walk_list_triples(xs) == 53;
-}
+    return walk_list_triples(xs) == 53
+.
 
-fn test_binary_tlv_moved_slice_isolation() -> bool {
-    p = <<1:8, 2:8, 3:8, 4:8>>;
-    s = <<0xBEEF:16/big, 3:8, 4:16/big, p/binary, 0xBEEF:16/big, 5:8, 4:16/big, p/binary>>;
-    r1 = parse_tlv_isolated(s);
-    r2 = parse_tlv_isolated(s);
+test_binary_tlv_moved_slice_isolation(): bool ->
+    p = <<1:8, 2:8, 3:8, 4:8>>,
+    s = <<0xBEEF:16/big, 3:8, 4:16/big, p/binary, 0xBEEF:16/big, 5:8, 4:16/big, p/binary>>,
+    r1 = parse_tlv_isolated(s),
+    r2 = parse_tlv_isolated(s),
     // Original s must remain completely intact after in-place moved slicing of clones
-    return r1 == 16 andalso r2 == 16 andalso len(s) == 18;
-}
+    return r1 == 16 andalso r2 == 16 andalso len(s) == 18
+.

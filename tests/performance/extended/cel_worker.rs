@@ -247,12 +247,12 @@ fn main() {
     for k in &kernels {
         if k.returns_result {
             full_source.push_str(&format!(
-                "fn {}() -> u64 {{ return case {}({}, 7) of Ok(v) -> v; _ -> 0 end; }}\n",
+                "{}(): u64 -> return case {}({}, 7) of Ok(v) -> v; _ -> 0 end .\n",
                 k.entry, k.name, k.n
             ));
         } else {
             full_source.push_str(&format!(
-                "fn {}() -> u64 {{ return {}({}, 7); }}\n",
+                "{}(): u64 -> return {}({}, 7) .\n",
                 k.entry, k.name, k.n
             ));
         }

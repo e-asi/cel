@@ -1,6 +1,6 @@
 //! 顺序追加的本地磁盘日志。每条记录在独立事务中提交，读取使用从零开始的记录号。
 module disk_log.
-import term;
+import term.
 export [Log, open/1, log/2, read/2, read/3, sync/1, close/1].
 /// 打开日志后返回的运行域句柄。
 struct Log { handle: u64 }

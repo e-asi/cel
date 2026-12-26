@@ -1,13 +1,13 @@
 module main.
-import routes;
-import std.application;
-import std.http2;
-import std.http3;
-import std.lists;
-import std.os;
-import std.string;
-import std.table;
-import std.tcp;
+import routes.
+import std.application.
+import std.http2.
+import std.http3.
+import std.lists.
+import std.os.
+import std.string.
+import std.table.
+import std.tcp.
 export [main/0].
 
 // HTTP/1.1 Keep-Alive acceptor (used for local dev and port 80).

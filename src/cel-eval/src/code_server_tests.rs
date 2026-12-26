@@ -20,7 +20,7 @@ fn terms(items: Vec<Value>) -> Value {
     }
 }
 fn library(n: i64) -> String {
-    format!("module peer; pub fn calc(x:i64)->i64{{return x+{n};}} fn hidden()->i64{{return 99;}}")
+    format!("module peer. calc(x:i64):i64 -> return x+{n}. hidden():i64 -> return 99.")
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn code_path_precedence_reload_and_private_exports() {
         ..Default::default()
     };
     let run = evaluate_with_runtime(
-        "fn main()->i64{return peer:calc(3);}",
+        "main():i64 -> return peer:calc(3).",
         Mode::Program,
         Options::default(),
         runtime.clone(),
@@ -70,7 +70,7 @@ fn code_path_precedence_reload_and_private_exports() {
         "{:?}",
         lookup.outcome.error
     );
-    let source = r#"import std.term; async fn main()->Result<Term,String>{args:Vec<Term>=vec_new();vec_push(args,std_term:int(3));return std::code::apply('peer','calc',args);}"#;
+    let source = r#"import std.term. async main():Result<Term,String> -> args:Vec<Term>=vec_new(),vec_push(args,std_term:int(3)),return std::code::apply('peer','calc',args)."#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), runtime).unwrap();
     assert_eq!(
         run.outcome.reply,
@@ -100,7 +100,7 @@ fn code_path_precedence_reload_and_private_exports() {
     assert!(call(&mut s, "hidden").is_err());
     std::fs::write(
         b.join("peer.cer"),
-        "module peer; pub fn calc()->i64{return false;}",
+        "module peer. calc():i64 -> return false.",
     )
     .unwrap();
     assert!(s
@@ -115,11 +115,11 @@ fn code_path_precedence_reload_and_private_exports() {
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(
         nested.join("math.cer"),
-        "module domain.math; pub fn identity(x:i64)->i64{return x;}",
+        "module domain.math. identity(x:i64):i64 -> return x.",
     )
     .unwrap();
     let answer = evaluate_with_runtime(
-        "fn main()->i64{return domain::math::identity(8);}",
+        "main():i64 -> return domain::math::identity(8).",
         Mode::Program,
         Default::default(),
         Runtime {
@@ -160,8 +160,8 @@ fn code_path_precedence_reload_and_private_exports() {
 #[test]
 fn code_loads_managed_libraries_without_starting_actors() {
     let modules = BTreeMap::from([
-        ("app".into(), r#"module app; async fn main()->Result<String,String>{return await std::code::load_file("workers");}"#.into()),
-        ("workers".into(), "module workers; actor Counter{state{n:u64=0;}on Get()->u64{return state.n;}}".into()),
+        ("app".into(), r#"module app. async main():Result<String,String> -> return await std::code::load_file("workers")."#.into()),
+        ("workers".into(), "module workers. actor Counter{state{n:u64=0}Get():u64 -> return state.n.}".into()),
     ]);
     let run = crate::evaluate_in_memory_project_with_runtime(
         &modules,
@@ -185,15 +185,15 @@ fn mixed_module_keeps_closure_helpers_and_rejects_transitive_driver_calls() {
         linked: Default::default(), images: Default::default(), snapshot: Default::default(),
     };
     let image = server.compile_source("mixed", r#"
-        module mixed;
-        export [pure/1, via_io/1, via_apply/0];
-        import std.term;
-        fn add(offset:i64, value:i64)->i64 { return offset + value; }
-        pub fn pure(value:i64)->i64 { f:Fn<i64,i64>=fn_ref(add,2); return f(value); }
-        fn path(s:String)->Result<String,String> { return std::fs::absname(s); }
-        pub fn via_io(s:String)->Result<String,String> { return path(s); }
-        fn dispatch()->Result<Term,String> { return std::code::apply('mixed','pure',[3]); }
-        pub fn via_apply()->Result<Term,String> { return dispatch(); }
+        module mixed.
+        export [pure/1, via_io/1, via_apply/0].
+        import std.term.
+        add(offset:i64, value:i64):i64 -> return offset + value .
+        pure(value:i64):i64 -> f:Fn<i64,i64>=fn_ref(add,2), return f(value) .
+        path(s:String):Result<String,String> -> return std::fs::absname(s) .
+        via_io(s:String):Result<String,String> -> return path(s) .
+        dispatch():Result<Term,String> -> return std::code::apply('mixed','pure',[3]) .
+        via_apply():Result<Term,String> -> return dispatch() .
     "#).unwrap();
     let call = |name, args: &[Value]| apply_image(&image, AtomId::try_intern(name).unwrap(), args, Default::default(), None);
     assert_eq!(call("pure", &[term_int(40)]).unwrap(), term_int(42));
@@ -209,11 +209,11 @@ fn managed_module_reflection_reports_actor_types_without_starting_them() {
     let modules = BTreeMap::from([
         (
             "app".into(),
-            r#"module app; import std.term; fn main()->Result<bool,String>{t = (std::code::apply('workers','module_info',['actors']))?; first = std_term:at(t, 0)?; matched = case first of Some(v) -> case std_term:as_atom(v) of Some(a) -> a == 'Counter'; None -> false end; None -> false end; return Ok(matched);}"#.into(),
+            r#"module app. import std.term. main():Result<bool,String> -> t = (std::code::apply('workers','module_info',['actors']))?, first = std_term:at(t, 0)?, matched = case first of Some(v) -> case std_term:as_atom(v) of Some(a) -> a == 'Counter'; None -> false end; None -> false end, return Ok(matched)."#.into(),
         ),
         (
             "workers".into(),
-            "module workers; actor Counter{state{n:u64=0;}on Get()->u64{return state.n;}}".into(),
+            "module workers. actor Counter{state{n:u64=0}Get():u64 -> return state.n.}".into(),
         ),
     ]);
     let run = crate::evaluate_in_memory_project_with_runtime(
@@ -246,7 +246,7 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
     let file = source.join("math.cer");
     std::fs::write(
         &file,
-        "module domain.math;\nexport [twice/1];\nfn twice(n:i64=2)->i64{return n+n;}\nfn hidden()->i64{return 9;}",
+        "module domain.math.\nexport [twice/1].\ntwice(n:i64=2):i64 -> return n+n.\nhidden():i64 -> return 9.",
     )
     .unwrap();
     let cfg = ProjectConfig::default_for(&root);
@@ -287,10 +287,10 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
         ..Default::default()
     };
     let check_info = r#"
-        import std.term;
-        fn find_kv(list: Term, key: atom) -> Option<Term> {
-            n = case std_term:size(clone(list)) of Some(sz) -> sz; None -> 0 end;
-            i: u64 = 0;
+        import std.term.
+        find_kv(list: Term, key: atom): Option<Term> ->
+            n = case std_term:size(clone(list)) of Some(sz) -> sz; None -> 0 end,
+            i: u64 = 0,
             while i < n {
                 entry = case std_term:at(clone(list), i) of Ok(Some(v)) -> v; _ -> std_term:nil() end,
                 k = case std_term:at(clone(entry), 0) of Ok(Some(v)) -> std_term:as_atom(v); _ -> None end,
@@ -299,36 +299,36 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
                     return case std_term:at(entry, 1) of Ok(v) -> v; Err(_) -> None end
                 end,
                 i = i + 1
-            }
-            return None;
-        }
-        fn main() -> Result<bool, String> {
-            info = domain::math::module_info();
+            },
+            return None
+        .
+        main(): Result<bool, String> ->
+            info = domain::math::module_info(),
             mod_ok = case find_kv(clone(info), 'module') of
                 Some(v) -> case std_term:as_atom(v) of Some(a) -> a == 'domain.math'; None -> false end;
                 None -> false
-            end;
-            compile = case find_kv(clone(info), 'compile') of Some(v) -> v; None -> std_term:nil() end;
+            end,
+            compile = case find_kv(clone(info), 'compile') of Some(v) -> v; None -> std_term:nil() end,
             fmt_ok = case find_kv(clone(compile), 'format') of
                 Some(v) -> case std_term:as_str(v) of Some(s) -> s == "ccm"; None -> false end;
                 None -> false
-            end;
+            end,
             det_ok = case find_kv(clone(compile), 'deterministic') of
                 Some(v) -> case std_term:as_bool(v) of Some(b) -> b; None -> false end;
                 None -> false
-            end;
-            no_src = case find_kv(compile, 'source') of None -> true; Some(_) -> false end;
-            dbg = case find_kv(info, 'debug_info') of Some(v) -> v; None -> std_term:nil() end;
-            twice_dbg = case find_kv(dbg, 'twice/1') of Some(v) -> v; None -> std_term:nil() end;
+            end,
+            no_src = case find_kv(compile, 'source') of None -> true; Some(_) -> false end,
+            dbg = case find_kv(info, 'debug_info') of Some(v) -> v; None -> std_term:nil() end,
+            twice_dbg = case find_kv(dbg, 'twice/1') of Some(v) -> v; None -> std_term:nil() end,
             line_ok = case find_kv(twice_dbg, 'line') of
                 Some(v) -> case std_term:as_int(v) of Some(n) -> n == 3; None -> false end;
                 None -> false
-            end;
-            exports = domain::math::module_info('exports');
-            exp_len = case std_term:size(exports) of Some(n) -> n == 4; None -> false end;
-            unknown_nil = std_term:is_nil(domain::math::module_info('does_not_exist'));
-            return Ok(mod_ok andalso fmt_ok andalso det_ok andalso no_src andalso line_ok andalso exp_len andalso unknown_nil);
-        }
+            end,
+            exports = domain::math::module_info('exports'),
+            exp_len = case std_term:size(exports) of Some(n) -> n == 4; None -> false end,
+            unknown_nil = std_term:is_nil(domain::math::module_info('does_not_exist')),
+            return Ok(mod_ok andalso fmt_ok andalso det_ok andalso no_src andalso line_ok andalso exp_len andalso unknown_nil)
+        .
     "#;
     let run = evaluate_with_runtime(check_info, Mode::Program, Options::default(), runtime.clone()).unwrap();
     assert_eq!(
@@ -337,7 +337,7 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
         "{:?}",
         run.outcome.error
     );
-    let source = r#"import std.term; fn main()->Result<Term,String>{return std::code::apply('domain.math','module_info',['module']);}"#;
+    let source = r#"import std.term. main():Result<Term,String> -> return std::code::apply('domain.math','module_info',['module'])."#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), runtime).unwrap();
     assert_eq!(
         run.outcome.reply,
@@ -354,7 +354,7 @@ fn reflection_survives_source_free_deployment_and_option_changes() {
 #[test]
 fn code_facade_loads_a_library_from_an_in_memory_package() {
     let modules = BTreeMap::from([
-        ("app".into(), r#"module app; import std.code; async fn main()->Result<String,String>{return await std_code:ensure_loaded("peer");}"#.into()),
+        ("app".into(), r#"module app. import std.code. async main():Result<String,String> -> return await std_code:ensure_loaded("peer")."#.into()),
         ("peer".into(), library(3)),
     ]);
     let run = crate::evaluate_in_memory_project_with_runtime(
@@ -384,7 +384,7 @@ fn load_source_exports_hot_reload_and_soft_purge() {
         images: Default::default(),
         snapshot: Default::default(),
     };
-    let v1 = r#"module dyn_calc; export [add/2]; fn add(x:i64, y:i64)->i64{ print("ok"); return x + y; } fn secret()->i64{ return 7; }"#;
+    let v1 = r#"module dyn_calc. export [add/2]. add(x:i64, y:i64):i64 -> print("ok"), return x + y . secret():i64 -> return 7 ."#;
     assert_eq!(
         s.request(
             "std::code::load_source",
@@ -464,7 +464,7 @@ fn load_source_exports_hot_reload_and_soft_purge() {
         Value::Bool(true)
     );
 
-    let broken_v2 = "module dyn_calc; pub fn add(x:i64, y:i64)->i64{ return false; }";
+    let broken_v2 = "module dyn_calc. add(x:i64, y:i64):i64 -> return false .";
     assert!(s
         .request(
             "std::code::load_source",
@@ -475,7 +475,7 @@ fn load_source_exports_hot_reload_and_soft_purge() {
         .is_err());
     assert_eq!(call_add(&mut s).unwrap(), term_int(15));
 
-    let v2 = "module dyn_calc; pub fn add(x:i64, y:i64)->i64{ return (x + y) * 2; }";
+    let v2 = "module dyn_calc. add(x:i64, y:i64):i64 -> return (x + y) * 2 .";
     s.request(
         "std::code::load_source",
         &[text("dyn_calc"), text(v2)],
@@ -504,7 +504,7 @@ fn load_source_exports_hot_reload_and_soft_purge() {
     assert!(s.images.get("dyn_calc").unwrap().old.is_none());
 
     let consumer =
-        "module dyn_use; import dyn_calc; pub fn run(n:i64)->i64{ return dyn_calc:add(n, 1); }";
+        "module dyn_use. import dyn_calc. run(n:i64):i64 -> return dyn_calc:add(n, 1) .";
     s.request(
         "std::code::load_source",
         &[text("dyn_use"), text(consumer)],
@@ -527,25 +527,25 @@ fn load_source_exports_hot_reload_and_soft_purge() {
 #[test]
 fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
     let source = r#"
-        import std.code;
-        import std.term;
-        async fn main() -> Result<i64, String> {
-            ra = await std_code:eval("1 + 2 * 3");
-            a = ra?;
-            rb = await std_code:eval("lists:sum(lists:seq(1, 5))");
-            b = rb?;
-            rok = await std_code:load_source("dyn_m", "module dyn_m; pub fn dbl(x:i64)->i64{return x*2;}");
-            ok = rok?;
-            rhas = await std_code:function_exported(ok, "dbl", 1);
-            has = rhas?;
-            args: Vec<Term> = vec_new();
-            vec_push(args, std_term:int(21));
-            rc = std_code:apply('dyn_m', 'dbl', args);
-            c = rc?;
-            val = case std_term:as_int(c) of Some(v) -> v; None -> -1 end;
-            if has -> return Ok(val) end
-            return Err("missing export");
-        }
+        import std.code.
+        import std.term.
+        async main(): Result<i64, String> ->
+            ra = await std_code:eval("1 + 2 * 3"),
+            a = ra?,
+            rb = await std_code:eval("lists:sum(lists:seq(1, 5))"),
+            b = rb?,
+            rok = await std_code:load_source("dyn_m", "module dyn_m. dbl(x:i64): i64 -> return x*2."),
+            ok = rok?,
+            rhas = await std_code:function_exported(ok, "dbl", 1),
+            has = rhas?,
+            args: Vec<Term> = vec_new(),
+            vec_push(args, std_term:int(21)),
+            rc = std_code:apply('dyn_m', 'dbl', args),
+            c = rc?,
+            val = case std_term:as_int(c) of Some(v) -> v; None -> -1 end,
+            if has -> return Ok(val) end,
+            return Err("missing export")
+        .
     "#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), Runtime::default())
         .unwrap();
@@ -575,12 +575,12 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
         max_memory_bytes: 1,
         ..Default::default()
     };
-    let loop_expr = "i = 0; while i < 10000 { i = i + 1 } i";
+    let loop_expr = "i = 0, while i < 10000 { i = i + 1 }, i";
     assert!(s
         .request("std::code::eval", &[text(loop_expr)], tight, None)
         .is_err());
 
-    let actor_src = "actor A { state { x: i64 = 0; } on Get() -> i64 { return state.x; } }";
+    let actor_src = "actor A { state { x: i64 = 0 } Get(): i64 -> return state.x . }";
     assert!(s
         .request("std::code::eval", &[text(actor_src)], Default::default(), None)
         .is_err());
@@ -589,24 +589,23 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
 #[test]
 fn apply_atom_term_types_errors_and_fast_path_reload() {
     let source = r#"
-        import std.code;
-        import std.term;
-        async fn main() -> Result<i64, String> {
+        import std.code.
+        import std.term.
+        async main(): Result<i64, String> ->
             _ = (await std_code:load_source(
                 "fast_m",
-                "module fast_m;
-                 pub fn add(a: i64, b: i64) -> i64 { return a + b; }
-                 pub fn greet(who: String, tag: atom) -> String { return who; }
-                 pub fn sum_list(xs: Vec<i64>) -> i64 {
-                     total: i64 = 0;
-                     for x in xs { total = total + x }
-                     return total;
-                 }"
-            ))?;
+                "module fast_m.
+                 add(a: i64, b: i64): i64 -> return a + b.
+                 greet(who: String, tag: atom): String -> return who.
+                 sum_list(xs: Vec<i64>): i64 ->
+                     total: i64 = 0,
+                     for x in xs { total = total + x },
+                     return total."
+            ))?,
 
             // Repeated calls hit the in-thread fast path.
-            total: i64 = 0;
-            i: i64 = 0;
+            total: i64 = 0,
+            i: i64 = 0,
             while i < 50 {
                 args: Vec<Term> = vec_new(),
                 vec_push(args, std_term:int(i)),
@@ -615,48 +614,48 @@ fn apply_atom_term_types_errors_and_fast_path_reload() {
                 v = case std_term:as_int(t) of Some(x) -> x; None -> -100000 end,
                 total = total + v,
                 i = i + 1
-            }
+            },
 
             // String + atom round-trip.
-            gargs: Vec<Term> = vec_new();
-            vec_push(gargs, std_term:str("ucell"));
-            vec_push(gargs, std_term:atom('ok'));
-            gt = (std_code:apply('fast_m', 'greet', gargs))?;
-            gs = case std_term:as_str(gt) of Some(s) -> s; None -> "" end;
-            if gs != "ucell" -> return Err("bad str") end
+            gargs: Vec<Term> = vec_new(),
+            vec_push(gargs, std_term:str("ucell")),
+            vec_push(gargs, std_term:atom('ok')),
+            gt = (std_code:apply('fast_m', 'greet', gargs))?,
+            gs = case std_term:as_str(gt) of Some(s) -> s; None -> "" end,
+            if gs != "ucell" -> return Err("bad str") end,
 
             // List<Heap<Term>> -> Vec<i64> round-trip.
-            lst = std_term:empty_list();
-            lst = std_term:push(lst, std_term:int(10))?;
-            lst = std_term:push(lst, std_term:int(20))?;
-            lst = std_term:push(lst, std_term:int(12))?;
-            largs: Vec<Term> = vec_new();
-            vec_push(largs, lst);
-            lt = (std_code:apply('fast_m', 'sum_list', largs))?;
-            list_sum: i64 = case std_term:as_int(lt) of Some(v) -> v; None -> -100000 end;
+            lst = std_term:empty_list(),
+            lst = std_term:push(lst, std_term:int(10))?,
+            lst = std_term:push(lst, std_term:int(20))?,
+            lst = std_term:push(lst, std_term:int(12))?,
+            largs: Vec<Term> = vec_new(),
+            vec_push(largs, lst),
+            lt = (std_code:apply('fast_m', 'sum_list', largs))?,
+            list_sum: i64 = case std_term:as_int(lt) of Some(v) -> v; None -> -100000 end,
 
             // Type mismatch returns Err cleanly without crashing.
-            bad_args: Vec<Term> = vec_new();
-            vec_push(bad_args, std_term:str("oops"));
-            vec_push(bad_args, std_term:int(1));
-            bad_res = std_code:apply('fast_m', 'add', bad_args);
-            bad_ok: bool = case bad_res of Ok(_) -> true; Err(_) -> false end;
-            if bad_ok -> return Err("expected type mismatch") end
+            bad_args: Vec<Term> = vec_new(),
+            vec_push(bad_args, std_term:str("oops")),
+            vec_push(bad_args, std_term:int(1)),
+            bad_res = std_code:apply('fast_m', 'add', bad_args),
+            bad_ok: bool = case bad_res of Ok(_) -> true; Err(_) -> false end,
+            if bad_ok -> return Err("expected type mismatch") end,
 
             // Hot-reload updates the fast-path snapshot immediately.
             _ = (await std_code:load_source(
                 "fast_m",
-                "module fast_m; pub fn add(a: i64, b: i64) -> i64 { return (a + b) * 10; }"
-            ))?;
-            rargs: Vec<Term> = vec_new();
-            vec_push(rargs, std_term:int(3));
-            vec_push(rargs, std_term:int(4));
-            rt = (std_code:apply('fast_m', 'add', rargs))?;
-            reloaded: i64 = case std_term:as_int(rt) of Some(v) -> v; None -> -100000 end;
+                "module fast_m. add(a: i64, b: i64): i64 -> return (a + b) * 10."
+            ))?,
+            rargs: Vec<Term> = vec_new(),
+            vec_push(rargs, std_term:int(3)),
+            vec_push(rargs, std_term:int(4)),
+            rt = (std_code:apply('fast_m', 'add', rargs))?,
+            reloaded: i64 = case std_term:as_int(rt) of Some(v) -> v; None -> -100000 end,
 
             // sum(1..=50) = 1275, list_sum = 42, reloaded = 70 -> 1387
-            return Ok(total + list_sum + reloaded);
-        }
+            return Ok(total + list_sum + reloaded)
+        .
     "#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), Runtime::default())
         .unwrap();
@@ -674,28 +673,28 @@ fn apply_sync_fn_list_literal_sugar_and_std_alias() {
         (
             "app".into(),
             r#"
-                module app;
-                import std.code;
-                import std.term;
-                fn main() -> Result<i64, String> {
-                    r1 = std::code::apply('plusmod', 'add', [20, 22])?;
-                    v1 = case std_term:as_int(r1) of Some(n) -> n; None -> -1 end;
-                    r2 = std_code:apply('plusmod', 'add', [10, 5])?;
-                    v2 = case std_term:as_int(r2) of Some(n) -> n; None -> -1 end;
+                module app.
+                import std.code.
+                import std.term.
+                main(): Result<i64, String> ->
+                    r1 = std::code::apply('plusmod', 'add', [20, 22])?,
+                    v1 = case std_term:as_int(r1) of Some(n) -> n; None -> -1 end,
+                    r2 = std_code:apply('plusmod', 'add', [10, 5])?,
+                    v2 = case std_term:as_int(r2) of Some(n) -> n; None -> -1 end,
                     // Short stdlib alias 'filename' and canonical 'std.filename' both resolve directly.
-                    b1 = std::code::apply('filename', 'basename', ["/a/b/c.cer"])?;
-                    b2 = std::code::apply('std.filename', 'basename', ["/a/b/c.cer"])?;
-                    s1 = case std_term:as_str(b1) of Some(s) -> s; None -> "" end;
-                    s2 = case std_term:as_str(b2) of Some(s) -> s; None -> "" end;
-                    if s1 != "c.cer" -> return Err("basename mismatch 1") end
-                    if s2 != "c.cer" -> return Err("basename mismatch 2") end
-                    return Ok(v1 + v2);
-                }
+                    b1 = std::code::apply('filename', 'basename', ["/a/b/c.cer"])?,
+                    b2 = std::code::apply('std.filename', 'basename', ["/a/b/c.cer"])?,
+                    s1 = case std_term:as_str(b1) of Some(s) -> s; None -> "" end,
+                    s2 = case std_term:as_str(b2) of Some(s) -> s; None -> "" end,
+                    if s1 != "c.cer" -> return Err("basename mismatch 1") end,
+                    if s2 != "c.cer" -> return Err("basename mismatch 2") end,
+                    return Ok(v1 + v2)
+                .
             "#.into(),
         ),
         (
             "plusmod".into(),
-            "module plusmod; pub fn add(a: i64, b: i64) -> i64 { return a + b; }".into(),
+            "module plusmod. add(a: i64, b: i64): i64 -> return a + b .".into(),
         ),
     ]);
     let run = crate::evaluate_in_memory_project_with_runtime(
@@ -716,65 +715,64 @@ fn apply_sync_fn_list_literal_sugar_and_std_alias() {
 #[test]
 fn apply_loaded_target_shares_actor_fuel_and_stays_fair_on_single_worker() {
     let source = r#"
-        import std.code;
-        import std.term;
+        import std.code.
+        import std.term.
 
         actor Spinner {
-            state { done: i64 = 0; }
-            on Run(n: i64) -> Result<i64, String> {
-                r = std::code::apply('spin_mod', 'spin', [std_term:int(n)])?;
-                v = case std_term:as_int(r) of Some(x) -> x; None -> -1 end;
-                state.done = v;
-                return Ok(v);
-            }
+            state { done: i64 = 0 }
+            Run(n: i64): Result<i64, String> ->
+                r = std::code::apply('spin_mod', 'spin', [std_term:int(n)])?,
+                v = case std_term:as_int(r) of Some(x) -> x; None -> -1 end,
+                state.done = v,
+                return Ok(v)
+            .
         }
 
         actor TimerActor {
-            state { elapsed: u64 = 0; }
-            on Tick(start_ms: u64) -> u64 {
-                await std::time::sleep_ms(10);
-                state.elapsed = std::time::monotonic_ms() - start_ms;
-                return state.elapsed;
-            }
+            state { elapsed: u64 = 0 }
+            Tick(start_ms: u64): u64 ->
+                await std::time::sleep_ms(10),
+                state.elapsed = std::time::monotonic_ms() - start_ms,
+                return state.elapsed
+            .
         }
 
-        async fn main() -> Result<Vec<u64>, String> {
+        async main(): Result<Vec<u64>, String> ->
             _ = (await std_code:load_source(
                 "spin_mod",
-                "module spin_mod;
-                 pub fn spin(n: i64) -> i64 {
-                     i: i64 = 0;
-                     acc: i64 = 0;
+                "module spin_mod.
+                 spin(n: i64): i64 ->
+                     i: i64 = 0,
+                     acc: i64 = 0,
                      while i < n {
                          acc = acc + (i % 7),
                          i = i + 1
-                     }
-                     return acc;
-                 }"
-            ))?;
+                     },
+                     return acc."
+            ))?,
             // Warm up spin_mod so it is already loaded in the snapshot.
-            _ = std::code::apply('spin_mod', 'spin', [10])?;
+            _ = std::code::apply('spin_mod', 'spin', [10])?,
 
-            spinner = spawn(Spinner);
-            timer = spawn(TimerActor);
+            spinner = spawn(Spinner),
+            timer = spawn(TimerActor),
 
-            t0 = std::time::monotonic_ms();
+            t0 = std::time::monotonic_ms(),
             // Launch heavy ~80-150ms apply on Spinner and 10ms timer on TimerActor concurrently on 1 worker.
-            f_spin = request(spinner, Spinner::Run(2500000));
-            f_timer = request(timer, TimerActor::Tick(t0));
+            f_spin = request(spinner, Spinner::Run(2500000)),
+            f_timer = request(timer, TimerActor::Tick(t0)),
 
-            timer_opt = receive(f_timer, TimerActor::Tick, 5000)?;
-            timer_ms = case timer_opt of Some(ms) -> ms; None -> 99999 end;
-            spin_opt = receive(f_spin, Spinner::Run, 10000)?;
-            spin_ms = std::time::monotonic_ms() - t0;
-            spin_ok = case spin_opt of Some(Ok(_)) -> true; _ -> false end;
-            if not spin_ok -> return Err("spin failed") end
+            timer_opt = receive(f_timer, TimerActor::Tick, 5000)?,
+            timer_ms = case timer_opt of Some(ms) -> ms; None -> 99999 end,
+            spin_opt = receive(f_spin, Spinner::Run, 10000)?,
+            spin_ms = std::time::monotonic_ms() - t0,
+            spin_ok = case spin_opt of Some(Ok(_)) -> true; _ -> false end,
+            if not spin_ok -> return Err("spin failed") end,
 
-            out: Vec<u64> = vec_new();
-            vec_push(out, timer_ms);
-            vec_push(out, spin_ms);
-            return Ok(out);
-        }
+            out: Vec<u64> = vec_new(),
+            vec_push(out, timer_ms),
+            vec_push(out, spin_ms),
+            return Ok(out)
+        .
     "#;
     let run = evaluate_with_runtime(source, Mode::Program, Options::default(), Runtime::default()).unwrap();
     let Some(Value::Ok(inner)) = run.outcome.reply else {
@@ -800,89 +798,89 @@ fn apply_p1_helper_isolation_fault_boundary_aliases_and_json_compat() {
         (
             "app".into(),
             r#"
-                module app;
-                import std.code;
-                import std.term;
+                module app.
+                import std.code.
+                import std.term.
 
                 // Same helper name as target module, intentionally different result (+1000 vs +1).
-                fn bump(n: i64) -> i64 { return n + 1000; }
+                bump(n: i64): i64 -> return n + 1000 .
 
-                async fn main() -> Result<i64, String> {
+                async main(): Result<i64, String> ->
                     // Warm up caller's own bump so caller HelperJit compiles `bump`.
-                    caller_v = bump(4);
-                    if caller_v != 1004 -> return Err("caller bump mismatch") end
+                    caller_v = bump(4),
+                    if caller_v != 1004 -> return Err("caller bump mismatch") end,
 
                     // P1-1: Auto-load call AND preloaded call must both invoke target's bump (+1 -> 5, NOT 1004).
-                    r1 = (std_code:apply('target_mod', 'entry', [4]))?;
-                    v1: i64 = case std_term:as_int(r1) of Some(x) -> x; None -> -1 end;
-                    r2 = (std_code:apply('target_mod', 'entry', [4]))?;
-                    v2: i64 = case std_term:as_int(r2) of Some(x) -> x; None -> -1 end;
-                    if v1 != 5 -> return Err("first-load helper wrong") end
-                    if v2 != 5 -> return Err("preloaded helper wrong") end
+                    r1 = (std_code:apply('target_mod', 'entry', [4]))?,
+                    v1: i64 = case std_term:as_int(r1) of Some(x) -> x; None -> -1 end,
+                    r2 = (std_code:apply('target_mod', 'entry', [4]))?,
+                    v2: i64 = case std_term:as_int(r2) of Some(x) -> x; None -> -1 end,
+                    if v1 != 5 -> return Err("first-load helper wrong") end,
+                    if v2 != 5 -> return Err("preloaded helper wrong") end,
 
                     // P1-2: Arithmetic fault must be catchable as Err on BOTH first load and preloaded call.
-                    f1 = std_code:apply('fault_mod', 'quot', [0]);
-                    f1_caught: bool = case f1 of Err(_) -> true; Ok(_) -> false end;
-                    f2 = std_code:apply('fault_mod', 'quot', [0]);
-                    f2_caught: bool = case f2 of Err(_) -> true; Ok(_) -> false end;
-                    if not f1_caught -> return Err("first-load fault not caught") end
-                    if not f2_caught -> return Err("preloaded fault not caught") end
+                    f1 = std_code:apply('fault_mod', 'quot', [0]),
+                    f1_caught: bool = case f1 of Err(_) -> true; Ok(_) -> false end,
+                    f2 = std_code:apply('fault_mod', 'quot', [0]),
+                    f2_caught: bool = case f2 of Err(_) -> true; Ok(_) -> false end,
+                    if not f1_caught -> return Err("first-load fault not caught") end,
+                    if not f2_caught -> return Err("preloaded fault not caught") end,
 
                     // P1-3: User module `math` must NOT be clobbered by loading `std.math` (either order).
-                    m1 = (std_code:apply('math', 'marker', []))?;
-                    mv1: i64 = case std_term:as_int(m1) of Some(x) -> x; None -> -1 end;
-                    _sm = (std_code:apply('std.math', 'abs_f64', [std_term:float(-9.0)]))?;
-                    m2 = (std_code:apply('math', 'marker', []))?;
-                    mv2: i64 = case std_term:as_int(m2) of Some(x) -> x; None -> -1 end;
-                    if mv1 != 37 -> return Err("user math before std.math wrong") end
-                    if mv2 != 37 -> return Err("user math clobbered after std.math") end
+                    m1 = (std_code:apply('math', 'marker', []))?,
+                    mv1: i64 = case std_term:as_int(m1) of Some(x) -> x; None -> -1 end,
+                    _sm = (std_code:apply('std.math', 'abs_f64', [std_term:float(-9.0)]))?,
+                    m2 = (std_code:apply('math', 'marker', []))?,
+                    mv2: i64 = case std_term:as_int(m2) of Some(x) -> x; None -> -1 end,
+                    if mv1 != 37 -> return Err("user math before std.math wrong") end,
+                    if mv2 != 37 -> return Err("user math clobbered after std.math") end,
 
                     // P1-3b: `std_filename` alias must work on fast path.
-                    fn_res = (std_code:apply('std_filename', 'basename', [std_term:str("/a/b/c.txt")]))?;
-                    fn_s: String = case std_term:as_str(fn_res) of Some(s) -> s; None -> "" end;
-                    if fn_s != "c.txt" -> return Err("std_filename alias failed") end
+                    fn_res = (std_code:apply('std_filename', 'basename', [std_term:str("/a/b/c.txt")]))?,
+                    fn_s: String = case std_term:as_str(fn_res) of Some(s) -> s; None -> "" end,
+                    if fn_s != "c.txt" -> return Err("std_filename alias failed") end,
 
                     // P2-4: Business function returning Json must decode to native Term::Int(42), not __encoded_json Map.
-                    jt = (std_code:apply('json_mod', 'answer', []))?;
-                    jv: i64 = case std_term:as_int(jt) of Some(x) -> x; None -> -1 end;
-                    if jv != 42 -> return Err("Json return did not decode to Term::Int(42)") end
+                    jt = (std_code:apply('json_mod', 'answer', []))?,
+                    jv: i64 = case std_term:as_int(jt) of Some(x) -> x; None -> -1 end,
+                    if jv != 42 -> return Err("Json return did not decode to Term::Int(42)") end,
 
-                    return Ok(v1 + v2 + mv2 + jv);
-                }
+                    return Ok(v1 + v2 + mv2 + jv)
+                .
             "#
             .into(),
         ),
         (
             "target_mod".into(),
             r#"
-                module target_mod;
-                fn bump(n: i64) -> i64 { return n + 1; }
-                pub fn entry(n: i64) -> i64 { return bump(n); }
+                module target_mod.
+                bump(n: i64): i64 -> return n + 1 .
+                entry(n: i64): i64 -> return bump(n) .
             "#
             .into(),
         ),
         (
             "fault_mod".into(),
             r#"
-                module fault_mod;
-                pub fn quot(d: i64) -> i64 { return 10 / d; }
+                module fault_mod.
+                quot(d: i64): i64 -> return 10 / d .
             "#
             .into(),
         ),
         (
             "math".into(),
             r#"
-                module math;
-                pub fn marker() -> i64 { return 37; }
+                module math.
+                marker(): i64 -> return 37 .
             "#
             .into(),
         ),
         (
             "json_mod".into(),
             r#"
-                module json_mod;
-                import std.json;
-                pub fn answer() -> Json { return std_json:int(42); }
+                module json_mod.
+                import std.json.
+                answer(): Json -> return std_json:int(42) .
             "#
             .into(),
         ),
@@ -914,7 +912,7 @@ fn soft_purge_respects_active_dynamic_module_execution_lease() {
         images: Default::default(),
         snapshot: Default::default(),
     };
-    let v1 = "module lease_mod; pub fn calc(x: i64) -> i64 { return x + 1; }";
+    let v1 = "module lease_mod. calc(x: i64): i64 -> return x + 1 .";
     s.request(
         "std::code::load_source",
         &[text("lease_mod"), text(v1)],
@@ -933,7 +931,7 @@ fn soft_purge_respects_active_dynamic_module_execution_lease() {
 
     // Hot-reload v2 so v1 moves to slot.old with Arc::strong_count(old) == 1,
     // while lease_module still represents an in-flight/executing v1 call frame.
-    let v2 = "module lease_mod; pub fn calc(x: i64) -> i64 { return x + 2; }";
+    let v2 = "module lease_mod. calc(x: i64): i64 -> return x + 2 .";
     s.request(
         "std::code::load_source",
         &[text("lease_mod"), text(v2)],

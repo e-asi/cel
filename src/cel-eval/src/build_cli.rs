@@ -181,6 +181,7 @@ fn run_compile(args: &[String], json: bool) -> i32 {
     }
     let mut options = CompileOptions::default();
     let mut verbose = false;
+    let mut warn_unused = false;
     let mut paths = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -197,6 +198,7 @@ fn run_compile(args: &[String], json: bool) -> i32 {
             "--emit-symbol-map" => options.emit_symbol_map = true,
             "--deterministic" => options.deterministic = true,
             "-v" | "--verbose" => verbose = true,
+            "--warn-unused" => warn_unused = true,
             "--out-dir" | "--out" | "-o" => {
                 let Some(dir) = iter.next().filter(|v| !v.is_empty() && !v.starts_with('-')) else {
                     return fail("output directory option requires a directory", json);
@@ -220,6 +222,9 @@ fn run_compile(args: &[String], json: bool) -> i32 {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };
+    if warn_unused {
+        emit_project_unused_warnings(&cfg);
+    }
     if !cfg.nifs.is_empty() {
         if let Err(e) = cel_nested_vm::nif::build_and_load_nifs(&cfg.root, &cfg.nifs, true) {
             return fail(&e, json);
@@ -264,11 +269,13 @@ fn run_check(args: &[String], json: bool) -> i32 {
     let mut target: Option<PathBuf> = None;
     let mut force = false;
     let mut explain_jit = false;
+    let mut warn_unused = false;
     for arg in args {
         match arg.as_str() {
             "--json" => {}
             "--force" => force = true,
             "--explain-jit" => explain_jit = true,
+            "--warn-unused" => warn_unused = true,
             other if other.starts_with('-') => {
                 return fail(&format!("unknown check option: {other}"), json);
             }
@@ -288,6 +295,7 @@ fn run_check(args: &[String], json: bool) -> i32 {
         };
         let rt = crate::Runtime {
             check_only: true,
+            warn_unused: warn_unused && !json,
             code_root: path.parent().map(|p| if p.as_os_str().is_empty() { PathBuf::from(".") } else { p.to_path_buf() }),
             ..Default::default()
         };
@@ -369,8 +377,39 @@ fn run_check(args: &[String], json: bool) -> i32 {
         match res {
             Ok(_) => {
                 if json {
+                    let warn_items: Vec<serde_json::Value> = if warn_unused {
+                        celc_parser::parse_file(&source, &path)
+                            .ok()
+                            .map(|ast| {
+                                celc_hir::check_unused_vars(&ast)
+                                    .into_iter()
+                                    .map(|w| {
+                                        serde_json::json!({
+                                            "stage": "lint",
+                                            "severity": "warning",
+                                            "code": w.code,
+                                            "message": w.message,
+                                            "path": path.display().to_string(),
+                                            "line": w.location.map(|l| l.line),
+                                            "column": w.location.map(|l| l.column),
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     println!(
-                        "{{\"ok\":true,\"command\":\"check\",\"total\":1,\"checked\":1,\"cached\":0,\"diagnostics\":[]}}"
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "command": "check",
+                            "total": 1,
+                            "checked": 1,
+                            "cached": 0,
+                            "diagnostics": warn_items,
+                        })
                     );
                 } else {
                     println!("checked `{}` (ok)", path.display());
@@ -388,6 +427,8 @@ fn run_check(args: &[String], json: bool) -> i32 {
                                 "code": d.code,
                                 "message": d.message,
                                 "path": path.display().to_string(),
+                                "line": d.location.as_ref().map(|l| l.line),
+                                "column": d.location.as_ref().map(|l| l.column),
                             })
                         })
                         .collect();
@@ -404,7 +445,10 @@ fn run_check(args: &[String], json: bool) -> i32 {
                     );
                 } else {
                     for d in &diags {
-                        eprintln!("{}: {}: {}", path.display(), d.code, d.message);
+                        match &d.location {
+                            Some(loc) => eprintln!("{}:{}:{}: {}: {}", path.display(), loc.line, loc.column, d.code, d.message),
+                            None => eprintln!("{}: {}: {}", path.display(), d.code, d.message),
+                        }
                     }
                 }
                 return 1;
@@ -420,6 +464,9 @@ fn run_check(args: &[String], json: bool) -> i32 {
         Ok(r) => r,
         Err(e) => return fail(&e, json),
     };
+    if warn_unused && report.diagnostics.is_empty() && !json {
+        emit_project_unused_warnings(&cfg);
+    }
     let ok = report.diagnostics.is_empty();
     if json {
         let items: Vec<serde_json::Value> = report
@@ -634,4 +681,37 @@ fn run_bundle_exe(args: &[String], json: bool) -> i32 {
         );
     }
     0
+}
+
+fn emit_project_unused_warnings(cfg: &ProjectConfig) {
+    for src_dir in &cfg.src_dirs {
+        let full = if src_dir.is_absolute() {
+            src_dir.clone()
+        } else {
+            cfg.root.join(src_dir)
+        };
+        collect_dir_unused_warnings(&full);
+    }
+}
+
+fn collect_dir_unused_warnings(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return; };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_dir_unused_warnings(&p);
+        } else if p.extension().is_some_and(|e| e == "cer") {
+            if let Ok(source) = fs::read_to_string(&p) {
+                if let Ok(ast) = celc_parser::parse_file(&source, &p) {
+                    for w in celc_hir::check_unused_vars(&ast) {
+                        match w.location {
+                            Some(loc) => eprintln!("{}:{}:{}: warning[{}]: {}", p.display(), loc.line, loc.column, w.code, w.message),
+                            None => eprintln!("{}: warning[{}]: {}", p.display(), w.code, w.message),
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

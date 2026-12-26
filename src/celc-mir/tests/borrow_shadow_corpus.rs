@@ -87,33 +87,33 @@ fn shadow_checker_corpus_zero_false_positives_on_valid_lowered_cer() {
 fn shadow_checker_end_to_end_lowered_cer_positive_and_negative() {
     // Valid .cer program with Vec/String/Map mutations, loops, clones, read-only borrows, and consuming moves.
     let valid_src = r#"
-inspect(s: String) -> u64 {
-    return len(s);
-}
-inspect_two(a: String, b: String) -> u64 {
-    return len(a) + len(b);
-}
-consume(s: String) -> u64 {
-    v: Vec<String> = vec_new();
-    vec_push(v, s);
-    return len(v);
-}
-main() -> u64 {
-    v: Vec<i64> = vec_new();
-    i: i64 = 0;
+inspect(s: String): u64 ->
+    return len(s)
+.
+inspect_two(a: String, b: String): u64 ->
+    return len(a) + len(b)
+.
+consume(s: String): u64 ->
+    v: Vec<String> = vec_new(),
+    vec_push(v, s),
+    return len(v)
+.
+main(): u64 ->
+    v: Vec<i64> = vec_new(),
+    i: i64 = 0,
     while i < 5 {
         vec_push(v, i),
         i = i + 1
-    }
-    s: String = "hello";
-    r1: u64 = inspect(s);
-    r2: u64 = inspect_two(s, s);
-    s2: String = clone(s);
-    a: u64 = consume(s2);
-    b: u64 = len(s);
-    c: u64 = len(v);
-    return r1 + r2 + a + b + c;
-}
+    },
+    s: String = "hello",
+    r1: u64 = inspect(s),
+    r2: u64 = inspect_two(s, s),
+    s2: String = clone(s),
+    a: u64 = consume(s2),
+    b: u64 = len(s),
+    c: u64 = len(v),
+    return r1 + r2 + a + b + c
+.
 "#;
     let ast = celc_parser::parse(valid_src).expect("parse valid");
     let funcs = nested::lower(&ast).expect("lower valid");
@@ -126,17 +126,17 @@ main() -> u64 {
 
     // Invalid .cer program that lowers to MIR with a genuine use-after-move of String.
     let invalid_src = r#"
-consume(s: String) -> u64 {
-    v: Vec<String> = vec_new();
-    vec_push(v, s);
-    return len(v);
-}
-main() -> u64 {
-    s: String = "moved";
-    a: u64 = consume(s);
-    b: u64 = len(s);
-    return a + b;
-}
+consume(s: String): u64 ->
+    v: Vec<String> = vec_new(),
+    vec_push(v, s),
+    return len(v)
+.
+main(): u64 ->
+    s: String = "moved",
+    a: u64 = consume(s),
+    b: u64 = len(s),
+    return a + b
+.
 "#;
     let ast = celc_parser::parse(invalid_src).expect("parse invalid");
     let funcs = nested::lower(&ast).expect("lower invalid");
@@ -155,18 +155,18 @@ main() -> u64 {
 fn shadow_checker_detects_branch_loop_and_double_move_on_lowered_cer() {
     // 1. Conditional branch move followed by use at join.
     let branch_src = r#"
-consume(s: String) -> u64 {
-    v: Vec<String> = vec_new();
-    vec_push(v, s);
-    return len(v);
-}
-main(flag: bool) -> u64 {
-    s: String = "branch";
+consume(s: String): u64 ->
+    v: Vec<String> = vec_new(),
+    vec_push(v, s),
+    return len(v)
+.
+main(flag: bool): u64 ->
+    s: String = "branch",
     if flag -> begin
-        _ = consume(s);
-    end end
-    return len(s);
-}
+        _ = consume(s)
+    end end,
+    return len(s)
+.
 "#;
     let ast = celc_parser::parse(branch_src).expect("parse branch");
     let funcs = nested::lower(&ast).expect("lower branch");
@@ -182,21 +182,21 @@ main(flag: bool) -> u64 {
 
     // 2. Move of outer String inside a loop body.
     let loop_src = r#"
-consume(s: String) -> u64 {
-    v: Vec<String> = vec_new();
-    vec_push(v, s);
-    return len(v);
-}
-main(n: i64) -> u64 {
-    s: String = "loop";
-    i: i64 = 0;
-    acc: u64 = 0;
+consume(s: String): u64 ->
+    v: Vec<String> = vec_new(),
+    vec_push(v, s),
+    return len(v)
+.
+main(n: i64): u64 ->
+    s: String = "loop",
+    i: i64 = 0,
+    acc: u64 = 0,
     while i < n {
         acc += consume(s),
         i += 1
-    }
-    return acc;
-}
+    },
+    return acc
+.
 "#;
     let ast = celc_parser::parse(loop_src).expect("parse loop");
     let funcs = nested::lower(&ast).expect("lower loop");
@@ -212,16 +212,16 @@ main(n: i64) -> u64 {
 
     // 3. Double move of the same String in a single consuming call.
     let dbl_src = r#"
-take_two(a: String, b: String) -> u64 {
-    v: Vec<String> = vec_new();
-    vec_push(v, a);
-    vec_push(v, b);
-    return len(v);
-}
-main() -> u64 {
-    s: String = "dup";
-    return take_two(s, s);
-}
+take_two(a: String, b: String): u64 ->
+    v: Vec<String> = vec_new(),
+    vec_push(v, a),
+    vec_push(v, b),
+    return len(v)
+.
+main(): u64 ->
+    s: String = "dup",
+    return take_two(s, s)
+.
 "#;
     let ast = celc_parser::parse(dbl_src).expect("parse dup");
     let funcs = nested::lower(&ast).expect("lower dup");

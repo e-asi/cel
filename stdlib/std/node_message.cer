@@ -1,6 +1,6 @@
 //! 点对点消息。每条消息是四字节大端正文长度，随后是 Binary 或 UCT Term 正文。
 module node_message.
-import term;
+import term.
 export [send_term/2, recv_term/2, recv_term_with_atoms/3, send_binary/2, recv_binary/2, send_batch/2, recv_batch/3, send_batch_timeout/3, recv_batch_timeout/4].
 
 /// 发送一个 UCT Term，返回写入的正文长度。

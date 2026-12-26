@@ -1,8 +1,8 @@
 //! 文件监听自动重建模板：基于 `std/port` 拉起外部 `cel watch --once --json` / 构建子进程 + 防抖去重调度 Actor。
 module watch_rebuild.
-import port;
-import binary;
-import os;
+import port.
+import binary.
+import os.
 export [main/0, run_watch_once/2, run_debounce_demo/0].
 
 actor RebuildDebouncer {
@@ -13,7 +13,7 @@ actor RebuildDebouncer {
         coalesced: i64 = 0
     }
 
-    on OnFileEvent(now_ms: u64) -> bool {
+    OnFileEvent(now_ms: u64): bool ->
         return if state.last_epoch_ms > 0 andalso (now_ms - state.last_epoch_ms) < state.min_gap_ms ->
             state.coalesced = state.coalesced + 1,
             false;
@@ -21,12 +21,12 @@ actor RebuildDebouncer {
             state.last_epoch_ms = now_ms,
             state.builds_triggered = state.builds_triggered + 1,
             true
-        end;
-    }
+        end
+    .
 
-    on Stats() -> {i64, i64} {
-        return {state.builds_triggered, state.coalesced};
-    }
+    Stats(): {i64, i64} ->
+        return {state.builds_triggered, state.coalesced}
+    .
 }
 
 /// 通过 `std/port` 真实执行 `cel watch <dir> --once --json` 并返回首行变更事件（需 `--allow-port <cel_bin>`）。
@@ -43,13 +43,13 @@ async run_watch_once(cel_bin: String, watch_dir: String): Result<String, String>
     line = r_res?,
     binary:to_utf8(line).
 
-async fn run_debounce_demo() -> {i64, i64} {
-    d: ActorRef<RebuildDebouncer> = await spawn(RebuildDebouncer);
-    _ = await call(d, RebuildDebouncer::OnFileEvent(1000));
-    _ = await call(d, RebuildDebouncer::OnFileEvent(1050));
-    _ = await call(d, RebuildDebouncer::OnFileEvent(1300));
-    return await call(d, RebuildDebouncer::Stats());
-}
+async run_debounce_demo(): {i64, i64} ->
+    d: ActorRef<RebuildDebouncer> = await spawn(RebuildDebouncer),
+    _ = await call(d, RebuildDebouncer::OnFileEvent(1000)),
+    _ = await call(d, RebuildDebouncer::OnFileEvent(1050)),
+    _ = await call(d, RebuildDebouncer::OnFileEvent(1300)),
+    return await call(d, RebuildDebouncer::Stats())
+.
 
 async main(): Result<String, String> ->
     args = os:args(),

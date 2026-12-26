@@ -247,6 +247,17 @@ impl Lower<'_>{
     }
     value
    }
+   Expr::Unary{operator,operand} if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>{
+    let kind=match celc_parser::narrow::typed_int_literal_target(operator).unwrap(){
+     "i64"=>Scalar::I64,
+     "u64"=>Scalar::U64,
+     _=>return fail("narrow/wide typed integer literals require recursive MIR"),
+    };
+    if expected.is_some_and(|exp|exp!=kind){
+     return fail("typed integer literal does not match expected scalar type");
+    }
+    self.scalar_expr(operand,Some(kind))?
+   }
    Expr::Unary{operator,operand} if operator=="try"=>
     self.propagate(operand)?,
    Expr::Unary{operator,operand} if operator=="!"||operator=="-"=> {
@@ -300,11 +311,21 @@ impl Lower<'_>{
      "=="|"!="|"<"|"<="|">"|">=");
     // The boolean RESULT of equality must not force either
     // operand's scalar type to bool; e.g. if 4==4 is valid i64.
-    let left=self.scalar_expr(left,if comparison{None}else{expected})?;
-    let Kind::Scalar(kind)=self.kind(left)? else{
+    let left_expr=left;
+    let mut left=self.scalar_expr(left_expr,if comparison{None}else{expected})?;
+    let Kind::Scalar(mut kind)=self.kind(left)? else{
      return fail("tagged binary input is not scalar");
     };
-    let right=self.scalar_expr(right,Some(kind))?;
+    let right=if kind==Scalar::I64&&matches!(left_expr.as_ref(),Expr::Integer(n) if *n>=0){
+     let r=self.scalar_expr(right,if comparison{None}else{expected})?;
+     if self.kind(r)?==Kind::Scalar(Scalar::U64){
+      kind=Scalar::U64;
+      left=self.scalar_expr(left_expr,Some(Scalar::U64))?;
+     }
+     r
+    }else{
+     self.scalar_expr(right,Some(kind))?
+    };
     self.expect(right,Kind::Scalar(kind))?;
     if kind==Scalar::Bool&&
       !matches!(operator.as_str(),"=="|"!="){
@@ -975,8 +996,12 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
  let specialized=if has_templates||crate::monomorphize::nominal::needed(program){
   Some(super::monomorphize::specialize(program)
    .map_err(|e|Error(format!("generic specialization: {}",e.0)))?)
- }else{None};
+ }else{
+  celc_parser::local_infer::normalize_program(program)
+ };
  let program=specialized.as_ref().unwrap_or(program);
+ let dce=celc_parser::dead_bindings::eliminate_program(program);
+ let program=dce.as_ref().unwrap_or(program);
  let sigs=signatures(program)?;
  let mut result=Vec::new();
  for item in &program.items{
@@ -1523,18 +1548,18 @@ mod tests{
  #[test]
  fn tag_proof_propagates_through_long_diamond_chain_without_global_edge_scan(){
   let mut source=String::from(
-   "fn main()->Option<i64>{value:Option<i64>=Some(5);n:i64=0;"
+   "main():Option<i64> -> value:Option<i64>=Some(5),n:i64=0,"
   );
   // Each diamond contributes two predecessor edges. Verification
   // must preserve facts through all joins and keep the final extract
   // guarded by the exact variant's branch.
   for i in 0..24{
    source.push_str(&format!(
-    "if n=={i} -> n+=1; _ -> n+=2 end "
+    "if n=={i} -> n+=1; _ -> n+=2 end,"
    ));
   }
   source.push_str(
-   "case value of Some(payload) -> begin return Some(payload+n); end; None -> begin return None(); end end}"
+   "case value of Some(payload) -> begin return Some(payload+n) end; None -> begin return None() end end."
   );
   let ast=parse(&source).unwrap();
   let functions=lower(&ast).unwrap();
@@ -1592,34 +1617,32 @@ mod tests{
  #[test]
  fn full_u64_match_pattern_preserves_native_integer_comparison(){
   let ast=parse(
-   "fn main()->Result<i64,bool>{n:u64=18446744073709551615;case n of 18446744073709551615 -> begin return Ok(1); end; _ -> begin return Err(true); end end}"
+   "main():Result<i64,bool> -> n:u64=18446744073709551615,case n of 18446744073709551615 -> begin return Ok(1) end; _ -> begin return Err(true) end end."
   ).unwrap();
   let lowered=lower(&ast).unwrap();
   assert!(lowered[0].blocks.iter().flat_map(|b|b.operations.iter())
    .any(|op|matches!(op,Op::ConstU64{value:u64::MAX,..})));
   assert!(lower(&parse(
-   "fn main()->Result<i64,bool>{n:i64=1;case n of 18446744073709551615 -> begin return Ok(1); end; _ -> begin return Err(true); end end}"
+   "main():Result<i64,bool> -> n:i64=1,case n of 18446744073709551615 -> begin return Ok(1) end; _ -> begin return Err(true) end end."
   ).unwrap()).is_err());
  }
  #[test]
  fn full_width_u64_literal_lowers_to_typed_native_mir(){
   let program=parse(
-   "fn max()->u64{return 18446744073709551615;}     fn main()->Result<u64,bool>{return Ok(max());}"
+   "max():u64 -> return 18446744073709551615.     main():Result<u64,bool> -> return Ok(max())."
   ).unwrap();
   let functions=lower(&program).unwrap();
   let max=functions.iter().find(|f|f.name=="max").unwrap();
   assert!(max.blocks.iter().flat_map(|b|b.operations.iter())
    .any(|op|matches!(op,Op::ConstU64{value:u64::MAX,..})));
   assert!(lower(&parse(
-   "fn main()->Result<i64,bool>{return Ok(18446744073709551615);}"
+   "main():Result<i64,bool> -> return Ok(18446744073709551615)."
   ).unwrap()).is_err());
  }
  #[test]
  fn nested_generic_type_specialization_does_not_silently_erase_native_sum_abi(){
   let ast=parse(
-   "fn echo<T,E>(value:Option<Result<T,E>>)->Option<Result<T,E>>{return value;} \
-    fn main()->Option<Result<u64,bool>>{ \
-    nested:Option<Result<u64,bool>>=Some(Ok(7));return echo(nested);}"
+   "echo<T,E>(value:Option<Result<T,E>>):Option<Result<T,E>> -> return value. main():Option<Result<u64,bool>> -> nested:Option<Result<u64,bool>>=Some(Ok(7)),return echo(nested)."
   ).unwrap();
   let expanded=crate::monomorphize::specialize(&ast).unwrap();
   assert!(expanded.items.iter().any(|item|matches!(item,
@@ -1635,8 +1658,7 @@ mod tests{
  #[test]
  fn tagged_mir_accepts_generics_already_expanded_by_cli(){
   let ast=parse(
-   "fn boxed<T>(x:T)->Option<T>{return Some(x);} \
-    fn main()->Option<u64>{return boxed(7);}"
+   "boxed<T>(x:T):Option<T> -> return Some(x). main():Option<u64> -> return boxed(7)."
   ).unwrap();
   let expanded=crate::monomorphize::specialize(&ast).unwrap();
   assert!(expanded.items.iter().any(|item|matches!(item,
@@ -1652,13 +1674,7 @@ mod tests{
   // generic parameter inference. A direct Ok(...) is resolved
   // against a formal typed Result<T,E> only in later profiles.
   let typed=parse(
-   "fn wrap<T>(v:T)->Option<T>{return Some(v);} \
-    fn forward<T>(v:Option<T>)->Option<T>{return v;} \
-    fn same<T,E>(v:Result<T,E>)->Result<T,E>{return v;} \
-    fn main()->Option<u64>{x:Option<u64>=wrap(7); \
-    y:Option<u64>=forward(x); \
-    z:Result<u64,bool>=Ok(8); \
-    w:Result<u64,bool>=same(z);return y;}"
+   "wrap<T>(v:T):Option<T> -> return Some(v). forward<T>(v:Option<T>):Option<T> -> return v. same<T,E>(v:Result<T,E>):Result<T,E> -> return v. main():Option<u64> -> x:Option<u64>=wrap(7), y:Option<u64>=forward(x), z:Result<u64,bool>=Ok(8), w:Result<u64,bool>=same(z),return y."
   ).unwrap();
   let functions=lower(&typed).unwrap();
   let names=functions.iter().map(|f|f.name.as_str())
@@ -1677,9 +1693,7 @@ mod tests{
  #[test]
  fn unit_helpers_and_tagged_values_share_verified_native_call_graph(){
   let ast=parse(
-   "fn consume(x:Result<i64,bool>){case x of Ok(n) -> begin return; end; Err(e) -> begin return; end end} \
-    fn noop(){} \
-    fn main()->Result<i64,bool>{value:Result<i64,bool>=Ok(5);consume(value);noop();return value;}"
+   "consume(x:Result<i64,bool>) -> case x of Ok(n) -> begin return end; Err(e) -> begin return end end. noop() -> {}. main():Result<i64,bool> -> value:Result<i64,bool>=Ok(5),consume(value),noop(),return value."
   ).unwrap();
   let functions=lower(&ast).unwrap();
   let main=functions.iter().find(|f|f.name=="main").unwrap();
@@ -1697,17 +1711,17 @@ mod tests{
  #[test]
  fn void_function_not_usable_as_expression_and_wrong_return_rejected(){
   for src in [
-   "fn noop(){} fn main()->Option<i64>{return Some(noop());}",
-   "fn noop(){} fn main()->Result<i64,bool>{x:i64=noop();return Ok(x);}",
-   "fn main()->Result<i64,bool>{return;}",
-   "fn noop(){return 3;} fn main()->Option<i64>{return Some(1);}"
+   "noop() -> {}. main():Option<i64> -> return Some(noop()).",
+   "noop() -> {}. main():Result<i64,bool> -> x:i64=noop(),return Ok(x).",
+   "main():Result<i64,bool> -> return.",
+   "noop() -> return 3. main():Option<i64> -> return Some(1)."
   ]{
    assert!(lower(&parse(src).unwrap()).is_err(),"{src}");
   }
  }
  #[test]
  fn forged_void_calls_and_returns_fail_signature_verification(){
-  let ast=parse("fn noop(){} fn main()->Result<i64,bool>{noop();return Ok(1);}")
+  let ast=parse("noop() -> {}. main():Result<i64,bool> -> noop(),return Ok(1).")
    .unwrap();
   let functions=lower(&ast).unwrap();
   let signatures=functions.iter().map(|f|(f.name.clone(),f.signature.clone()))
@@ -1750,7 +1764,7 @@ mod tests{
  }
  #[test]
  fn verifier_requires_exact_self_signature_in_symbol_table(){
-  let source="fn main(x:i64)->i64{return x;}";
+  let source="main(x:i64):i64 -> return x.";
   let functions=lower(&parse(source).unwrap()).unwrap();
   let function=&functions[0];
   let mut signatures=HashMap::new();
@@ -1794,15 +1808,15 @@ mod tests{
  #[test]
  fn match_arm_assignment_creates_phi_across_live_result_branches(){
   let ast=parse(r#"
-   fn main()->Result<i64,bool>{
-    number:i64=0;
-    state:Result<i64,bool>=Ok(1);
+   main():Result<i64,bool> ->
+    number:i64=0,
+    state:Result<i64,bool>=Ok(1),
     case state of
-     Ok(value) -> begin number=value+10; end;
-     Err(reason) -> begin number=2; end
-    end
-    return Ok(number);
-   }
+     Ok(value) -> begin number=value+10 end;
+     Err(reason) -> begin number=2 end
+    end,
+    return Ok(number)
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let phis=functions[0].blocks.iter().flat_map(|b|&b.operations)
@@ -1812,15 +1826,15 @@ mod tests{
  #[test]
  fn match_phi_with_one_live_arm_needs_no_merge(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    number:i64=1;
-    state:Option<i64>=Some(4);
+   main():Option<i64> ->
+    number:i64=1,
+    state:Option<i64>=Some(4),
     case state of
-     Some(value) -> begin return Some(value); end;
-     None -> begin number=7; end
-    end
-    return Some(number);
-   }
+     Some(value) -> begin return Some(value) end;
+     None -> begin number=7 end
+    end,
+    return Some(number)
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
@@ -1829,9 +1843,9 @@ mod tests{
  #[test]
  fn nested_while_loops_with_checked_arithmetic_preserve_ssa_dominance(){
   let ast=parse(r#"
-   fn main()->i64{
-    outer:i64=0;
-    total:i64=0;
+   main():i64 ->
+    outer:i64=0,
+    total:i64=0,
     while outer<3{
      inner:i64=0,
      while inner<2{
@@ -1839,9 +1853,9 @@ mod tests{
       inner+=1
      },
      outer+=1
-    }
-    return total;
-   }
+    },
+    return total
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   assert_eq!(functions.len(),1);
@@ -1949,21 +1963,21 @@ mod tests{
  #[test]
  fn unsafe_payload_tag_fact_must_not_leak_across_while_backedge(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    state:Option<i64>=Some(2);
-    i:i64=0;
+   main():Option<i64> ->
+    state:Option<i64>=Some(2),
+    i:i64=0,
     while i<2{
      case state of
-      Some(v) -> begin state=None(); end;
-      None -> begin state=Some(3); end
+      Some(v) -> begin state=None() end;
+      None -> begin state=Some(3) end
      end,
      i+=1
-    }
+    },
     case state of
-     Some(n) -> begin return Some(n); end;
-     None -> begin return None(); end
+     Some(n) -> begin return Some(n) end;
+     None -> begin return None() end
     end
-   }
+   .
   "#).unwrap();
   assert!(lower(&ast).is_ok(),
    "every iteration must branch on the CURRENT variant tag");
@@ -1971,16 +1985,16 @@ mod tests{
  #[test]
  fn break_exit_joins_latest_value_with_zero_iteration_state(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    n:i64=2;
-    latest:Option<i64>=None();
+   main():Option<i64> ->
+    n:i64=2,
+    latest:Option<i64>=None(),
     while n<10{
      n+=1,
      latest=Some(n),
-     if n>=5 -> begin break; end end
-    }
-    return latest;
-   }
+     if n>=5 -> begin break end end
+    },
+    return latest
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let function=&functions[0];
@@ -1995,17 +2009,17 @@ mod tests{
  #[test]
  fn continue_edges_all_contribute_to_loop_header_phi(){
   let ast=parse(r#"
-   fn main()->i64{
-    i:i64=0;
-    sum:i64=0;
+   main():i64 ->
+    i:i64=0,
+    sum:i64=0,
     while i<8{
      i+=1,
-     if i==2 -> begin continue; end end,
-     if i==5 -> begin continue; end end,
+     if i==2 -> begin continue end end,
+     if i==5 -> begin continue end end,
      sum+=i
-    }
-    return sum;
-   }
+    },
+    return sum
+   .
   "#).unwrap();
   let f=lower(&ast).unwrap();
   let phis=&f[0].blocks[1].operations;
@@ -2015,29 +2029,29 @@ mod tests{
  #[test]
  fn nested_break_and_continue_target_only_the_innermost_loop(){
   let ast=parse(r#"
-   fn main()->i64{
-    outer:i64=0;
-    sum:i64=0;
+   main():i64 ->
+    outer:i64=0,
+    sum:i64=0,
     while outer<3{
      inner:i64=0,
      while inner<5{
       inner+=1,
-      if inner==2 -> begin continue; end end,
-      if inner==4 -> begin break; end end,
+      if inner==2 -> begin continue end end,
+      if inner==4 -> begin break end end,
       sum+=inner
      },
      outer+=1
-    }
-    return sum;
-   }
+    },
+    return sum
+   .
   "#).unwrap();
   assert!(lower(&ast).is_ok());
  }
  #[test]
  fn tagged_loop_control_outside_while_is_rejected(){
   for src in [
-   "fn main()->i64{break;return 1;}",
-   "fn main()->i64{continue;return 1;}",
+   "main():i64 -> break,return 1.",
+   "main():i64 -> continue,return 1.",
   ]{
    assert!(lower(&parse(src).unwrap()).is_err());
   }
@@ -2045,15 +2059,15 @@ mod tests{
  #[test]
  fn while_loop_with_scalar_and_sum_locals_builds_header_backedge_phi(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    i:i64=0;
-    value:Option<i64>=None();
+   main():Option<i64> ->
+    i:i64=0,
+    value:Option<i64>=None(),
     while i<3{
      i+=1,
      value=Some(i)
-    }
-    return value;
-   }
+    },
+    return value
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let f=&functions[0];
@@ -2069,13 +2083,13 @@ mod tests{
  #[test]
  fn while_loop_allows_returning_body_without_phantom_backedge(){
   let ast=parse(r#"
-   fn main()->Result<i64,bool>{
-    i:i64=0;
+   main():Result<i64,bool> ->
+    i:i64=0,
     while i<3{
      return Ok(i)
-    }
-    return Ok(i);
-   }
+    },
+    return Ok(i)
+   .
   "#).unwrap();
   let f=lower(&ast).unwrap();
   let header=&f[0].blocks[1];
@@ -2085,14 +2099,14 @@ mod tests{
  #[test]
  fn while_condition_can_short_circuit_and_propagate_result_error(){
   let ast=parse(r#"
-   fn check(n:i64)->Result<bool,bool>{return Ok(n<4);}
-   fn main()->Result<i64,bool>{
-    n:i64=0;
+   check(n:i64):Result<bool,bool> -> return Ok(n<4).
+   main():Result<i64,bool> ->
+    n:i64=0,
     while (n<6) andalso check(n)?{
      n+=1
-    }
-    return Ok(n);
-   }
+    },
+    return Ok(n)
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let main=functions.iter().find(|f|f.name=="main").unwrap();
@@ -2109,24 +2123,24 @@ mod tests{
  #[test]
  fn while_loop_keeps_zero_iteration_value_and_rejects_bad_condition(){
   let good=parse(r#"
-   fn main()->i64{
-    x:i64=7;
-    while false{x+=1}
-    return x;
-   }
+   main():i64 ->
+    x:i64=7,
+    while false{x+=1},
+    return x
+   .
   "#).unwrap();
   assert!(lower(&good).is_ok());
-  let bad=parse("fn main()->i64{while 1{return 4}return 5;}").unwrap();
+  let bad=parse("main():i64 -> while 1{return 4},return 5.").unwrap();
   assert!(lower(&bad).is_err());
  }
  #[test]
  fn standalone_function_call_statement_emits_exactly_one_call(){
   let ast=parse(r#"
-   fn producer(n:i64)->i64{return n+1;}
-   fn main()->i64{
-    producer(4);
-    return producer(5);
-   }
+   producer(n:i64):i64 -> return n+1.
+   main():i64 ->
+    producer(4),
+    return producer(5)
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let main=functions.iter().find(|f|f.name=="main").unwrap();
@@ -2136,11 +2150,11 @@ mod tests{
  #[test]
  fn standalone_try_expression_propagates_result_failure(){
   let ast=parse(r#"
-   fn load()->Result<i64,bool>{return Ok(3);}
-   fn main()->Result<i64,bool>{
-    load()?;
-    return Ok(9);
-   }
+   load():Result<i64,bool> -> return Ok(3).
+   main():Result<i64,bool> ->
+    load()?,
+    return Ok(9)
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let main=functions.iter().find(|f|f.name=="main").unwrap();
@@ -2151,9 +2165,9 @@ mod tests{
  #[test]
  fn logical_and_or_lower_into_short_circuit_branches_and_typed_phi(){
   let ast=parse(r#"
-   fn touch()->bool{return true;}
-   fn both(flag:bool)->bool{return flag andalso touch();}
-   fn either(flag:bool)->bool{return flag orelse touch();}
+   touch():bool -> return true.
+   both(flag:bool):bool -> return flag andalso touch().
+   either(flag:bool):bool -> return flag orelse touch().
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   for f in functions.iter().filter(|f|f.name!="touch"){
@@ -2167,17 +2181,17 @@ mod tests{
  #[test]
  fn nested_logical_expressions_remain_ssa_valid(){
   let ast=parse(r#"
-   fn main()->bool{
-    return (true orelse false) andalso (false orelse true) andalso not false;
-   }
+   main():bool ->
+    return (true orelse false) andalso (false orelse true) andalso not false
+   .
   "#).unwrap();
   assert!(lower(&ast).is_ok());
  }
  #[test]
  fn short_circuit_rejects_nonboolean_operands(){
   for src in [
-   "fn main()->bool{return 1 andalso true;}",
-   "fn main()->bool{return false orelse 5;}"
+   "main():bool -> return 1 andalso true.",
+   "main():bool -> return false orelse 5."
   ]{
    assert!(lower(&parse(src).unwrap()).is_err());
   }
@@ -2185,26 +2199,26 @@ mod tests{
  #[test]
  fn phi_register_allocation_is_deterministic_across_hashmap_seeds(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    zebra:i64=1;
-    apple:i64=2;
-    mango:i64=3;
+   main():Option<i64> ->
+    zebra:i64=1,
+    apple:i64=2,
+    mango:i64=3,
     if true -> begin
-     zebra=9;
-     apple=8;
-     mango=7;
+     zebra=9,
+     apple=8,
+     mango=7
      end; _ -> begin
-     zebra=5;
-     apple=4;
-     mango=3;
-     end end
-    sum:Option<i64>=Some(2);
+     zebra=5,
+     apple=4,
+     mango=3
+     end end,
+    sum:Option<i64>=Some(2),
     case sum of
-     Some(value) -> begin apple=value;zebra=7; end;
-     None -> begin apple=4;zebra=6; end
-    end
-    return Some(zebra+apple+mango);
-   }
+     Some(value) -> begin apple=value,zebra=7 end;
+     None -> begin apple=4,zebra=6 end
+    end,
+    return Some(zebra+apple+mango)
+   .
   "#).unwrap();
   let first=lower(&ast).unwrap();
   for _ in 0..24{
@@ -2215,21 +2229,21 @@ mod tests{
  #[test]
  fn typed_if_assignment_creates_phi_for_scalar_and_sum_locals(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    count:i64=0;
-    answer:Option<i64>=None();
+   main():Option<i64> ->
+    count:i64=0,
+    answer:Option<i64>=None(),
     if true -> begin
-     count=1;
-     answer=Some(count);
+     count=1,
+     answer=Some(count)
      end; _ -> begin
-     count=2;
-     answer=None();
-     end end
+     count=2,
+     answer=None()
+     end end,
     case answer of
-     Some(value) -> begin return Some(value+count); end;
-     None -> begin return Some(count); end
+     Some(value) -> begin return Some(value+count) end;
+     None -> begin return Some(count) end
     end
-   }
+   .
   "#).unwrap();
   let functions=lower(&ast).unwrap();
   let merges=functions[0].blocks.iter()
@@ -2240,11 +2254,11 @@ mod tests{
  #[test]
  fn only_one_fallthrough_if_branch_needs_no_phi(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    count:i64=1;
-    if true -> begin return Some(4); end; _ -> begin count=8; end end
-    return Some(count);
-   }
+   main():Option<i64> ->
+    count:i64=1,
+    if true -> begin return Some(4) end; _ -> begin count=8 end end,
+    return Some(count)
+   .
   "#).unwrap();
   let f=lower(&ast).unwrap();
   assert!(!f[0].blocks.iter().flat_map(|b|&b.operations)
@@ -2253,11 +2267,11 @@ mod tests{
  #[test]
  fn lexical_block_assignment_updates_existing_local(){
   let ast=parse(r#"
-   fn main()->Option<i64>{
-    count:i64=1;
-    {count+=3;}
-    return Some(count);
-   }
+   main():Option<i64> ->
+    count:i64=1,
+    {count+=3},
+    return Some(count)
+   .
   "#).unwrap();
   let f=lower(&ast).unwrap();
   assert!(f[0].blocks.iter().flat_map(|b|&b.operations)
@@ -2341,18 +2355,18 @@ mod tests{
  #[test]
  fn contextual_sum_constructor_can_be_matched_directly(){
   let source=r#"
-   fn opt()->Option<i64>{
+   opt():Option<i64> ->
     case Some(3) of
-     Some(value) -> begin return Some(value+1); end;
-     None -> begin return None(); end
+     Some(value) -> begin return Some(value+1) end;
+     None -> begin return None() end
     end
-   }
-   fn res()->Result<i64,bool>{
+   .
+   res():Result<i64,bool> ->
     case Err(false) of
-     Ok(value) -> begin return Ok(value); end;
-     Err(reason) -> begin return Err(reason); end
+     Ok(value) -> begin return Ok(value) end;
+     Err(reason) -> begin return Err(reason) end
     end
-   }
+   .
   "#;
   let functions=lower(&parse(source).unwrap()).unwrap();
   assert_eq!(functions.len(),2);
@@ -2366,9 +2380,9 @@ mod tests{
  #[test]
  fn contextual_constructor_matching_rejects_untyped_or_wrong_family(){
   for src in [
-   "fn f()->i64{case Some(1) of Some(n) -> begin return n; end; None -> begin return 0; end end}",
-   "fn f()->Result<i64,bool>{case Some(1) of Some(n) -> begin return Ok(n); end; None -> begin return Err(true); end end}",
-   "fn f()->Option<i64>{case Err(false) of Ok(n) -> begin return Some(n); end; Err(e) -> begin return None(); end end}"
+   "f():i64 -> case Some(1) of Some(n) -> begin return n end; None -> begin return 0 end end.",
+   "f():Result<i64,bool> -> case Some(1) of Some(n) -> begin return Ok(n) end; None -> begin return Err(true) end end.",
+   "f():Option<i64> -> case Err(false) of Ok(n) -> begin return Some(n) end; Err(e) -> begin return None() end end."
   ]{
    assert!(lower(&parse(src).unwrap()).is_err(),"accepted: {src}");
   }
@@ -2376,19 +2390,18 @@ mod tests{
  #[test]
  fn exhaustive_tagged_match_payload_extractions_have_dominating_proofs(){
   let ast=parse(r#"
-    fn choose(x:Option<i64>)->Option<i64>{
-      case x of Some(n) -> begin return Some(n); end; None -> begin return None(); end end
-    }
-    fn check(x:Result<i64,bool>)->Result<i64,bool>{
-      case x of Ok(n) -> begin return Ok(n); end; Err(e) -> begin return Err(e); end end
-    }
+    choose(x:Option<i64>):Option<i64> ->
+      case x of Some(n) -> begin return Some(n) end; None -> begin return None() end end
+    .
+    check(x:Result<i64,bool>):Result<i64,bool> ->
+      case x of Ok(n) -> begin return Ok(n) end; Err(e) -> begin return Err(e) end end
+    .
   "#).unwrap();
   assert!(lower(&ast).is_ok());
  }
  #[test]
  fn result_try_creates_early_return_and_success_payload_edges(){
-  let source="fn read()->Result<i64,bool>{return Ok(7);} \
-   fn compute()->Result<i64,bool>{n:i64=read()?;return Ok(n+1);}";
+  let source="read():Result<i64,bool> -> return Ok(7). compute():Result<i64,bool> -> n:i64=read()?,return Ok(n+1).";
   let functions=lower(&parse(source).unwrap()).unwrap();
   let compute=functions.iter().find(|f|f.name=="compute").unwrap();
   assert!(compute.blocks.len()>=3);
@@ -2400,11 +2413,7 @@ mod tests{
  #[test]
  fn signed_unsigned_division_and_integer_order_are_typed(){
   let ast=celc_parser::parse(
-   "fn ratio(a:i64,b:i64)->i64{return a/b;} \
-    fn positive(a:i64,b:i64)->bool{return a>b;} \
-    fn main()->Result<i64,bool>{ \
-      if positive(8,4) -> begin return Ok(ratio(8,4)); end end  \
-      return Err(true);}"
+   "ratio(a:i64,b:i64):i64 -> return a/b. positive(a:i64,b:i64):bool -> return a>b. main():Result<i64,bool> -> if positive(8,4) -> begin return Ok(ratio(8,4)) end end,  return Err(true)."
   ).unwrap();
   let mir=lower(&ast).unwrap();
   assert!(mir.iter().flat_map(|f|&f.blocks)
@@ -2416,8 +2425,7 @@ mod tests{
  }
  #[test]
  fn checked_arithmetic_and_boolean_equality_remain_typed_before_llvm(){
-  let source="fn main()->Result<i64,bool>{ \
-   if 4==4  -> begin return Ok((7*3)-9); end; _ -> begin return Err(true); end end  }";
+  let source="main():Result<i64,bool> -> if 4==4  -> begin return Ok((7*3)-9) end; _ -> begin return Err(true) end end  .";
   let functions=lower(&parse(source).unwrap()).unwrap();
   let operations=functions[0].blocks.iter()
    .flat_map(|b|&b.operations).collect::<Vec<_>>();
@@ -2427,7 +2435,7 @@ mod tests{
  }
  #[test]
  fn contextual_constructor_try_preserves_family_and_early_return(){
-  let src="fn main()->Option<i64>{n:i64=(Some(3))?;return Some(n+2);}";
+  let src="main():Option<i64> -> n:i64=(Some(3))?,return Some(n+2).";
   let mir=lower(&parse(src).unwrap()).unwrap();
   assert!(mir[0].blocks.iter().any(|b|
    matches!(b.exit,Some(Exit::Branch{..}))));
@@ -2436,9 +2444,7 @@ mod tests{
  }
  #[test]
  fn option_propagates_none_without_integer_sentinel(){
-  let source="fn read(flag:bool)->Option<i64>{ \
-   if flag -> begin return Some(8); end; _ -> begin return None(); end end } \
-   fn call(flag:bool)->Option<i64>{n:i64=read(flag)?;return Some(n);}";
+  let source="read(flag:bool):Option<i64> -> if flag -> begin return Some(8) end; _ -> begin return None() end end . call(flag:bool):Option<i64> -> n:i64=read(flag)?,return Some(n).";
   let functions=lower(&parse(source).unwrap()).unwrap();
   assert_eq!(functions.len(),2);
   assert!(functions[1].blocks.iter().flat_map(|b|&b.operations).any(|o|
@@ -2447,10 +2453,7 @@ mod tests{
  #[test]
  fn tagged_match_evaluates_sum_call_once_and_joins_nonreturning_arms(){
   let source=
-   "fn fetch()->Option<i64>{return Some(4);} \
-    fn main()->Option<i64>{ \
-      case fetch() of Some(n) -> begin x:i64=n+1; end; None -> begin end end \
-      return Some(8);}";
+   "fetch():Option<i64> -> return Some(4). main():Option<i64> -> case fetch() of Some(n) -> begin x:i64=n+1 end; None -> begin end end, return Some(8).";
   let f=lower(&parse(source).unwrap()).unwrap();
   let main=f.iter().find(|f|f.name=="main").unwrap();
   assert_eq!(main.blocks.iter().flat_map(|b|&b.operations)
@@ -2462,30 +2465,26 @@ mod tests{
  #[test]
  fn tagged_match_never_exposes_extracted_payload_after_join(){
   let source=
-   "fn f(input:Option<i64>)->Option<i64>{ \
-    case input of Some(value) -> begin end; None -> begin end end \
-    return Some(value);}";
+   "f(input:Option<i64>):Option<i64> -> case input of Some(value) -> begin end; None -> begin end end, return Some(value).";
   assert!(lower(&parse(source).unwrap()).is_err());
  }
  #[test]
  fn ignored_variant_payloads_skip_native_extraction(){
   let source=
-   "fn f(input:Result<i64,bool>)->Result<i64,bool>{ \
-    case input of Ok(_) -> begin return Ok(10); end; Err(_) -> begin return Err(false); end end}";
+   "f(input:Result<i64,bool>):Result<i64,bool> -> case input of Ok(_) -> begin return Ok(10) end; Err(_) -> begin return Err(false) end end.";
   let functions=lower(&parse(source).unwrap()).unwrap();
   assert!(functions[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::IsTag{..})));
   assert!(!functions[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::Payload{..})));
   let wrong=
-   "fn f(input:Option<i64>)->Option<i64>{ \
-    case input of Some(_) -> begin return Some(_); end; None -> begin return None(); end end}";
+   "f(input:Option<i64>):Option<i64> -> case input of Some(_) -> begin return Some(_) end; None -> begin return None() end end.";
   assert!(lower(&parse(wrong).unwrap()).is_err());
  }
  #[test]
  fn tagged_sum_match_extracts_typed_payloads_and_exhaustive_variants(){
   let program=parse(
-   "fn opt(input:Option<i64>)->Option<i64>{     case input of Some(x) -> begin return Some(x+1); end; None() -> begin return None(); end end}     fn res(input:Result<i64,bool>)->Result<i64,bool>{     case input of Ok(value) -> begin return Ok(value); end;     Err(reason) -> begin return Err(reason); end end}"
+   "opt(input:Option<i64>):Option<i64> ->     case input of Some(x) -> begin return Some(x+1) end; None() -> begin return None() end end.     res(input:Result<i64,bool>):Result<i64,bool> ->     case input of Ok(value) -> begin return Ok(value) end;     Err(reason) -> begin return Err(reason) end end."
   ).unwrap();
   let functions=lower(&program).unwrap();
   assert_eq!(functions.len(),2);
@@ -2499,11 +2498,11 @@ mod tests{
  #[test]
  fn tagged_sum_match_rejects_incomplete_duplicate_and_wrong_family(){
   for src in [
-   "fn f(x:Option<i64>)->Option<i64>{case x of Some(n) -> begin return Some(n); end end}",
-   "fn f(x:Option<i64>)->Option<i64>{case x of Ok(n) -> begin return Some(n); end; _ -> begin return None(); end end}",
-   "fn f(x:Option<i64>)->Option<i64>{case x of Some(n) -> begin return Some(n); end; Some(m) -> begin return Some(m); end; None() -> begin return None(); end end}",
-   "fn f(x:Option<i64>)->Option<i64>{case x of Some(n) -> begin return Some(n); end; None() -> begin return None(); end; _ -> begin return None(); end end}",
-   "fn f(x:Result<i64,bool>)->Result<i64,bool>{case x of Err(b) -> begin return Err(b); end; _ -> begin return Ok(0); end end return Ok(b);}",
+   "f(x:Option<i64>):Option<i64> -> case x of Some(n) -> begin return Some(n) end end.",
+   "f(x:Option<i64>):Option<i64> -> case x of Ok(n) -> begin return Some(n) end; _ -> begin return None() end end.",
+   "f(x:Option<i64>):Option<i64> -> case x of Some(n) -> begin return Some(n) end; Some(m) -> begin return Some(m) end; None() -> begin return None() end end.",
+   "f(x:Option<i64>):Option<i64> -> case x of Some(n) -> begin return Some(n) end; None() -> begin return None() end; _ -> begin return None() end end.",
+   "f(x:Result<i64,bool>):Result<i64,bool> -> case x of Err(b) -> begin return Err(b) end; _ -> begin return Ok(0) end end, return Ok(b).",
   ]{
    assert!(lower(&parse(src).unwrap()).is_err(),"invalid match: {src}");
   }
@@ -2511,13 +2510,7 @@ mod tests{
  #[test]
  fn tagged_match_accepts_exhaustive_boolean_and_integer_wildcard(){
   let source=
-   "fn classify(v:i64)->Result<i64,bool>{ \
-      case v of 1 -> begin return Ok(2); end; \
-                2 -> begin return Ok(3); end; \
-                _ -> begin return Ok(4); end end } \
-    fn main()->Result<i64,bool>{ \
-      n:i64=classify(1)?; \
-      case n of 2 -> begin return Ok(n); end; _ -> begin return Err(true); end end}";
+   "classify(v:i64):Result<i64,bool> -> case v of 1 -> begin return Ok(2) end; 2 -> begin return Ok(3) end; _ -> begin return Ok(4) end end . main():Result<i64,bool> -> n:i64=classify(1)?, case n of 2 -> begin return Ok(n) end; _ -> begin return Err(true) end end.";
   let lowered=lower(&celc_parser::parse(source).unwrap()).unwrap();
   assert!(lowered.iter().any(|f|f.name=="main"));
   assert!(lowered.iter().flat_map(|f|&f.blocks).any(|b|
@@ -2526,26 +2519,22 @@ mod tests{
  #[test]
  fn tagged_match_joins_branch_fallthrough_without_leaking_arm_locals(){
   let source=
-   "fn main()->Option<i64>{x:i64=4; \
-      case x of 1 -> begin y:i64=1; end; \
-                _ -> begin z:i64=2; end end \
-      return Some(x+1);}";
+   "main():Option<i64> -> x:i64=4, case x of 1 -> begin y:i64=1 end; _ -> begin z:i64=2 end end, return Some(x+1).";
   let f=lower(&celc_parser::parse(source).unwrap()).unwrap();
   assert!(f[0].blocks.iter().any(|b|matches!(b.exit,Some(Exit::Jump(_)))));
   let bad=
-   "fn main()->Option<i64>{x:i64=1; \
-      case x of 1 -> begin y:i64=2; end; _ -> begin end end return Some(y);}";
+   "main():Option<i64> -> x:i64=1, case x of 1 -> begin y:i64=2 end; _ -> begin end end, return Some(y).";
   assert!(lower(&celc_parser::parse(bad).unwrap()).is_err());
  }
  #[test]
  fn tagged_match_rejects_duplicates_and_nonexhaustive_arms(){
   let invalid=[
-   "fn main()->Option<i64>{case true of true -> begin return Some(1); end end}",
-   "fn main()->Option<i64>{case 3 of 3 -> begin return Some(1); end end}",
-   "fn main()->Option<i64>{case true of true -> begin return Some(1); end; true -> begin return Some(2); end; _ -> begin return None(); end end}",
-   "fn main()->Option<i64>{case 2 of _ -> begin return Some(3); end; 1 -> begin return None(); end end}",
-   "fn main()->Option<i64>{case true of true -> begin return Some(1); end; false -> begin return None(); end; _ -> begin return Some(3); end end}",
-   "fn main()->Option<i64>{case false of false -> begin return Some(1); end; true -> begin return None(); end; _ -> begin return Some(3); end end}",
+   "main():Option<i64> -> case true of true -> begin return Some(1) end end.",
+   "main():Option<i64> -> case 3 of 3 -> begin return Some(1) end end.",
+   "main():Option<i64> -> case true of true -> begin return Some(1) end; true -> begin return Some(2) end; _ -> begin return None() end end.",
+   "main():Option<i64> -> case 2 of _ -> begin return Some(3) end; 1 -> begin return None() end end.",
+   "main():Option<i64> -> case true of true -> begin return Some(1) end; false -> begin return None() end; _ -> begin return Some(3) end end.",
+   "main():Option<i64> -> case false of false -> begin return Some(1) end; true -> begin return None() end; _ -> begin return Some(3) end end.",
   ];
   for src in invalid{
    assert!(lower(&celc_parser::parse(src).unwrap()).is_err(),
@@ -2555,9 +2544,7 @@ mod tests{
  #[test]
  fn tagged_if_join_allows_following_code_without_cross_branch_registers(){
   let source=
-   "fn main()->Result<i64,bool>{base:i64=2; \
-    if base==1  -> begin local:i64=5; end;   _ -> begin other:i64=6; end end  \
-    return Ok(base+3);}";
+   "main():Result<i64,bool> -> base:i64=2, if base==1  -> begin local:i64=5 end;   _ -> begin other:i64=6 end end,  return Ok(base+3).";
   let mir=lower(&celc_parser::parse(source).unwrap()).unwrap();
   assert!(mir[0].blocks.iter().any(|b|
    matches!(b.exit,Some(Exit::Jump(_)))));
@@ -2568,42 +2555,38 @@ mod tests{
  #[test]
  fn tagged_if_supports_one_early_return_and_one_fallthrough(){
   let source=
-   "fn main()->Option<i64>{if false -> begin return None(); end end  \
-    n:i64=8;return Some(n);}";
+   "main():Option<i64> -> if false -> begin return None() end end,  n:i64=8,return Some(n).";
   let funcs=lower(&celc_parser::parse(source).unwrap()).unwrap();
   assert!(funcs[0].blocks.iter().any(|b|
    matches!(b.exit,Some(Exit::Jump(_)))));
  }
  #[test]
  fn lexical_block_local_does_not_escape_into_function_return(){
-  let src="fn main()->Option<i64>{{x:i64=7;}return Some(x);}";
+  let src="main():Option<i64> -> {x:i64=7},return Some(x).";
   assert!(lower(&celc_parser::parse(src).unwrap()).is_err());
  }
  #[test]
  fn tagged_branch_local_must_not_escape_join(){
   let source=
-   "fn main()->Option<i64>{if true -> begin x:i64=7; end end  \
-    return Some(x);}";
+   "main():Option<i64> -> if true -> begin x:i64=7 end end,  return Some(x).";
   assert!(lower(&celc_parser::parse(source).unwrap()).is_err());
  }
  #[test]
  fn unreachable_code_after_exhaustive_tagged_if_is_rejected(){
-  let src="fn main()->Option<i64>{if true -> begin return Some(1); end; _ -> begin return None(); end end return Some(2);}";
+  let src="main():Option<i64> -> if true -> begin return Some(1) end; _ -> begin return None() end end, return Some(2).";
   assert!(lower(&parse(src).unwrap()).is_err());
  }
  #[test]
  fn tagged_mir_rejects_intrinsic_function_name_shadowing(){
   let ast=parse(
-   "fn Ok(v:i64)->Result<i64,bool>{return Err(true);} \
-    fn main()->Result<i64,bool>{return Ok(7);}"
+   "Ok(v:i64):Result<i64,bool> -> return Err(true). main():Result<i64,bool> -> return Ok(7)."
   ).unwrap();
   assert!(lower(&ast).is_err());
  }
  #[test]
  fn verifier_rejects_undefined_register_and_cross_branch_use(){
   let ast=parse(
-   "fn read()->Result<i64,bool>{return Ok(7);} \
-    fn main()->Result<i64,bool>{n:i64=read()?;return Ok(n);}"
+   "read():Result<i64,bool> -> return Ok(7). main():Result<i64,bool> -> n:i64=read()?,return Ok(n)."
   ).unwrap();
   let functions=lower(&ast).unwrap();
   let mut sigs=HashMap::new();
@@ -2641,8 +2624,7 @@ mod tests{
  }
  #[test]
  fn verifier_rejects_wrong_tagged_call_and_variant_without_sentinel_fallback(){
-  let program=parse("fn get()->Option<i64>{return Some(2);} \
-   fn main()->Option<i64>{v:i64=get()?;return Some(v);}")
+  let program=parse("get():Option<i64> -> return Some(2). main():Option<i64> -> v:i64=get()?,return Some(v).")
    .unwrap();
   let mut lowered=lower(&program).unwrap();
   let mut signatures=HashMap::new();
@@ -2659,11 +2641,7 @@ mod tests{
  #[test]
  fn mixed_scalar_and_tagged_function_calls_have_exact_mir_kinds(){
   let source=
-   "fn add(x:i64,y:i64)->i64{return x+y;} \
-    fn twice(x:i64)->i64{return add(x,x);} \
-    fn load()->Result<i64,bool>{return Ok(twice(21));} \
-    fn main()->Result<i64,bool>{ \
-     n:i64=load()?;return Ok(add(n,1));}";
+   "add(x:i64,y:i64):i64 -> return x+y. twice(x:i64):i64 -> return add(x,x). load():Result<i64,bool> -> return Ok(twice(21)). main():Result<i64,bool> -> n:i64=load()?,return Ok(add(n,1)).";
   let functions=lower(&celc_parser::parse(source).unwrap()).unwrap();
   let add=functions.iter().find(|f|f.name=="add").unwrap();
   assert_eq!(add.signature.result,Kind::Scalar(Scalar::I64));
@@ -2677,21 +2655,16 @@ mod tests{
  #[test]
  fn scalar_main_may_consume_tagged_helper_via_explicit_result_branch(){
   let source=
-   "fn id(x:i64)->i64{return x;} \
-    fn main()->Result<i64,bool>{return Ok(id(7));}";
+   "id(x:i64):i64 -> return x. main():Result<i64,bool> -> return Ok(id(7)).";
   assert!(lower(&celc_parser::parse(source).unwrap()).is_ok());
  }
  #[test]
  fn heterogeneous_calls_reject_implicit_sum_unwrap_and_try_in_scalar_function(){
   for source in [
-   "fn read()->Result<i64,bool>{return Ok(9);} \
-    fn main()->i64{return read();}",
-   "fn read()->Result<i64,bool>{return Ok(9);} \
-    fn main()->i64{n:i64=read()?;return n;}",
-   "fn read()->Option<i64>{return Some(3);} \
-    fn main()->Result<i64,bool>{return Ok(read());}",
-   "fn read()->Result<i64,bool>{return Ok(9);} \
-    fn main()->Result<i64,bool>{n:bool=read();return Ok(1);}",
+   "read():Result<i64,bool> -> return Ok(9). main():i64 -> return read().",
+   "read():Result<i64,bool> -> return Ok(9). main():i64 -> n:i64=read()?,return n.",
+   "read():Option<i64> -> return Some(3). main():Result<i64,bool> -> return Ok(read()).",
+   "read():Result<i64,bool> -> return Ok(9). main():Result<i64,bool> -> n:bool=read(),return Ok(1).",
   ]{
    let program=celc_parser::parse(source).unwrap();
    assert!(lower(&program).is_err(),
@@ -2701,8 +2674,7 @@ mod tests{
  #[test]
  fn scalar_function_may_forward_tagged_parameter_without_unwrapping(){
   let source=
-   "fn scalar(value:Option<i64>)->i64{return 7;} \
-    fn main()->Option<i64>{return Some(scalar(None()));}";
+   "scalar(value:Option<i64>):i64 -> return 7. main():Option<i64> -> return Some(scalar(None())).";
   let functions=lower(&celc_parser::parse(source).unwrap()).unwrap();
   let scalar=functions.iter().find(|f|f.name=="scalar").unwrap();
   assert_eq!(scalar.signature.result,Kind::Scalar(Scalar::I64));
@@ -2713,12 +2685,7 @@ mod tests{
  #[test]
  fn tagged_sum_values_can_be_locals_parameters_and_direct_returns(){
   let ast=parse(
-   "fn read()->Result<i64,bool>{return Ok(7);} \
-    fn forward(value:Result<i64,bool>)->Result<i64,bool>{return value;} \
-    fn main()->Result<i64,bool>{ \
-      initial:Result<i64,bool>=read(); \
-      copied:Result<i64,bool>=forward(initial); \
-      n:i64=copied?;return Ok(n+2);}"
+   "read():Result<i64,bool> -> return Ok(7). forward(value:Result<i64,bool>):Result<i64,bool> -> return value. main():Result<i64,bool> -> initial:Result<i64,bool>=read(), copied:Result<i64,bool>=forward(initial), n:i64=copied?,return Ok(n+2)."
   ).unwrap();
   let funcs=lower(&ast).unwrap();
   let f=funcs.iter().find(|f|f.name=="forward").unwrap();
@@ -2733,12 +2700,10 @@ mod tests{
  #[test]
  fn tagged_variant_as_argument_and_local_mismatch_fail_closed(){
   for source in [
-   "fn f(x:Option<i64>)->Option<i64>{return x;} \
-    fn main()->Option<i64>{return f(Ok(3));}",
-   "fn f(x:Result<i64,bool>)->Result<i64,bool>{return x;} \
-    fn main()->Result<i64,bool>{return f(Err(3));}",
-   "fn main()->Option<i64>{x:Result<i64,bool>=Some(3);return None();}",
-   "fn main()->Result<i64,bool>{n:i64=3;return n;}",
+   "f(x:Option<i64>):Option<i64> -> return x. main():Option<i64> -> return f(Ok(3)).",
+   "f(x:Result<i64,bool>):Result<i64,bool> -> return x. main():Result<i64,bool> -> return f(Err(3)).",
+   "main():Option<i64> -> x:Result<i64,bool>=Some(3),return None().",
+   "main():Result<i64,bool> -> n:i64=3,return n.",
   ]{
    assert!(lower(&parse(source).unwrap()).is_err(),
     "invalid sum argument/local accepted: {source}");
@@ -2746,7 +2711,7 @@ mod tests{
  }
  #[test]
  fn integer_assignment_remains_supported_in_tagged_mir(){
-  let src="fn main()->Result<i64,bool>{n:i64=2; n+=3;return Ok(n);}";
+  let src="main():Result<i64,bool> -> n:i64=2, n+=3,return Ok(n).";
   let result=lower(&parse(src).unwrap()).unwrap();
   assert!(result[0].blocks.iter().flat_map(|b|&b.operations)
    .any(|op|matches!(op,Op::Add{..})));
@@ -2754,11 +2719,9 @@ mod tests{
  #[test]
  fn mismatch_or_unsupported_expression_fails_closed(){
   for src in [
-   "fn a()->Result<i64,bool>{return Ok(1);} \
-    fn b()->Result<i64,i64>{n:i64=a()?;return Ok(n);}",
-   "fn a()->Option<i64>{return Some(1);} \
-    fn b()->Result<i64,bool>{n:i64=a()?;return Ok(n);}",
-   "fn main()->Result<i64,bool>{n:Option<i64>=None(); n+=Some(3);return Ok(5);}",
+   "a():Result<i64,bool> -> return Ok(1). b():Result<i64,i64> -> n:i64=a()?,return Ok(n).",
+   "a():Option<i64> -> return Some(1). b():Result<i64,bool> -> n:i64=a()?,return Ok(n).",
+   "main():Result<i64,bool> -> n:Option<i64>=None(), n+=Some(3),return Ok(5).",
   ]{
    assert!(lower(&parse(src).unwrap()).is_err(),"{src}");
   }

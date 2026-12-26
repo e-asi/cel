@@ -984,28 +984,124 @@ impl ServerState {
         let mut ranges = Vec::new();
         let mut brace_stack: Vec<usize> = Vec::new();
         let mut kw_stack: Vec<usize> = Vec::new();
+        let mut paren_depth: usize = 0;
+        let mut decl_arrow_stack: Vec<Option<usize>> = vec![None];
 
         if let Ok(tokens) = celc_lexer::tokenize(text) {
-            for tok in &tokens {
+            let is_decl_terminator_dot = |dot_idx: usize| -> bool {
+                let Some(next) = tokens.get(dot_idx + 1) else {
+                    return true;
+                };
+                if next.kind == celc_lexer::Kind::Eof {
+                    return true;
+                }
+                let next_raw = &text[next.span.clone()];
+                if matches!(
+                    next_raw,
+                    "}" | "module" | "import" | "export" | "export_all" | "behaviour"
+                        | "const" | "type" | "struct" | "enum" | "trait" | "impl"
+                        | "actor" | "async" | "macro"
+                ) {
+                    return true;
+                }
+                if matches!(next.kind, celc_lexer::Kind::Ident(_)) {
+                    let mut j = dot_idx + 2;
+                    if tokens.get(j).is_some_and(|t| &text[t.span.clone()] == "<") {
+                        let mut ad = 1usize;
+                        j += 1;
+                        while let Some(t) = tokens.get(j) {
+                            if t.kind == celc_lexer::Kind::Eof {
+                                break;
+                            }
+                            match &text[t.span.clone()] {
+                                "<" => ad += 1,
+                                ">" => {
+                                    ad -= 1;
+                                    if ad == 0 {
+                                        j += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                    }
+                    if tokens.get(j).is_some_and(|t| &text[t.span.clone()] == "(") {
+                        let mut pd = 1usize;
+                        j += 1;
+                        while let Some(t) = tokens.get(j) {
+                            if t.kind == celc_lexer::Kind::Eof {
+                                break;
+                            }
+                            match &text[t.span.clone()] {
+                                "(" => pd += 1,
+                                ")" => {
+                                    pd -= 1;
+                                    if pd == 0 {
+                                        j += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        if let Some(after) = tokens.get(j) {
+                            if after.kind != celc_lexer::Kind::Eof
+                                && matches!(&text[after.span.clone()], ":" | "->" | "when")
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            };
+
+            for (idx, tok) in tokens.iter().enumerate() {
                 if tok.kind == celc_lexer::Kind::Eof {
                     break;
                 }
                 let raw = &text[tok.span.clone()];
                 let (line, _) = line_index.offset_to_position(text, tok.span.start);
                 match raw {
-                    "{" => brace_stack.push(line),
+                    "(" | "[" => paren_depth += 1,
+                    ")" | "]" => paren_depth = paren_depth.saturating_sub(1),
+                    "{" => {
+                        brace_stack.push(line);
+                        decl_arrow_stack.push(None);
+                    }
                     "}" => {
+                        decl_arrow_stack.pop();
+                        if decl_arrow_stack.is_empty() {
+                            decl_arrow_stack.push(None);
+                        }
                         if let Some(start) = brace_stack.pop() {
                             if line > start {
                                 ranges.push(json!({ "startLine": start, "endLine": line, "kind": "region" }));
                             }
                         }
                     }
-                    "case" | "if" | "begin" | "receive" | "maybe" | "select" => kw_stack.push(line),
+                    "case" | "if" | "begin" | "receive" | "maybe" | "select" | "fn" => kw_stack.push(line),
                     "end" => {
                         if let Some(start) = kw_stack.pop() {
                             if line > start {
                                 ranges.push(json!({ "startLine": start, "endLine": line, "kind": "region" }));
+                            }
+                        }
+                    }
+                    "->" if paren_depth == 0 && kw_stack.is_empty() => {
+                        if let Some(slot) = decl_arrow_stack.last_mut() {
+                            slot.get_or_insert(line);
+                        }
+                    }
+                    "." if paren_depth == 0 && kw_stack.is_empty() && is_decl_terminator_dot(idx) => {
+                        if let Some(slot) = decl_arrow_stack.last_mut() {
+                            if let Some(start) = slot.take() {
+                                if line > start {
+                                    ranges.push(json!({ "startLine": start, "endLine": line, "kind": "region" }));
+                                }
                             }
                         }
                     }
@@ -1071,6 +1167,7 @@ impl ServerState {
                 celc_lexer::Kind::Integer(_)
                 | celc_lexer::Kind::UnsignedInteger(_)
                 | celc_lexer::Kind::WideInteger(_)
+                | celc_lexer::Kind::TypedInteger { .. }
                 | celc_lexer::Kind::Float(_) => (4, 0),
                 celc_lexer::Kind::String(_)
                 | celc_lexer::Kind::Char(_)
@@ -1163,6 +1260,8 @@ impl ServerState {
             let inferred: Option<&str> = match &rhs.kind {
                 celc_lexer::Kind::Integer(_) => Some("i64"),
                 celc_lexer::Kind::UnsignedInteger(_) => Some("u64"),
+                celc_lexer::Kind::WideInteger(_) => Some("u128"),
+                celc_lexer::Kind::TypedInteger { suffix, .. } => Some(*suffix),
                 celc_lexer::Kind::Float(_) => Some("f64"),
                 celc_lexer::Kind::String(_) => Some("String"),
                 celc_lexer::Kind::Char(_) => Some("char"),
@@ -1967,7 +2066,7 @@ mod tests {
         let root_uri = path_to_uri(&dir);
 
         let broken_src = "module main.\nmain(): u64 -> (1 + .\n";
-        let valid_src = "module main.\nimport std.math;\nimport helper;\nlocal_fn(a: u64): u64 -> a.\nmain(): u64 -> helper:add_one(local_fn(1)).\n";
+        let valid_src = "module main.\nimport std.math.\nimport helper.\nlocal_fn(a: u64): u64 -> a.\nmain(): u64 -> helper:add_one(local_fn(1)).\n";
         let comp_src = "module main.\nimport std.math;\nimport helper;\nmain(): u64 -> helper:add\n";
 
         let mut input = Vec::new();
@@ -2354,7 +2453,7 @@ mod tests {
 
         // codeAction + foldingRange + inlayHint on a legacy/multiline document
         let uri2 = "file:///p13_adv.cer";
-        let src2 = "// line 1\n// line 2\nmodule demo;\nfn f() -> i64 {\n    x = 42;\n    return x;\n}\n";
+        let src2 = "// line 1\n// line 2\nmodule demo;\nf(): i64 ->\n    x = 42,\n    return x\n.\n";
         state.handle_message(json!({
             "jsonrpc": "2.0", "method": "textDocument/didOpen",
             "params": { "textDocument": { "uri": uri2, "text": src2 } }

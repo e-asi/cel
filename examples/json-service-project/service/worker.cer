@@ -1,6 +1,6 @@
-module service.worker;
-import domain.counter;
-import protocol.json;
+module service.worker.
+import domain.counter.
+import protocol.json.
 
 actor Worker {
     Run(listener:u64,counter:ActorRef<Counter>,connections:u64,lines:bool) ->
@@ -17,14 +17,14 @@ actor Worker {
                   _ ->  incoming=tcp:recv_packet(socket, tcp::Packet::Packet4, 4096)  end,
                 packet:Binary=<<>>,
                 case incoming of
-                    Ok(value) -> begin case value of Some(bytes) -> packet=bytes; None -> begin break; end end end;
-                    Err(error) -> begin break; end
+                    Ok(value) -> begin case value of Some(bytes) -> packet=bytes; None -> begin break end end end;
+                    Err(error) -> begin break end
                 end,
                 reply:Binary=protocol::json::respond(packet,counter),
                 sent:Result<u64,String>=Ok(0),
                 if lines  ->  sent=tcp:send_packet(socket, tcp::Packet::Line, reply) ;
                   _ ->  sent=tcp:send_packet(socket, tcp::Packet::Packet4, reply)  end,
-                case sent of Ok(count) -> begin end; Err(error) -> begin break; end end
+                case sent of Ok(count) -> begin end; Err(error) -> begin break end end
             },
             tcp:close(socket)
         }.

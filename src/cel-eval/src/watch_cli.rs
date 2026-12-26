@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn port_subsystem_enforces_allowlist_and_line_echo_round_trip() {
         let src = r#"
-import port;
+import port.
 async main(): Result<Binary, String> ->
     args: Vec<String> = vec:new(),
     case await port:open_line("cat", args) of
@@ -287,7 +287,7 @@ async main(): Result<Binary, String> ->
     #[test]
     fn std_test_diff_stacktrace_and_property_helper_work() {
         let src = r#"
-import test;
+import test.
 prop_id(x: i64): bool -> (x + 0) == x.
 main(): Result<bool, String> ->
     case test:for_all_i64(42, 20, -100, 100, fn_ref(prop_id), "identity") of

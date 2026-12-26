@@ -17,10 +17,10 @@ accumulate(limit:i64): i64 ->
     total=0,
     while count<limit {
         count+=1,
-        if count==2  -> begin  continue;  end end,
+        if count==2  -> begin  continue  end end,
         value=choose(count<3),
         total+=value,
-        if total>10  -> begin  break;  end end
+        if total>10  -> begin  break  end end
     },
     total.
 

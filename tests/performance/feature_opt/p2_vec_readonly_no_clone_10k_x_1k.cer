@@ -1,14 +1,14 @@
-fn inspect_vec(v: Vec<i64>) -> u64 { return len(v); }
-fn main() -> i64 {
-    v: Vec<i64> = vec:new();
-    k = 0;
-    while k < 1000 { vec:push(v, k), k = k + 1 }
-    acc: u64 = 0;
-    i = 0;
+inspect_vec(v: Vec<i64>): u64 -> return len(v) .
+main(): i64 ->
+    v: Vec<i64> = vec:new(),
+    k = 0,
+    while k < 1000 { vec:push(v, k), k = k + 1 },
+    acc: u64 = 0,
+    i = 0,
     while i < 10000 {
         acc = acc + inspect_vec(v),
         i = i + 1
-    }
-    if acc == 10000000 -> begin return 10000000; end end;
-    return 0;
-}
+    },
+    if acc == 10000000 -> begin return 10000000 end end,
+    return 0
+.

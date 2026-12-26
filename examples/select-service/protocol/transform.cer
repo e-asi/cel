@@ -1,4 +1,4 @@
-module protocol.transform;
+module protocol.transform.
 export [parse/1, encode/1, parser/0, configured_encode/2].
 
 parse(text:String): Result<Json,String> ->

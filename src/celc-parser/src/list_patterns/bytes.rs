@@ -223,7 +223,7 @@ impl Parser<'_> {
                         prefix.extend(raw.iter().copied().map(BytePattern::Literal));
                         segments.push(MatchSegment::LiteralBytes(raw));
                     }
-                    Kind::Float(_) | Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) | Kind::Symbol("-") => {
+                    Kind::Float(_) | Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) | Kind::TypedInteger { .. } | Kind::Symbol("-") => {
                         let neg = self.eat("-");
                         if let Kind::Float(raw_float) = self.current().kind.clone() {
                             self.advance();
@@ -265,6 +265,25 @@ impl Parser<'_> {
                                     }
                                 } else {
                                     (v as i64, Some(v))
+                                }
+                            }
+                            Kind::TypedInteger { value, suffix } => {
+                                self.advance();
+                                if neg && suffix.starts_with('u') {
+                                    return self.fail("cannot negate unsigned integer literal in binary pattern");
+                                }
+                                if neg {
+                                    if value == (1u128 << 63) {
+                                        (i64::MIN, None)
+                                    } else if let Ok(v) = i64::try_from(value) {
+                                        (-v, None)
+                                    } else {
+                                        return self.fail("signed integer literal out of i64 range");
+                                    }
+                                } else if let Ok(v) = u64::try_from(value) {
+                                    (v as i64, Some(v))
+                                } else {
+                                    return self.fail("integer literal out of 64-bit binary pattern range");
                                 }
                             }
                             _ => return self.fail("expected numeric literal in binary pattern"),

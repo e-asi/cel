@@ -1,39 +1,39 @@
 //! Multi-protocol benchmark workload (http2_small.cer) written against `stdlib/std`.
 
 actor H2Server {
-    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
-        session = http2:accept_timeout(listener, 5000)?;
-        i: u64 = 0;
+    async Serve(listener: u64, count: u64): Result<u64, String> ->
+        session = http2:accept_timeout(listener, 5000)?,
+        i: u64 = 0,
         while i < count {
             stream = http2:accept_request_timeout(session, 5000)?,
             req = http2:read_request(stream)?,
             headers: Vec<Binary> = vec:new(),
             _ = http2:respond_timeout(stream, 200, headers, req[2], 5000)?,
             i += 1
-        }
-        _ = http2:close(session)?;
-        return Ok(i);
-    }
+        },
+        _ = http2:close(session)?,
+        return Ok(i)
+    .
 }
-async fn main() -> Result<u64, String> {
-    listener = http2:listen("127.0.0.1:0", "", "")?;
-    addr = http2:local_addr(listener)?;
-    count: u64 = 500;
-    srv = await spawn(H2Server);
-    pending = await request(srv, H2Server::Serve(listener, count));
-    client = http2:connect_timeout(addr, "", "", 5000)?;
-    t0 = time:monotonic_ns();
-    i: u64 = 0;
+async main(): Result<u64, String> ->
+    listener = http2:listen("127.0.0.1:0", "", "")?,
+    addr = http2:local_addr(listener)?,
+    count: u64 = 500,
+    srv = await spawn(H2Server),
+    pending = await request(srv, H2Server::Serve(listener, count)),
+    client = http2:connect_timeout(addr, "", "", 5000)?,
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
     while i < count {
         fields: Vec<Binary> = vec:new(),
         reply = http2:send_request(client, "GET", "http://localhost/ping", fields, <<>>)?,
         assert(len(reply) >= 2),
         i += 1
-    }
-    elapsed_ns = time:monotonic_ns() - t0;
-    _ = http2:close(client)?;
-    _ = (await receive(pending, H2Server::Serve, 10000))?;
-    _ = http2:close(listener)?;
-    await stop(srv, H2Server);
-    return Ok(elapsed_ns);
-}
+    },
+    elapsed_ns = time:monotonic_ns() - t0,
+    _ = http2:close(client)?,
+    _ = (await receive(pending, H2Server::Serve, 10000))?,
+    _ = http2:close(listener)?,
+    await stop(srv, H2Server),
+    return Ok(elapsed_ns)
+.

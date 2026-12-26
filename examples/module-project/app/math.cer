@@ -1,4 +1,4 @@
-module app.math;
+module app.math.
 
 // Exported scalar helper. Other modules may import this explicitly.
 twice<T>(value: T): T ->

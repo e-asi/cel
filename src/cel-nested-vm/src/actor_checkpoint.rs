@@ -188,19 +188,19 @@ mod tests{
  use celc_mir::sum_layout::Value;
  fn plan()->ActorPlan{
   let source=r#"
-   module app.journal;
+   module app.journal.
    actor Journal{
     state{
-     count:u64=0
+     count:u64=0,
      last:Option<Result<u64,bool>>=None()
     }
-    on Advance(value:u64)->Option<Result<u64,bool>>{
+    Advance(value:u64):Option<Result<u64,bool>> ->
      while state.count<value{
       state.count+=1,
       state.last=Some(Ok(state.count))
-     }
-     return state.last;
-    }
+     },
+     return state.last
+    .
    }
   "#;
   ActorPlan::compile(&parse(source).unwrap(),"Journal",1).unwrap()

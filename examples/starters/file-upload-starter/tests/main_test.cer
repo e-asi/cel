@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 test_upload_quota(): Result<bool, String> ->
     r_ok = upload_service:check_quota(512, 1024),

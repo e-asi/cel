@@ -28,35 +28,31 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
     let mut rng = Rng::new(seed);
     let mut out = String::from(
         "struct Row { a: u64, b: u64, flag: bool }\n\
-         fn mix(x: u64, y: u64) -> u64 { return (x * 31 + y * 13 + 7) % 1000003; }\n\
-         fn classify(r: Row) -> Result<u64, u64> {\n\
-             if r.flag -> begin return Ok(r.a + r.b); end end\n\
-             return Err(r.a + 1);\n\
-         }\n\
-         fn unwrap_res(r: Result<u64, u64>) -> u64 {\n\
-             return case r of Ok(x) -> x; Err(e) -> e + 3 end;\n\
-         }\n\
-         fn opt_or(o: Option<u64>) -> u64 {\n\
-             return case o of Some(x) -> x; None -> 5 end;\n\
-         }\n\
-         fn slow_bump(k: u64) -> u64 {\n\
-             j: u64 = 0; t: u64 = 1;\n\
-             while j < k { t += j + 1, j += 1 }\n\
-             return t;\n\
-         }\n\
-         async fn entry(n: u64, seed: u64) -> u64 {\n",
+         mix(x: u64, y: u64): u64 -> return (x * 31 + y * 13 + 7) % 1000003.\n\
+         classify(r: Row): Result<u64, u64> ->\n\
+             if r.flag -> begin return Ok(r.a + r.b) end end,\n\
+             return Err(r.a + 1).\n\
+         unwrap_res(r: Result<u64, u64>): u64 ->\n\
+             return case r of Ok(x) -> x; Err(e) -> e + 3 end.\n\
+         opt_or(o: Option<u64>): u64 ->\n\
+             return case o of Some(x) -> x; None -> 5 end.\n\
+         slow_bump(k: u64): u64 ->\n\
+             j: u64 = 0, t: u64 = 1,\n\
+             while j < k { t += j + 1, j += 1 },\n\
+             return t.\n\
+         async entry(n: u64, seed: u64): u64 ->\n",
     );
 
     let tight_cap = rng.chance(1, 3);
     let vec_cap = if tight_cap { "2" } else { "n + 8" };
     let row_cap = if tight_cap { "2" } else { "n + 8" };
     out.push_str(&format!(
-        "  v: Vec<u64> = vec_with_capacity({vec_cap});\n\
-           rows: Vec<Row> = vec_with_capacity({row_cap});\n\
-           m: Map<u64, u64> = #{{}};\n\
-           acc: u64 = seed + 1;\n\
-           si: i64 = 3;\n\
-           i: u64 = 0;\n"
+        "  v: Vec<u64> = vec_with_capacity({vec_cap}),\n\
+           rows: Vec<Row> = vec_with_capacity({row_cap}),\n\
+           m: Map<u64, u64> = #{{}},\n\
+           acc: u64 = seed + 1,\n\
+           si: i64 = 3,\n\
+           i: u64 = 0,\n"
     ));
 
     // Seed initial elements so reads/indexing/projections hit valid data early.
@@ -67,8 +63,8 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
              vec_push(rows, Row {{ a: i + 1, b: i * 2 + 1, flag: i % 2 == 0 }}),\n\
              map_put(m, i, i * 5 + 2),\n\
              i += 1\n\
-           }}\n\
-           i = 0;\n\
+           }},\n\
+           i = 0,\n\
            while i < n {{\n"
     ));
 
@@ -187,20 +183,20 @@ fn generate_program(seed: u64, allow_faults: bool) -> String {
 
     loop_stmts.push("    i += 1".to_string());
     out.push_str(&loop_stmts.join(",\n"));
-    out.push_str("\n  }\n");
+    out.push_str("\n  },\n");
 
     // Optional post-loop read-only phase to exercise live_reads transition and cached views.
     if rng.chance(2, 3) {
         out.push_str(
-            "  i = 0;\n\
+            "  i = 0,\n\
              while i < n {\n\
                acc = (acc + v[i % len(v)] + rows[i % len(rows)].a + len(m)) % 1000000007,\n\
                i += 1\n\
-             }\n",
+             },\n",
         );
     }
 
-    out.push_str("  return acc;\n}\n");
+    out.push_str("  return acc.\n");
     out
 }
 

@@ -2385,8 +2385,7 @@ mod tests{
  #[test]
  fn named_constant_constructors_obey_declared_field_order(){
   let program=celc_parser::parse(
-   "struct Point{x:u64,ready:bool} enum Choice{Empty,Value(Point)} \
-    fn make()->Choice{return Choice::Value(Point{ready:true,x:18446744073709551615});}"
+   "struct Point{x:u64,ready:bool} enum Choice{Empty,Value(Point)} make():Choice -> return Choice::Value(Point{ready:true,x:18446744073709551615})."
   ).unwrap();
   let celc_parser::Item::Function(f)=&program.items[0] else{panic!("function")};
   let celc_parser::Statement::Return(Some(expr))=&f.body[0] else{panic!("return")};
@@ -2419,17 +2418,17 @@ mod tests{
  fn parsed_nested_match_arms_preserve_binding_type_through_two_levels(){
   use celc_parser::{parse,Item,Statement};
   let source=r#"
-   fn choose(v:Option<Result<u64,bool>>)->u64{
+   choose(v:Option<Result<u64,bool>>):u64 ->
     case v of
      Some(inner) -> begin
       case inner of
-       Ok(number) -> begin return number; end;
-       Err(reason) -> begin return 0; end
+       Ok(number) -> begin return number end;
+       Err(reason) -> begin return 0 end
       end
      end;
-     None -> begin return 0; end
+     None -> begin return 0 end
     end
-   }
+   .
   "#;
   let parsed=parse(source).unwrap();
   let Item::Function(f)=&parsed.items[0] else{panic!("function");};
@@ -2517,8 +2516,7 @@ mod tests{
  fn nested_cer_constructor_is_lowered_into_canonical_typed_bytes(){
   use celc_parser::{parse,Item,Statement};
   let source=
-   "fn main()->Option<Result<u64,bool>>{ \
-     return Some(Ok(18446744073709551615));}";
+   "main():Option<Result<u64,bool>> -> return Some(Ok(18446744073709551615)).";
   let parsed=parse(source).unwrap();
   let Item::Function(f)=&parsed.items[0] else{panic!("expected function");};
   let Statement::Return(Some(expr))=&f.body[0] else{
@@ -2549,7 +2547,7 @@ mod tests{
    ("bool","1"),
   ];
   for (ty,value) in cases{
-   let source=format!("fn main()->{ty}{{return {value};}}");
+   let source=format!("main():{ty} -> return {value}.");
    let parsed=parse(&source).unwrap();
    let Item::Function(f)=&parsed.items[0] else{panic!("function");};
    let Statement::Return(Some(expr))=&f.body[0] else{
@@ -2570,7 +2568,7 @@ mod tests{
    ("Result<u64,Option<bool>>","Err(None())",
     Value::Err(Box::new(Value::None))),
   ]{
-   let parsed=parse(&format!("fn main()->{ty}{{return {expression};}}")).unwrap();
+   let parsed=parse(&format!("main():{ty} -> return {expression}.")).unwrap();
    let Item::Function(f)=&parsed.items[0] else{panic!("function");};
    let Statement::Return(Some(expr))=&f.body[0] else{
     panic!("return expression");

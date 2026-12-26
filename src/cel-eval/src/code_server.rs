@@ -503,7 +503,7 @@ impl Server {
         }) || celc_actor::local_actor::uses_operations(&ast, false)
         {
             // A library need not define main. Check it through the managed compiler without starting an Actor.
-            let dummy = celc_parser::parse("fn __cel_code_check(){}")
+            let dummy = celc_parser::parse("__cel_code_check() -> {}.")
                 .map_err(|_| "invalid module check entry")?;
             ast.items.extend(dummy.items);
             let runtime = crate::Runtime {
@@ -694,7 +694,7 @@ impl Server {
             return Err("eval deadline exceeded".into());
         }
         crate::check_source(source).map_err(diagnostics)?;
-        let wrapped = format!("{}{source}\n}}", crate::SNIPPET_PREFIX);
+        let wrapped = format!("{}{source}\n.", crate::SNIPPET_PREFIX);
         let offset = crate::SNIPPET_PREFIX.len();
         let context = celc_parser::SourceContext {
             file: "<eval>",

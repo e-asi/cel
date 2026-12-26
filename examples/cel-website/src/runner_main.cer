@@ -2,19 +2,19 @@
 // Terminates public HTTP/HTTPS/QUIC directly in Cel without Nginx, enforces CORS origin allowlist
 // and atomic bulkhead limits, and dispatches validated jobs over loopback to the sandboxed worker pool.
 module runner_main.
-import std.application;
-import std.binary;
-import std.http;
-import std.http1;
-import std.http2;
-import std.http3;
-import std.http_client;
-import std.json;
-import std.lists;
-import std.os;
-import std.string;
-import std.table;
-import std.tcp;
+import std.application.
+import std.binary.
+import std.http.
+import std.http1.
+import std.http2.
+import std.http3.
+import std.http_client.
+import std.json.
+import std.lists.
+import std.os.
+import std.string.
+import std.table.
+import std.tcp.
 export [main/0].
 
 problem_body(message: String): Binary ->

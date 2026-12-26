@@ -20,138 +20,138 @@ struct Measured<T> { memory: Memory, value: T }
 struct TimedMemory<T> { elapsed_ns: u64, memory: Memory, value: T }
 
 actor MeasureWorker {
-    on Run(iterations: u64, job: Fn<Result<u64, String>>) -> Result<Vec<u64>, String> {
-        return samples(iterations, job);
-    }
+    Run(iterations: u64, job: Fn<Result<u64, String>>): Result<Vec<u64>, String> ->
+        return samples(iterations, job)
+    .
 }
 
 /// 测量单次回调，返回耗时和回调结果。
-fn tc<T>(job: Fn<Result<T, String>>) -> Result<Timed<T>, String> {
-    start = time:monotonic_ns();
-    value = job()?;
-    return Ok(Timed { elapsed_ns: time:monotonic_ns() - start, value: value });
-}
+tc<T>(job: Fn<Result<T, String>>): Result<Timed<T>, String> ->
+    start = time:monotonic_ns(),
+    value = job()?,
+    return Ok(Timed { elapsed_ns: time:monotonic_ns() - start, value: value })
+.
 
 /// 以一个参数运行回调并测量耗时。
-fn tc<A, T>(job: Fn<A, Result<T, String>>, argument: A) -> Result<Timed<T>, String> {
-    start = time:monotonic_ns();
-    value = job(argument)?;
-    return Ok(Timed { elapsed_ns: time:monotonic_ns() - start, value: value });
-}
+tc<A, T>(job: Fn<A, Result<T, String>>, argument: A): Result<Timed<T>, String> ->
+    start = time:monotonic_ns(),
+    value = job(argument)?,
+    return Ok(Timed { elapsed_ns: time:monotonic_ns() - start, value: value })
+.
 
-fn samples(iterations: u64, job: Fn<Result<u64, String>>) -> Result<Vec<u64>, String> {
-    durations: Vec<u64> = vec_with_capacity(iterations);
-    i: u64 = 0;
+samples(iterations: u64, job: Fn<Result<u64, String>>): Result<Vec<u64>, String> ->
+    durations: Vec<u64> = vec_with_capacity(iterations),
+    i: u64 = 0,
     while i < iterations {
         sample: Timed<u64> = tc(clone(job))?,
         vec_push(durations, sample.elapsed_ns),
         i += 1
-    }
-    return Ok(durations);
-}
+    },
+    return Ok(durations)
+.
 
 /// 用相同路径预热和采样。预热和最终统计位于测量窗口之外。
-fn tc(iterations: u64, warmup: u64, job: Fn<Result<u64, String>>) -> Result<Stats, String> {
-    if iterations == 0 -> begin return Err("iterations must be positive"); end end
-    if warmup > 0 -> begin _ = samples(warmup, clone(job))?; end end
-    start = time:monotonic_ns();
-    durations = samples(iterations, job)?;
-    wall = time:monotonic_ns() - start;
-    return summarize(durations, wall);
-}
+tc(iterations: u64, warmup: u64, job: Fn<Result<u64, String>>): Result<Stats, String> ->
+    if iterations == 0 -> begin return Err("iterations must be positive") end end,
+    if warmup > 0 -> begin _ = samples(warmup, clone(job))? end end,
+    start = time:monotonic_ns(),
+    durations = samples(iterations, job)?,
+    wall = time:monotonic_ns() - start,
+    return summarize(durations, wall)
+.
 
-fn stop_workers(workers: Vec<ActorRef<MeasureWorker>>) -> void {
+stop_workers(workers: Vec<ActorRef<MeasureWorker>>): void ->
     for worker in workers { stop(worker, MeasureWorker) }
-}
+.
 
 /// 并发采样的墙钟窗口从发出第一条请求到收齐回复，单条耗时由执行回调的 Actor 采集。
-fn tc_parallel(workers: u64, iterations: u64, timeout_ms: u64, job: Fn<Result<u64, String>>) -> Result<Stats, String> {
-    if workers == 0 orelse iterations == 0 orelse timeout_ms == 0 -> begin return Err("parallel benchmark settings must be positive"); end end
-    pool: Vec<ActorRef<MeasureWorker>> = vec_with_capacity(workers);
-    while len(pool) < workers { vec_push(pool, spawn(MeasureWorker)) }
-    defer { stop_workers(pool) }
-    pending: Vec<Ref> = vec_with_capacity(workers);
-    durations: Vec<u64> = vec_with_capacity(workers * iterations);
-    start = time:monotonic_ns();
-    for worker in clone(pool) { vec_push(pending, request(worker, MeasureWorker::Run(iterations, clone(job)))) }
+tc_parallel(workers: u64, iterations: u64, timeout_ms: u64, job: Fn<Result<u64, String>>): Result<Stats, String> ->
+    if workers == 0 orelse iterations == 0 orelse timeout_ms == 0 -> begin return Err("parallel benchmark settings must be positive") end end,
+    pool: Vec<ActorRef<MeasureWorker>> = vec_with_capacity(workers),
+    while len(pool) < workers { vec_push(pool, spawn(MeasureWorker)) },
+    defer { stop_workers(pool) },
+    pending: Vec<Ref> = vec_with_capacity(workers),
+    durations: Vec<u64> = vec_with_capacity(workers * iterations),
+    start = time:monotonic_ns(),
+    for worker in clone(pool) { vec_push(pending, request(worker, MeasureWorker::Run(iterations, clone(job)))) },
     for ticket in pending {
         elapsed_ms = (time:monotonic_ns() - start) / 1000000,
-        if elapsed_ms >= timeout_ms -> begin return Err("parallel benchmark timed out"); end end,
+        if elapsed_ms >= timeout_ms -> begin return Err("parallel benchmark timed out") end end,
         case receive(ticket, MeasureWorker::Run, timeout_ms - elapsed_ms)? of
             Some(result) -> begin for ns in result? { vec_push(durations, ns) } end;
-            None -> begin return Err("parallel benchmark timed out"); end
+            None -> begin return Err("parallel benchmark timed out") end
         end
-    }
-    wall = time:monotonic_ns() - start;
-    return summarize(durations, wall);
-}
+    },
+    wall = time:monotonic_ns() - start,
+    return summarize(durations, wall)
+.
 
-fn percentile(sorted: Vec<u64>, count: u64, percent: u64) -> u64 {
+percentile(sorted: Vec<u64>, count: u64, percent: u64): u64 ->
     // Nearest rank, calculated without overflowing count * percent.
-    rank = count / 100 * percent + ((count % 100) * percent + 99) / 100;
-    return sorted[rank - 1];
-}
+    rank = count / 100 * percent + ((count % 100) * percent + 99) / 100,
+    return sorted[rank - 1]
+.
 
 /// 按最近秩计算百分位。墙钟耗时为零时，吞吐量返回 `None`。
-fn summarize(durations: Vec<u64>, wall: u64) -> Result<Stats, String> {
-    count = len(durations);
-    if count == 0 -> begin return Err("no timing samples"); end end
-    sum: u64 = 0;
+summarize(durations: Vec<u64>, wall: u64): Result<Stats, String> ->
+    count = len(durations),
+    if count == 0 -> begin return Err("no timing samples") end end,
+    sum: u64 = 0,
     for ns in clone(durations) {
-        if ns > 18446744073709551615 - sum -> begin return Err("sample duration sum exceeds u64"); end end,
+        if ns > 18446744073709551615 - sum -> begin return Err("sample duration sum exceeds u64") end end,
         sum += ns
-    }
-    sorted = lists:sort(durations);
-    rate: Option<u64> = None;
-    if wall > 0 andalso count <= 18446744073 -> begin rate = Some(count * 1000000000 / wall); end end
+    },
+    sorted = lists:sort(durations),
+    rate: Option<u64> = None,
+    if wall > 0 andalso count <= 18446744073 -> begin rate = Some(count * 1000000000 / wall) end end,
     return Ok(Stats {
         count: count, wall_ns: wall, min_ns: sorted[0], max_ns: sorted[count - 1],
         sum_ns: sum, avg_ns: sum / count,
         p50_ns: percentile(sorted, count, 50), p90_ns: percentile(sorted, count, 90),
         p95_ns: percentile(sorted, count, 95), p99_ns: percentile(sorted, count, 99),
         ops_per_second: rate
-    });
-}
+    })
+.
 
-fn memory(before: u64, after: u64) -> Memory {
-    retained = if after >= before -> after - before; _ -> 0 end;
-    released = if before >= after -> before - after; _ -> 0 end;
-    return Memory { before_bytes: before, after_bytes: after, retained_bytes: retained, released_bytes: released };
-}
+memory(before: u64, after: u64): Memory ->
+    retained = if after >= before -> after - before; _ -> 0 end,
+    released = if before >= after -> before - after; _ -> 0 end,
+    return Memory { before_bytes: before, after_bytes: after, retained_bytes: retained, released_bytes: released }
+.
 
 /// 采样执行前后的内存，返回同一采样口径下的差值和回调结果。
-fn tm<T>(job: Fn<Result<T, String>>, before: Fn<Result<u64, String>>, after: Fn<Result<u64, String>>) -> Result<Measured<T>, String> {
-    first = before()?;
-    value = job()?;
-    last = after()?;
-    return Ok(Measured { memory: memory(first, last), value: value });
-}
+tm<T>(job: Fn<Result<T, String>>, before: Fn<Result<u64, String>>, after: Fn<Result<u64, String>>): Result<Measured<T>, String> ->
+    first = before()?,
+    value = job()?,
+    last = after()?,
+    return Ok(Measured { memory: memory(first, last), value: value })
+.
 
 /// 同时测量内存与耗时。内存采样位于计时窗口之外。
-fn tmc<T>(job: Fn<Result<T, String>>, before: Fn<Result<u64, String>>, after: Fn<Result<u64, String>>) -> Result<TimedMemory<T>, String> {
-    first = before()?;
-    start = time:monotonic_ns();
-    value = job()?;
-    ns = time:monotonic_ns() - start;
-    last = after()?;
-    return Ok(TimedMemory { elapsed_ns: ns, memory: memory(first, last), value: value });
-}
+tmc<T>(job: Fn<Result<T, String>>, before: Fn<Result<u64, String>>, after: Fn<Result<u64, String>>): Result<TimedMemory<T>, String> ->
+    first = before()?,
+    start = time:monotonic_ns(),
+    value = job()?,
+    ns = time:monotonic_ns() - start,
+    last = after()?,
+    return Ok(TimedMemory { elapsed_ns: ns, memory: memory(first, last), value: value })
+.
 
 /// 返回同域共享表的逻辑行载荷字节数。
-fn table_bytes() -> Result<u64, String> {
-    {_, _, live_bytes, _} = table:memory_stats()?;
-    return Ok(live_bytes);
-}
+table_bytes(): Result<u64, String> ->
+    {_, _, live_bytes, _} = table:memory_stats()?,
+    return Ok(live_bytes)
+.
 
 /// 将候选的墙钟耗时换算为基线耗时的整数百分比。样本数不同、基线为零或乘法超限时返回 None。
-fn compare(base: Stats, candidate: Stats) -> Option<u64> {
+compare(base: Stats, candidate: Stats): Option<u64> ->
     // Candidate elapsed time as a percentage of baseline for equal sample counts.
     if base.count != candidate.count orelse base.wall_ns == 0
-        orelse candidate.wall_ns > 184467440737095516 -> begin return None; end end
-    return Some(candidate.wall_ns * 100 / base.wall_ns);
-}
+        orelse candidate.wall_ns > 184467440737095516 -> begin return None end end,
+    return Some(candidate.wall_ns * 100 / base.wall_ns)
+.
 
 /// 将报告文本追加到路径指定的文件，返回写入的字节数。
-fn to_file(path: String, report: String) -> Result<u64, String> { return fs:append_text(path, report); }
+to_file(path: String, report: String): Result<u64, String> -> return fs:append_text(path, report) .
 /// 将报告文本原样写到当前程序的标准输出。
-fn to_shell(report: String) -> void { print(report); }
+to_shell(report: String): void -> print(report) .

@@ -18,92 +18,92 @@ struct LockWrite { target: LockKey, value: Option<Binary> }
 enum Txn<T> { Keep(T), Write({T, Vec<LockWrite>}) }
 
 /// 由长期存活的 Actor 创建，再把同一个锁池传给所有参与者。
-fn new(stripes: u64) -> Result<LockPool, String> {
-    if stripes == 0 -> begin return Err("lock stripes must be positive"); end end
-    slots: Vec<u64> = vec_with_capacity(stripes);
+new(stripes: u64): Result<LockPool, String> ->
+    if stripes == 0 -> begin return Err("lock stripes must be positive") end end,
+    slots: Vec<u64> = vec_with_capacity(stripes),
     while len(slots) < stripes {
         case mutex:new() of
             Ok(handle) -> vec_push(slots, handle);
-            Err(error) -> begin _ = close(LockPool { slots: slots }); return Err(error); end
+            Err(error) -> begin _ = close(LockPool { slots: slots }), return Err(error) end
         end
-    }
-    return Ok(LockPool { slots: slots });
-}
+    },
+    return Ok(LockPool { slots: slots })
+.
 
 /// 依次关闭池中的锁槽，返回是否至少关闭了一个锁槽。
-fn close(pool: LockPool) -> Result<bool, String> {
-    changed = false;
+close(pool: LockPool): Result<bool, String> ->
+    changed = false,
     for handle in pool.slots {
-        if mutex:close(handle)? -> begin changed = true; end end
-    }
-    return Ok(changed);
-}
+        if mutex:close(handle)? -> begin changed = true end end
+    },
+    return Ok(changed)
+.
 
 /// 哈希碰撞使不同键共用锁槽。相同字节串总是映射到同一槽。
-fn slot(pool: LockPool, bytes: Binary) -> Result<u64, String> {
-    count = len(pool.slots);
-    if count == 0 -> begin return Err("empty lock pool"); end end
-    hash: u64 = 2166136261;
-    i: u64 = 0;
-    n = len(bytes);
+slot(pool: LockPool, bytes: Binary): Result<u64, String> ->
+    count = len(pool.slots),
+    if count == 0 -> begin return Err("empty lock pool") end end,
+    hash: u64 = 2166136261,
+    i: u64 = 0,
+    n = len(bytes),
     while i < n {
         hash = ((hash bxor bytes[i]) * 16777619) band 4294967295,
         i += 1
-    }
-    return Ok(pool.slots[hash % count]);
-}
+    },
+    return Ok(pool.slots[hash % count])
+.
 
 /// 用二进制键创建不关联表的锁定目标。
-fn key(bytes: Binary) -> LockKey { return LockKey { table: None, bytes: bytes }; }
+key(bytes: Binary): LockKey -> return LockKey { table: None, bytes: bytes } .
 /// 组合表句柄和二进制键，创建关联该表的锁定目标。
-fn table_key(table: u64, bytes: Binary) -> LockKey {
-    return LockKey { table: Some(table), bytes: bytes };
-}
+table_key(table: u64, bytes: Binary): LockKey ->
+    return LockKey { table: Some(table), bytes: bytes }
+.
 
-fn key_bytes(target: LockKey) -> Binary {
+key_bytes(target: LockKey): Binary ->
     return case target.table of
         None -> clone(target.bytes);
         Some(table) -> binary_concat(<<table:64/big>>, target.bytes)
-    end;
-}
+    end
+.
 
 /// 立即尝试获得二进制键对应的锁槽，被其他持有者占用时返回 false。
-fn try_lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
-    return mutex:try_lock(slot(pool, bytes)?);
-}
+try_lock(pool: LockPool, bytes: Binary): Result<bool, String> ->
+    return mutex:try_lock(slot(pool, bytes)?)
+.
 
 /// 等待获取键对应的锁槽，默认最多等待 5000 毫秒。
-fn lock(pool: LockPool, bytes: Binary) -> Result<bool, String> {
-    return lock_timeout(pool, bytes, 5000);
-}
+lock(pool: LockPool, bytes: Binary): Result<bool, String> ->
+    return lock_timeout(pool, bytes, 5000)
+.
 
 /// 在 timeout_ms 毫秒内获取键对应的锁槽，超时返回 false。
-fn lock_timeout(pool: LockPool, bytes: Binary, timeout_ms: u64) -> Result<bool, String> {
-    return mutex:lock_timeout(slot(pool, bytes)?, timeout_ms);
-}
+lock_timeout(pool: LockPool, bytes: Binary, timeout_ms: u64): Result<bool, String> ->
+    return mutex:lock_timeout(slot(pool, bytes)?, timeout_ms)
+.
 
 /// 释放当前持有者在指定键对应槽上的锁。
-fn release(pool: LockPool, bytes: Binary) -> Result<bool, String> {
-    return mutex:unlock(slot(pool, bytes)?);
-}
+release(pool: LockPool, bytes: Binary): Result<bool, String> ->
+    return mutex:unlock(slot(pool, bytes)?)
+.
 
 /// 查询键对应锁槽的持有者 ID，空闲时返回 None。
-fn holder(pool: LockPool, bytes: Binary) -> Result<Option<u64>, String> {
-    return mutex:holder(slot(pool, bytes)?);
-}
+holder(pool: LockPool, bytes: Binary): Result<Option<u64>, String> ->
+    return mutex:holder(slot(pool, bytes)?)
+.
 
 /// 按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。
-fn holders(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<Option<u64>>, String> {
-    owners: Vec<Option<u64>> = vec_with_capacity(len(keys));
-    for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?) }
-    return Ok(owners);
-}
+holders(pool: LockPool, keys: Vec<Binary>): Result<Vec<Option<u64>>, String> ->
+    owners: Vec<Option<u64>> = vec_with_capacity(len(keys)),
+    for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?) },
+    return Ok(owners)
+.
 
-fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
-    slots = pool.slots;
-    count = len(slots);
-    if count == 0 -> begin return Err("empty lock pool"); end end
-    handles: Vec<u64> = vec_with_capacity(len(keys));
+slots_for(pool: LockPool, keys: Vec<Binary>): Result<Vec<u64>, String> ->
+    slots = pool.slots,
+    count = len(slots),
+    if count == 0 -> begin return Err("empty lock pool") end end,
+    handles: Vec<u64> = vec_with_capacity(len(keys)),
     for bytes in keys {
         hash: u64 = 2166136261,
         i: u64 = 0,
@@ -117,120 +117,120 @@ fn slots_for(pool: LockPool, keys: Vec<Binary>) -> Result<Vec<u64>, String> {
         dup = false,
         while j > 0 {
             prev = handles[j - 1],
-            if prev == handle -> begin dup = true; break; end end,
-            if prev < handle -> begin break; end end,
+            if prev == handle -> begin dup = true, break end end,
+            if prev < handle -> begin break end end,
             j -= 1
         },
         if not dup -> begin
             if j == len(handles) -> begin
-                vec_push(handles, handle);
+                vec_push(handles, handle)
             end; _ -> begin
-                vec_insert(handles, j, handle);
+                vec_insert(handles, j, handle)
             end end
         end end
-    }
-    return Ok(handles);
-}
+    },
+    return Ok(handles)
+.
 
-fn release_prefix(handles: Vec<u64>, count: u64) -> Result<bool, String> {
-    left = count;
-    failure: Option<String> = None;
+release_prefix(handles: Vec<u64>, count: u64): Result<bool, String> ->
+    left = count,
+    failure: Option<String> = None,
     while left > 0 {
         left -= 1,
         case mutex:unlock(handles[left]) of
             Ok(_) -> _ = 0;
             Err(error) -> failure = Some(error)
         end
-    }
-    return case failure of None -> Ok(true); Some(error) -> Err(error) end;
-}
+    },
+    return case failure of None -> Ok(true); Some(error) -> Err(error) end
+.
 
-fn try_slots(handles: Vec<u64>) -> Result<Option<u64>, String> {
-    i: u64 = 0;
+try_slots(handles: Vec<u64>): Result<Option<u64>, String> ->
+    i: u64 = 0,
     while i < len(handles) {
         handle = handles[i],
         case mutex:try_lock(handle) of
             Ok(true) -> i += 1;
-            Ok(false) -> begin release_prefix(handles, i)?; return Ok(Some(handle)); end;
-            Err(error) -> begin _ = release_prefix(handles, i); return Err(error); end
+            Ok(false) -> begin release_prefix(handles, i)?, return Ok(Some(handle)) end;
+            Err(error) -> begin _ = release_prefix(handles, i), return Err(error) end
         end
-    }
-    return Ok(None);
-}
+    },
+    return Ok(None)
+.
 
-fn acquire(handles: Vec<u64>, timeout_ms: u64) -> Result<bool, String> {
-    start: u64 = 0;
-    if timeout_ms > 0 -> begin start = time:monotonic_ms(); end end
+acquire(handles: Vec<u64>, timeout_ms: u64): Result<bool, String> ->
+    start: u64 = 0,
+    if timeout_ms > 0 -> begin start = time:monotonic_ms() end end,
     while true {
         case try_slots(clone(handles))? of
-            None -> begin return Ok(true); end;
+            None -> begin return Ok(true) end;
             Some(handle) -> begin
-                if timeout_ms == 0 -> begin return Ok(false); end end
-                elapsed = time:monotonic_ms() - start;
-                if elapsed >= timeout_ms -> begin return Ok(false); end end
+                if timeout_ms == 0 -> begin return Ok(false) end end,
+                elapsed = time:monotonic_ms() - start,
+                if elapsed >= timeout_ms -> begin return Ok(false) end end,
                 // All acquired slots were released. Park on the blocked slot,
                 // then return its grant before retrying the complete batch.
-                if not mutex:lock_timeout(handle, timeout_ms - elapsed)? -> begin return Ok(false); end end
-                mutex:unlock(handle)?;
-                if time:monotonic_ms() - start >= timeout_ms -> begin return Ok(false); end end
+                if not mutex:lock_timeout(handle, timeout_ms - elapsed)? -> begin return Ok(false) end end,
+                mutex:unlock(handle)?,
+                if time:monotonic_ms() - start >= timeout_ms -> begin return Ok(false) end end
             end
         end
-    }
-    return Ok(false);
-}
+    },
+    return Ok(false)
+.
 
 /// 尝试立即获得整组键的锁槽。获取不全时释放本次已取得的槽并返回 false。
-fn try_lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
-    handles = slots_for(pool, keys)?;
-    return Ok(case try_slots(handles)? of None -> true; Some(_) -> false end);
-}
+try_lock_many(pool: LockPool, keys: Vec<Binary>): Result<bool, String> ->
+    handles = slots_for(pool, keys)?,
+    return Ok(case try_slots(handles)? of None -> true; Some(_) -> false end)
+.
 
 /// 在共同的毫秒期限内获取全部键的锁槽，超时返回 false。
-fn lock_many(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64) -> Result<bool, String> {
-    return acquire(slots_for(pool, keys)?, timeout_ms);
-}
+lock_many(pool: LockPool, keys: Vec<Binary>, timeout_ms: u64): Result<bool, String> ->
+    return acquire(slots_for(pool, keys)?, timeout_ms)
+.
 
 /// 在默认的 5000 毫秒内获取全部键的锁槽，重复槽只申请一次。
-fn lock_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> { return lock_many(pool, keys, 5000); }
+lock_many(pool: LockPool, keys: Vec<Binary>): Result<bool, String> -> return lock_many(pool, keys, 5000) .
 
 /// 对键映射的锁槽去重，按获取顺序的逆序释放。
-fn release_many(pool: LockPool, keys: Vec<Binary>) -> Result<bool, String> {
-    handles = slots_for(pool, keys)?;
-    n = len(handles);
-    return release_prefix(handles, n);
-}
+release_many(pool: LockPool, keys: Vec<Binary>): Result<bool, String> ->
+    handles = slots_for(pool, keys)?,
+    n = len(handles),
+    return release_prefix(handles, n)
+.
 
 /// 在持有键锁时运行回调，默认等锁 5000 毫秒，正常退出时释放槽。
-fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>) -> Result<T, String> {
-    return lock_apply(pool, bytes, action, 5000);
-}
+lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>): Result<T, String> ->
+    return lock_apply(pool, bytes, action, 5000)
+.
 
 /// 在给定毫秒期限内获取键锁后调用回调，等锁超时返回 Err。
-fn lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
-    handle = slot(pool, bytes)?;
-    if not mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout"); end end
-    defer { _ = mutex:unlock(handle) }
-    return action();
-}
+lock_apply<T>(pool: LockPool, bytes: Binary, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String> ->
+    handle = slot(pool, bytes)?,
+    if not mutex:lock_timeout(handle, timeout_ms)? -> begin return Err("lock timeout") end end,
+    defer { _ = mutex:unlock(handle) },
+    return action()
+.
 
-fn apply_many<T>(handles: Vec<u64>, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
-    if not acquire(clone(handles), timeout_ms)? -> begin return Err("lock timeout"); end end
-    defer { _ = release_prefix(clone(handles), len(handles)) }
-    return action();
-}
+apply_many<T>(handles: Vec<u64>, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String> ->
+    if not acquire(clone(handles), timeout_ms)? -> begin return Err("lock timeout") end end,
+    defer { _ = release_prefix(clone(handles), len(handles)) },
+    return action()
+.
 
 /// 在共同的毫秒期限内获取全部锁槽后执行回调，等锁超时返回 Err。
-fn lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>, timeout_ms: u64) -> Result<T, String> {
-    return apply_many(slots_for(pool, keys)?, action, timeout_ms);
-}
+lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>, timeout_ms: u64): Result<T, String> ->
+    return apply_many(slots_for(pool, keys)?, action, timeout_ms)
+.
 
 /// 获得全部键的锁槽后运行回调，默认等锁 5000 毫秒。
-fn lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>) -> Result<T, String> {
-    return lock_apply_many(pool, keys, action, 5000);
-}
+lock_apply_many<T>(pool: LockPool, keys: Vec<Binary>, action: Fn<Result<T, String>>): Result<T, String> ->
+    return lock_apply_many(pool, keys, action, 5000)
+.
 
-fn read_all(reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> {
-    out: Vec<Option<Binary>> = vec_with_capacity(len(reads));
+read_all(reads: Vec<LockRead>): Result<Vec<Option<Binary>>, String> ->
+    out: Vec<Option<Binary>> = vec_with_capacity(len(reads)),
     for item in reads {
         value = case item.target.table of
             None -> item.fallback;
@@ -240,28 +240,28 @@ fn read_all(reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> {
             end
         end,
         vec_push(out, value)
-    }
-    return Ok(out);
-}
+    },
+    return Ok(out)
+.
 
-fn read_slots(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<u64>, String> {
-    keys: Vec<Binary> = [key_bytes(item.target) || item <- reads];
-    return slots_for(pool, keys);
-}
+read_slots(pool: LockPool, reads: Vec<LockRead>): Result<Vec<u64>, String> ->
+    keys: Vec<Binary> = [key_bytes(item.target) || item <- reads],
+    return slots_for(pool, keys)
+.
 
 /// 在给定毫秒期限内获得读取所需的锁槽，按请求顺序返回各键的可选值。
-fn lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64) -> Result<Vec<Option<Binary>>, String> {
-    handles = read_slots(pool, reads)?;
-    read: Fn<Result<Vec<Option<Binary>>, String>> = fn_ref(read_all, reads);
-    return apply_many(handles, read, timeout_ms);
-}
+lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64): Result<Vec<Option<Binary>>, String> ->
+    handles = read_slots(pool, reads)?,
+    read: Fn<Result<Vec<Option<Binary>>, String>> = fn_ref(read_all, reads),
+    return apply_many(handles, read, timeout_ms)
+.
 
 /// 在锁保护下按请求顺序读取可选值，缺键时使用对应的 fallback，默认等锁 5000 毫秒。
-fn lock_get(pool: LockPool, reads: Vec<LockRead>) -> Result<Vec<Option<Binary>>, String> { return lock_get(pool, reads, 5000); }
+lock_get(pool: LockPool, reads: Vec<LockRead>): Result<Vec<Option<Binary>>, String> -> return lock_get(pool, reads, 5000) .
 
-fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
-    table = clone(target).table;
-    bytes = target.bytes;
+write_allowed(reads: Vec<LockRead>, target: LockKey): bool ->
+    table = clone(target).table,
+    bytes = target.bytes,
     for item in reads {
         this_table = clone(item.target).table,
         this_bytes = item.target.bytes,
@@ -271,20 +271,20 @@ fn write_allowed(reads: Vec<LockRead>, target: LockKey) -> bool {
             _ -> false
         end,
         if same_table andalso len(this_bytes) == len(bytes)
-            andalso binary:starts_with(this_bytes, bytes) -> begin return true; end end
-    }
-    return false;
-}
+            andalso binary:starts_with(this_bytes, bytes) -> begin return true end end
+    },
+    return false
+.
 
-fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>) -> Result<T, String> {
-    snapshot = read_all(clone(reads))?;
+update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>): Result<T, String> ->
+    snapshot = read_all(clone(reads))?,
     case action(snapshot)? of
-        Txn::Keep(value) -> begin return Ok(value); end;
+        Txn::Keep(value) -> begin return Ok(value) end;
         Txn::Write(batch) -> begin
-            {value, writes} = batch;
+            {value, writes} = batch,
             for write in clone(writes) {
-                if not write_allowed(reads, write.target) -> begin return Err("transaction write requires a locked key"); end end
-            }
+                if not write_allowed(reads, write.target) -> begin return Err("transaction write requires a locked key") end end
+            },
             for write in writes {
                 target = clone(write.target),
                 table_id = clone(target).table,
@@ -296,20 +296,20 @@ fn update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>
                         Some(value_bytes) -> _ = table:put(table, bytes, value_bytes)?
                     end
                 end
-            }
-            return Ok(value);
+            },
+            return Ok(value)
         end
-    end;
-}
+    end
+.
 
 /// 在给定毫秒期限内获得锁，按回调的 Keep 或 Write 决定返回或依次更新已锁定的表键。
-fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64) -> Result<T, String> {
-    handles = read_slots(pool, reads)?;
-    run: Fn<Result<T, String>> = fn_ref(update, reads, action);
-    return apply_many(handles, run, timeout_ms);
-}
+txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>, timeout_ms: u64): Result<T, String> ->
+    handles = read_slots(pool, reads)?,
+    run: Fn<Result<T, String>> = fn_ref(update, reads, action),
+    return apply_many(handles, run, timeout_ms)
+.
 
 /// 在键锁下将读取快照交给回调，默认等锁 5000 毫秒。写入目标须已列入读取集合。
-fn txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>) -> Result<T, String> {
-    return txn(pool, reads, action, 5000);
-}
+txn<T>(pool: LockPool, reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>): Result<T, String> ->
+    return txn(pool, reads, action, 5000)
+.

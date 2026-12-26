@@ -1,6 +1,6 @@
 module generic_values.
-import protocol.versioned;
-import service.shared_values;
+import protocol.versioned.
+import service.shared_values.
 
 struct Task<T>{run:Fn<Result<T,String>>}
 task<T>(value:T): Result<Task<T>,String> ->

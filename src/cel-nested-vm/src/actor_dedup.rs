@@ -285,9 +285,7 @@ mod tests{
   Scheduler,Arc<CodeImage>,DeduplicatedInbox
  ){
   let program=parse(
-   "actor Counter{state{count:u64=0} \
-    on Add(value:u64)->u64{state.count+=value;return state.count;} \
-    on Read()->u64{return state.count;}}"
+   "actor Counter{state{count:u64=0} Add(value:u64):u64 -> state.count+=value,return state.count. Read():u64 -> return state.count.}"
   ).unwrap();
   let plan=Arc::new(crate::actor::ActorPlan::compile(
    &program,"Counter",1

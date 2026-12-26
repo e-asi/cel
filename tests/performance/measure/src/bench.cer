@@ -1,61 +1,61 @@
 //! Paired Cel workloads. One sample performs `size` operations or cycles.
 module bench.
-import measure_args;
+import measure_args.
 export [main/0].
 
-fn vector_cycle(size: u64) -> Result<u64, String> {
-    items: Vec<u64> = vec:with_capacity(size);
-    i: u64 = 0;
-    while i < size { vec:push(items, i), i += 1 }
-    i = 0;
-    total: u64 = 0;
-    while i < size { total += items[i], i += 1 }
-    return Ok(total);
-}
+vector_cycle(size: u64): Result<u64, String> ->
+    items: Vec<u64> = vec:with_capacity(size),
+    i: u64 = 0,
+    while i < size { vec:push(items, i), i += 1 },
+    i = 0,
+    total: u64 = 0,
+    while i < size { total += items[i], i += 1 },
+    return Ok(total)
+.
 
-fn map_cycle(size: u64) -> Result<u64, String> {
-    items: Map<u64, u64> = maps:new();
-    i: u64 = 0;
-    while i < size { maps:put(items, i, i), i += 1 }
-    i = 0;
-    total: u64 = 0;
+map_cycle(size: u64): Result<u64, String> ->
+    items: Map<u64, u64> = maps:new(),
+    i: u64 = 0,
+    while i < size { maps:put(items, i, i), i += 1 },
+    i = 0,
+    total: u64 = 0,
     while i < size {
         total += maps:get_or(items, i, 0),
         maps:put(items, i, i + 1),
         maps:remove(items, i),
         i += 1
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 
-fn queue_cycle(size: u64) -> Result<u64, String> {
-    queue: queue::Queue<u64> = queue:new();
-    i: u64 = 0;
-    while i < size { queue = queue:push(queue, i), i += 1 }
-    total: u64 = 0;
+queue_cycle(size: u64): Result<u64, String> ->
+    queue: queue::Queue<u64> = queue:new(),
+    i: u64 = 0,
+    while i < size { queue = queue:push(queue, i), i += 1 },
+    total: u64 = 0,
     while not queue:is_empty(queue) {
         {next, item} = queue:pop(queue),
         queue = next,
         total += case item of Some(value) -> value; None -> 0 end
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 
-fn set_cycle(size: u64) -> Result<u64, String> {
-    items: sets::Set<u64> = sets:new();
-    i: u64 = 0;
-    while i < size { items = sets:add_element(items, i), i += 1 }
-    i = 0;
+set_cycle(size: u64): Result<u64, String> ->
+    items: sets::Set<u64> = sets:new(),
+    i: u64 = 0,
+    while i < size { items = sets:add_element(items, i), i += 1 },
+    i = 0,
     while i < size {
         assert(sets:is_element(items, i)),
         items = sets:del_element(items, i),
         i += 1
-    }
-    return Ok(i);
-}
+    },
+    return Ok(i)
+.
 
-fn table_cycle(table: u64, size: u64) -> Result<u64, String> {
-    i: u64 = 0;
+table_cycle(table: u64, size: u64): Result<u64, String> ->
+    i: u64 = 0,
     while i < size {
         bytes = <<i:64/big>>,
         table:put(table, clone(bytes), clone(bytes))?,
@@ -63,29 +63,29 @@ fn table_cycle(table: u64, size: u64) -> Result<u64, String> {
         table:put(table, clone(bytes), <<(i + 1):64/big>>)?,
         table:remove(table, bytes)?,
         i += 1
-    }
-    return Ok(i);
-}
+    },
+    return Ok(i)
+.
 
-fn atomic_cycle(counter: u64, size: u64) -> Result<u64, String> {
-    i: u64 = 0;
-    while i < size { atomic:fetch_add_u64(counter, 1)?, i += 1 }
-    return Ok(i);
-}
+atomic_cycle(counter: u64, size: u64): Result<u64, String> ->
+    i: u64 = 0,
+    while i < size { atomic:fetch_add_u64(counter, 1)?, i += 1 },
+    return Ok(i)
+.
 
-fn lock_cycle(pool: glock::LockPool, size: u64) -> Result<u64, String> {
-    i: u64 = 0;
+lock_cycle(pool: glock::LockPool, size: u64): Result<u64, String> ->
+    i: u64 = 0,
     while i < size {
         key = <<i:64/big>>,
         assert(glock:try_lock(clone(pool), clone(key))?),
         assert(glock:release(clone(pool), key)?),
         i += 1
-    }
-    return Ok(i);
-}
+    },
+    return Ok(i)
+.
 
-fn lock_batch(pool: glock::LockPool, size: u64) -> Result<u64, String> {
-    i: u64 = 0;
+lock_batch(pool: glock::LockPool, size: u64): Result<u64, String> ->
+    i: u64 = 0,
     while i < size {
         first = <<i:64/big>>,
         keys: Vec<Binary> = vec:with_capacity(3),
@@ -95,43 +95,43 @@ fn lock_batch(pool: glock::LockPool, size: u64) -> Result<u64, String> {
         assert(glock:try_lock_many(clone(pool), clone(keys))?),
         assert(glock:release_many(clone(pool), keys)?),
         i += 1
-    }
-    return Ok(i);
-}
+    },
+    return Ok(i)
+.
 
-fn run(case_name: String, rounds: u64, size: u64) -> Result<utTc::Stats, String> {
+run(case_name: String, rounds: u64, size: u64): Result<utTc::Stats, String> ->
     case case_name of
-        "vector" -> begin return utTc:tc(rounds, 4, fn_ref(vector_cycle, size)); end;
-        "map" -> begin return utTc:tc(rounds, 4, fn_ref(map_cycle, size)); end;
-        "set" -> begin return utTc:tc(rounds, 4, fn_ref(set_cycle, size)); end;
-        "queue" -> begin return utTc:tc(rounds, 4, fn_ref(queue_cycle, size)); end;
+        "vector" -> begin return utTc:tc(rounds, 4, fn_ref(vector_cycle, size)) end;
+        "map" -> begin return utTc:tc(rounds, 4, fn_ref(map_cycle, size)) end;
+        "set" -> begin return utTc:tc(rounds, 4, fn_ref(set_cycle, size)) end;
+        "queue" -> begin return utTc:tc(rounds, 4, fn_ref(queue_cycle, size)) end;
         "table" -> begin
-            table = table:new()?;
-            defer { _ = table:close(table) }
-            return utTc:tc(rounds, 4, fn_ref(table_cycle, table, size));
+            table = table:new()?,
+            defer { _ = table:close(table) },
+            return utTc:tc(rounds, 4, fn_ref(table_cycle, table, size))
         end;
         "atomic" -> begin
-            counter = atomic:new_u64(0)?;
-            defer { _ = atomic:close(counter) }
-            return utTc:tc(rounds, 4, fn_ref(atomic_cycle, counter, size));
+            counter = atomic:new_u64(0)?,
+            defer { _ = atomic:close(counter) },
+            return utTc:tc(rounds, 4, fn_ref(atomic_cycle, counter, size))
         end;
         "glock" -> begin
-            pool = glock:new(64)?;
-            defer { _ = glock:close(pool) }
-            return utTc:tc(rounds, 4, fn_ref(lock_cycle, clone(pool), size));
+            pool = glock:new(64)?,
+            defer { _ = glock:close(pool) },
+            return utTc:tc(rounds, 4, fn_ref(lock_cycle, clone(pool), size))
         end;
         "glock_batch" -> begin
-            pool = glock:new(64)?;
-            defer { _ = glock:close(pool) }
-            return utTc:tc(rounds, 4, fn_ref(lock_batch, clone(pool), size));
+            pool = glock:new(64)?,
+            defer { _ = glock:close(pool) },
+            return utTc:tc(rounds, 4, fn_ref(lock_batch, clone(pool), size))
         end;
-        _ -> begin return Err("unknown benchmark case"); end
-    end;
-}
+        _ -> begin return Err("unknown benchmark case") end
+    end
+.
 
-fn main() -> Result<utTc::Stats, String> {
-    args = os:args();
-    if len(args) == 0 -> begin return run("vector", 4, 8); end end
-    if len(args) != 3 -> begin return Err("expected CASE REPETITIONS SIZE"); end end
-    return run(clone(args[0]), measure_args:number(args[1], 10000)?, measure_args:number(args[2], 65536)?);
-}
+main(): Result<utTc::Stats, String> ->
+    args = os:args(),
+    if len(args) == 0 -> begin return run("vector", 4, 8) end end,
+    if len(args) != 3 -> begin return Err("expected CASE REPETITIONS SIZE") end end,
+    return run(clone(args[0]), measure_args:number(args[1], 10000)?, measure_args:number(args[2], 65536)?)
+.

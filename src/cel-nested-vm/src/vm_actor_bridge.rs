@@ -308,10 +308,10 @@ mod tests{
         let program=parse(r#"
             actor Counter{
                 state{count:u64=0}
-                on Put(next:u64)->u64{
-                    state.count=next;
-                    return state.count;
-                }
+                Put(next:u64):u64 ->
+                    state.count=next,
+                    return state.count
+                .
             }
         "#).unwrap();
         (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),

@@ -1,11 +1,11 @@
-module protocol.record_contract;
+module protocol.record_contract.
 export [Strict, Batch, Validated, decode_record/2].
-import protocol.typed_codec;
-import protocol.json_record;
+import protocol.typed_codec.
+import protocol.json_record.
 
 struct Strict<C>{inner:C}
 impl<C> Decode for Strict<C> where C:Decode<Item=Record>+CodecInfo{
-    type Item=C::Item;
+    type Item=C::Item.
     decode(codec:Self,text:String): Result<Self::Item,String> -> Decode::decode(codec.inner,text).
 }
 impl<C> CodecInfo for Strict<C> where C:CodecInfo{

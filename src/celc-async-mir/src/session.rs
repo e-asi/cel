@@ -430,7 +430,7 @@ mod tests {
     fn sixty_four_retained_values_plus_timer_argument_have_no_aggregate_limit() {
         let parameters = (0..64).map(|index| format!("v{index}:i64")).collect::<Vec<_>>().join(",");
         let names = (0..64).map(|index| format!("v{index}")).collect::<Vec<_>>();
-        let plan = compile(&format!("async fn entry({parameters}) {{ await std::time::sleep_ms(0); }}"),
+        let plan = compile(&format!("async entry({parameters}) -> await std::time::sleep_ms(0)."),
             &names.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
         let entry = &plan.functions["entry"];
         assert_eq!(entry.segments[0].plan.bindings.len(), 65);
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn full_array_and_slice_survive_await_without_synthetic_struct() {
-        let plan = compile("async fn entry(array:[i64;32],slice:[i64]) { await std::time::sleep_ms(0); }", &["array", "slice"]).unwrap();
+        let plan = compile("async entry(array:[i64;32],slice:[i64]) -> await std::time::sleep_ms(0) .", &["array", "slice"]).unwrap();
         let entry = &plan.functions["entry"];
         assert_eq!(entry.segments[0].plan.bindings.len(), 3);
         assert!(entry.segments[0].plan.bindings[1].layout().unwrap().size >= 256);
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn consumed_dead_owned_parameter_is_not_carried_back_from_helper() {
-        let plan = compile("async fn echo(value:String)->String { value } async fn entry(value:String)->String { return await echo(value); }", &[]).unwrap();
+        let plan = compile("async echo(value:String):String -> value . async entry(value:String):String -> return await echo(value) .", &[]).unwrap();
         let Exit::Await { carry, arguments, bind_result, .. } = &plan.functions["entry"].segments[0].exit else { panic!("await expected"); };
         assert!(carry.is_empty());
         assert_eq!(arguments, &[ValueShape::HeapText]);
@@ -463,22 +463,22 @@ mod tests {
 
     #[test]
     fn retained_owned_parameter_cannot_be_consumed_by_await() {
-        assert!(compile("async fn echo(value:String)->String { value } async fn entry(value:String)->String { return await echo(value); }", &["value"]).is_err());
+        assert!(compile("async echo(value:String):String -> value . async entry(value:String):String -> return await echo(value) .", &["value"]).is_err());
     }
 
     #[test]
     fn rejects_invalid_expression_match_await_and_unavailable_driver_even_when_unused() {
         for source in [
-            "async fn get()->bool { true } async fn entry()->i64 { return 1+await get(); }",
-            "async fn entry(flag:bool) { case flag of true -> begin await std::time::sleep_ms(0); end end }",
-            "async fn unused() { await std::fs::read_text(\"path\",1); } async fn entry() {}",
-            "async fn entry() { await entry(); }",
+            "async get():bool -> true . async entry():i64 -> return 1+await get() .",
+            "async entry(flag:bool) -> case flag of true -> begin await std::time::sleep_ms(0) end end .",
+            "async unused() -> await std::fs::read_text(\"path\",1) . async entry() -> {}.",
+            "async entry() -> await entry() .",
         ] { assert!(compile(source, &[]).is_err(), "{source}"); }
     }
 
     #[test]
     fn rejects_mutated_boundary_signature_and_helper_binding_publication() {
-        let valid = compile("async fn helper()->i64 { 1 } async fn entry(value:i64)->i64 { result:i64=await helper(); return value+result; }", &["value"]).unwrap();
+        let valid = compile("async helper():i64 -> 1 . async entry(value:i64):i64 -> result:i64=await helper(), return value+result .", &["value"]).unwrap();
         let mut wrong_carry = valid.clone();
         let Exit::Await { carry, .. } = &mut wrong_carry.functions.get_mut("entry").unwrap().segments[0].exit else { panic!("await expected"); };
         carry.clear();
@@ -496,17 +496,17 @@ mod tests {
     fn inferred_helper_locals_have_the_same_plan_as_explicit_locals() {
         let source = r#"
             struct Item { label:String }
-            async fn next(value:u64)->u64 { value+1 }
-            async fn helper(value:u64)->u64 {
-                label=Item{label:"retained"};
-                result=await next(value);
-                print(label.label);
-                return result;
-            }
-            async fn entry(saved:u64)->u64 {
-                result=await helper(saved);
-                return result;
-            }
+            async next(value:u64):u64 -> value+1 .
+            async helper(value:u64):u64 ->
+                label=Item{label:"retained"},
+                result=await next(value),
+                print(label.label),
+                return result
+            .
+            async entry(saved:u64):u64 ->
+                result=await helper(saved),
+                return result
+            .
         "#;
         let explicit = source.replace("label=", "label:Item=")
             .replace("result=", "result:u64=");

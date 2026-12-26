@@ -29,9 +29,9 @@ impl Fixture{
 
  fn effect(&self,id:u128,callee:&str,deadline:Option<Instant>)->Effect{
   let text=if callee==builtins::MONOTONIC_MS{
-   format!("async fn entry()->u64{{return await {callee}();}}")
+   format!("async entry():u64 -> return await {callee}().")
   }else{
-   format!("async fn entry(){{await {callee}();}}")
+   format!("async entry() -> await {callee}().")
   };
   let ast=celc_parser::parse(&text).unwrap();
   let plan=Arc::new(celc_async_mir::owned::lower(&ast,"entry").unwrap());

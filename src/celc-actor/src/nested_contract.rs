@@ -692,13 +692,13 @@ impl ActorTypeContract{
  }
  #[test]
  fn actor_contract_accepts_user_defined_type_declarations(){
-  let program=parse("struct Point{x:i64} actor Counter{state{count:i64=0} Get()->i64{return state.count;}}").unwrap();
+  let program=parse("struct Point{x:i64} actor Counter{state{count:i64=0} Get():i64 -> return state.count.}").unwrap();
   assert!(ActorTypeContract::compile(&program,"Counter",1).is_ok());
  }
  #[test]
  fn actor_contract_and_carriers_reject_wrong_sequence_text_values(){
   for ty in ["[u64;2]","[u64]","String","Option<[u64;2]>","Option<String>"]{
-   let source=format!("actor Counter{{state{{value:{ty}=0}} Get()->u64{{return 0;}}}}");
+   let source=format!("actor Counter{{state{{value:{ty}=0}} Get():u64 -> return 0.}}");
    let program=parse(&source).unwrap();
    let error=ActorTypeContract::compile(&program,"Counter",1).err().expect("unsupported Actor field");
    assert!(error.0.contains("state initializer"),"{error:?}");
@@ -710,20 +710,20 @@ impl ActorTypeContract{
   }
  }
  fn source(extra:&str)->String{
-  format!(r#"
-   module game.nested;
-   actor Inbox {{
-    state {{
-     last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
-     {extra}
+   let extra_trimmed = extra.trim().trim_start_matches([',', ';']).trim_end_matches([',', ';']);
+   let extra_part = if extra_trimmed.is_empty() { String::new() } else { format!(", {extra_trimmed}") };
+   format!(r#"
+    module game.nested.
+    actor Inbox {{
+     state {{
+      last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615)){extra_part}
+     }}
+     Echo(input:Option<Result<u64,bool>>):Option<Result<u64,bool>> -> return input.
+     Save(count:u64):bool -> return true.
     }}
-    on Echo(input:Option<Result<u64,bool>>)
-      ->Option<Result<u64,bool>> {{return input;}}
-    on Save(count:u64)->bool {{return true;}}
-   }}
-  "#)
- }
- fn compile(extra:&str,version:u32)->ActorTypeContract{
+   "#)
+  }
+  fn compile(extra:&str,version:u32)->ActorTypeContract{
   ActorTypeContract::compile(&parse(&source(extra)).unwrap(),"Inbox",version).unwrap()
  }
  fn nested()->InlineValue{
@@ -886,8 +886,8 @@ impl ActorTypeContract{
  #[test]
  fn void_actor_response_remains_null_and_carries_no_fake_value(){
   let source=source("").replace(
-   "on Save(count:u64)->bool {return true;}",
-   "on Save(count:u64) {return;}"
+   "Save(count:u64):bool -> return true.",
+   "Save(count:u64) -> return."
   );
   let contract=ActorTypeContract::compile(
    &parse(&source).unwrap(),"Inbox",1

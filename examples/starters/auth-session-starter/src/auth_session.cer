@@ -1,7 +1,7 @@
 //! 认证会话模板：基于 `std/crypto` 的 HMAC-SHA256 签名令牌与常量时间验签（防时序侧信道）。
 module auth_session.
-import crypto;
-import binary;
+import crypto.
+import binary.
 export [main/0, sign_token/2, verify_token/3].
 
 /// 对会话载荷计算 HMAC-SHA256 十六进制签名。

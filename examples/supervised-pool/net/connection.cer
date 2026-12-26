@@ -1,10 +1,10 @@
-module net.connection;
+module net.connection.
 
 actor Connection {
     state {
-        address:String=""
-        socket:Option<u64>=None
-        lease:u64=0
+        address:String="",
+        socket:Option<u64>=None,
+        lease:u64=0,
         connect_ms:u64=500
     }
     Init(address:String,timeout:u64): Result<bool,String> ->

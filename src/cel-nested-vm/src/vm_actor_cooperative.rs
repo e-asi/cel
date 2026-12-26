@@ -837,10 +837,10 @@ mod tests{
         let program=parse(r#"
             actor Counter{
                 state{count:u64=0}
-                on Put(next:u64)->u64{
-                    state.count=next;
-                    return state.count;
-                }
+                Put(next:u64):u64 ->
+                    state.count=next,
+                    return state.count
+                .
             }
         "#).unwrap();
         (Arc::new(ActorPlan::compile(&program,"Counter",1).unwrap()),
@@ -850,10 +850,10 @@ mod tests{
         let updated=parse(r#"
             actor Counter{
                 state{count:u64=0}
-                on Put(next:u64)->u64{
-                    state.count=next;
-                    return state.count;
-                }
+                Put(next:u64):u64 ->
+                    state.count=next,
+                    return state.count
+                .
             }
         "#).unwrap();
         Arc::new(ActorPlan::compile(&updated,"Counter",2).unwrap())
@@ -861,11 +861,11 @@ mod tests{
     fn multi_handler_plan(version:u32)->Arc<ActorPlan>{
         let ast=parse(r#"actor Counter{
             state{count:u64=0}
-            Put(next:u64)->u64{
-                state.count=next;
-                return state.count;
-            }
-            Get()->u64{return state.count;}
+            Put(next:u64):u64 ->
+                state.count=next,
+                return state.count
+            .
+            Get():u64 -> return state.count.
         }"#).unwrap();
         Arc::new(ActorPlan::compile(&ast,"Counter",version).unwrap())
     }
@@ -1110,12 +1110,12 @@ mod tests{
             Ok(WireValue::U64(17)));
         let source=r#"
             actor Counter{
-                state{count:u64=0 previous:u64=99}
-                on Put(next:u64)->u64{
-                    state.previous=state.count;
-                    state.count=next;
-                    return state.previous;
-                }
+                state{count:u64=0, previous:u64=99}
+                Put(next:u64):u64 ->
+                    state.previous=state.count,
+                    state.count=next,
+                    return state.previous
+                .
             }
         "#;
         let upgraded=Arc::new(ActorPlan::compile(

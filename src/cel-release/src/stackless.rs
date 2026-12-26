@@ -421,10 +421,10 @@ mod tests{
         use cel_runtime::Vm;
         let old=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;
-                return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,
+                return state.count
+            .
         }"#).unwrap();
         let plan=Arc::new(ActorPlan::compile(&old,"Counter",1).unwrap());
         let mut vm=Vm::new(1,1).unwrap();
@@ -466,10 +466,10 @@ mod tests{
         use std::time::{SystemTime,UNIX_EPOCH};
         let ast=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;
-                return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,
+                return state.count
+            .
         }"#).unwrap();
         let plan=ActorPlan::compile(&ast,"Counter",1).unwrap();
         let native=plan.native_machine(1).unwrap();
@@ -530,10 +530,10 @@ mod tests{
     fn signed_frame_manifest_rejects_missing_handler_duplicate_or_wrong_fingerprint(){
         let ast=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;
-                return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,
+                return state.count
+            .
         }"#).unwrap();
         let plan=ActorPlan::compile(&ast,"Counter",1).unwrap();
         let image=CodeImage::new(1,[1;32],1,());

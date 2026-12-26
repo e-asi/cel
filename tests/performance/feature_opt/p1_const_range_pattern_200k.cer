@@ -1,9 +1,9 @@
-const LOW = 10;
-const HIGH = 20;
-const SPECIAL = 42;
-fn main() -> i64 {
-    acc = 0;
-    i = 0;
+const LOW = 10.
+const HIGH = 20.
+const SPECIAL = 42.
+main(): i64 ->
+    acc = 0,
+    i = 0,
     while i < 200000 {
         n = i % 50,
         acc = acc + case n of
@@ -13,6 +13,6 @@ fn main() -> i64 {
             _ -> 0
         end,
         i = i + 1
-    }
-    return acc;
-}
+    },
+    return acc
+.

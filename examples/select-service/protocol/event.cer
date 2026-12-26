@@ -1,4 +1,4 @@
-module protocol.event;
+module protocol.event.
 enum Event{Packet(Result<Option<Binary>,String>),Timeout(u64)}
 packet(socket:u64): Event ->
     result:Result<Option<Binary>,String>=tcp:recv_packet(socket, tcp::Packet::Packet4, 4096),

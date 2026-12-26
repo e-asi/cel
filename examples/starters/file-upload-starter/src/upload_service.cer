@@ -1,10 +1,10 @@
 //! 分块文件上传服务模板：配额检查 + `std/fs` 落盘写入 + `std/crypto` 流式 SHA-256 校验。
 module upload_service.
-import fs;
-import crypto;
-import binary;
-import hex;
-import os;
+import fs.
+import crypto.
+import binary.
+import hex.
+import os.
 export [main/0, check_quota/2, upload_and_verify/2].
 
 /// 上传配额检查（默认限制 1 MiB）。

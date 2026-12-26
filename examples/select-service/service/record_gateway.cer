@@ -1,18 +1,18 @@
-module service.record_gateway;
+module service.record_gateway.
 export [Gateway].
-import protocol.typed_codec;
-import protocol.json_record;
-import protocol.record_contract;
+import protocol.typed_codec.
+import protocol.json_record.
+import protocol.record_contract.
 
 actor Gateway<C>
 where C:Decode<Item=Record>+CodecInfo,C::Item:Validate+Encode{
-    state{codec:Option<C>=None;last:Option<C::Item>=None;}
+    state{codec:Option<C>=None,last:Option<C::Item>=None}
     Configure(codec:C): bool -> state.codec=Some(codec), true.
     Handle(text:String): Result<String,String> ->
         case state.codec of
             Some(codec) -> begin
-                value:Record=decode_record(codec,text)?;
-                checked:Validated<C>=Validated::Value(Batch{codec:codec,value:value});
+                value:Record=decode_record(codec,text)?,
+                checked:Validated<C>=Validated::Value(Batch{codec:codec,value:value}),
                 case checked of Validated::Value(batch) -> 
                     response=Encode::encode(batch.value),
                     state.last=Some(batch.value),

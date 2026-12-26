@@ -1,5 +1,5 @@
-module app.async_math;
-import app.model;
+module app.async_math.
+import app.model.
 
 delayed_twice(value:i64): i64 ->
     time:sleep_ms(1),

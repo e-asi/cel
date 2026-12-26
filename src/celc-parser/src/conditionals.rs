@@ -83,8 +83,95 @@ pub fn select_conditionals<'a>(
         return Ok(Cow::Borrowed(tokens));
     }
     let mut names: HashSet<&str> = macros.defined_names().collect();
+    let is_top_arrow_terminator_dot = |dot_idx: usize| -> bool {
+        let Some(next) = tokens.get(dot_idx + 1) else {
+            return true;
+        };
+        match &next.kind {
+            Kind::Eof | Kind::Symbol("-" | "}") => true,
+            Kind::Keyword(
+                "module" | "import" | "export" | "export_all" | "behaviour"
+                | "const" | "type" | "struct" | "enum" | "trait" | "impl"
+                | "actor" | "async" | "macro"
+            ) => true,
+            Kind::Ident(id)
+                if matches!(
+                    id.as_str(),
+                    "module" | "import" | "export" | "export_all" | "behaviour"
+                        | "const" | "type" | "struct" | "enum" | "trait" | "impl"
+                        | "actor" | "async" | "macro"
+                ) =>
+            {
+                true
+            }
+            Kind::Ident(_) => {
+                let mut j = dot_idx + 2;
+                if tokens.get(j).is_some_and(|t| t.kind == Kind::Symbol("<")) {
+                    let mut ad = 1usize;
+                    j += 1;
+                    while let Some(t) = tokens.get(j) {
+                        if t.kind == Kind::Eof {
+                            break;
+                        }
+                        match t.kind {
+                            Kind::Symbol("<") => ad += 1,
+                            Kind::Symbol(">") => {
+                                ad -= 1;
+                                if ad == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            Kind::Symbol(">>") => {
+                                if ad <= 2 {
+                                    j += 1;
+                                    break;
+                                }
+                                ad -= 2;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+                if tokens.get(j).is_some_and(|t| t.kind == Kind::Symbol("(")) {
+                    let mut pd = 1usize;
+                    j += 1;
+                    while let Some(t) = tokens.get(j) {
+                        if t.kind == Kind::Eof {
+                            break;
+                        }
+                        match t.kind {
+                            Kind::Symbol("(") => pd += 1,
+                            Kind::Symbol(")") => {
+                                pd -= 1;
+                                if pd == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if let Some(after) = tokens.get(j) {
+                        if matches!(
+                            after.kind,
+                            Kind::Symbol(":" | "->") | Kind::Keyword("when")
+                        ) || matches!(&after.kind, Kind::Ident(w) if w == "when")
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    };
     let mut branches: Vec<Branch> = Vec::new();
     let mut closers = Vec::new();
+    let mut in_top_arrow_body = false;
     let mut selected = Vec::new();
     let mut index = 0;
     while let Some(token) = tokens.get(index) {
@@ -98,7 +185,7 @@ pub fn select_conditionals<'a>(
         let remaining = &tokens[index..];
         if let Some(directive) = directive(remaining) {
             let header = directive.header(remaining);
-            if closers.is_empty() {
+            if closers.is_empty() && !in_top_arrow_body {
                 let (name, count) = header?;
                 let span = token.span.start..remaining[count - 1].span.end;
                 match directive {
@@ -137,6 +224,11 @@ pub fn select_conditionals<'a>(
                 Kind::Symbol("<<") => closers.push(">>"),
                 Kind::Symbol(close @ (")" | "]" | "}" | ">>")) | Kind::Keyword(close @ "end")
                     if closers.last().is_some_and(|expected|syntax_boundaries::matches_close(expected,close)) => { closers.pop(); }
+                Kind::Symbol("->") if closers.is_empty() => { in_top_arrow_body = true; }
+                Kind::Symbol(";") if closers.is_empty() => { in_top_arrow_body = false; }
+                Kind::Symbol(".") if closers.is_empty() && in_top_arrow_body && is_top_arrow_terminator_dot(index) => {
+                    in_top_arrow_body = false;
+                }
                 _ => {}
             }}
             selected.push(token.clone());

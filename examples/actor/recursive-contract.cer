@@ -1,4 +1,4 @@
-module examples.actor.nested_contract;
+module examples.actor.nested_contract.
 
 // Compile the TYPE CONTRACT only:
 // celc actor-type-contract recursive-contract.cer Inbox 1 ./out
@@ -8,7 +8,7 @@ module examples.actor.nested_contract;
 // stable field IDs, typed wire arguments and recursive reply shapes.
 actor Inbox {
     state {
-        last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
+        last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615)),
         flags:Result<Option<bool>,u64>=Ok(Some(true))
     }
 

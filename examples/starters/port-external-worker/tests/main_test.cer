@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_port_worker_pool_auto_recovery(): Result<bool, String> ->
     {active, restarts, tripped} = await worker_pool:run_pool_recovery_demo(),

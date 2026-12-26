@@ -8,6 +8,8 @@ pub mod bitwise;
 pub mod value_builtins;
 pub mod bounds;
 pub mod type_aliases;
+pub mod dead_bindings;
+pub mod local_infer;
 pub mod narrow;
 pub mod native_entry;
 pub mod float;
@@ -391,9 +393,26 @@ impl Parser<'_>{
  fn eof(&self)->bool{matches!(self.current().kind,Kind::Eof)}
  fn advance(&mut self){if !self.eof(){self.pos+=1;}}
  fn eat(&mut self,s:&str)->bool{if self.at(s){self.advance();true}else{false}}
- fn starts_return_statement(&self)->bool{
+ pub(crate) fn starts_return_statement_at(&self,pos:usize)->bool{
   // Prefix stringification in a return statement has already been expanded.
-  self.at("return")&&!matches!(self.tokens.get(self.pos+1).map(|token|&token.kind),Some(Kind::Symbol("??")))
+  matches!(self.tokens.get(pos).map(|t|&t.kind),Some(Kind::Ident(v)) if v=="return")
+   &&!matches!(self.tokens.get(pos+1).map(|token|&token.kind),Some(Kind::Symbol("??")))
+ }
+ fn starts_return_statement(&self)->bool{
+  self.starts_return_statement_at(self.pos)
+ }
+ pub(crate) fn expect_decl_period(&mut self,context:&str)->Result<(),Diagnostic>{
+  if self.eat("."){return Ok(());}
+  if self.at(";"){
+   if Self::is_migrating(){
+    let span=self.current().span.clone();
+    self.advance();
+    self.record_migration_edit(span,".");
+    return Ok(());
+   }
+   return self.fail(format!("expected '.' after {context} (top-level declarations end with '.', not ';')"));
+  }
+  self.fail(format!("expected '.' after {context}"))
  }
  fn fail<T>(&self,message:impl Into<String>)->Result<T,Diagnostic>{
   Err(Diagnostic{span:self.current().span.clone(),message:message.into()})
@@ -559,6 +578,7 @@ impl Parser<'_>{
   let length=match &self.current().kind{
    Kind::Integer(length)=>Some(i128::from(*length)),
    Kind::UnsignedInteger(length)=>Some(i128::from(*length)),
+   Kind::TypedInteger{value,..}=>i128::try_from(*value).ok(),
    Kind::Ident(name)=>self.constants.get(name).and_then(|function|match function.body.as_slice(){
     [Statement::Return(Some(value))]=>narrow::integer_literal(value),
     _=>None,
@@ -650,17 +670,26 @@ impl Parser<'_>{
  pub(crate) fn is_migrating()->bool{
   MIGRATE_EDITS.with(|cell|cell.borrow().is_some())
  }
- fn record_migration_edit(&self,span:std::ops::Range<usize>,replacement:&'static str){
+ pub(crate) fn record_migration_edit(&self,span:std::ops::Range<usize>,replacement:impl Into<String>){
   if self.macros.expanding()||self.macros.has_spellings()||span.start<self.macros.source_start{return;}
-  let Some(slice)=self.macros.source.get(span.clone())else{return;};
-  if span.start<span.end&&!matches!(slice,";"|",")&&!slice.bytes().all(|b|matches!(b,b';'|b' '|b'\t'|b'\r'|b'\n')){
-   return;
-  }
+  if span.start>span.end||span.end>self.macros.source.len(){return;}
   let start=span.start-self.macros.source_start;
   let end=span.end.saturating_sub(self.macros.source_start);
+  let rep=replacement.into();
   MIGRATE_EDITS.with(|cell|{
-   if let Some(edits)=cell.borrow_mut().as_mut(){edits.push((start..end,replacement));}
+   if let Some(edits)=cell.borrow_mut().as_mut(){edits.push((start..end,rep));}
   });
+ }
+ pub(crate) fn eat_migrated_keyword(&mut self,kw:&str)->bool{
+  if !Self::is_migrating()||!self.at(kw){return false;}
+  let start=self.current().span.start;
+  let mut end=self.current().span.end;
+  self.advance();
+  let bytes=self.macros.source.as_bytes();
+  let limit=self.current().span.start.min(bytes.len());
+  while end<limit&&matches!(bytes[end],b' '|b'\t'){end+=1;}
+  self.record_migration_edit(start..end,"");
+  true
  }
  fn token_matches(tok:&Token,s:&str)->bool{
   match &tok.kind{Kind::Ident(v)=>v==s,Kind::Keyword(v)|Kind::Symbol(v)=>*v==s,_=>false}
@@ -703,13 +732,74 @@ impl Parser<'_>{
   })
  }
  pub(crate) fn comma_brace_block(&mut self)->Result<Vec<Statement>,Diagnostic>{
+  self.comma_brace_block_tail(BlockTail::Discard)
+ }
+ pub(crate) fn comma_brace_block_tail(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   if self.block_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("block nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
   self.expect("{")?;
   if self.eat("}"){return Ok(Vec::new());}
   self.block_depth+=1;
-  let result=self.arrow_body("}",BlockTail::Discard);
+  let result=self.arrow_body("}",tail);
   self.block_depth-=1;
   result
+ }
+ pub(crate) fn migrating_brace_to_begin_block(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
+  if self.block_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("block nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
+  let open_span=self.current().span.clone();
+  self.expect("{")?;
+  if self.at("}"){
+   let close_span=self.current().span.clone();
+   self.advance();
+   self.record_migration_edit(open_span,"begin");
+   self.record_migration_edit(close_span," end");
+   return Ok(Vec::new());
+  }
+  let need_trail_space=open_span.end==self.current().span.start;
+  self.record_migration_edit(open_span,if need_trail_space{"begin "}else{"begin"});
+  self.block_depth+=1;
+  let res=self.arrow_body("}",tail);
+  self.block_depth-=1;
+  let body=res?;
+  let close_end=self.prev_token_end(0);
+  let close_span=(close_end-1)..close_end;
+  let need_lead_space=close_span.start>self.macros.source_start&&!self.macros.source.as_bytes()[close_span.start-1].is_ascii_whitespace();
+  self.record_migration_edit(close_span,if need_lead_space{" end"}else{"end"});
+  Ok(body)
+ }
+ pub(crate) fn migrating_function_block_body(&mut self,tail:BlockTail,target_close:&str)->Result<Vec<Statement>,Diagnostic>{
+  if self.at("begin"){
+   return self.fail("function bodies use Erlang arrow syntax `name(args): Ret -> body.`");
+  }
+  if self.block_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("block nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
+  let open_span=self.current().span.clone();
+  self.expect("{")?;
+  let need_lead_space=open_span.start>self.macros.source_start&&!self.macros.source.as_bytes()[open_span.start-1].is_ascii_whitespace();
+  if self.at("}"){
+   let close_span=self.current().span.clone();
+   self.advance();
+   self.record_migration_edit(open_span,if need_lead_space{" -> {"}else{"-> {"});
+   self.record_migration_edit(close_span,if target_close=="end"{"} end"}else{"}."});
+   return Ok(vec![Statement::Block(Vec::new())]);
+  }
+  let need_trail_space=open_span.end==self.current().span.start;
+  let open_rep=match (need_lead_space,need_trail_space){
+   (true,true)=>" -> ",
+   (true,false)=>" ->",
+   (false,true)=>"-> ",
+   (false,false)=>"->",
+  };
+  self.record_migration_edit(open_span,open_rep);
+  let res=self.arrow_body("}",tail);
+  let body=res?;
+  let close_end=self.prev_token_end(0);
+  let close_span=(close_end-1)..close_end;
+  if target_close=="end"{
+   let need_end_space=close_span.start>self.macros.source_start&&!self.macros.source.as_bytes()[close_span.start-1].is_ascii_whitespace();
+   self.record_migration_edit(close_span,if need_end_space{" end"}else{"end"});
+  }else{
+   self.record_migration_edit(close_span,".");
+  }
+  Ok(body)
  }
  fn loop_body(&mut self)->Result<Vec<Statement>,Diagnostic>{
   if self.at("begin"){self.block()}else{self.comma_brace_block()}
@@ -719,42 +809,17 @@ impl Parser<'_>{
  }
  fn block_tail(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
   if self.block_depth>=MAX_RECURSIVE_PARSE_DEPTH{return self.fail(format!("block nesting exceeds {MAX_RECURSIVE_PARSE_DEPTH}"));}
-  self.block_depth+=1;
-  let result=self.block_tail_inner(tail);
-  self.block_depth-=1;
-  result
- }
- fn block_tail_inner(&mut self,tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
-  let close=if self.eat("begin"){"end"}else{self.expect("{")?;"}"};
-  let mut statements=Vec::new();
-  let top_level=self.block_depth==1;
-  while !self.at(close)&&!self.eof(){
-   if self.starts_pattern_assignment(){
-    let stmt_start=self.current().span.start;
-    let bindings=self.pattern_bindings()?;
-    let stmt_end=self.prev_token_end(stmt_start);
-    if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
-     for _ in 0..bindings.len(){
-      spans.statements.push(loc);
-      if top_level{spans.body_statements.push(loc);}
-     }
-    }
-    statements.extend(bindings);
-    if !self.eat(";")&&!self.at(close){return self.fail("expected semicolon");}
-    continue;
-   }
-   let stmt_start=self.current().span.start;
-   let is_branch=self.at("case")||self.at("if")||starts_receive_block(&self.tokens[self.pos..]);
-   let statement=self.statement()?;
-   let stmt_end=self.prev_token_end(stmt_start);
-   if top_level{
-    if let (Some(loc),Some(spans))=(self.source_span(stmt_start,stmt_end),&mut self.current_spans){
-     spans.body_statements.push(loc);
-    }
-   }
-   statements.push(if is_branch{Self::branch_statement(statement,&tail,self.at(close))}else{statement});
+  if self.eat("begin"){
+   if self.eat("end"){return Ok(Vec::new());}
+   self.block_depth+=1;
+   let result=self.arrow_body("end",tail);
+   self.block_depth-=1;
+   return result;
   }
-  self.expect(close)?;Ok(statements)
+  if Self::is_migrating()&&self.at("{")&&!self.is_brace_statement_block_without_semis(self.pos){
+   return self.migrating_brace_to_begin_block(tail);
+  }
+  self.comma_brace_block_tail(tail)
  }
  fn generic_params(&mut self)->Result<(Vec<String>,Vec<Option<String>>),Diagnostic>{
   let mut names=Vec::new();let mut bounds=Vec::new();
@@ -806,11 +871,30 @@ impl Parser<'_>{
   if allow_defaults&&param_defaults.iter().any(|d|d.is_some()){
    self.fn_defaults.insert((name.clone(),params.len()),param_defaults);
   }
+  let sig_after_params_end=self.prev_token_end(decl_span.start);
   let colon=self.eat(":");
-  let arrow_body=colon||self.at("->")&&!self.legacy_function_arrow();
-  let output=if colon{self.output_type()?}else if arrow_body{None}else{self.return_type()?};
+  let legacy_ret_arrow=!colon&&self.at("->")&&self.legacy_function_arrow();
+  if !Self::is_migrating()&&!colon&&(legacy_ret_arrow||self.at("{")||self.at("begin")){
+   return self.fail("function declarations use Erlang arrow syntax: `name(params): Ret -> body.`");
+  }
+  let arrow_body=colon||(self.at("->")&&!legacy_ret_arrow);
+  let output=if colon{
+   self.output_type()?
+  }else if arrow_body{
+   None
+  }else if Self::is_migrating()&&self.at("->"){
+   let arrow_span=self.current().span.clone();
+   let out=self.return_type()?;
+   self.record_migration_edit(sig_after_params_end..arrow_span.end,":");
+   out
+  }else{
+   None
+  };
   let where_clause=self.where_clause(&type_params,&mut type_bounds)?;
   let arrow_body=arrow_body||self.at("->");
+  if !Self::is_migrating()&&!arrow_body{
+   return self.fail("function declarations use Erlang arrow syntax: `name(params): Ret -> body.`");
+  }
   let previous=self.type_scope.clone();
   if on&&!where_clause.is_empty(){return self.fail("Actor handlers inherit Actor where constraints");}
   self.type_scope.extend(type_params.iter().cloned().zip(type_bounds.iter().cloned()));
@@ -822,12 +906,10 @@ impl Parser<'_>{
   let previous_spans=self.current_spans.replace(FunctionSpans{
    file:self.macros.file.to_owned(),decl:decl_loc,calls:Vec::new(),statements:Vec::new(),body_statements:Vec::new(),
   });
-  let body=if arrow_body{
+  let body=if self.at("->"){
    self.expect("->").and_then(|()|self.arrow_body(".",tail))
-  }else if self.at("begin"){
-   self.fail("fn function bodies use `{ ... }`, not `begin ... end`; use arrow syntax `f(...) -> ... .` or `fn f(...) { ... }`")
   }else{
-   self.block_tail(tail)
+   self.migrating_function_block_body(tail,".")
   };
   let finished_spans=std::mem::replace(&mut self.current_spans,previous_spans);
   self.macros.function=previous_function;
@@ -856,8 +938,8 @@ impl Parser<'_>{
   while let Some(tok)=self.tokens.get(idx){
    if depth==0&&at_param_start{
     let is_pat=match &tok.kind{
-     Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::Atom(_)|Kind::Char(_)|Kind::String(_)=>true,
-     Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_))),
+     Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::TypedInteger{..}|Kind::Atom(_)|Kind::Char(_)|Kind::String(_)=>true,
+     Kind::Symbol(s) if *s=="-" => matches!(self.tokens.get(idx+1).map(|t|&t.kind),Some(Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::TypedInteger{..})),
      Kind::Keyword(k) if *k=="true"||*k=="false" => true,
      Kind::Ident(id) if id=="_"=>{wildcard=true;false},
      Kind::Ident(id) if matches!(id.as_str(),"true"|"false"|"Some"|"None"|"Ok"|"Err") => true,
@@ -1013,7 +1095,13 @@ impl Parser<'_>{
       if conditional.has_value(){body.push(Statement::Expr(self.expression_tail(conditional.into_value().unwrap(),0,false)?));}
       else{body.push(conditional.into_statement());}
      }else{body.push(Statement::Expr(self.expression(0)?));}
-     if !self.eat(","){break;}
+     if self.eat(","){
+      if self.at(";")||self.at("."){
+       return self.fail("unexpected trailing ',' at end of function clause");
+      }
+      continue;
+     }
+     break;
     }
     clauses.push(RawClause{patterns,heads:head,guard,body});
     if self.eat(";"){
@@ -1272,23 +1360,41 @@ impl Parser<'_>{
   Ok(Function{name,type_params,type_bounds,where_clause,is_async:async_flag,public,message_id:None,params,output:resolved_output,body})
  }
  fn arrow_body(&mut self, close:&str, tail:BlockTail)->Result<Vec<Statement>,Diagnostic>{
+  if self.snippet&&close=="."&&self.at("."){
+   self.advance();
+   return Ok(Vec::new());
+  }
   let top_level=self.block_depth==0;
-  let migrating_brace=close=="}"&&Self::is_migrating();
+  let migrating_seq=matches!(close,"}"|"end")&&Self::is_migrating();
   let mut body=Vec::new();
   loop{
    let stmt_start=self.current().span.start;
    let before_len=body.len();
    let mut pushed_statement_span=false;
-   if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
+   if self.at("{")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))&&!self.brace_has_expression_suffix(){
+    self.advance();self.advance();
+    body.push(Statement::Block(Vec::new()));
+   }else if self.starts_pattern_assignment(){body.extend(self.pattern_bindings()?);}
    else if self.starts_defer_statement(){body.push(self.parse_defer_arrow()?);}
    else if self.starts_return_statement(){
     self.advance();
-    let value=if self.at(",")||self.at(close)||(migrating_brace&&self.at(";")){None}else{Some(self.expression(0)?)};
+    let value=if self.at(",")||self.at(close)||(migrating_seq&&self.at(";")){None}else{Some(self.expression(0)?)};
     body.push(match value{
      Some(Expr::Case{scrutinee,arms})=>Self::lower_case(*scrutinee,arms,true),
      other=>Statement::Return(other),
     });
-   }else if self.at("while")||self.at("for")||self.at("begin"){
+   }else if self.at("{")&&self.is_brace_statement_block()&&!self.brace_or_begin_has_expression_suffix(){
+    let stmts=self.comma_brace_block_tail(BlockTail::Discard)?;
+    let is_value_tail=matches!(tail,BlockTail::Return|BlockTail::Value)&&(self.at(close)||(migrating_seq&&self.only_semis_before(close)));
+    if is_value_tail&&!stmts.is_empty(){
+     body.push(Statement::Expr(Expr::Case{
+      scrutinee:Box::new(Expr::Boolean(true)),
+      arms:vec![MatchArm{pattern:Pattern::Wildcard,body:stmts}],
+     }));
+    }else{
+     body.push(Statement::Block(stmts));
+    }
+   }else if self.at("while")||self.at("for")||(self.at("begin")&&!self.brace_or_begin_has_expression_suffix()){
     pushed_statement_span=true;
     body.push(self.statement()?);
    }else if self.eat("break"){body.push(self.parse_loop_jump(true,false)?);}
@@ -1302,11 +1408,11 @@ impl Parser<'_>{
        span:self.current().span.clone(),message:"an if expression requires a final _ branch or true condition".into(),
       })?;
       Statement::Expr(self.expression_tail(value,0,false)?)
-     }else if (self.at(close)||(migrating_brace&&self.only_semis_before(close)))&&conditional.has_value(){
+     }else if (self.at(close)||(migrating_seq&&self.only_semis_before(close)))&&conditional.has_value(){
       Statement::Expr(conditional.into_value().unwrap())
      }else{conditional.into_statement()}
     }else{Statement::Expr(self.expression(0)?)};
-    let at_close=self.at(close)||(migrating_brace&&self.only_semis_before(close));
+    let at_close=self.at(close)||(migrating_seq&&self.only_semis_before(close));
     body.push(if branch{Self::branch_statement(statement,&tail,at_close)}else{statement});
    }
    let added=body.len().saturating_sub(before_len);
@@ -1319,11 +1425,11 @@ impl Parser<'_>{
      }
     }
    }
-   if migrating_brace{
+   if migrating_seq{
     if self.at(","){
      let comma_span=self.current().span.clone();
      self.advance();
-     if self.at("}"){
+     if self.at(close){
       self.record_migration_edit(comma_span,"");
       break;
      }
@@ -1337,14 +1443,14 @@ impl Parser<'_>{
       last_end=self.current().span.end;
       self.advance();
      }
-     if self.at("}"){
+     if self.at(close){
       self.record_migration_edit(first_start..last_end,"");
       break;
      }
      self.record_migration_edit(first_start..last_end,",");
      continue;
     }
-    if self.at("}")||self.eof(){break;}
+    if self.at(close)||self.eof(){break;}
     let prev_ends_compound=self.pos>0&&matches!(self.tokens[self.pos-1].kind,Kind::Keyword("end")|Kind::Symbol("}"));
     if prev_ends_compound{
      self.record_migration_edit(stmt_end..stmt_end,",");
@@ -1358,17 +1464,47 @@ impl Parser<'_>{
     }
     continue;
    }
-   if close=="}"&&self.at(";"){
-    return self.fail("statements inside `{ ... }` use `,` as separator and omit trailing `;` before `}`");
+   if self.at(";"){
+    return self.fail("sequential statements use ',' as separator (';' is reserved for clauses in case/if/receive/maybe)");
    }
    break;
   }
   self.expect(close)?;
+  if self.snippet&&close=="."{let _=self.eat(".");}
   if matches!(tail,BlockTail::Return)&&matches!(body.last(),Some(Statement::Expr(_)))&&body.last().is_some_and(|s|!Self::is_defer_marker(s)){
    let Some(Statement::Expr(value))=body.pop()else{unreachable!()};
    body.push(Statement::Return(Some(value)));
   }
   Ok(body)
+ }
+ fn brace_or_begin_has_expression_suffix(&self)->bool{
+  let mut closers:Vec<&'static str>=Vec::new();
+  for (index,token) in self.tokens.iter().enumerate().skip(self.pos){
+   if !syntax_boundaries::advance_word(&self.tokens,index,&mut closers){
+    match token.kind{
+     Kind::Symbol("{"|"#{")=>closers.push("}"),
+     Kind::Symbol("(")=>closers.push(")"),
+     Kind::Symbol("[")=>closers.push("]"),
+     Kind::Symbol("<<")=>closers.push(">>"),
+     Kind::Symbol(close @ ("}"|")"|"]"|">>"))|Kind::Keyword(close @ "end")
+      if closers.last().is_some_and(|expected|syntax_boundaries::matches_close(expected,close))=>{
+      closers.pop();
+     }
+     Kind::Eof=>return false,
+     _=>{}
+    }
+   }
+   if closers.is_empty()&&index>self.pos{
+    let dot_field=matches!(&self.tokens[index+1..],[
+     Token{kind:Kind::Symbol("."),span:dot},Token{kind:Kind::Ident(_),span:field},..
+    ]if dot.end==field.start);
+    return dot_field||matches!(self.tokens.get(index+1).map(|next|&next.kind),Some(
+     Kind::Symbol("?"|"??"|"("|"["|"!"|"|>"|"|>>"|"=="|"!="|"<"|"<="|">"|">="|"+"|"-"|"*"|"/"|"%")|
+     Kind::Keyword("andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr")
+    ));
+   }
+  }
+  false
  }
  fn actor(&mut self)->Result<Actor,Diagnostic>{
   let name=self.name()?;
@@ -1401,12 +1537,35 @@ impl Parser<'_>{
      } else if !self.at(",") && !self.at(";") && !self.at("}") {
       return self.fail("expected a separator after reserved Actor state slot");
      }
-     if !self.eat(","){self.eat(";");}
+     if self.eat(","){continue;}
+     if self.at(";"){
+      if Self::is_migrating(){
+       let semi=self.current().span.clone();
+       self.advance();
+       self.record_migration_edit(semi,if self.at("}"){""}else{","});
+       continue;
+      }
+      return self.fail("Actor state fields are separated by ',', not ';'");
+     }
+     if !self.at("}"){
+      if Self::is_migrating(){
+       let field_end=self.prev_token_end(0);
+       self.record_migration_edit(field_end..field_end,",");
+       continue;
+      }
+      return self.fail("expected ',' or '}' after Actor state field");
+     }
     }
     self.expect("}")?;
    }else if self.eat("async"){
-    // Tolerate the retired `on` keyword so pre-v2 sources still parse.
-    let _=self.eat("on");
+    if self.at("on"){
+     if Self::is_migrating(){self.eat_migrated_keyword("on");}
+     else{return self.fail("Actor handlers use Erlang arrow syntax `Name(params): Ret -> body.` without `on`");}
+    }
+    if self.at("fn"){
+     if Self::is_migrating(){self.eat_migrated_keyword("fn");}
+     else{return self.fail("Actor handlers use Erlang arrow syntax `Name(params): Ret -> body.` without `fn`");}
+    }
     handlers.push(self.function(false,true,Some(&name))?);
    }else if self.eat("code_change"){
     self.expect("(")?;
@@ -1430,10 +1589,14 @@ impl Parser<'_>{
    }else if self.at("upgrade")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Ident(word)) if word=="from"){
     return self.fail("use code_change(old_version, old) -> ... . for Actor state migration");
    }else{
-    // Anything that is not state/async/upgrade is a message handler.
-    // `on` used to be mandatory here but carried no disambiguation;
-    // it is still accepted so pre-v2 sources keep parsing.
-    let _=self.eat("on");
+    if self.at("on"){
+     if Self::is_migrating(){self.eat_migrated_keyword("on");}
+     else{return self.fail("Actor handlers use Erlang arrow syntax `Name(params): Ret -> body.` without `on`");}
+    }
+    if self.at("fn"){
+     if Self::is_migrating(){self.eat_migrated_keyword("fn");}
+     else{return self.fail("Actor handlers use Erlang arrow syntax `Name(params): Ret -> body.` without `fn`");}
+    }
     handlers.push(self.function(false,false,Some(&name))?);
    }
   }
@@ -1486,6 +1649,11 @@ impl Parser<'_>{
       Ok(Pattern::Integer(i64::MIN))
      }else{self.fail("negative pattern overflows i64")}
     }else{Ok(Pattern::UnsignedInteger(value))}
+   }
+   Kind::TypedInteger{value,suffix}=>{
+    let span=self.current().span.clone();
+    self.advance();
+    Self::typed_integer_pattern(value,suffix,negative,span)
    }
    _=>self.fail("expected bool, integer, atom, or _ pattern"),
   }
@@ -1840,7 +2008,18 @@ impl Parser<'_>{
    }else{
     expressions.push(Statement::Expr(self.expression(0)?));
    }
-   if !self.eat(","){break;}
+   if self.eat(","){
+    if self.at(";")||self.at("end")||self.at("after"){
+     if Self::is_migrating(){
+      let comma=self.tokens[self.pos-1].span.clone();
+      self.record_migration_edit(comma,"");
+      break;
+     }
+     return self.fail("unexpected trailing ',' at end of branch");
+    }
+    continue;
+   }
+   break;
   }
   Ok(expressions)
  }
@@ -1982,7 +2161,6 @@ impl Parser<'_>{
   if self.eat("continue"){return self.parse_loop_jump(false,true);}
   if self.at("{")&&!self.starts_tuple_statement()||self.at("begin"){return Ok(Statement::Block(self.block()?));}
   let expression=self.expression(0)?;
-  if !self.eat(";")&&!self.at("}")&&!self.at("end"){return self.fail("expected semicolon");}
   Ok(Statement::Expr(expression))
  }
  fn eat_loop_label(&mut self,is_for:bool)->Result<Option<String>,Diagnostic>{
@@ -2086,6 +2264,7 @@ impl Parser<'_>{
    let count=match self.current().kind{
     Kind::Integer(n)=>usize::try_from(n).ok(),
     Kind::UnsignedInteger(n)=>usize::try_from(n).ok(),
+    Kind::TypedInteger{value,..}=>usize::try_from(value).ok(),
     _=>None,
    }.ok_or_else(||Diagnostic{span:self.current().span.clone(),message:"repeat array length must be a nonnegative representable integer".into()})?;
    self.advance();self.expect("]")?;
@@ -2181,7 +2360,25 @@ impl Parser<'_>{
    Ok(Self::wrap_expr_block(stmts))
   }else{
    let first=self.expression(0)?;
-   if !synthetic&&(self.eat(",")||self.eat(";")){
+   let sep_comma=!synthetic&&self.eat(",");
+   let sep_semi=!synthetic&&!sep_comma&&self.at(";");
+   if sep_semi&&!Self::is_migrating(){
+    return self.fail("expression blocks `(stmt1, stmt2)` use ',' as separator, not ';'");
+   }
+   if sep_semi{
+    let semi=self.current().span.clone();
+    self.advance();
+    self.record_migration_edit(semi,if self.at(")"){""}else{","});
+   }
+   if sep_comma&&self.at(")"){
+    if Self::is_migrating(){
+     let comma=self.tokens[self.pos-1].span.clone();
+     self.record_migration_edit(comma,"");
+    }else{
+     return self.fail("unexpected trailing ',' before ')'");
+    }
+   }
+   if sep_comma||sep_semi{
     let first_stmt=match first{
      Expr::Binary{operator,left,right} if operator=="=" && matches!(left.as_ref(),Expr::Variable(_))=>{
       let Expr::Variable(name)=*left else{unreachable!()};
@@ -2219,48 +2416,128 @@ impl Parser<'_>{
   self.expression_depth-=1;
   result
  }
+ fn typed_integer_expr(value:u128,suffix:&'static str,negative:bool,span:Range<usize>)->Result<Expr,Diagnostic>{
+  if negative&&suffix.starts_with('u'){
+   return Err(Diagnostic{span,message:format!("cannot apply unary '-' to unsigned integer literal `{suffix}`")});
+  }
+  let inner=match suffix{
+   "u8"|"u16"|"u32"=>Expr::Integer(value as i64),
+   "u64"=>Expr::UnsignedInteger(value as u64),
+   "u128"=>Expr::WideInteger(value),
+   "i8"|"i16"|"i32"|"i64"=>{
+    let bits:u32=match suffix{"i8"=>8,"i16"=>16,"i32"=>32,_=>64};
+    let min_mag=1u128<<(bits-1);
+    if (!negative&&value>=min_mag)||(negative&&value>min_mag){
+     return Err(Diagnostic{span,message:format!("integer literal out of range for {suffix}")});
+    }
+    let signed=if negative{
+     if value==(1u128<<63){i64::MIN}else{-(value as i64)}
+    }else{value as i64};
+    Expr::Integer(signed)
+   }
+   "i128"=>{
+    let min_mag=1u128<<127;
+    if (!negative&&value>=min_mag)||(negative&&value>min_mag){
+     return Err(Diagnostic{span,message:"integer literal out of range for i128".into()});
+    }
+    if negative&&value>0{
+     Expr::Unary{operator:"-".into(),operand:Box::new(Expr::WideInteger(value))}
+    }else{
+     Expr::WideInteger(value)
+    }
+   }
+   _=>unreachable!(),
+  };
+  Ok(Expr::Unary{operator:format!("lit:{suffix}"),operand:Box::new(inner)})
+ }
+ fn typed_integer_pattern(value:u128,suffix:&'static str,negative:bool,span:Range<usize>)->Result<Pattern,Diagnostic>{
+  if negative&&suffix.starts_with('u'){
+   return Err(Diagnostic{span,message:format!("cannot apply unary '-' to unsigned integer pattern `{suffix}`")});
+  }
+  match suffix{
+   "u64"=>Ok(Pattern::UnsignedInteger(value as u64)),
+   "u8"|"u16"|"u32"=>Ok(Pattern::Integer(value as i64)),
+   "i8"|"i16"|"i32"|"i64"=>{
+    let bits:u32=match suffix{"i8"=>8,"i16"=>16,"i32"=>32,_=>64};
+    let min_mag=1u128<<(bits-1);
+    if (!negative&&value>=min_mag)||(negative&&value>min_mag){
+     return Err(Diagnostic{span,message:format!("integer pattern out of range for {suffix}")});
+    }
+    let signed=if negative{
+     if value==(1u128<<63){i64::MIN}else{-(value as i64)}
+    }else{value as i64};
+    Ok(Pattern::Integer(signed))
+   }
+   "i128"|"u128"=>Err(Diagnostic{span,message:format!("128-bit integer pattern `{suffix}` is not supported in match arms")}),
+   _=>unreachable!(),
+  }
+ }
  fn wrap_expr_block(body:Vec<Statement>)->Expr{
   Expr::Case{
    scrutinee:Box::new(Expr::Boolean(true)),
    arms:vec![MatchArm{pattern:Pattern::Wildcard,body}],
   }
  }
+ fn eat_expr_block_sep(&mut self,close:&str,stmt_end:usize,compound:bool)->Result<(),Diagnostic>{
+  if self.at(","){
+   let comma=self.current().span.clone();
+   self.advance();
+   if self.at(close){
+    if Self::is_migrating(){
+     self.record_migration_edit(comma,"");
+     return Ok(());
+    }
+    return self.fail(format!("unexpected trailing ',' before '{close}'"));
+   }
+   return Ok(());
+  }
+  if self.at(";"){
+   if Self::is_migrating(){
+    let start=self.current().span.start;
+    let mut end=self.current().span.end;
+    self.advance();
+    while self.at(";"){end=self.current().span.end;self.advance();}
+    self.record_migration_edit(start..end,if self.at(close){""}else{","});
+    return Ok(());
+   }
+   return self.fail("sequential blocks use ',' as separator, not ';'");
+  }
+  if self.at(close){return Ok(());}
+  if Self::is_migrating()&&compound{
+   self.record_migration_edit(stmt_end..stmt_end,",");
+   return Ok(());
+  }
+  self.fail(format!("expected ',' or '{close}'"))
+ }
  fn expr_block_body(&mut self,close:&str)->Result<Vec<Statement>,Diagnostic>{
   let mut statements=Vec::new();
   while !self.at(close)&&!self.eof(){
-   if self.starts_defer_statement(){
+   let stmt_start=self.current().span.start;
+   let mut compound=false;
+   if self.at("{")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))&&!self.brace_has_expression_suffix(){
+    self.advance();self.advance();
+    statements.push(Statement::Block(Vec::new()));
+    compound=true;
+   }else if self.starts_defer_statement(){
     statements.push(self.parse_defer_arrow()?);
-    if !self.eat(",")&&!self.eat(";")&&!self.at(close){return self.fail("expected separator after defer");}
+    compound=self.pos>0&&matches!(self.tokens[self.pos-1].kind,Kind::Keyword("end")|Kind::Symbol("}"));
    }else if self.at("while")||self.at("for"){
     statements.push(self.statement()?);
-    self.eat(",");
-    self.eat(";");
+    compound=true;
    }else if self.starts_return_statement(){
     statements.push(self.parse_inline_return()?);
-    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
-     return self.fail(format!("expected ',' or ';' or '{close}'"));
-    }
    }else if self.eat("break"){
     statements.push(self.parse_loop_jump(true,false)?);
-    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
-     return self.fail(format!("expected ',' or ';' or '{close}'"));
-    }
    }else if self.eat("continue"){
     statements.push(self.parse_loop_jump(false,false)?);
-    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
-     return self.fail(format!("expected ',' or ';' or '{close}'"));
-    }
    }else if self.starts_pattern_assignment(){
     statements.extend(self.pattern_bindings()?);
-    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
-     return self.fail(format!("expected ',' or ';' or '{close}'"));
-    }
    }else{
     statements.push(Statement::Expr(self.expression(0)?));
-    if !self.eat(",")&&!self.eat(";")&&!self.at(close){
-     return self.fail(format!("expected ',' or ';' or '{close}'"));
-    }
+    compound=self.pos>0&&matches!(self.tokens[self.pos-1].kind,Kind::Keyword("end")|Kind::Symbol("}"));
    }
+   let stmt_end=self.prev_token_end(stmt_start);
+   self.eat_expr_block_sep(close,stmt_end,compound)?;
   }
   self.expect(close)?;
   Ok(statements)
@@ -2297,6 +2574,10 @@ impl Parser<'_>{
       if n==i64::MAX as u64+1){
     self.advance();
     Expr::Integer(i64::MIN)
+   }else if let Kind::TypedInteger{value,suffix}=self.current().kind{
+    let span=self.current().span.clone();
+    self.advance();
+    Self::typed_integer_expr(value,suffix,true,span)?
    }else{
     Expr::Unary{operator:"-".into(),operand:Box::new(self.expression_context(25,followed_by_block)?)}
    }
@@ -2305,6 +2586,13 @@ impl Parser<'_>{
   }else if self.eat("bnot"){
    Expr::Unary{operator:"bnot".into(),operand:Box::new(self.expression_context(25,followed_by_block)?)}
   }else if self.eat("["){self.list_expression()?
+  }else if self.at("{")&&self.is_brace_statement_block(){
+   let stmts=if Self::is_migrating()&&!self.is_brace_statement_block_without_semis(self.pos){
+    self.migrating_brace_to_begin_block(BlockTail::Value)?
+   }else{
+    self.comma_brace_block_tail(BlockTail::Value)?
+   };
+   Self::wrap_expr_block(stmts)
   }else if self.eat("{"){self.tuple_literal()?
   }else if self.eat("#"){
    if self.at("{"){self.map_expression()?}else{self.struct_field_index_expression()?}
@@ -2321,6 +2609,7 @@ impl Parser<'_>{
     Kind::Integer(value)=>Expr::Integer(value),
     Kind::UnsignedInteger(value)=>Expr::UnsignedInteger(value),
     Kind::WideInteger(value)=>Expr::WideInteger(value),
+    Kind::TypedInteger{value,suffix}=>Self::typed_integer_expr(value,suffix,false,token.span)?,
     Kind::Float(value)=>Expr::Float(value),
     Kind::String(value)=>self.string_expression(value,token.span)?,
     Kind::Atom(value)=>Expr::Atom(value),
@@ -2621,15 +2910,12 @@ if !self.eat(","){break;}}
  fn module_header(&mut self)->Result<Option<String>,Vec<Diagnostic>>{
   Ok(if self.eat("module"){
    let mut name=match self.name(){Ok(name)=>name,Err(e)=>return Err(vec![e])};
-   if self.is_dotted_module_with_semicolon(){
-    while self.eat("."){
-     let segment=match self.name(){Ok(n)=>n,Err(e)=>return Err(vec![e])};
-     name.push('.');name.push_str(&segment);
-    }
-    if let Err(e)=self.expect(";"){return Err(vec![e]);}
-   }else if !self.eat(".")&&!self.eat(";"){
-    return Err(vec![Diagnostic{span:self.current().span.clone(),message:"expected '.' after module name".into()}]);
+   while self.continues_dotted_module_path(){
+    self.advance();
+    let segment=match self.name(){Ok(n)=>n,Err(e)=>return Err(vec![e])};
+    name.push('.');name.push_str(&segment);
    }
+   if let Err(e)=self.expect_decl_period("module name"){return Err(vec![e]);}
    Some(name)
   }else{None})
  }
@@ -2657,10 +2943,11 @@ if !self.eat(","){break;}}
    if !self.eat("import"){break;}
    let path=(||->Result<String,Diagnostic>{
     let mut path=self.name()?;
-    while self.eat("."){
+    while self.continues_dotted_module_path(){
+     self.advance();
      path.push('.');path.push_str(&self.name()?);
     }
-    self.expect(";")?;
+    self.expect_decl_period("import path")?;
     Ok(path)
    })();
    let path=match path{Ok(name)=>name,Err(e)=>return Err(vec![e])};
@@ -2702,20 +2989,21 @@ if !self.eat(","){break;}}
    }
    let result=(||{
     if self.at("@"){return self.fail("declare the state version as actor Name version N");}
-    // `pub` was removed from the surface language. It is still consumed
-    // and ignored so pre-v2 sources keep parsing: single-file
-    // compilation never consulted it, and multi-file projects derive
-    // visibility from the module graph rather than this flag.
-    let _=self.eat("pub");
+    if self.at("pub"){
+     if Self::is_migrating(){self.eat_migrated_keyword("pub");}
+     else{return self.fail("visibility is controlled by `export [...].` or `export_all.`, not `pub`");}
+    }
     let async_flag=self.eat("async");
-    // `fn` is optional: a bare identifier followed by a parameter list
-    // is a function declaration. The keyword is still accepted for
-    // readability; Actor, struct and enum declarations retain keywords.
     if self.eat("const"){
      if async_flag{return self.fail("const cannot be async");}
      Ok(Declaration::Item(Item::Function(self.constant_decl()?)))
-    }else if self.eat("fn"){
-     Ok(Declaration::Item(Item::Function(self.function(true,async_flag,None)?)))
+    }else if self.at("fn"){
+     if Self::is_migrating(){
+      self.eat_migrated_keyword("fn");
+      Ok(Declaration::Item(Item::Function(self.function(true,async_flag,None)?)))
+     }else{
+      self.fail("function declarations do not use `fn`; write `name(params): Ret -> body.`")
+     }
     }else if self.eat("trait"){
      if async_flag{return self.fail("trait cannot be async");}Ok(Declaration::Trait(self.trait_decl()?))
     }else if self.eat("impl"){
@@ -2737,7 +3025,7 @@ if !self.eat(","){break;}}
      if bounds.iter().any(Option::is_some){return self.fail("type alias parameters cannot have trait bounds");}
      self.expect("=")?;
      let target=self.ty()?;
-     self.expect(";")?;
+     self.expect_decl_period("type alias")?;
      Ok(Declaration::Alias(TypeAlias{name,type_params,target,public:true}))
     }else if self.eat("actor"){
      if async_flag{return self.fail("actor cannot be async");}
@@ -2908,7 +3196,7 @@ fn validate_source_tokens(tokens:&[Token])->Result<(),Vec<Diagnostic>>{
  validate_source_tokens_for_file(tokens,"<macro>")
 }
 fn validate_source_tokens_for_file(tokens:&[Token],file:&str)->Result<(),Vec<Diagnostic>>{
- let is_bundled_std=(matches!(file,"process.cer"|"gen_server.cer"|"timer.cer"|"pg.cer")||file.starts_with("std/")||file.starts_with("std\\"))&&matches!(tokens.get(0..3),Some([Token{kind:Kind::Ident(m),..},Token{kind:Kind::Ident(mod_name),..},Token{kind:Kind::Symbol("."),..}])if m=="module"&&matches!(mod_name.as_str(),"process"|"gen_server"|"timer"|"pg"));
+ let is_bundled_std=(matches!(file,"process.cer"|"gen_server.cer"|"timer.cer"|"pg.cer")||file.starts_with("std/")||file.starts_with("std\\"))&&matches!(tokens.get(0..3),Some([Token{kind:Kind::Ident(m),..},Token{kind:Kind::Ident(mod_name),..},Token{kind:Kind::Symbol("."|";"),..}])if m=="module"&&matches!(mod_name.as_str(),"process"|"gen_server"|"timer"|"pg"));
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if is_anonymous_name(n)||is_inferred_lambda_type(n)||n.starts_with("__cel_heap_")||n.starts_with("__cel_trait_impl_")||call_lowering::is_default_helper(n)||n.contains(call_lowering::NAMED_ORDER_MARKER)||n.starts_with(record_lowering::UPDATE_PREFIX)||n.contains(DEFAULT_ARITY_MARKER)||n.contains("__cel_arity_")||n==lc_sugar_ext::NAMED_ARG_MARKER||n==lc_sugar_ext::DEFER_MARKER)){return Err(vec![Diagnostic{span:token.span.clone(),message:"anonymous compiler identifiers are reserved".into()}]);}
  if let Some(token)=tokens.iter().find(|t|matches!(&t.kind,Kind::Ident(n)if n.starts_with(RECEIVE_BINDING_PREFIX)||n.starts_with(receive_selectors::PREFIX)||(!is_bundled_std&&proc_syntax::is_proc_intrinsic(n))||proc_syntax::is_gs_reply_meta(n))){
   return Err(vec![Diagnostic{span:token.span.clone(),message:"receive compiler identifiers are reserved".into()}]);
@@ -2986,16 +3274,16 @@ fn parse_shell_tokens(
  }else{ReplySelectors::new()};
  Ok((program,parser.macros.definitions,selectors))
 }
-pub type MigrationEdit = (std::ops::Range<usize>, &'static str);
+pub type MigrationEdit = (std::ops::Range<usize>, String);
 std::thread_local!{
  static MIGRATE_EDITS:std::cell::RefCell<Option<Vec<MigrationEdit>>>=const{std::cell::RefCell::new(None)};
 }
-fn apply_migration_edits(source:&str,mut edits:Vec<(std::ops::Range<usize>,&'static str)>)->Option<String>{
+fn apply_migration_edits(source:&str,mut edits:Vec<MigrationEdit>)->Option<String>{
  edits.retain(|(span,_)|span.start<=span.end&&span.end<=source.len());
  if edits.is_empty(){return None;}
  edits.sort_by(|a,b|a.0.start.cmp(&b.0.start).then_with(||a.0.end.cmp(&b.0.end)));
  edits.dedup();
- let mut deduped:Vec<(std::ops::Range<usize>,&'static str)>=Vec::with_capacity(edits.len());
+ let mut deduped:Vec<MigrationEdit>=Vec::with_capacity(edits.len());
  for edit in edits{
   if let Some(prev)=deduped.last(){
    if edit.0.start<prev.0.end{continue;}
@@ -3004,71 +3292,60 @@ fn apply_migration_edits(source:&str,mut edits:Vec<(std::ops::Range<usize>,&'sta
  }
  let mut out=source.to_owned();
  for (span,rep) in deduped.into_iter().rev(){
-  out.replace_range(span,rep);
+  out.replace_range(span,&rep);
  }
  (out!=source).then_some(out)
 }
-/// Migrate legacy `;` inside `while`/`for`/`defer` `{ ... }` blocks to strict `,`
-/// (with no trailing separator before `}`), and strip legacy trailing `;` before
-/// `end`/`after` on `if`/`case`/`receive`/`maybe else` branches.
-///
-/// Verifies that the migrated source parses cleanly under the strict grammar and
-/// yields an AST identical to the pre-migration program.
+/// Migrate legacy declarations, function heads/bodies, and block/branch punctuation
+/// to pure Erlang `, / ; / .` style, verifying AST equivalence under the strict parser.
 pub fn migrate_block_and_branch_punctuation(source:&str)->Result<Option<String>,Vec<Diagnostic>>{
- migrate_with_wrapper(source,0,false,"","")
+ migrate_with_wrapper(source,"<migrate>",0,false,"","")
+}
+pub fn migrate_source_for_file(source:&str,file:&str)->Result<Option<String>,Vec<Diagnostic>>{
+ migrate_with_wrapper(source,file,0,false,"","")
 }
 /// Migrate either a full `.cer` module/program or a Shell/eval snippet.
 pub fn collect_source_or_snippet_migration_edits(
  source:&str,
-)->Result<Vec<(std::ops::Range<usize>,&'static str)>,Vec<Diagnostic>>{
- if let Ok((_,edits))=migrate_edits_with_wrapper(source,0,false,"",""){
+)->Result<Vec<MigrationEdit>,Vec<Diagnostic>>{
+ if let Ok((_,edits))=migrate_edits_with_wrapper(source,"<migrate>",0,false,"",""){
   return Ok(edits);
  }
- let actor_prefix="actor __CelMigrateActor {
-";
- if let Ok((_,edits))=migrate_edits_with_wrapper(source,actor_prefix.len(),false,actor_prefix,"
-}"){
+ let actor_prefix="actor __CelMigrateActor {\n";
+ if let Ok((_,edits))=migrate_edits_with_wrapper(source,"<migrate>",actor_prefix.len(),false,actor_prefix,"\n}"){
   return Ok(edits);
  }
  let ends_dot=tokenize(source).ok().is_some_and(|t|matches!(
   t.as_slice(),[..,Token{kind:Kind::Symbol("."),..},Token{kind:Kind::Eof,..}]
  ));
  if ends_dot{
-  let prefix="fn __cel_migrate_entry() ->
-";
-  if let Ok((_,edits))=migrate_edits_with_wrapper(source,prefix.len(),true,prefix,""){
+  let prefix="__cel_migrate_entry() ->\n";
+  if let Ok((_,edits))=migrate_edits_with_wrapper(source,"<migrate>",prefix.len(),true,prefix,""){
    return Ok(edits);
   }
  }
- let prefix="fn __cel_migrate_entry(){
-";
- migrate_edits_with_wrapper(source,prefix.len(),true,prefix,"
-}").map(|(_,edits)|edits)
+ let prefix="__cel_migrate_entry() -> {\n";
+ migrate_edits_with_wrapper(source,"<migrate>",prefix.len(),true,prefix,"\n}.").map(|(_,edits)|edits)
 }
 pub fn migrate_source_or_snippet_punctuation(source:&str)->Result<Option<String>,Vec<Diagnostic>>{
- if let Ok((res,_))=migrate_edits_with_wrapper(source,0,false,"",""){
+ if let Ok((res,_))=migrate_edits_with_wrapper(source,"<migrate>",0,false,"",""){
   return Ok(res);
  }
- let actor_prefix="actor __CelMigrateActor {
-";
- if let Ok((res,_))=migrate_edits_with_wrapper(source,actor_prefix.len(),false,actor_prefix,"
-}"){
+ let actor_prefix="actor __CelMigrateActor {\n";
+ if let Ok((res,_))=migrate_edits_with_wrapper(source,"<migrate>",actor_prefix.len(),false,actor_prefix,"\n}"){
   return Ok(res);
  }
  let ends_dot=tokenize(source).ok().is_some_and(|t|matches!(
   t.as_slice(),[..,Token{kind:Kind::Symbol("."),..},Token{kind:Kind::Eof,..}]
  ));
  if ends_dot{
-  let prefix="fn __cel_migrate_entry() ->
-";
-  if let Ok((res,_))=migrate_edits_with_wrapper(source,prefix.len(),true,prefix,""){
+  let prefix="__cel_migrate_entry() ->\n";
+  if let Ok((res,_))=migrate_edits_with_wrapper(source,"<migrate>",prefix.len(),true,prefix,""){
    return Ok(res);
   }
  }
- let prefix="fn __cel_migrate_entry(){
-";
- migrate_edits_with_wrapper(source,prefix.len(),true,prefix,"
-}").map(|(res,_)|res)
+ let prefix="__cel_migrate_entry() -> {\n";
+ migrate_edits_with_wrapper(source,"<migrate>",prefix.len(),true,prefix,"\n}.").map(|(res,_)|res)
 }
 fn strip_span_temp_ids(debug_repr:&str)->String{
  let bytes=debug_repr.as_bytes();
@@ -3105,12 +3382,12 @@ fn strip_span_temp_ids(debug_repr:&str)->String{
  out
 }
 fn normalize_migration_edits(
- source:&str,mut edits:Vec<(std::ops::Range<usize>,&'static str)>,
-)->Vec<(std::ops::Range<usize>,&'static str)>{
+ source:&str,mut edits:Vec<MigrationEdit>,
+)->Vec<MigrationEdit>{
  edits.retain(|(span,_)|span.start<=span.end&&span.end<=source.len());
  edits.sort_by(|a,b|a.0.start.cmp(&b.0.start).then_with(||a.0.end.cmp(&b.0.end)));
  edits.dedup();
- let mut deduped:Vec<(std::ops::Range<usize>,&'static str)>=Vec::with_capacity(edits.len());
+ let mut deduped:Vec<MigrationEdit>=Vec::with_capacity(edits.len());
  for edit in edits{
   if let Some(prev)=deduped.last(){
    if edit.0.start<prev.0.end{continue;}
@@ -3119,13 +3396,62 @@ fn normalize_migration_edits(
  }
  deduped
 }
+fn normalize_expr_for_migration_eq(e:&mut Expr){
+ if let Expr::Call{callee,arguments}=e{
+  if let Expr::Variable(name)=callee.as_ref(){
+   if name==proc_syntax::PROC_RECV_TRY_PEEK&&arguments.len()==2{
+    if let Expr::String(k)=&mut arguments[1]{
+     if let Some((_,arm_idx))=k.rsplit_once('_'){*k=format!("#_{arm_idx}");}
+    }
+   }else if name==proc_syntax::PROC_RECV_TAKE&&arguments.len()==1{
+    if let Expr::String(k)=&mut arguments[0]{
+     if let Some((_,arm_idx))=k.rsplit_once('_'){*k=format!("#_{arm_idx}");}
+    }
+   }else if name==lc_sugar_ext::NAMED_ARG_MARKER&&arguments.len()>=4{
+    arguments[2]=Expr::UnsignedInteger(0);
+    arguments[3]=Expr::UnsignedInteger(0);
+   }
+  }
+ }
+ ast_walk::children(e,&mut normalize_expr_for_migration_eq);
+}
+fn normalize_fn_for_migration_eq(f:&mut Function){
+ if f.body.is_empty(){
+  f.body.push(Statement::Block(Vec::new()));
+ }
+ if f.output.is_some()&&matches!(f.body.last(),Some(Statement::Expr(_)))&&f.body.last().is_some_and(|s|!Parser::is_defer_marker(s)){
+  if let Some(Statement::Expr(v))=f.body.pop(){
+   f.body.push(Statement::Return(Some(v)));
+  }
+ }
+ ast_walk::block(&mut f.body,&mut normalize_expr_for_migration_eq);
+}
+fn normalize_program_for_migration_eq(p:&mut Program){
+ p.spans.clear();
+ for item in &mut p.items{
+  match item{
+   Item::Function(f)=>normalize_fn_for_migration_eq(f),
+   Item::Actor(a)=>{
+    for h in &mut a.handlers{normalize_fn_for_migration_eq(h);}
+   }
+  }
+ }
+ for t in &mut p.traits{
+  for m in &mut t.methods{
+   if m.has_default{normalize_fn_for_migration_eq(&mut m.function);}
+  }
+ }
+ for i in &mut p.impls{
+  for m in &mut i.methods{normalize_fn_for_migration_eq(m);}
+ }
+}
 fn migrate_with_wrapper(
- source:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
+ source:&str,file:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
 )->Result<Option<String>,Vec<Diagnostic>>{
- migrate_edits_with_wrapper(source,offset,snippet,prefix,suffix).map(|(res,_)|res)
+ migrate_edits_with_wrapper(source,file,offset,snippet,prefix,suffix).map(|(res,_)|res)
 }
 fn migrate_edits_with_wrapper(
- source:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
+ source:&str,file:&str,offset:usize,snippet:bool,prefix:&str,suffix:&str,
 )->Result<(Option<String>,Vec<MigrationEdit>),Vec<Diagnostic>>{
  let wrapped=if prefix.is_empty()&&suffix.is_empty(){
   std::borrow::Cow::Borrowed(source)
@@ -3138,7 +3464,7 @@ fn migrate_edits_with_wrapper(
  }
  let _guard=ResetGuard;
  MIGRATE_EDITS.with(|c|*c.borrow_mut()=Some(Vec::new()));
- let ctx=SourceContext{file:"<migrate>",synthetic_prefix_bytes:offset,snippet};
+ let ctx=SourceContext{file,synthetic_prefix_bytes:offset,snippet};
  let (old_ast,_)=parse_source(&wrapped,ctx,&[],&MacroDefinitions::default())?;
  let raw_edits=MIGRATE_EDITS.with(|c|c.borrow_mut().take()).unwrap_or_default();
  let edits=normalize_migration_edits(source,raw_edits);
@@ -3150,11 +3476,11 @@ fn migrate_edits_with_wrapper(
  }else{
   std::borrow::Cow::Owned(format!("{prefix}{migrated}{suffix}"))
  };
- let strict_ctx=SourceContext{file:"<migrate>",synthetic_prefix_bytes:offset,snippet};
+ let strict_ctx=SourceContext{file,synthetic_prefix_bytes:offset,snippet};
  let (mut new_ast,_)=parse_source(&rewrapped,strict_ctx,&[],&MacroDefinitions::default())?;
  let mut old_clean=old_ast;
- old_clean.spans.clear();
- new_ast.spans.clear();
+ normalize_program_for_migration_eq(&mut old_clean);
+ normalize_program_for_migration_eq(&mut new_ast);
  if old_clean!=new_ast{
   let a=strip_span_temp_ids(&format!("{old_clean:?}"));
   let b=strip_span_temp_ids(&format!("{new_ast:?}"));
@@ -3178,10 +3504,10 @@ mod tests{
 
  #[test]
  fn case_tail_returns_and_non_tail_case_joins() {
-  let program = parse("fn pick(n:i64)->i64 {
-   case n of 0 -> print_i64(n); _ -> print_i64(1) end
-   case n of 0 -> 42; _ -> begin doubled=n*2; doubled end end
-  }").unwrap();
+  let program = parse("pick(n:i64):i64 ->
+   case n of 0 -> print_i64(n); _ -> print_i64(1) end,
+   case n of 0 -> 42; _ -> begin doubled=n*2, doubled end end
+  .").unwrap();
   let Item::Function(function) = &program.items[0] else { panic!("expected function") };
   let Statement::Match { arms, .. } = &function.body[0] else { panic!("expected case") };
   assert!(matches!(arms[0].body.last(), Some(Statement::Expr(_))));
@@ -3192,7 +3518,7 @@ mod tests{
  #[test]
  fn block_and_case_keywords_are_reserved() {
   for keyword in ["begin", "end", "case", "of"] {
-   assert!(parse(&format!("f() {{ {keyword}=1; }}")).is_err(), "{keyword}");
+   assert!(parse(&format!("f() -> {keyword}=1.")).is_err(), "{keyword}");
    assert!(parse(&format!("{keyword}() {{}}")).is_err(), "{keyword}");
   }
   assert!(parse("f()->i64 { case 0 of 0 -> 42; _ -> 0 }").is_err());
@@ -3201,11 +3527,11 @@ mod tests{
 
  #[test]
  fn array_and_slice_type_syntax_has_one_canonical_ast(){
-  let canonical=parse("fn value(input:[u64;32],view:[bool])->[u64;0]{[]}").unwrap();
+  let canonical=parse("value(input:[u64;32],view:[bool]):[u64;0] -> [].").unwrap();
   for source in [
-   "fn value(input:Array<u64,32>,view:Slice<bool>)->Array<u64,0>{[]}",
-   "fn value(input:[u64;0x20],view:[bool])->[u64;0b0]{[]}",
-   "fn value(input:Array<u64,0b100000>,view:Slice<bool>)->Array<u64,0o0>{[]}",
+   "value(input:Array<u64,32>,view:Slice<bool>):Array<u64,0> -> [].",
+   "value(input:[u64;0x20],view:[bool]):[u64;0b0] -> [].",
+   "value(input:Array<u64,0b100000>,view:Slice<bool>):Array<u64,0o0> -> [].",
   ]{assert_eq!(parse(source).unwrap(),canonical,"type spelling: {source}");}
   let Item::Function(function)=&canonical.items[0] else{panic!("function")};
   assert_eq!(function.params[0].ty,Type{name:"Array".into(),arguments:vec![
@@ -3215,15 +3541,15 @@ mod tests{
   assert_eq!(function.params[1].ty,Type{name:"Slice".into(),arguments:vec![
    Type{name:"bool".into(),arguments:vec![]},
   ]});
-  assert_eq!(function.body,vec![Statement::Expr(Expr::Array(vec![]))]);
+  assert_eq!(function.body,vec![Statement::Return(Some(Expr::Array(vec![])))]);
   // The existing >= split applies when an Array type ends immediately
   // before an assignment, without turning expression >= into two tokens.
-  assert_eq!(parse("fn main(){a:Array<u64,0>=[];}").unwrap(),
-   parse("fn main(){a:Array<u64,0> = [];}").unwrap());
+  assert_eq!(parse("main() -> a:Array<u64,0>=[].").unwrap(),
+   parse("main() -> a:Array<u64,0> = [].").unwrap());
  }
  #[test]
  fn array_literals_keep_nested_values_and_expression_precedence(){
-  let ast=parse("fn values(){items=[[1+2,3],[4,5,],];empty:[i64;0]=[];}").unwrap();
+  let ast=parse("values() -> items=[[1+2,3],[4,5,],],empty:[i64;0]=[].").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!("function")};
   let Statement::Let{value:Expr::Array(rows),..}=&function.body[0] else{panic!("nested array")};
   assert_eq!(rows.len(),2);
@@ -3236,10 +3562,10 @@ mod tests{
  #[test]
  fn indexing_and_all_half_open_slice_forms_preserve_optional_bounds(){
   let ast=parse(r#"
-   fn values(){
-    full=a[..];tail=a[start..];head=a[..stop];
-    part=a[start..stop];item=a[index+1];text="中文"[..];
-   }
+   values() ->
+    full=a[..],tail=a[start..],head=a[..stop],
+    part=a[start..stop],item=a[index+1],text="中文"[..]
+   .
   "#).unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!("function")};
   for (index,has_start,has_end) in [(0,false,false),(1,true,false),(2,false,true),(3,true,true)]{
@@ -3255,9 +3581,9 @@ mod tests{
  }
  #[test]
  fn indexing_and_slicing_chain_with_existing_postfix_operators(){
-  let ast=parse("fn value()->i64{make()[1..limit][0].value}").unwrap();
+  let ast=parse("value():i64 -> make()[1..limit][0].value.").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!("function")};
-  let Statement::Expr(Expr::Field{base,name})=&function.body[0] else{panic!("field")};
+  let Statement::Return(Some(Expr::Field{base,name}))=&function.body[0] else{panic!("field")};
   assert_eq!(name,"value");
   let Expr::Index{base,index}=base.as_ref() else{panic!("index")};
   assert_eq!(index.as_ref(),&Expr::Integer(0));
@@ -3270,9 +3596,9 @@ mod tests{
  fn fixed_array_lengths_are_not_limited_to_32(){
   for count in [0usize,32,33,1024]{
    let values=(0..count).map(|i|i.to_string()).collect::<Vec<_>>().join(",");
-   assert!(parse(&format!("fn main(){{values=[{values}];}}")).is_ok());
+   assert!(parse(&format!("main() -> values=[{values}].")).is_ok());
    for ty in [format!("[u64;{count}]"),format!("Array<u64,{count}>")]{
-    assert!(parse(&format!("fn main(input:{ty}){{}}")).is_ok());
+    assert!(parse(&format!("main(input:{ty}) -> {{}}.")).is_ok());
    }
   }
   for source in [
@@ -3293,20 +3619,20 @@ mod tests{
  #[test]
  fn struct_enum_declarations_and_qualified_variants_preserve_ast(){
   let ast=parse(r#"
-   module shapes;
+   module shapes.
    struct Point{x:i64,y:u64,}
-   pub enum Choice{Empty,Value(Point),}
-   fn build()->Choice{
-    point:Point=Point{x:1,y:2};
-    return Choice::Value(point);
-   }
-   fn empty()->Choice{Choice::Empty}
-   fn read(choice:Choice)->i64{
+   enum Choice{Empty,Value(Point),}
+   build():Choice ->
+    point:Point=Point{x:1,y:2},
+    return Choice::Value(point)
+   .
+   empty():Choice -> Choice::Empty.
+   read(choice:Choice):i64 ->
     case choice of
-     Choice::Empty -> begin return 0; end;
-     Choice::Value(point) -> begin return point.x; end
+     Choice::Empty -> begin return 0 end;
+     Choice::Value(point) -> begin return point.x end
     end
-   }
+   .
   "#).unwrap();
   assert_eq!(ast.module.as_deref(),Some("shapes"));
   assert_eq!(ast.types.len(),2);
@@ -3329,7 +3655,7 @@ mod tests{
    if matches!(callee.as_ref(),Expr::Variable(name) if name=="Choice::Value")&&
     arguments==&vec![Expr::Variable("point".into())]));
   let Item::Function(empty)=&ast.items[1] else{panic!("empty function")};
-  assert_eq!(empty.body,vec![Statement::Expr(Expr::Variable("Choice::Empty".into()))]);
+  assert_eq!(empty.body,vec![Statement::Return(Some(Expr::Variable("Choice::Empty".into())))]);
   let Item::Function(read)=&ast.items[2] else{panic!("read function")};
   let Statement::Match{arms,..}=&read.body[0] else{panic!("match statement")};
   assert_eq!(arms[0].pattern,Pattern::Variant{name:"Choice::Empty".into(),binding:None});
@@ -3340,25 +3666,25 @@ mod tests{
   let ast=parse(r#"
    struct Point{x:i64}
    struct Container{point:Point}
-   make()->Container{Container{point:Point{x:7}}}
-   get()->i64{Point{x:9}.x}
+   make():Container -> Container{point:Point{x:7}}.
+   get():i64 -> Point{x:9}.x.
   "#).unwrap();
   let Item::Function(make)=&ast.items[0] else{panic!("make function")};
-  assert!(matches!(&make.body[0],Statement::Expr(Expr::Record{name,fields})
+  assert!(matches!(&make.body[0],Statement::Return(Some(Expr::Record{name,fields}))
    if name=="Container"&&matches!(&fields[0].1,Expr::Record{name,..} if name=="Point")));
   let Item::Function(get)=&ast.items[1] else{panic!("get function")};
-  assert!(matches!(&get.body[0],Statement::Expr(Expr::Field{base,name})
+  assert!(matches!(&get.body[0],Statement::Return(Some(Expr::Field{base,name}))
    if name=="x"&&matches!(base.as_ref(),Expr::Record{name,..} if name=="Point")));
  }
  #[test]
  fn record_lookahead_does_not_consume_control_flow_blocks(){
   let ast=parse(r#"
-   fn run(flag:bool,value:Choice){
-    if flag -> begin  end end
-    while flag{break}
+   run(flag:bool,value:Choice) ->
+    if flag -> begin  end end,
+    while flag{break},
     case value of Choice::Empty -> begin end; Choice::Value(point) -> begin end end
-   }
-   actor Worker{state{count:i64=0} Run(){if true -> begin  end end  return;}}
+   .
+   actor Worker{state{count:i64=0} Run() -> if true -> begin  end end,  return.}
   "#).unwrap();
   let Item::Function(run)=&ast.items[0] else{panic!("run function")};
   assert!(matches!(&run.body[0],Statement::If{condition:Expr::Variable(name),..} if name=="flag"));
@@ -3373,8 +3699,8 @@ mod tests{
    "enum Choice{Empty} enum Choice{Value(i64)}",
    "struct Value{x:i64} enum Value{Empty}",
    "enum Value{Empty} struct Value{x:i64}",
-   "fn Point(){} struct Point{x:i64}",
-   "struct Point{x:i64} Point(){}",
+   "Point() -> {}. struct Point{x:i64}",
+   "struct Point{x:i64} Point() -> {}.",
    "actor Choice{} enum Choice{Empty}",
    "enum Choice{Empty} actor Choice{}",
   ]{
@@ -3416,21 +3742,21 @@ mod tests{
    let fields=(0..count).map(|i|format!("f{i}:i64")).collect::<Vec<_>>().join(",");
    let variants=(0..count).map(|i|format!("V{i}(i64)")).collect::<Vec<_>>().join(",");
    let values=(0..count).map(|i|format!("f{i}:{i}")).collect::<Vec<_>>().join(",");
-   for source in [format!("struct Point{{{fields}}}"),format!("fn main(){{point=Point{{{values}}};}}")]{
+   for source in [format!("struct Point{{{fields}}}"),format!("main() -> point=Point{{{values}}}.")]{
     assert!(parse(&source).is_ok(),"{source}");
    }
    assert!(parse(&format!("enum Choice{{{variants}}}")).is_ok());
    let ty=(0..count).map(|_|"i64").collect::<Vec<_>>().join(",");
    let tuple=(0..count).map(|n|n.to_string()).collect::<Vec<_>>().join(",");
-   assert!(parse(&format!("fn f(x:{{{ty}}}){{}} fn g(){{x=({{{tuple}}});}}")).is_ok());
+   assert!(parse(&format!("f(x:{{{ty}}}) -> {{}}. g() -> x=({{{tuple}}}).")).is_ok());
   }
  }
 
  #[test]
  fn generic_type_closers_do_not_require_space_before_assignment(){
   for ty in ["Option<i64>","Option<Result<u64,bool>>"]{
-   let compact=parse(&format!("fn main(){{value:{ty}=None();}}")).unwrap();
-   let spaced=parse(&format!("fn main(){{value:{ty} = None();}}")).unwrap();
+   let compact=parse(&format!("main() -> value:{ty}=None().")).unwrap();
+   let spaced=parse(&format!("main() -> value:{ty} = None().")).unwrap();
    assert_eq!(compact,spaced);
   }
   let compact=parse("actor A{state{x:Option<i64>=None()}}").unwrap();
@@ -3439,26 +3765,26 @@ mod tests{
  }
  #[test]
  fn type_closer_splitting_preserves_comparison_operators(){
-  let ast=parse("fn main(n:i64)->bool{x:Option<i64>=None();return n>=2;}").unwrap();
+  let ast=parse("main(n:i64):bool -> x:Option<i64>=None(),return n>=2.").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function");};
   assert!(matches!(&f.body[1],Statement::Return(Some(Expr::Binary{operator,..})) if operator==">="));
  }
  #[test]
  fn type_closer_splitting_preserves_error_byte_spans(){
-  let source="fn main(){值:Option<i64>=;}";
+  let source="main() -> 值:Option<i64>=;";
   let errors=parse(source).unwrap_err();
   let start=source.find(';').unwrap();
   assert_eq!(errors[0].span,start..start+1);
  }
  #[test]
  fn dotted_utf8_module_names_are_parsed_as_full_paths(){
-  let parsed=parse("module game.玩家.math; pub fn add(n:i64)->i64 { return n; }").unwrap();
+  let parsed=parse("module game.玩家.math. add(n:i64):i64 -> return n .").unwrap();
   assert_eq!(parsed.module,Some("game.玩家.math".into()));
   assert!(parse("module game.; fn main() {}").is_err());
  }
  #[test]
  fn function_precedence(){
-  let p=parse("module m; fn main() -> i64 { x = 1 + 2 * 3; return x; }").unwrap();
+  let p=parse("module m. main(): i64 -> x = 1 + 2 * 3, return x .").unwrap();
   assert_eq!(p.module,Some("m".into()));
   let Item::Function(f)=&p.items[0] else{panic!("function expected");};
   assert!(matches!(f.body[0],Statement::Let{..}));
@@ -3467,12 +3793,13 @@ mod tests{
  fn arrow_and_legacy_bodies_lower_nested_branch_returns_consistently(){
   let branches="case v of Some(inner) -> begin case inner of Ok(n) -> return n; Err(_) -> return 1 end end; None -> return 0 end";
   let modern=parse(&format!("value(v:Option<Result<i64,bool>>): i64 -> {branches}.")).unwrap();
-  let legacy=parse(&format!("fn value(v:Option<Result<i64,bool>>) -> i64 {{ {branches} }}")).unwrap();
-  assert_eq!(modern.items,legacy.items);
+  let wrapped=parse(&format!("value(v:Option<Result<i64,bool>>): i64 -> begin {branches} end.")).unwrap();
+  let (Item::Function(mf), Item::Function(wf)) = (&modern.items[0], &wrapped.items[0]) else { panic!() };
+  assert_eq!(vec![Statement::Block(mf.body.clone())], wf.body);
  }
  #[test]
  fn actor_state_version_is_retained_and_unknown_attributes_fail_closed(){
-  let ast=parse("pub actor User version 2 { state { count:u64=0 } code_change(1, old) -> Ok(State { count: old.count }). }").unwrap();
+  let ast=parse("actor User version 2 { state { count:u64=0 } code_change(1, old) -> Ok(State { count: old.count }). }").unwrap();
   let Item::Actor(actor)=&ast.items[0] else{panic!("actor");};
   assert_eq!(actor.state_version,Some(2));
   assert!(parse("@state_version(0) actor A {}").is_err());
@@ -3489,50 +3816,50 @@ mod tests{
  fn top_level_symbol_index_handles_large_unique_module(){
   let mut source=String::new();
   for n in 0..512{
-   source.push_str(&format!("fn item_{n}() {{}}\n"));
+   source.push_str(&format!("item_{n}() -> {{}}.\n"));
   }
   let parsed=parse(&source).unwrap();
   assert_eq!(parsed.items.len(),512);
-  source.push_str("fn item_0() {}");
+  source.push_str("item_0() -> {}.");
   assert!(parse(&source).is_err());
  }
  #[test]
  fn top_level_symbol_names_are_unique_across_item_kinds(){
   assert!(parse("fn f(a:i64) {} fn f(b:i64) {}").is_err());
-  assert!(parse("fn f() {} fn f(x:i64) {}").is_ok());
+  assert!(parse("f() -> {}. f(x:i64) -> {}.").is_ok());
   assert!(parse("actor A {} actor A {}").is_err());
   assert!(parse("fn Same() {} actor Same {}").is_err());
   assert!(parse("actor Same {} fn Same() {}").is_err());
-  let parsed=parse("fn a() {} actor A {} fn b() {}").unwrap();
+  let parsed=parse("a() -> {}. actor A {} b() -> {}.").unwrap();
   assert_eq!(parsed.items.len(),3);
  }
  #[test]
  fn large_u64_match_patterns_and_i64_minimum_are_parsed_exactly(){
   let ast=parse(
-   "fn main(x:u64)->u64{case x of 18446744073709551615 -> begin return 1; end; _ -> begin return 2; end end}"
+   "main(x:u64):u64 -> case x of 18446744073709551615 -> begin return 1 end; _ -> begin return 2 end end."
   ).unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function");};
   let Statement::Match{arms,..}=&f.body[0] else{panic!("match");};
   assert_eq!(arms[0].pattern,Pattern::UnsignedInteger(u64::MAX));
-  let signed=parse("fn main()->i64{return -9223372036854775808;}").unwrap();
+  let signed=parse("main():i64 -> return -9223372036854775808.").unwrap();
   let Item::Function(f)=&signed.items[0] else{panic!("function");};
   assert!(matches!(f.body[0],Statement::Return(Some(Expr::Integer(i64::MIN)))));
-  assert!(parse("fn main()->i64{return -18446744073709551615;}").is_ok());
+  assert!(parse("main():i64 -> return -18446744073709551615.").is_ok());
   // Parsing a negative u64 magnitude is syntactically possible;
   // semantic checking and lowering must reject its signed type.
-  let pattern=parse("fn main(x:i64)->i64{case x of -9223372036854775808 -> begin return 1; end; _ -> begin return 0; end end}").unwrap();
+  let pattern=parse("main(x:i64):i64 -> case x of -9223372036854775808 -> begin return 1 end; _ -> begin return 0 end end.").unwrap();
   let Item::Function(f)=&pattern.items[0] else{panic!("function");};
   let Statement::Match{arms,..}=&f.body[0] else{panic!("match");};
   assert_eq!(arms[0].pattern,Pattern::Integer(i64::MIN));
  }
  #[test]
  fn large_u64_literal_is_preserved_in_ast_without_signed_truncation(){
-  let ast=parse("fn main()->u64{return 18446744073709551615;}").unwrap();
+  let ast=parse("main():u64 -> return 18446744073709551615.").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function");};
   let Statement::Return(Some(Expr::UnsignedInteger(n)))=&f.body[0]
    else{panic!("u64 literal");};
   assert_eq!(*n,u64::MAX);
-  let wide=parse("fn main()->u128{return 18446744073709551616;}").unwrap();
+  let wide=parse("main():u128 -> return 18446744073709551616.").unwrap();
   assert!(matches!(&wide.items[0],Item::Function(f)
    if matches!(f.body[0],Statement::Return(Some(Expr::WideInteger(18446744073709551616))))));
   assert!(parse("fn main()->u128{return 340282366920938463463374607431768211456;}").is_err());
@@ -3541,11 +3868,11 @@ mod tests{
  fn bounded_type_nesting_and_generic_arity(){
   let max_depth=value_limits::max_type_depth().unwrap();
   let nested=(0..max_depth-1).fold("i64".to_owned(),|inner,_|format!("Option<{inner}>"));
-  assert!(parse(&format!("fn f(x:{nested}) {{ return; }}")).is_ok());
+  assert!(parse(&format!("f(x:{nested}) -> return.")).is_ok());
   let excessive=format!("Option<{nested}>");
-  assert!(parse(&format!("fn f(x:{excessive}) {{ return; }}")).is_err());
+  assert!(parse(&format!("f(x:{excessive}) -> return.")).is_err());
   let args=(0..64).map(|_|"i64").collect::<Vec<_>>().join(",");
-  assert!(parse(&format!("fn f(x:Tuple<{args}>) {{ return; }}")).is_ok());
+  assert!(parse(&format!("f(x:Tuple<{args}>) -> return.")).is_ok());
   assert!(parse("fn f(x:Option<>) { return; }").is_err());
   // Every parser type entrypoint must share the same depth bound.
   assert!(parse(&format!("fn f()->{excessive} {{ return; }}")).is_err());
@@ -3556,7 +3883,7 @@ mod tests{
   assert!(parse("fn duplicate(x:i64,x:u64)->i64 { return 1; }").is_err());
   assert!(parse("actor A(x:i64,x:i64) {}").is_err());
   assert!(parse("actor A { on Ping(x:i64,x:i64) { return; } }").is_err());
-  let accepted=parse("fn valid(x:i64,y:i64)->i64 { return x; }").unwrap();
+  let accepted=parse("valid(x:i64,y:i64):i64 -> return x .").unwrap();
   let Item::Function(function)=&accepted.items[0] else{panic!("function");};
   assert_eq!(function.params.len(),2);
  }
@@ -3564,15 +3891,15 @@ mod tests{
  fn callable_parameter_count_is_bounded(){
   let arguments=(0..257).map(|i|format!("p{i}:i64"))
    .collect::<Vec<_>>().join(",");
-  let oversized=format!("fn f({arguments}) {{ return; }}");
+  let oversized=format!("f({arguments}) -> return.");
   assert!(parse(&oversized).is_ok());
   let valid=(0..256).map(|i|format!("p{i}:i64"))
    .collect::<Vec<_>>().join(",");
-  assert!(parse(&format!("fn f({valid}) {{ return; }}")).is_ok());
+  assert!(parse(&format!("f({valid}) -> return.")).is_ok());
  }
  #[test]
  fn actor_state_and_upgrade(){
-  let p=parse("actor Player(id: u64) version 2 { state { gold: i64 = 0, energy: u64 = 100 } on Deposit(amount: i64) -> i64 { state.gold += amount; return state.gold; } code_change(1, old) -> Ok(State { gold: old.gold, energy: 100 }). }").unwrap();
+  let p=parse("actor Player(id: u64) version 2 { state { gold: i64 = 0, energy: u64 = 100 } Deposit(amount: i64): i64 -> state.gold += amount, return state.gold . code_change(1, old) -> Ok(State { gold: old.gold, energy: 100 }). }").unwrap();
   let Item::Actor(actor)=&p.items[0] else{panic!("actor expected");};
   assert_eq!(actor.state.len(),2);
   assert_eq!(actor.handlers.len(),1);
@@ -3580,7 +3907,7 @@ mod tests{
  }
  #[test]
  fn match_literal_patterns_and_nested_arms_are_preserved(){
-  let source="fn pick(n:i64)->i64 { case n of -5 -> begin return 1; end; 0 -> begin return 2; end; _ -> begin if true  -> begin  return 3;  end;   _ -> begin  return 4;  end end  end end }";
+  let source="pick(n:i64):i64 -> case n of -5 -> begin return 1 end; 0 -> begin return 2 end; _ -> begin if true  -> begin  return 3  end;   _ -> begin  return 4  end end  end end .";
   let parsed=parse(source).unwrap();
   let Item::Function(function)=&parsed.items[0] else{panic!("function");};
   let Statement::Match{arms,..}=&function.body[0] else{panic!("match");};
@@ -3601,7 +3928,7 @@ mod tests{
  }
  #[test]
  fn unit_functions_discard_case_values_but_snippets_keep_them(){
-  let source="fn entry(){case true of true -> 42; false -> 0 end}";
+  let source="entry() -> case true of true -> 42; false -> 0 end.";
   for (program,keeps_value) in [(parse(source).unwrap(),false),(parse_snippet(source).unwrap(),true)]{
    let Item::Function(entry)=&program.items[0] else{panic!("expected function")};
    assert_eq!(matches!(entry.body[0],Statement::Expr(Expr::Case{..})),keeps_value);
@@ -3610,7 +3937,7 @@ mod tests{
  #[test]
  fn dotted_imports_are_preserved_and_duplicate_imports_fail(){
   let ast=parse(
-   "module app.main; import app.math; import app.strings; fn main()->i64{return 1;}"
+   "module app.main. import app.math. import app.strings. main():i64 -> return 1."
   ).unwrap();
   assert_eq!(ast.imports,vec!["app.math","app.strings"]);
   assert!(parse("module app.main; import app.math; import app.math; fn f() {}").is_err());
@@ -3619,7 +3946,7 @@ mod tests{
  #[test]
  fn postfix_propagation_parses_with_correct_precedence(){
   let ast=parse(
-   "fn get()->Result<i64,bool>{return Ok(2);}     fn run()->Result<i64,bool>{n:i64=get()?+3;return Ok(n);}"
+   "get():Result<i64,bool> -> return Ok(2).     run():Result<i64,bool> -> n:i64=get()?+3,return Ok(n)."
   ).unwrap();
   let Item::Function(f)=&ast.items[1] else{panic!("function");};
   let Statement::Let{value:Expr::Binary{left,..},..}=&f.body[0]
@@ -3633,8 +3960,7 @@ mod tests{
  #[test]
  fn bounded_builtin_generic_constraints_are_retained(){
   let ast=parse(
-   "fn twice<T:Integer>(n:T)->T{return n+n;} \
-    fn id<A:Scalar,B:Bool>(a:A,b:B)->A{return a;}"
+   "twice<T:Integer>(n:T):T -> n+n. id<A:Scalar,B:Bool>(a:A,b:B):A -> a."
   ).unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("expected function");};
   assert_eq!(f.type_params,vec!["T"]);
@@ -3647,7 +3973,7 @@ mod tests{
  }
  #[test]
  fn generic_function_parameters_are_preserved(){
-  let ast=parse("fn identity<T>(value:T)->T { return value; } fn pair<A,B>(a:A,b:B)->A { return a; }").unwrap();
+  let ast=parse("identity<T>(value:T):T -> return value . pair<A,B>(a:A,b:B):A -> return a .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function");};
   assert_eq!(f.type_params,vec!["T"]);
   assert_eq!(f.params[0].ty.name,"T");
@@ -3663,7 +3989,7 @@ mod tests{
  }
  #[test]
  fn generic_nominal_declarations_keep_constraints_and_actor_lambda_scope(){
-  let ast=parse("struct Entry<T:Integer>{value:T}enum Reply<T>{Value(T),Empty}actor Store<T>{on Echo(value:T)->Fn<T>{return fn[value:T]()->T{return value;};}}").unwrap();
+  let ast=parse("struct Entry<T:Integer>{value:T}enum Reply<T>{Value(T),Empty}actor Store<T>{Echo(value:T):Fn<T> -> return fn[value:T]():T -> return value end.}").unwrap();
   assert!(matches!(&ast.types[0],TypeDecl::Struct(s)if s.type_params==["T"]&&s.type_bounds==[Some("Integer".into())]));
   assert!(matches!(&ast.types[1],TypeDecl::Enum(e)if e.type_params==["T"]));
   assert!(matches!(&ast.items[0],Item::Actor(a)if a.type_params==["T"]&&a.handlers[0].type_params.is_empty()));
@@ -3671,17 +3997,17 @@ mod tests{
  }
  #[test]
  fn generic_nominal_operands_are_structural_and_declaration_limits_reject(){
-  let ast=parse("fn main(){value:Box<Vec<String>>=Box::<Vec<String>>{value:vec_new()};spawn(Store::<u64>);request(value,Store::<u64>::Get());}").unwrap();
+  let ast=parse("main() -> value:Box<Vec<String>>=Box::<Vec<String>>{value:vec_new()},spawn(Store::<u64>),request(value,Store::<u64>::Get()).").unwrap();
   let Item::Function(f)=&ast.items[0]else{panic!()};
   assert!(matches!(&f.body[0],Statement::Let{value:Expr::Typed{ty,..},..}if ty.name=="Box"&&ty.arguments[0].name=="Vec"));
-  assert!(parse("actor A<A,B,C,D,E,F,G,H,I>{on Ping(){}}").is_ok());
+  assert!(parse("actor A<A,B,C,D,E,F,G,H,I>{Ping() -> {}.}").is_ok());
   let many_params=(0..300).map(|i|format!("T{i}")).collect::<Vec<_>>().join(",");
-  assert!(parse(&format!("actor A<{many_params}>{{on Ping(){{}}}}")).is_ok());
+  assert!(parse(&format!("actor A<{many_params}>{{Ping() -> {{}}.}}")).is_ok());
   for source in ["struct A<T,T>{value:T}","enum A<>{Empty}","actor A<T>{on Get<U>(value:U){}}"]{assert!(parse(source).is_err(),"{source}");}
  }
  #[test]
  fn bare_none_pattern_is_nullary_but_some_requires_payload(){
-  let source="fn f(x:Option<i64>)->Option<i64>{case x of Some(n) -> begin return Some(n); end; None -> begin return None(); end end}";
+  let source="f(x:Option<i64>):Option<i64> -> case x of Some(n) -> begin return Some(n) end; None -> begin return None() end end.";
   let program=parse(source).unwrap();
   let Item::Function(f)=&program.items[0] else{panic!("function")};
   let Statement::Match{arms,..}=&f.body[0] else{panic!("match")};
@@ -3690,7 +4016,7 @@ mod tests{
  }
  #[test]
  fn parses_sum_match_and_rejects_invalid_variant_arity(){
-  let ast=parse("fn f(x:Option<i64>)->Option<i64>{case x of Some(value) -> begin return Some(value); end; None() -> begin return None(); end end}").unwrap();
+  let ast=parse("f(x:Option<i64>):Option<i64> -> case x of Some(value) -> begin return Some(value) end; None() -> begin return None() end end.").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function")};
   let Statement::Match{arms,..}=&f.body[0] else{panic!("match")};
   assert_eq!(arms[0].pattern,Pattern::Variant{name:"Some".into(),binding:Some("value".into())});
@@ -3704,15 +4030,15 @@ mod tests{
  #[test]
  fn parses_break_continue_as_explicit_control_flow_statements(){
   let parsed=parse(r#"
-   fn main()->i64{
-    i:i64=0;
+   main():i64 ->
+    i:i64=0,
     while i<10{
      i+=1,
-     if i==3 -> begin continue; end end,
-     if i==9 -> begin break; end end
-    }
-    return i;
-   }
+     if i==3 -> begin continue end end,
+     if i==9 -> begin break end end
+    },
+    return i
+   .
   "#).unwrap();
   let Item::Function(function)=&parsed.items[0] else{panic!("fn")};
   let Statement::While{body,..}=&function.body[1] else{panic!("while")};
@@ -3720,8 +4046,8 @@ mod tests{
    if matches!(then_body.first(),Some(Statement::Continue))));
   assert!(matches!(&body[2],Statement::If{then_body,..}
    if matches!(then_body.first(),Some(Statement::Break))));
-  assert!(parse("fn main(){break}").is_err());
-  assert!(parse("fn main(){continue}").is_err());
+  assert!(parse("main() -> while true { break; }.").is_err());
+  assert!(parse("main() -> while true { continue; }.").is_err());
   assert!(parse("fn break()->i64{return 1;}").is_err());
   assert!(parse("fn continue()->i64{return 1;}").is_err());
   assert!(parse("fn main()->i64{break:i64=2;return 1;}").is_err());
@@ -3834,11 +4160,11 @@ mod tests{
  }
  #[test]
  fn block_with_refutable_else_comma_and_top_level_range_assignment_parse(){
-  let block="fn f(opt: Option<i64>) -> i64 { Some(x) = opt else print(\"miss\"), return 0 end; return x; }";
+  let block="f(opt: Option<i64>): i64 -> Some(x) = opt else print(\"miss\"), return 0 end, return x .";
   assert!(parse(block).is_ok(),"refutable else block with comma should not parse as tuple");
-  let range="fn g(x: i64) -> i64 { 0..=10 = x else return -1 end; return x; }";
+  let range="g(x: i64): i64 -> 0..=10 = x else return -1 end, return x .";
   assert!(parse(range).is_ok(),"top-level range pattern assignment should parse");
-  let wide="fn g(x: u64) -> u64 { 18446744073709551614..=18446744073709551615 = x else return 0 end; return x; }";
+  let wide="g(x: u64): u64 -> 18446744073709551614..=18446744073709551615 = x else return 0 end, return x .";
   assert!(parse(wide).is_ok(),"wide unsigned bounds must follow the same grammar");
  }
  #[test]
@@ -3860,20 +4186,20 @@ mod tests{
    f(x: Option<i64>): i64 -> 0.
    -endif.
    g(x: Option<i64>): i64 -> begin
-       y = maybe Some(n) ?= x, n else None -> 0 end;
+       y = maybe Some(n) ?= x, n else None -> 0 end,
        y
    end.
   "#;
   assert!(parse(source).is_ok());
-  let source="fn f(x: Option<i64>) -> i64 { maybe Some(n) ?= x, n else None -> 0 end; return 1; }";
+  let source="f(x: Option<i64>): i64 -> maybe Some(n) ?= x, n else None -> 0 end, return 1 .";
   assert!(parse(source).is_ok());
  }
  #[test]
  fn maybe_else_checks_alternative_bindings_and_keeps_alias(){
-  let bad="fn f(x: Option<i64>) -> i64 { return maybe Some(a) ?= x, a else Some(v) | None -> 0 end; }";
+  let bad="f(x: Option<i64>): i64 -> maybe Some(a) ?= x, a else Some(v) | None -> 0 end.";
   let errors=parse(bad).expect_err("maybe else must reject mismatched alternative bindings");
   assert!(errors.iter().any(|e|e.message.contains("identical names")),"{errors:?}");
-  let ok="fn f(x: Option<i64>) -> i64 { return maybe Some(a) ?= x, a else whole @ None -> case whole of None -> 7; Some(_) -> 0 end end; }";
+  let ok="f(x: Option<i64>): i64 -> return maybe Some(a) ?= x, a else whole @ None -> case whole of None -> 7; Some(_) -> 0 end end .";
   assert!(parse(ok).is_ok(),"maybe else alias pattern should parse");
  }
  #[test]
@@ -3892,7 +4218,7 @@ mod large_repeat_tests{
  use super::*;
  #[test]
  fn repeat_arrays_charge_expansion_before_allocating(){
-  assert!(parse("fn f(){a:[i64;1024]=[7;1024];}").is_ok());
+  assert!(parse("f() -> a:[i64;1024]=[7;1024].").is_ok());
   assert!(parse("fn f(){a=[7;18446744073709551615];}").is_err());
   let count=ast_budget::MAX_AST_NODES+1;
   assert!(parse(&format!("fn f(){{a=[7;{count}];}}")).is_err());
@@ -3910,7 +4236,7 @@ mod strict_block_and_branch_punctuation_tests {
    "f(xs: Vec<i64>): i64 -> total = 0, for x in xs { y = x * 2, if y == 0 -> continue end, total += y }, total.",
    "f(): i64 -> acc = 0, for i in 0..=8 by 2 { acc += i }, acc.",
    "f(): void -> defer { _ = 1, _ = 2 }, _ = 3.",
-   "f(): i64 -> i = 0, while i < 3 begin i += 1; end, i.",
+   "f(): i64 -> i = 0, while i < 3 begin i += 1, _ = i end, i.",
    "f(xs: Vec<i64>): void -> while false {}, for _ in xs {}, defer {}.",
   ];
   for src in valid {
@@ -3927,6 +4253,8 @@ mod strict_block_and_branch_punctuation_tests {
    "f(): void -> total = 0, for i in 0..4 { total += i, }.",
    "f(): void -> defer { _ = 1; }.",
    "f(): void -> defer { _ = 1, }.",
+   "f(): i64 -> i = 0, while i < 3 begin i += 1; end, i.",
+   "f(): i64 -> begin a = 1; a + 2 end.",
   ];
   for src in invalid {
    assert!(parse(src).is_err(), "expected strict rejection: {src}");

@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 test_zset_leaderboard_top3(): Result<bool, String> ->
     case leaderboard:run_leaderboard_demo() of

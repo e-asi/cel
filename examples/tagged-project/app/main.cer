@@ -1,5 +1,5 @@
-module app.main;
-import app.api;
+module app.main.
+import app.api.
 
 // Cross-module public functions now take and return concrete
 // tagged aggregates in the SAME static compiler invocation.

@@ -1,5 +1,5 @@
 module list_literal_patterns.
-import list;
+import list.
 
 value_after_marker(): List<i64> ->
     print("once"),

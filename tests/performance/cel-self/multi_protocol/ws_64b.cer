@@ -1,41 +1,41 @@
 //! Multi-protocol benchmark workload (ws_64b.cer) written against `stdlib/std`.
 
 actor WsEcho {
-    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
-        session = ws:accept_timeout(listener, 5000)?;
-        i: u64 = 0;
+    async Serve(listener: u64, count: u64): Result<u64, String> ->
+        session = ws:accept_timeout(listener, 5000)?,
+        i: u64 = 0,
         while i < count {
             frame = ws:recv(session)?,
             ws:send_message(session, 2, frame[1])?,
             i += 1
-        }
-        _ = ws:close(session)?;
-        return Ok(i);
-    }
+        },
+        _ = ws:close(session)?,
+        return Ok(i)
+    .
 }
-async fn main() -> Result<u64, String> {
-    listener = ws:listen_timeout("127.0.0.1:0", "", "", 5000)?;
-    addr = ws:local_addr(listener)?;
-    count: u64 = 1000;
-    srv = await spawn(WsEcho);
-    pending = await request(srv, WsEcho::Serve(listener, count));
-    client = ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?;
-    payload = <<69>>;
+async main(): Result<u64, String> ->
+    listener = ws:listen_timeout("127.0.0.1:0", "", "", 5000)?,
+    addr = ws:local_addr(listener)?,
+    count: u64 = 1000,
+    srv = await spawn(WsEcho),
+    pending = await request(srv, WsEcho::Serve(listener, count)),
+    client = ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?,
+    payload = <<69>>,
     while len(payload) < 64 {
         payload = (binary:concat(clone(payload), payload))?
-    }
-    t0 = time:monotonic_ns();
-    i: u64 = 0;
+    },
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
     while i < count {
         ws:send_message(client, 2, clone(payload))?,
         reply = ws:recv(client)?,
         assert(len(reply[1]) == 64),
         i += 1
-    }
-    elapsed_ns = time:monotonic_ns() - t0;
-    _ = ws:close(client)?;
-    _ = (await receive(pending, WsEcho::Serve, 10000))?;
-    _ = ws:close(listener)?;
-    await stop(srv, WsEcho);
-    return Ok(elapsed_ns);
-}
+    },
+    elapsed_ns = time:monotonic_ns() - t0,
+    _ = ws:close(client)?,
+    _ = (await receive(pending, WsEcho::Serve, 10000))?,
+    _ = ws:close(listener)?,
+    await stop(srv, WsEcho),
+    return Ok(elapsed_ns)
+.

@@ -717,7 +717,7 @@ mod tests {
     use crate::CodeImage;
 
     fn test_service() -> (Vm, Service, Arc<crate::scheduled_actor::Plan>, Arc<CodeImage>) {
-        let source = "actor Probe{on Ping()->u64{return 1;}}";
+        let source = "actor Probe{Ping():u64 -> return 1.}";
         let prepared = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
         let image = Arc::new(CodeImage::new(1, [0; 32], 1, ()));
         let catalog = Arc::new(Catalog::compile(&prepared, Arc::clone(&image)).unwrap());

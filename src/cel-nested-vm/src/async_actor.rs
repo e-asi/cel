@@ -2233,7 +2233,7 @@ impl Drop for Actor{fn drop(&mut self){self.shutdown();}}
 mod prepared_tests{
  use super::*;
  fn plan(increment:u64,version:u32)->Arc<Plan>{
-  let source=format!("actor Counter {{ state {{ total:u64=0 }} on Add(value:u64)->u64 {{ state.total+=value+{increment};return state.total; }} }}");
+  let source=format!("actor Counter {{ state {{ total:u64=0 }} Add(value:u64):u64 -> state.total+=value+{increment},return state.total . }}");
   Arc::new(Plan::compile(&celc_parser::parse(&source).unwrap(),"Counter",version).unwrap())
  }
  fn call(actor:&mut Actor)->WireValue{
@@ -2243,7 +2243,7 @@ mod prepared_tests{
  }
  #[test]
  fn folded_direct_messages_reuse_frames_ahead_of_a_query(){
-  let source="actor Counter { state { total:u64=0 } on Push(v:u64) { state.total=state.total*10+v; } on Total()->u64 { return state.total; } }";
+  let source="actor Counter { state { total:u64=0 } Push(v:u64) -> state.total=state.total*10+v . Total():u64 -> return state.total . }";
   let program=celc_parser::parse(source).unwrap();
   let plan=Arc::new(Plan::compile(&program,"Counter",1).unwrap());
   let image=Arc::new(CodeImage::new(1,[1;32],1,()));
@@ -2311,7 +2311,7 @@ mod prepared_tests{
  }
  #[test]
  fn aggregate_hot_state_keeps_prior_revision_when_a_later_candidate_fails(){
-  let source=celc_parser::parse(r#"actor Keeper{state{label:String="initial";} on Put(label:String){state.label=label;}}"#).unwrap();
+  let source=celc_parser::parse(r#"actor Keeper{state{label:String="initial"} Put(label:String) -> state.label=label.}"#).unwrap();
   let plan=Arc::new(Plan::compile(&source,"Keeper",1).unwrap());
   let handler=plan.contract().handlers[0].id;
   let mut actor=Actor::new(plan,Arc::new(CodeImage::new(1,[1;32],1,())),8,owned_async::Options::default()).unwrap();
@@ -2363,7 +2363,7 @@ mod prepared_tests{
   assert_eq!(call(&mut actor),WireValue::U64(1));
   let first=actor.try_call(1,vec![Value::U64(20)]).unwrap();
   let second=actor.try_call(1,vec![Value::U64(22)]).unwrap();
-  let source="actor Counter { state { total:u64=100, bonus:u64=1 } Add(value:u64)->u64 { state.total += value + state.bonus; state.total } }";
+  let source="actor Counter { state { total:u64=100, bonus:u64=1 } Add(value:u64):u64 -> state.total += value + state.bonus, state.total . }";
   let next=Arc::new(Plan::compile(&celc_parser::parse(source).unwrap(),"Counter",2).unwrap());
   let replacement=actor.prepare_state_migration(Arc::clone(&next),Arc::new(CodeImage::new(2,[2;32],2,())),|state|
    actor.contract().migrate_state(next.contract(),state).map_err(|error|invalid(error.0))).unwrap();
@@ -2395,7 +2395,7 @@ fn mailbox_quota_reserves_count_and_bytes_atomically(){
 #[cfg(test)]
 #[test]
 fn queued_leaf_keeps_later_send_behind_ordinary_request(){
- let ast=celc_parser::parse("actor Sink{state{total:u64=0;}on Add(v:u64){state.total+=v;}on Total()->u64{return state.total;}}").unwrap();
+ let ast=celc_parser::parse("actor Sink{state{total:u64=0} Add(v:u64) -> state.total+=v. Total():u64 -> return state.total.}").unwrap();
  let plan=Arc::new(Plan::compile(&ast,"Sink",1).unwrap());
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let mut a=Actor::new(plan,image,0,Default::default()).unwrap();
@@ -2416,7 +2416,7 @@ fn queued_leaf_keeps_later_send_behind_ordinary_request(){
 #[cfg(test)]
 #[test]
 fn stateless_actor_sync_inline_matches_queued_snapshot_revision(){
- let ast=celc_parser::parse("actor Echo{on Ping(x:u64)->u64{return x+1;}}").unwrap();
+ let ast=celc_parser::parse("actor Echo{Ping(x:u64):u64 -> return x+1.}").unwrap();
  let plan=Arc::new(Plan::compile(&ast,"Echo",1).unwrap());
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let opts=owned_async::Options::default();
@@ -2515,7 +2515,7 @@ mod cancel_index_tests {
 
     #[test]
     fn cancel_index_real_queue_e2e_by_flag_and_budget() {
-        let prog = celc_parser::parse("actor A{state{n:u64=0;}on Inc(x:u64)->u64{state.n+=x;return state.n;}}").unwrap();
+        let prog = celc_parser::parse("actor A{state{n:u64=0}Inc(x:u64):u64 -> state.n+=x,return state.n.}").unwrap();
         let p = Arc::new(Plan::compile(&prog, "A", 1).unwrap());
         let handler_id = p.contract().handlers[0].id;
         let image = Arc::new(CodeImage::new(1, [1; 32], 1, ()));
@@ -2579,7 +2579,7 @@ mod cancel_index_tests {
 fn scalar_leaf_prepare_reported_populates_request_timing() {
     let _guard = crate::perf::request::enable();
     let ast = celc_parser::parse(
-        "actor Counter { state { n: u64 = 0; } on Inc(v: u64) -> u64 { state.n += v; return state.n; } }",
+        "actor Counter { state { n: u64 = 0 } Inc(v: u64): u64 -> state.n += v, return state.n . }",
     )
     .unwrap();
     let plan = Arc::new(Plan::compile(&ast, "Counter", 1).unwrap());

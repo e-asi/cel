@@ -20,9 +20,9 @@ actor Worker {
                 packet:Binary=<<>>,
                 case tcp:recv(socket,1) of
                     Ok(bytes) -> packet=bytes;
-                    Err(error) -> begin print(error);break; end
+                    Err(error) -> begin print(error),break end
                 end,
-                if len(packet)==0  -> begin  break;  end end,
+                if len(packet)==0  -> begin  break  end end,
                 total:u64=call(counter,Counter::Add(packet[0])),
                 reply:Binary=<<>>,
                 index:u64=0,
@@ -33,7 +33,7 @@ actor Worker {
                 },
                 case tcp:write(socket,reply) of
                     Ok(written) -> state.requests+=1;
-                    Err(error) -> begin print(error);break; end
+                    Err(error) -> begin print(error),break end
                 end
             },
             tcp:close(socket)

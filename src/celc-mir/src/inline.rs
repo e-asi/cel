@@ -626,18 +626,18 @@ mod tests {
     fn inlines_single_block_set_wrapper_and_passes_verifier() {
         let ast = celc_parser::parse(
             "struct SetWrap { entries: Map<u64, bool> }
-             fn is_elem(elem: u64, s: SetWrap) -> bool {
-                 return map_has(s.entries, elem);
-             }
-             fn caller(s: SetWrap, n: u64) -> u64 {
-                 i: u64 = 0;
-                 hits: u64 = 0;
+             is_elem(elem: u64, s: SetWrap): bool ->
+                 return map_has(s.entries, elem)
+             .
+             caller(s: SetWrap, n: u64): u64 ->
+                 i: u64 = 0,
+                 hits: u64 = 0,
                  while i < n {
-                     if is_elem(i, clone(s)) -> begin hits += 1; end end,
+                     if is_elem(i, clone(s)) -> begin hits += 1 end end,
                      i += 1
-                 }
-                 return hits;
-             }",
+                 },
+                 return hits
+             .",
         )
         .unwrap();
         let mut functions = nested::lower(&ast).unwrap();
@@ -649,26 +649,26 @@ mod tests {
         let ast = celc_parser::parse(
             "struct QueueWrap { incoming: Vec<u64>, outgoing: Vec<u64> }
              struct PopOut { q: QueueWrap, v: Option<u64> }
-             fn pop(q: QueueWrap) -> PopOut {
+             pop(q: QueueWrap): PopOut ->
                  if len(q.outgoing) == 0 -> begin
-                     q.outgoing = clone(q.incoming);
-                     q.incoming = vec_new();
-                     vec_reverse(q.outgoing);
-                 end end
-                 value = vec_pop(q.outgoing);
-                 return PopOut { q: q, v: value };
-             }
-             fn caller(q: QueueWrap, n: u64) -> u64 {
-                 i: u64 = 0;
-                 sum: u64 = 0;
+                     q.outgoing = clone(q.incoming),
+                     q.incoming = vec_new(),
+                     vec_reverse(q.outgoing)
+                 end end,
+                 value = vec_pop(q.outgoing),
+                 return PopOut { q: q, v: value }
+             .
+             caller(q: QueueWrap, n: u64): u64 ->
+                 i: u64 = 0,
+                 sum: u64 = 0,
                  while i < n {
                      out = pop(q),
                      q = out.q,
-                     case out.v of Some(v) -> begin sum += v; end; None -> begin end end,
+                     case out.v of Some(v) -> begin sum += v end; None -> begin end end,
                      i += 1
-                 }
-                 return sum;
-             }",
+                 },
+                 return sum
+             .",
         )
         .unwrap();
         let mut functions = nested::lower(&ast).unwrap();
@@ -679,21 +679,21 @@ mod tests {
     fn inlines_multi_block_multi_return_peek_helper() {
         let ast = celc_parser::parse(
             "struct QueueWrap { incoming: Vec<u64>, outgoing: Vec<u64> }
-             fn peek(q: QueueWrap) -> Option<u64> {
-                 no = len(q.outgoing);
-                 if no > 0 -> begin return Some(clone(q.outgoing[no - 1])); end end
-                 if len(q.incoming) > 0 -> begin return Some(clone(q.incoming[0])); end end
-                 return None;
-             }
-             fn caller(q: QueueWrap, n: u64) -> u64 {
-                 i: u64 = 0;
-                 sum: u64 = 0;
+             peek(q: QueueWrap): Option<u64> ->
+                 no = len(q.outgoing),
+                 if no > 0 -> begin return Some(clone(q.outgoing[no - 1])) end end,
+                 if len(q.incoming) > 0 -> begin return Some(clone(q.incoming[0])) end end,
+                 return None
+             .
+             caller(q: QueueWrap, n: u64): u64 ->
+                 i: u64 = 0,
+                 sum: u64 = 0,
                  while i < n {
-                     case peek(clone(q)) of Some(v) -> begin sum += v; end; None -> begin end end,
+                     case peek(clone(q)) of Some(v) -> begin sum += v end; None -> begin end end,
                      i += 1
-                 }
-                 return sum;
-             }",
+                 },
+                 return sum
+             .",
         )
         .unwrap();
         let mut functions = nested::lower(&ast).unwrap();
@@ -703,26 +703,26 @@ mod tests {
     #[test]
     fn inlines_thin_stdlib_runtime_primitive_wrapper() {
         let ast = celc_parser::parse(
-            "fn prim_recv(sock: u64, n: u64) -> Result<Binary, String> {
-                 if sock == n -> begin return Ok(<<>>); end end
-                 return Err(\"e\");
-             }
-             fn prim_mono() -> u64 {
-                 return 42;
-             }
-             fn recv_wrap(sock: u64, n: u64) -> Result<Binary, String> {
-                 return prim_recv(sock, n);
-             }
-             fn mono_wrap() -> u64 {
-                 return prim_mono();
-             }
-             fn caller(sock: u64) -> u64 {
-                 t0 = mono_wrap();
+            "prim_recv(sock: u64, n: u64): Result<Binary, String> ->
+                 if sock == n -> begin return Ok(<<>>) end end,
+                 return Err(\"e\")
+             .
+             prim_mono(): u64 ->
+                 return 42
+             .
+             recv_wrap(sock: u64, n: u64): Result<Binary, String> ->
+                 return prim_recv(sock, n)
+             .
+             mono_wrap(): u64 ->
+                 return prim_mono()
+             .
+             caller(sock: u64): u64 ->
+                 t0 = mono_wrap(),
                  case recv_wrap(sock, 64) of
-                     Ok(b) -> begin return len(b) + t0; end;
-                     Err(_) -> begin return t0; end
+                     Ok(b) -> begin return len(b) + t0 end;
+                     Err(_) -> begin return t0 end
                  end
-             }",
+             .",
         )
         .unwrap();
         let mut functions = nested::lower(&ast).unwrap();

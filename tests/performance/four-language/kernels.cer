@@ -1,256 +1,256 @@
-fn item(i: u64, seed: u64) -> u64 {
-    return (i * 73 + seed * 29 + (i % 13) * 11) % 257;
-}
+item(i: u64, seed: u64): u64 ->
+    return (i * 73 + seed * 29 + (i % 13) * 11) % 257
+.
 
-fn mix(total: u64, value: u64) -> u64 {
-    return (total * 33 + value) % 1000000007;
-}
+mix(total: u64, value: u64): u64 ->
+    return (total * 33 + value) % 1000000007
+.
 
-fn integer_branch(n: u64, seed: u64) -> u64 {
-    x = seed;
-    total: u64 = 0;
-    i: u64 = 0; while i < n {
+integer_branch(n: u64, seed: u64): u64 ->
+    x = seed,
+    total: u64 = 0,
+    i: u64 = 0, while i < n {
         x = (x * 48271 + 1) % 65521,
         total += case x % 4 of
             0 -> x; 1 -> 2 * x + 1; 2 -> x / 3; _ -> x + 7
         end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn float_accumulate(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    hits: u64 = 0;
-    i: u64 = 0; while i < n {
-        if (i + seed) % 3 == 0 -> begin x += 1.25; end;
-            _ -> begin x = x * 0.5 + 0.75; end end,
-        if x > 2.0 -> begin hits += 1; end end,
+float_accumulate(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    hits: u64 = 0,
+    i: u64 = 0, while i < n {
+        if (i + seed) % 3 == 0 -> begin x += 1.25 end;
+            _ -> begin x = x * 0.5 + 0.75 end end,
+        if x > 2.0 -> begin hits += 1 end end,
         i += 1
-    }
-    return hits;
-}
+    },
+    return hits
+.
 
-fn insertion_sort(n: u64, seed: u64) -> u64 {
-    sorted: Vec<u64> = vec:new();
-    i: u64 = 0; while i < n {
+insertion_sort(n: u64, seed: u64): u64 ->
+    sorted: Vec<u64> = vec:new(),
+    i: u64 = 0, while i < n {
         x = item(i, seed),
         pos = len(sorted),
         while pos > 0 andalso sorted[pos - 1] > x { pos -= 1 },
         vec:insert(sorted, pos, x),
         i += 1
-    }
-    total: u64 = 0;
-    for x in sorted { total = mix(total, x) }
-    return total;
-}
+    },
+    total: u64 = 0,
+    for x in sorted { total = mix(total, x) },
+    return total
+.
 
-fn binary_search(n: u64, seed: u64) -> u64 {
-    values: Vec<u64> = vec:new();
-    i: u64 = 0; while i < n { vec:push(values, seed + i * 2), i += 1 }
-    total: u64 = 0;
-    i: u64 = 0; while i < n {
+binary_search(n: u64, seed: u64): u64 ->
+    values: Vec<u64> = vec:new(),
+    i: u64 = 0, while i < n { vec:push(values, seed + i * 2), i += 1 },
+    total: u64 = 0,
+    i: u64 = 0, while i < n {
         needle = seed + (i * 37 + seed) % (2 * n + 5),
         lo: u64 = 0,
         hi = n,
         while lo < hi {
             mid = lo + (hi - lo) / 2,
-            if values[mid] < needle -> begin lo = mid + 1; end;
-                _ -> begin hi = mid; end end
+            if values[mid] < needle -> begin lo = mid + 1 end;
+                _ -> begin hi = mid end end
         },
         hit: u64 = if lo < n andalso values[lo] == needle -> lo + 1; _ -> 0 end,
         total = mix(total, hit),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn filter_map(n: u64, seed: u64) -> u64 {
-    input: Vec<u64> = vec:new();
-    i: u64 = 0; while i < n { vec:push(input, item(i, seed)), i += 1 }
-    output: Vec<u64> = [x * 3 + 1 || x <- input, x % 3 == 0];
-    total: u64 = 0;
-    for x in output { total = mix(total, x) }
-    return total;
-}
+filter_map(n: u64, seed: u64): u64 ->
+    input: Vec<u64> = vec:new(),
+    i: u64 = 0, while i < n { vec:push(input, item(i, seed)), i += 1 },
+    output: Vec<u64> = [x * 3 + 1 || x <- input, x % 3 == 0],
+    total: u64 = 0,
+    for x in output { total = mix(total, x) },
+    return total
+.
 
-fn present(entry: Option<u64>) -> u64 {
-    return case entry of Some(x) -> x; None -> 0 end;
-}
+present(entry: Option<u64>): u64 ->
+    return case entry of Some(x) -> x; None -> 0 end
+.
 
-fn indexed_update(n: u64, seed: u64) -> u64 {
-    values: Vec<u64> = vec:new();
-    i: u64 = 0;
+indexed_update(n: u64, seed: u64): u64 ->
+    values: Vec<u64> = vec:new(),
+    i: u64 = 0,
     while i < n {
         vec:push(values, item(i, seed)),
         i += 1
-    }
-    increment = seed % 17 + 1;
-    i = 0;
+    },
+    increment = seed % 17 + 1,
+    i = 0,
     while i < n {
         index = (i * 73 + seed) % n,
         values[index] = values[index] + increment,
         i += 1
-    }
-    total: u64 = 0;
-    for value in values { total = mix(total, value) }
-    return total;
-}
+    },
+    total: u64 = 0,
+    for value in values { total = mix(total, value) },
+    return total
+.
 
-fn map_updates(n: u64, seed: u64) -> u64 {
-    entries: Map<u64,u64> = #{};
-    i: u64 = 0; while i < n { maps:put(entries, (i * 73 + seed) % 65521, i + seed), i += 1 }
-    i: u64 = 0; while i < n {
+map_updates(n: u64, seed: u64): u64 ->
+    entries: Map<u64,u64> = #{},
+    i: u64 = 0, while i < n { maps:put(entries, (i * 73 + seed) % 65521, i + seed), i += 1 },
+    i: u64 = 0, while i < n {
         maps:put(entries, (i * 73 + seed) % 65521, i + 2 * seed),
         i += 3
-    }
-    i: u64 = 0; while i < n {
+    },
+    i: u64 = 0, while i < n {
         maps:remove(entries, (i * 73 + seed) % 65521),
         i += 2
-    }
-    total = len(entries);
-    i: u64 = 0; while i < n {
+    },
+    total = len(entries),
+    i: u64 = 0, while i < n {
         selected = present(maps:get(entries, (i * 73 + seed) % 65521)),
         total = mix(total, selected),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn text_search(n: u64, seed: u64) -> u64 {
-    text: String = "";
-    i: u64 = 0; while i < n {
-        if (i + seed) % 7 == 0 -> begin text = string:concat(text, "xyz:tag!"); end;
-            _ -> begin text = string:concat(text, "abc|def,"); end end,
+text_search(n: u64, seed: u64): u64 ->
+    text: String = "",
+    i: u64 = 0, while i < n {
+        if (i + seed) % 7 == 0 -> begin text = string:concat(text, "xyz:tag!") end;
+            _ -> begin text = string:concat(text, "abc|def,") end end,
         i += 1
-    }
-    at: u64 = case string:find(text, "tag!") of Some(index) -> index + 1; None -> 0 end;
-    missing: bool = string:contains(text, "missing");
-    miss: u64 = 0;
-    if missing -> begin miss = 1000000; end end
-    return mix(len(text), at + miss);
-}
+    },
+    at: u64 = case string:find(text, "tag!") of Some(index) -> index + 1; None -> 0 end,
+    missing: bool = string:contains(text, "missing"),
+    miss: u64 = 0,
+    if missing -> begin miss = 1000000 end end,
+    return mix(len(text), at + miss)
+.
 
 struct Record { x: u64, y: u64, enabled: bool }
 
-fn normalize(entry: Record) -> Result<u64,u64> {
-    if entry.enabled -> begin return Ok(entry.x + entry.y); end end
-    return Err(entry.y + 1);
-}
+normalize(entry: Record): Result<u64,u64> ->
+    if entry.enabled -> begin return Ok(entry.x + entry.y) end end,
+    return Err(entry.y + 1)
+.
 
-fn outcome(entry: Result<u64,u64>) -> u64 {
-    return case entry of Ok(x) -> x; Err(error) -> 1024 + error end;
-}
+outcome(entry: Result<u64,u64>): u64 ->
+    return case entry of Ok(x) -> x; Err(error) -> 1024 + error end
+.
 
-fn records_result(n: u64, seed: u64) -> u64 {
-    rows: Vec<Record> = vec:new();
-    i: u64 = 0; while i < n {
+records_result(n: u64, seed: u64): u64 ->
+    rows: Vec<Record> = vec:new(),
+    i: u64 = 0, while i < n {
         vec:push(rows, Record { x: item(i, seed), y: i % 19, enabled: (i + seed) % 5 != 0 }),
         i += 1
-    }
-    total: u64 = 0;
+    },
+    total: u64 = 0,
     for row in rows {
         total = mix(total, outcome(normalize(row)))
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn binary_roundtrip(n: u64, seed: u64) -> u64 {
-    data: Binary = <<>>;
-    i: u64 = 0; while i < n {
+binary_roundtrip(n: u64, seed: u64): u64 ->
+    data: Binary = <<>>,
+    i: u64 = 0, while i < n {
         x = (i * 521 + seed * 29) % 65536,
         binary:push(data, x / 256),
         binary:push(data, x % 256),
         i += 1
-    }
-    total: u64 = 0;
-    i: u64 = 0; while i < n { total = mix(total, data[2 * i] * 256 + data[2 * i + 1]), i += 1 }
-    return total;
-}
+    },
+    total: u64 = 0,
+    i: u64 = 0, while i < n { total = mix(total, data[2 * i] * 256 + data[2 * i + 1]), i += 1 },
+    return total
+.
 
-fn fib_pure(n: u64) -> u64 {
-    if n < 2 -> begin return n; end end
-    return fib_pure(n - 1) + fib_pure(n - 2);
-}
+fib_pure(n: u64): u64 ->
+    if n < 2 -> begin return n end end,
+    return fib_pure(n - 1) + fib_pure(n - 2)
+.
 
-fn depth_walk(n: u64) -> u64 {
-    if n == 0 -> begin return 0; end end
-    return (n * 7 + 3) % 1009 + depth_walk(n - 1);
-}
+depth_walk(n: u64): u64 ->
+    if n == 0 -> begin return 0 end end,
+    return (n * 7 + 3) % 1009 + depth_walk(n - 1)
+.
 
-fn recursion(n: u64, seed: u64) -> u64 {
-    total: u64 = 0;
-    rounds: u64 = n / 4096 + 1;
-    i: u64 = 0;
+recursion(n: u64, seed: u64): u64 ->
+    total: u64 = 0,
+    rounds: u64 = n / 4096 + 1,
+    i: u64 = 0,
     while i < rounds {
         total = mix(total, fib_pure(18 + (i + seed) % 3)),
         total = mix(total, depth_walk(90 + i % 9)),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
 struct Cell { a: u64, b: u64, c: u64, flag: bool }
 
-fn alloc_churn(n: u64, seed: u64) -> u64 {
-    total: u64 = 0;
-    batch: Vec<Cell> = vec:new();
-    i: u64 = 0;
+alloc_churn(n: u64, seed: u64): u64 ->
+    total: u64 = 0,
+    batch: Vec<Cell> = vec:new(),
+    i: u64 = 0,
     while i < n {
         vec:push(batch, Cell { a: i + seed, b: (i * 31 + seed) % 4096, c: i % 97, flag: i % 3 != 0 }),
         if len(batch) >= 256 -> begin
             for cell in batch {
                 total = mix(total, cell.a + cell.b + cell.c)
-            }
-            batch = vec:new();
+            },
+            batch = vec:new()
         end end,
         i += 1
-    }
+    },
     for cell in batch {
         total = mix(total, cell.a + cell.b + cell.c)
-    }
-    return total;
-}
+    },
+    return total
+.
 
 struct Node { value: u64, next: Heap<Chain> }
 enum Chain { End, Link(Node) }
 
-fn chain_build(n: u64, seed: u64) -> Result<Chain,String> {
-    if n == 0 -> begin return Ok(Chain::End); end end
-    tail: Chain = chain_build(n - 1, seed)?;
-    saved: Heap<Chain> = heap_new(tail)?;
-    return Ok(Chain::Link(Node { value: item(n, seed), next: saved }));
-}
+chain_build(n: u64, seed: u64): Result<Chain,String> ->
+    if n == 0 -> begin return Ok(Chain::End) end end,
+    tail: Chain = chain_build(n - 1, seed)?,
+    saved: Heap<Chain> = heap_new(tail)?,
+    return Ok(Chain::Link(Node { value: item(n, seed), next: saved }))
+.
 
-fn chain_sum(chain: Chain) -> Result<u64,String> {
+chain_sum(chain: Chain): Result<u64,String> ->
     case chain of
         Chain::End -> Ok(0);
         Chain::Link(node) -> begin
-            head: u64 = node.value;
-            tail: Chain = heap_unbox(node.next)?;
-            rest: u64 = chain_sum(tail)?;
-            return Ok(head + rest);
+            head: u64 = node.value,
+            tail: Chain = heap_unbox(node.next)?,
+            rest: u64 = chain_sum(tail)?,
+            return Ok(head + rest)
         end
     end
-}
+.
 
-fn list_recursion(n: u64, seed: u64) -> u64 {
-    total: u64 = 0;
-    rounds: u64 = n / 64 + 1;
-    i: u64 = 0;
+list_recursion(n: u64, seed: u64): u64 ->
+    total: u64 = 0,
+    rounds: u64 = n / 64 + 1,
+    i: u64 = 0,
     while i < rounds {
         chain = case chain_build(64, seed + i) of Ok(built) -> built; Err(_) -> Chain::End end,
         value = case chain_sum(chain) of Ok(sum) -> sum; Err(_) -> 0 end,
         total = mix(total, value),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn bitmix(n: u64, seed: u64) -> u64 {
-    h: u64 = 2166136261;
-    data: Binary = <<>>;
-    i: u64 = 0;
+bitmix(n: u64, seed: u64): u64 ->
+    h: u64 = 2166136261,
+    data: Binary = <<>>,
+    i: u64 = 0,
     while i < n {
         v = (i * 2654435761 + seed * 40503) % 65536,
         binary:push(data, v bsr 8),
@@ -260,74 +260,74 @@ fn bitmix(n: u64, seed: u64) -> u64 {
         h = (h bsl 7) bor (h bsr 25),
         h = h band 4294967295,
         i += 1
-    }
-    total: u64 = mix(len(data), h);
-    i = 0;
+    },
+    total: u64 = mix(len(data), h),
+    i = 0,
     while i < len(data) {
         total = mix(total, data[i] * 31 + (total bsr 3)),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
 struct Sample { value: u64, ok: bool }
 
-fn validate(sample: Sample) -> Result<u64,u64> {
-    if sample.ok -> begin return Ok((sample.value * 3 + 1) % 1000003); end end
-    return Err((sample.value * 3 + 2) % 1000003);
-}
+validate(sample: Sample): Result<u64,u64> ->
+    if sample.ok -> begin return Ok((sample.value * 3 + 1) % 1000003) end end,
+    return Err((sample.value * 3 + 2) % 1000003)
+.
 
-fn ok_path(n: u64, seed: u64) -> u64 {
-    total: u64 = 0;
-    i: u64 = 0;
+ok_path(n: u64, seed: u64): u64 ->
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         sample = Sample { value: item(i, seed), ok: true },
         total = case validate(sample) of Ok(value) -> mix(total, value); Err(error) -> mix(total, 1024 + error) end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn error_path(n: u64, seed: u64) -> u64 {
-    total: u64 = 0;
-    i: u64 = 0;
+error_path(n: u64, seed: u64): u64 ->
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         sample = Sample { value: item(i, seed), ok: i % 2 == 0 },
         total = case validate(sample) of Ok(value) -> mix(total, value); Err(error) -> mix(total, 1024 + error) end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
 struct ONode { value: u64, next: Owned<OChain> }
 enum OChain { End, Link(ONode) }
 
-fn ochain_build(n: u64, seed: u64) -> Result<OChain,String> {
-    if n == 0 -> begin return Ok(OChain::End); end end
-    tail: OChain = ochain_build(n - 1, seed)?;
-    saved: Owned<OChain> = own_new(tail)?;
-    return Ok(OChain::Link(ONode { value: item(n, seed), next: saved }));
-}
-fn ochain_sum(chain: OChain) -> Result<u64,String> {
+ochain_build(n: u64, seed: u64): Result<OChain,String> ->
+    if n == 0 -> begin return Ok(OChain::End) end end,
+    tail: OChain = ochain_build(n - 1, seed)?,
+    saved: Owned<OChain> = own_new(tail)?,
+    return Ok(OChain::Link(ONode { value: item(n, seed), next: saved }))
+.
+ochain_sum(chain: OChain): Result<u64,String> ->
     case chain of
         OChain::End -> Ok(0);
         OChain::Link(node) -> begin
-            head: u64 = node.value;
-            tail: OChain = own_unbox(node.next)?;
-            rest: u64 = ochain_sum(tail)?;
-            return Ok(head + rest);
+            head: u64 = node.value,
+            tail: OChain = own_unbox(node.next)?,
+            rest: u64 = ochain_sum(tail)?,
+            return Ok(head + rest)
         end
     end
-}
-fn owned_recursion(n: u64, seed: u64) -> u64 {
-    total: u64 = 0;
-    rounds: u64 = n / 64 + 1;
-    i: u64 = 0;
+.
+owned_recursion(n: u64, seed: u64): u64 ->
+    total: u64 = 0,
+    rounds: u64 = n / 64 + 1,
+    i: u64 = 0,
     while i < rounds {
         chain = case ochain_build(64, seed + i) of Ok(built) -> built; Err(_) -> OChain::End end,
         value = case ochain_sum(chain) of Ok(sum) -> sum; Err(_) -> 0 end,
         total = mix(total, value),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.

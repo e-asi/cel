@@ -1,4 +1,4 @@
-module app.helpers;
+module app.helpers.
 
 identity<T>(value:T): T -> value.
 relay<T>(value:T): T -> identity(value).

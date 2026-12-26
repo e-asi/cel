@@ -1,24 +1,24 @@
 //! Erlang `timer` 模块与 Actor 内部定时器（`send_after` / `cancel_timer`）单元测试。
 
 actor Ticker {
-    state { total: i64 = 0; }
+    state { total: i64 = 0 }
 
-    on Tick(delta: i64) {
-        state.total += delta;
-    }
+    Tick(delta: i64) ->
+        state.total += delta
+    .
 
-    on ScheduleSelf(delay_ms: u64, delta: i64) -> u64 {
-        me = await self(Ticker);
-        return await send_after(delay_ms, me, Ticker::Tick(delta));
-    }
+    ScheduleSelf(delay_ms: u64, delta: i64): u64 ->
+        me = await self(Ticker),
+        return await send_after(delay_ms, me, Ticker::Tick(delta))
+    .
 
-    on CancelTimer(tref: u64) -> bool {
-        return await cancel_timer(tref);
-    }
+    CancelTimer(tref: u64): bool ->
+        return await cancel_timer(tref)
+    .
 
-    on Total() -> i64 {
-        return state.total;
-    }
+    Total(): i64 ->
+        return state.total
+    .
 }
 
 test_timer_units_and_deadlines(): bool ->

@@ -2,99 +2,99 @@
 
 actor EchoConn {
     state {}
-    async on Serve(sock: u64) {
-        _ = tcp:set_nodelay(sock, true);
+    async Serve(sock: u64) ->
+        _ = tcp:set_nodelay(sock, true),
         while true {
             case tcp:recv(sock, 64) of
                 Ok(data) -> begin
                     if len(data) == 0 -> begin
-                        _ = tcp:close(sock);
-                        return;
-                    end end
+                        _ = tcp:close(sock),
+                        return
+                    end end,
                     case tcp:write(sock, data) of
                         Ok(_) -> begin end;
                         Err(_) -> begin
-                            _ = tcp:close(sock);
-                            return;
+                            _ = tcp:close(sock),
+                            return
                         end
                     end
                 end;
                 Err(_) -> begin
-                    _ = tcp:close(sock);
-                    return;
+                    _ = tcp:close(sock),
+                    return
                 end
             end
         }
-    }
+    .
 }
 
 actor EchoServer {
-    state { listener: u64 = 0; }
-    async on Listen() -> Result<String, String> {
-        listener = tcp:listen("127.0.0.1:0")?;
-        state.listener = listener;
-        return tcp:sockname(listener);
-    }
-    async on AcceptN(count: u64) {
-        i: u64 = 0;
+    state { listener: u64 = 0 }
+    async Listen(): Result<String, String> ->
+        listener = tcp:listen("127.0.0.1:0")?,
+        state.listener = listener,
+        return tcp:sockname(listener)
+    .
+    async AcceptN(count: u64) ->
+        i: u64 = 0,
         while i < count {
             case tcp:accept(state.listener) of
                 Ok(conn) -> begin
-                    worker = spawn(EchoConn);
-                    _ = await controlling_process(worker, EchoConn, conn);
-                    send(worker, EchoConn::Serve(conn));
+                    worker = spawn(EchoConn),
+                    _ = await controlling_process(worker, EchoConn, conn),
+                    send(worker, EchoConn::Serve(conn))
                 end;
                 Err(_) -> begin
-                    return;
+                    return
                 end
             end,
             i += 1
-        }
-        _ = tcp:close(state.listener);
-    }
+        },
+        _ = tcp:close(state.listener)
+    .
 }
 
 actor ServerLauncher {
     state {}
-    async on Start(expected_conns: u64) -> Result<String, String> {
-        srv = spawn(EchoServer);
-        addr = (call(srv, EchoServer::Listen()))?;
-        send(srv, EchoServer::AcceptN(expected_conns));
-        return Ok(addr);
-    }
+    async Start(expected_conns: u64): Result<String, String> ->
+        srv = spawn(EchoServer),
+        addr = (call(srv, EchoServer::Listen()))?,
+        send(srv, EchoServer::AcceptN(expected_conns)),
+        return Ok(addr)
+    .
 }
 
 actor ClientConn {
-    state { sock: u64 = 0; }
-    async on Connect(addr: String) -> Result<u64, String> {
-        sock = tcp:connect(addr)?;
-        _ = tcp:set_nodelay(sock, true)?;
-        state.sock = sock;
-        return Ok(1);
-    }
-    async on Ping(iters: u64) -> Result<i64, String> {
-        payload = <<"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n">>;
-        total: i64 = 0;
-        i: u64 = 0;
+    state { sock: u64 = 0 }
+    async Connect(addr: String): Result<u64, String> ->
+        sock = tcp:connect(addr)?,
+        _ = tcp:set_nodelay(sock, true)?,
+        state.sock = sock,
+        return Ok(1)
+    .
+    async Ping(iters: u64): Result<i64, String> ->
+        payload = <<"cel-steady-tcp-echo-benchmark-payload-0123456789-abcdefghijklm!\n">>,
+        total: i64 = 0,
+        i: u64 = 0,
         while i < iters {
             _ = (tcp:write(state.sock, clone(payload)))?,
             buf = tcp:recv(state.sock, 64)?,
-            if len(buf) == 0 -> begin return Err("unexpected eof"); end end,
+            if len(buf) == 0 -> begin return Err("unexpected eof") end end,
             while len(buf) < 64 {
                 chunk = (tcp:recv(state.sock, 64 - len(buf)))?,
-                if len(chunk) == 0 -> begin return Err("unexpected eof"); end end,
+                if len(chunk) == 0 -> begin return Err("unexpected eof") end end,
                 buf = binary:concat(buf, chunk)?
             },
-            if binary:starts_with(buf, payload) == false -> begin return Err("echo payload mismatch"); end end,
+            if binary:starts_with(buf, payload) == false -> begin return Err("echo payload mismatch") end end,
             head = binary:read_i64(buf, 0, 32, true),
             tail = binary:read_i64(buf, 60, 32, true),
             total += head + tail,
             i += 1
-        }
-        return Ok(total);
-    }
-    async on Close() -> u64 {
-        _ = tcp:close(state.sock);
-        return 1;
-    }
+        },
+        return Ok(total)
+    .
+    async Close(): u64 ->
+        _ = tcp:close(state.sock),
+        return 1
+    .
 }

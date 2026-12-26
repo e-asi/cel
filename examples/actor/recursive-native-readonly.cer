@@ -1,4 +1,4 @@
-module examples.actor.recursive_native;
+module examples.actor.recursive_native.
 
 // Experimental source-only native Actor LLVM fixture.
 // Generates ONE GuestV1 cdylib with recursive SSA machine code linked
@@ -8,7 +8,7 @@ module examples.actor.recursive_native;
 // celc actor-nested-llvm-build recursive-native-readonly.cer Inbox 1 ./out-build
 actor Inbox {
     state {
-        last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615))
+        last:Option<Result<u64,bool>>=Some(Ok(18446744073709551615)),
         enabled:bool=true
     }
 

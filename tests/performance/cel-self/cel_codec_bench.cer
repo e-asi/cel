@@ -24,7 +24,7 @@ bench_regex_run(iters: u64): Result<u64, String> ->
     while i < iters {
         m = re:run(text, pat, 0)?,
         case m of
-            Some(_) -> begin hits += 1; end;
+            Some(_) -> begin hits += 1 end;
             None -> begin end
         end,
         i += 1

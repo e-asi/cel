@@ -34,8 +34,8 @@ uniform_below(span: u64, st: State): {u64, State} ->
         cur = next,
         if raw >= rem ->
             begin
-                out = raw % span;
-                break;
+                out = raw % span,
+                break
             end
         end
     },

@@ -1,7 +1,7 @@
 module typed_record_service.
-import protocol.typed_codec;
-import protocol.json_record;
-import service.typed_records;
+import protocol.typed_codec.
+import protocol.json_record.
+import service.typed_records.
 
 main(): Result<String,String> ->
     text:String="{\"name\":\"demo\",\"count\":3}",

@@ -1,6 +1,6 @@
-module app.main;
-import app.model;
-import app.helpers;
+module app.main.
+import app.model.
+import app.helpers.
 
 main(): u64 ->
  document:app::model::Document=app.helpers.relay(app::model::Document{

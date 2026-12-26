@@ -1,4 +1,4 @@
-module examples.actor.recursive_budgeted;
+module examples.actor.recursive_budgeted.
 
 // Experimental SRC-only Actor native LLVM profile:
 // - checked u64 arithmetic and division (recoverable failure)
@@ -10,7 +10,7 @@ module examples.actor.recursive_budgeted;
 
 actor Counter {
     state {
-        step:u64=0
+        step:u64=0,
         latest:Option<Result<u64,bool>>=None()
     }
 
@@ -18,11 +18,11 @@ actor Counter {
         while state.step<limit {
             state.step+=1,
             if state.step==3  -> begin
-                continue;
+                continue
              end end,
             state.latest=Some(Ok(state.step*2)),
             if state.step==9  -> begin
-                break;
+                break
              end end
         },
         state.latest.

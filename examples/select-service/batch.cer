@@ -1,5 +1,5 @@
 module batch.
-import service.batch;
+import service.batch.
 
 main(): Result<String,String> ->
     store:ActorRef<BatchStore>=spawn(BatchStore),

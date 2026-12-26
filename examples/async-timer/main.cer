@@ -1,5 +1,5 @@
 actor Clock {
-    state { value:String="" ticks:u64=0 }
+    state { value:String="", ticks:u64=0 }
     After(text:String,milliseconds:u64): String ->
         state.value="waiting",
         time:sleep_ms(milliseconds),

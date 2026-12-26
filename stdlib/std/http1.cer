@@ -77,13 +77,13 @@ chunks(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String
 body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: u64): Result<Binary, String> ->
     case http:header(head, "transfer-encoding") of
         Some(te) -> {
-            te_low = string:lowercase(te);
+            te_low = string:lowercase(te),
             if string:contains(te_low, "chunked") ->
                 return chunks(socket, limit, start, timeout)
-            end;
+            end,
             if string:trim(te_low) != "identity" ->
                 return Err("unsupported Transfer-Encoding")
-            end;
+            end
         };
         None -> {}
     end,

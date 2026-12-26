@@ -31,6 +31,7 @@ pub enum Kind {
     /// Positive literal larger than i64::MAX, still representable by u64.
     UnsignedInteger(u64),
     WideInteger(u128),
+    TypedInteger { value: u128, suffix: &'static str },
     Float(String),
     String(String),
     Atom(String),
@@ -42,6 +43,30 @@ pub enum Kind {
 pub struct Token { pub kind:Kind, pub span:Range<usize> }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct LexError { pub span:Range<usize>, pub message:String }
+
+pub const INTEGER_SUFFIXES: &[&str] = &[
+    "i128", "u128", "i16", "i32", "i64", "u16", "u32", "u64", "i8", "u8",
+];
+
+pub fn static_integer_suffix(s: &str) -> Option<&'static str> {
+    INTEGER_SUFFIXES.iter().copied().find(|&suf| suf == s)
+}
+
+fn integer_suffix_max_magnitude(suffix: &str) -> u128 {
+    match suffix {
+        "u8" => u8::MAX as u128,
+        "u16" => u16::MAX as u128,
+        "u32" => u32::MAX as u128,
+        "u64" => u64::MAX as u128,
+        "u128" => u128::MAX,
+        "i8" => 1u128 << 7,
+        "i16" => 1u128 << 15,
+        "i32" => 1u128 << 31,
+        "i64" => 1u128 << 63,
+        "i128" => 1u128 << 127,
+        _ => unreachable!(),
+    }
+}
 
 /// Return the canonical `'static` keyword slice for binary macro deserialization.
 pub fn static_keyword(s: &str) -> Option<&'static str> {
@@ -261,7 +286,14 @@ pub fn tokenize_into(input:&str,tokens:&mut Vec<Token>)->Result<(),Vec<LexError>
     byte.is_ascii_alphanumeric()||*byte==b'_'){
     pos+=1;
    }
-   let literal=&input[start+offset..pos];
+   let raw_literal=&input[start+offset..pos];
+   let suffix=INTEGER_SUFFIXES.iter().copied().find(|suf|raw_literal.ends_with(suf));
+   let literal=if let Some(suf)=suffix{
+    let head=&raw_literal[..raw_literal.len()-suf.len()];
+    head.strip_suffix('_').unwrap_or(head)
+   }else{
+    raw_literal
+   };
    let valid=!literal.is_empty()&&
     !literal.starts_with('_')&&!literal.ends_with('_')&&
     !literal.contains("__")&&literal.bytes().all(|byte|
@@ -274,15 +306,29 @@ pub fn tokenize_into(input:&str,tokens:&mut Vec<Token>)->Result<(),Vec<LexError>
     continue;
    }
    let clean;
-    let digits=if literal.as_bytes().contains(&b'_'){
-     clean=literal.replace('_',"");
-     clean.as_str()
-    }else{literal};
-    match u128::from_str_radix(digits,radix){
-    Ok(value) if value<=i64::MAX as u128=>Kind::Integer(value as i64),
-    Ok(value) if value<=u64::MAX as u128=>Kind::UnsignedInteger(value as u64),
-    Ok(value)=>Kind::WideInteger(value),
-    Err(_)=>{
+   let digits=if literal.as_bytes().contains(&b'_'){
+    clean=literal.replace('_',"");
+    clean.as_str()
+   }else{literal};
+   match (u128::from_str_radix(digits,radix),suffix){
+    (Ok(value),Some(suf))=>{
+     if value>integer_suffix_max_magnitude(suf){
+      errors.push(LexError{
+       span:start..pos,message:format!("integer literal out of range for {suf}")
+      });
+      continue;
+     }
+     Kind::TypedInteger{value,suffix:suf}
+    }
+    (Ok(value),None) if value<=i64::MAX as u128=>Kind::Integer(value as i64),
+    (Ok(value),None) if value<=u64::MAX as u128=>Kind::UnsignedInteger(value as u64),
+    (Ok(value),None)=>Kind::WideInteger(value),
+    (Err(_),Some(suf))=>{
+     errors.push(LexError{
+      span:start..pos,message:format!("integer literal out of range for {suf}")
+     });continue;
+    }
+    (Err(_),None)=>{
      errors.push(LexError{
       span:start..pos,message:"integer overflow (exceeds u128)".into()
      });continue;
@@ -448,7 +494,7 @@ mod tests{
  }
  #[test]
  fn unicode_and_comments(){
-  let ts=tokenize("module 游戏; /* nested /* ok */ */ fn main() { 0x2a }").unwrap();
+  let ts=tokenize("module 游戏. /* nested /* ok */ */ main() -> 0x2a .").unwrap();
   assert_eq!(ts[1].kind,Kind::Ident("游戏".into()));
   assert!(ts.iter().any(|t|t.kind==Kind::Integer(42)));
  }

@@ -1,6 +1,6 @@
 //! Per-phase data structure benchmarks modeled on eUtils DsTest.
 module crud.
-import measure_args;
+import measure_args.
 export [Phase, main/0].
 
 struct Batch {
@@ -10,1097 +10,1097 @@ struct Batch {
 
 struct Phase { operation: String, stats: utTc::Stats }
 
-fn sum_keys(size: u64) -> u64 { return size * (size + 1) / 2; }
+sum_keys(size: u64): u64 -> return size * (size + 1) / 2 .
 
-fn value_or_fail(entry: Option<u64>) -> u64 {
-    return case entry of Some(value) -> value; None -> begin assert(false); 0 end end;
-}
+value_or_fail(entry: Option<u64>): u64 ->
+    return case entry of Some(value) -> value; None -> begin assert(false), 0 end end
+.
 
 // Keep the collection loops in their own functions. A phase's Host clock
 // calls should not become part of the loop's continuation and liveness plan.
-fn vector_insert(values: Vec<u64>, size: u64) -> Vec<u64> {
-    out = values;
-    i: u64 = 0;
-    while i < size { vec:push(out, i + 1), i += 1 }
-    return out;
-}
+vector_insert(values: Vec<u64>, size: u64): Vec<u64> ->
+    out = values,
+    i: u64 = 0,
+    while i < size { vec:push(out, i + 1), i += 1 },
+    return out
+.
 
-fn vector_read(values: Vec<u64>) -> u64 {
-    i: u64 = 0;
-    size = len(values);
-    sum: u64 = 0;
-    while i < size { sum += values[i], i += 1 }
-    return sum;
-}
+vector_read(values: Vec<u64>): u64 ->
+    i: u64 = 0,
+    size = len(values),
+    sum: u64 = 0,
+    while i < size { sum += values[i], i += 1 },
+    return sum
+.
 
-fn vector_update(values: Vec<u64>) -> Vec<u64> {
-    out = values;
-    size = len(out);
-    i: u64 = 0;
-    while i < size { out[i] = i + 2, i += 1 }
-    return out;
-}
+vector_update(values: Vec<u64>): Vec<u64> ->
+    out = values,
+    size = len(out),
+    i: u64 = 0,
+    while i < size { out[i] = i + 2, i += 1 },
+    return out
+.
 
-fn vector_walk(values: Vec<u64>) -> u64 {
-    sum: u64 = 0;
-    for value in values { sum += value }
-    return sum;
-}
+vector_walk(values: Vec<u64>): u64 ->
+    sum: u64 = 0,
+    for value in values { sum += value },
+    return sum
+.
 
-fn vector_delete(values: Vec<u64>) -> Vec<u64> {
-    out = values;
-    i = len(out);
-    while i > 0 { _ = vec:pop(out), i -= 1 }
-    return out;
-}
+vector_delete(values: Vec<u64>): Vec<u64> ->
+    out = values,
+    i = len(out),
+    while i > 0 { _ = vec:pop(out), i -= 1 },
+    return out
+.
 
-fn vector(size: u64) -> Result<Batch, String> {
-    empty: Vec<u64> = vec:with_capacity(size);
-    start = time:monotonic_ns();
-    values = vector_insert(empty, size);
-    insert_ns = time:monotonic_ns() - start;
+vector(size: u64): Result<Batch, String> ->
+    empty: Vec<u64> = vec:with_capacity(size),
+    start = time:monotonic_ns(),
+    values = vector_insert(empty, size),
+    insert_ns = time:monotonic_ns() - start,
 
-    reading = clone(values);
-    start = time:monotonic_ns();
-    read_sum = vector_read(reading);
-    read_ns = time:monotonic_ns() - start;
-    assert(read_sum == sum_keys(size));
+    reading = clone(values),
+    start = time:monotonic_ns(),
+    read_sum = vector_read(reading),
+    read_ns = time:monotonic_ns() - start,
+    assert(read_sum == sum_keys(size)),
 
-    start = time:monotonic_ns();
-    updated = vector_update(values);
-    update_ns = time:monotonic_ns() - start;
+    start = time:monotonic_ns(),
+    updated = vector_update(values),
+    update_ns = time:monotonic_ns() - start,
 
-    traversal = clone(updated);
-    start = time:monotonic_ns();
-    walk_sum = vector_walk(traversal);
-    traverse_ns = time:monotonic_ns() - start;
-    assert(walk_sum == sum_keys(size) + size);
+    traversal = clone(updated),
+    start = time:monotonic_ns(),
+    walk_sum = vector_walk(traversal),
+    traverse_ns = time:monotonic_ns() - start,
+    assert(walk_sum == sum_keys(size) + size),
 
-    start = time:monotonic_ns();
-    final_values = vector_delete(updated);
-    delete_ns = time:monotonic_ns() - start;
-    assert(len(final_values) == 0);
+    start = time:monotonic_ns(),
+    final_values = vector_delete(updated),
+    delete_ns = time:monotonic_ns() - start,
+    assert(len(final_values) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
 struct BenchRecord { id: u64, value: u64, generation: u64 }
 
-fn record_digest(row: BenchRecord) -> u64 {
-    return row.id + 3 * row.value + 11 * row.generation;
-}
+record_digest(row: BenchRecord): u64 ->
+    return row.id + 3 * row.value + 11 * row.generation
+.
 
-fn records_insert(records: Vec<BenchRecord>, size: u64) -> Vec<BenchRecord> {
-    out = records;
-    id: u64 = 1;
+records_insert(records: Vec<BenchRecord>, size: u64): Vec<BenchRecord> ->
+    out = records,
+    id: u64 = 1,
     while id <= size {
         vec:push(out, BenchRecord { id: id, value: 2 * id, generation: 0 }),
         id += 1
-    }
-    return out;
-}
+    },
+    return out
+.
 
-fn records_read(records: Vec<BenchRecord>) -> u64 {
-    total: u64 = 0;
-    i: u64 = 0;
+records_read(records: Vec<BenchRecord>): u64 ->
+    total: u64 = 0,
+    i: u64 = 0,
     while i < len(records) {
         total += record_digest(records[i]),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn records_update(records: Vec<BenchRecord>) -> Vec<BenchRecord> {
-    out = records;
-    i: u64 = 0;
+records_update(records: Vec<BenchRecord>): Vec<BenchRecord> ->
+    out = records,
+    i: u64 = 0,
     while i < len(out) {
         row = out[i],
         row.value += 5,
         row.generation += 1,
         out[i] = row,
         i += 1
-    }
-    return out;
-}
+    },
+    return out
+.
 
-fn records_walk(records: Vec<BenchRecord>) -> u64 {
-    total: u64 = 0;
-    for row in records { total += record_digest(row) }
-    return total;
-}
+records_walk(records: Vec<BenchRecord>): u64 ->
+    total: u64 = 0,
+    for row in records { total += record_digest(row) },
+    return total
+.
 
-fn records_delete(records: Vec<BenchRecord>) -> Vec<BenchRecord> {
-    out = records;
-    while len(out) > 0 { _ = vec:pop(out) }
-    return out;
-}
+records_delete(records: Vec<BenchRecord>): Vec<BenchRecord> ->
+    out = records,
+    while len(out) > 0 { _ = vec:pop(out) },
+    return out
+.
 
-fn record_vector(size: u64) -> Result<Batch, String> {
-    empty: Vec<BenchRecord> = vec:with_capacity(size);
-    start = time:monotonic_ns();
-    filled = records_insert(empty, size);
-    insert_ns = time:monotonic_ns() - start;
+record_vector(size: u64): Result<Batch, String> ->
+    empty: Vec<BenchRecord> = vec:with_capacity(size),
+    start = time:monotonic_ns(),
+    filled = records_insert(empty, size),
+    insert_ns = time:monotonic_ns() - start,
 
-    reading = clone(filled);
-    start = time:monotonic_ns();
-    read_sum = records_read(reading);
-    read_ns = time:monotonic_ns() - start;
-    assert(len(filled) == size andalso read_sum == 7 * sum_keys(size));
+    reading = clone(filled),
+    start = time:monotonic_ns(),
+    read_sum = records_read(reading),
+    read_ns = time:monotonic_ns() - start,
+    assert(len(filled) == size andalso read_sum == 7 * sum_keys(size)),
 
-    start = time:monotonic_ns();
-    updated = records_update(filled);
-    update_ns = time:monotonic_ns() - start;
+    start = time:monotonic_ns(),
+    updated = records_update(filled),
+    update_ns = time:monotonic_ns() - start,
 
-    traversal = clone(updated);
-    start = time:monotonic_ns();
-    walk_sum = records_walk(traversal);
-    traverse_ns = time:monotonic_ns() - start;
-    assert(walk_sum == 7 * sum_keys(size) + 26 * size);
-    assert(len(updated) == size);
-    i: u64 = 0;
+    traversal = clone(updated),
+    start = time:monotonic_ns(),
+    walk_sum = records_walk(traversal),
+    traverse_ns = time:monotonic_ns() - start,
+    assert(walk_sum == 7 * sum_keys(size) + 26 * size),
+    assert(len(updated) == size),
+    i: u64 = 0,
     while i < size {
         row = updated[i],
         assert(row.id == i + 1 andalso row.value == 2 * (i + 1) + 5 andalso row.generation == 1),
         i += 1
-    }
+    },
 
-    start = time:monotonic_ns();
-    final_records = records_delete(updated);
-    delete_ns = time:monotonic_ns() - start;
-    assert(len(final_records) == 0);
+    start = time:monotonic_ns(),
+    final_records = records_delete(updated),
+    delete_ns = time:monotonic_ns() - start,
+    assert(len(final_records) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn keyed_read(entries: list::List<{u64, u64}>, key: u64) -> u64 {
-    tail = entries;
+keyed_read(entries: list::List<{u64, u64}>, key: u64): u64 ->
+    tail = entries,
     while true {
         case tail of
             [entry | rest] -> begin
-                {found, value} = entry;
-                if found == key -> begin return value; end end
-                tail = rest;
+                {found, value} = entry,
+                if found == key -> begin return value end end,
+                tail = rest
             end;
-            [] -> begin assert(false); return 0; end
+            [] -> begin assert(false), return 0 end
         end
-    }
-    return 0;
-}
+    },
+    return 0
+.
 
-fn keyed_edit(entries: list::List<{u64, u64}>, key: u64, remove: bool) -> Result<list::List<{u64, u64}>, String> {
-    remaining = entries;
-    prefix: Vec<{u64, u64}> = vec:new();
-    editing = true;
+keyed_edit(entries: list::List<{u64, u64}>, key: u64, remove: bool): Result<list::List<{u64, u64}>, String> ->
+    remaining = entries,
+    prefix: Vec<{u64, u64}> = vec:new(),
+    editing = true,
     while editing {
         case remaining of
             [entry | tail] -> begin
-                {found, value} = entry;
-                remaining = tail;
+                {found, value} = entry,
+                remaining = tail,
                 if found == key -> begin
-                    if not remove -> begin remaining = list:cons({key, value + 1}, remaining)?; end end
-                    editing = false;
+                    if not remove -> begin remaining = list:cons({key, value + 1}, remaining)? end end,
+                    editing = false
                 end; _ -> begin
-                    vec:push(prefix, {found, value});
+                    vec:push(prefix, {found, value})
                 end end
             end;
-            [] -> begin return Err("missing list key"); end
+            [] -> begin return Err("missing list key") end
         end
-    }
-    i = len(prefix);
-    while i > 0 { i -= 1, remaining = list:cons(prefix[i], remaining)? }
-    return Ok(remaining);
-}
+    },
+    i = len(prefix),
+    while i > 0 { i -= 1, remaining = list:cons(prefix[i], remaining)? },
+    return Ok(remaining)
+.
 
-fn linked_list(size: u64) -> Result<Batch, String> {
-    entries: list::List<{u64, u64}> = list:new();
-    i = size;
-    start = time:monotonic_ns();
-    while i > 0 { entries = list:cons({i, i}, entries)?, i -= 1 }
-    insert_ns = time:monotonic_ns() - start;
+linked_list(size: u64): Result<Batch, String> ->
+    entries: list::List<{u64, u64}> = list:new(),
+    i = size,
+    start = time:monotonic_ns(),
+    while i > 0 { entries = list:cons({i, i}, entries)?, i -= 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = size;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i > 0 { sum += keyed_read(entries, i), i -= 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = size,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i > 0 { sum += keyed_read(entries, i), i -= 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = size;
-    start = time:monotonic_ns();
-    while i > 0 { entries = keyed_edit(entries, i, false)?, i -= 1 }
-    update_ns = time:monotonic_ns() - start;
+    i = size,
+    start = time:monotonic_ns(),
+    while i > 0 { entries = keyed_edit(entries, i, false)?, i -= 1 },
+    update_ns = time:monotonic_ns() - start,
 
-    tail = clone(entries);
-    i = size;
-    sum = 0;
-    start = time:monotonic_ns();
+    tail = clone(entries),
+    i = size,
+    sum = 0,
+    start = time:monotonic_ns(),
     while i > 0 {
         case tail of
-            [entry | rest] -> begin {_, value} = entry; sum += value; tail = rest; end;
-            [] -> begin return Err("short list traversal"); end
+            [entry | rest] -> begin {_, value} = entry, sum += value, tail = rest end;
+            [] -> begin return Err("short list traversal") end
         end,
         i -= 1
-    }
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) + size);
+    },
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) + size),
 
-    i = size;
-    start = time:monotonic_ns();
-    while i > 0 { entries = keyed_edit(entries, i, true)?, i -= 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(case entries of [] -> true; _ -> false end);
+    i = size,
+    start = time:monotonic_ns(),
+    while i > 0 { entries = keyed_edit(entries, i, true)?, i -= 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(case entries of [] -> true; _ -> false end),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn map_write(entries: Map<u64, u64>, size: u64, increment: u64) -> Map<u64, u64> {
-    out = entries;
-    i: u64 = 1;
-    while i <= size { maps:put(out, i, i + increment), i += 1 }
-    return out;
-}
+map_write(entries: Map<u64, u64>, size: u64, increment: u64): Map<u64, u64> ->
+    out = entries,
+    i: u64 = 1,
+    while i <= size { maps:put(out, i, i + increment), i += 1 },
+    return out
+.
 
-fn map_read(entries: Map<u64, u64>, size: u64) -> u64 {
-    i: u64 = 1;
-    sum: u64 = 0;
+map_read(entries: Map<u64, u64>, size: u64): u64 ->
+    i: u64 = 1,
+    sum: u64 = 0,
     while i <= size {
         case maps:get(entries, i) of
             Some(value) -> sum += value;
             None -> assert(false)
         end,
         i += 1
-    }
-    return sum;
-}
+    },
+    return sum
+.
 
-fn map_walk(entries: Map<u64, u64>) -> u64 {
-    sum: u64 = 0;
-    for value in [v || _ := v <- entries] { sum += value }
-    return sum;
-}
+map_walk(entries: Map<u64, u64>): u64 ->
+    sum: u64 = 0,
+    for value in [v || _ := v <- entries] { sum += value },
+    return sum
+.
 
-fn map_delete(entries: Map<u64, u64>, size: u64) -> Map<u64, u64> {
-    out = entries;
-    i: u64 = 1;
-    while i <= size { maps:remove(out, i), i += 1 }
-    return out;
-}
+map_delete(entries: Map<u64, u64>, size: u64): Map<u64, u64> ->
+    out = entries,
+    i: u64 = 1,
+    while i <= size { maps:remove(out, i), i += 1 },
+    return out
+.
 
-fn hash_map(size: u64) -> Result<Batch, String> {
-    empty: Map<u64, u64> = maps:new();
-    start = time:monotonic_ns();
-    entries = map_write(empty, size, 0);
-    insert_ns = time:monotonic_ns() - start;
+hash_map(size: u64): Result<Batch, String> ->
+    empty: Map<u64, u64> = maps:new(),
+    start = time:monotonic_ns(),
+    entries = map_write(empty, size, 0),
+    insert_ns = time:monotonic_ns() - start,
 
-    reading = clone(entries);
-    start = time:monotonic_ns();
-    read_sum = map_read(reading, size);
-    read_ns = time:monotonic_ns() - start;
-    assert(read_sum == sum_keys(size));
+    reading = clone(entries),
+    start = time:monotonic_ns(),
+    read_sum = map_read(reading, size),
+    read_ns = time:monotonic_ns() - start,
+    assert(read_sum == sum_keys(size)),
 
-    start = time:monotonic_ns();
-    updated = map_write(entries, size, 1);
-    update_ns = time:monotonic_ns() - start;
-    assert(len(updated) == size);
+    start = time:monotonic_ns(),
+    updated = map_write(entries, size, 1),
+    update_ns = time:monotonic_ns() - start,
+    assert(len(updated) == size),
 
-    traversal = clone(updated);
-    start = time:monotonic_ns();
-    walk_sum = map_walk(traversal);
-    traverse_ns = time:monotonic_ns() - start;
-    assert(walk_sum == sum_keys(size) + size);
+    traversal = clone(updated),
+    start = time:monotonic_ns(),
+    walk_sum = map_walk(traversal),
+    traverse_ns = time:monotonic_ns() - start,
+    assert(walk_sum == sum_keys(size) + size),
 
-    start = time:monotonic_ns();
-    final_entries = map_delete(updated, size);
-    delete_ns = time:monotonic_ns() - start;
-    assert(len(final_entries) == 0);
+    start = time:monotonic_ns(),
+    final_entries = map_delete(updated, size),
+    delete_ns = time:monotonic_ns() - start,
+    assert(len(final_entries) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn fifo(size: u64) -> Result<Batch, String> {
-    queue: queue::Queue<u64> = queue:new();
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { queue = queue:push(queue, i), i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+fifo(size: u64): Result<Batch, String> ->
+    queue: queue::Queue<u64> = queue:new(),
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { queue = queue:push(queue, i), i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 0;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i < size { sum += value_or_fail(queue:peek(queue)), i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == size);
+    i = 0,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i < size { sum += value_or_fail(queue:peek(queue)), i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == size),
 
-    sum = 0;
-    traversal = clone(queue);
-    start = time:monotonic_ns();
-    for value in queue:to_list(traversal) { sum += value }
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    sum = 0,
+    traversal = clone(queue),
+    start = time:monotonic_ns(),
+    for value in queue:to_list(traversal) { sum += value },
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 0;
-    sum = 0;
-    start = time:monotonic_ns();
+    i = 0,
+    sum = 0,
+    start = time:monotonic_ns(),
     while i < size {
         {next, item} = queue:pop(queue),
         queue = next,
         sum += value_or_fail(item),
         i += 1
-    }
-    delete_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) andalso queue:is_empty(queue));
+    },
+    delete_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) andalso queue:is_empty(queue)),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn lifo(size: u64) -> Result<Batch, String> {
-    stack: stack::Stack<u64> = stack:new();
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { stack = stack:push(stack, i), i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+lifo(size: u64): Result<Batch, String> ->
+    stack: stack::Stack<u64> = stack:new(),
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { stack = stack:push(stack, i), i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = size;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
+    i = size,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
     while i > 0 {
         {next, item} = stack:pop(stack),
         stack = next,
         sum += value_or_fail(item),
         i -= 1
-    }
-    delete_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) andalso stack:size(stack) == 0);
+    },
+    delete_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) andalso stack:size(stack) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: None, update_ns: None,
-        traverse_ns: None, delete_ns: Some(delete_ns) });
-}
+        traverse_ns: None, delete_ns: Some(delete_ns) })
+.
 
-fn hash_set(size: u64) -> Result<Batch, String> {
-    items: sets::Set<u64> = sets:new();
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { items = sets:add_element(items, i), i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+hash_set(size: u64): Result<Batch, String> ->
+    items: sets::Set<u64> = sets:new(),
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { items = sets:add_element(items, i), i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    hits: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    hits: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
-        if sets:is_element(items, i) -> begin hits += 1; end end,
+        if sets:is_element(items, i) -> begin hits += 1 end end,
         i += 1
-    }
-    read_ns = time:monotonic_ns() - start;
-    assert(hits == size);
+    },
+    read_ns = time:monotonic_ns() - start,
+    assert(hits == size),
 
-    sum: u64 = 0;
-    traversal = clone(items);
-    start = time:monotonic_ns();
-    for value in sets:to_list(traversal) { sum += value }
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    sum: u64 = 0,
+    traversal = clone(items),
+    start = time:monotonic_ns(),
+    for value in sets:to_list(traversal) { sum += value },
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { items = sets:del_element(items, i), i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(sets:size(items) == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { items = sets:del_element(items, i), i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(sets:size(items) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn ordered_set(size: u64) -> Result<Batch, String> {
-    items: Vec<u64> = ordsets:new();
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { items = ordsets:add_element(items, i), i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+ordered_set(size: u64): Result<Batch, String> ->
+    items: Vec<u64> = ordsets:new(),
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { items = ordsets:add_element(items, i), i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    hits: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    hits: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
-        if ordsets:is_element(items, i) -> begin hits += 1; end end,
+        if ordsets:is_element(items, i) -> begin hits += 1 end end,
         i += 1
-    }
-    read_ns = time:monotonic_ns() - start;
-    assert(hits == size);
+    },
+    read_ns = time:monotonic_ns() - start,
+    assert(hits == size),
 
-    sum: u64 = 0;
-    traversal = clone(items);
-    start = time:monotonic_ns();
-    for value in ordsets:to_list(traversal) { sum += value }
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    sum: u64 = 0,
+    traversal = clone(items),
+    start = time:monotonic_ns(),
+    for value in ordsets:to_list(traversal) { sum += value },
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { items = ordsets:del_element(items, i), i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(ordsets:size(items) == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { items = ordsets:del_element(items, i), i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(ordsets:size(items) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn decode_value(bytes: Binary) -> Result<u64, String> {
-    return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("invalid table value") end;
-}
+decode_value(bytes: Binary): Result<u64, String> ->
+    return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("invalid table value") end
+.
 
-fn row_value(row: Option<Binary>) -> Result<u64, String> {
-    return case row of Some(bytes) -> decode_value(bytes); None -> Err("missing table key") end;
-}
+row_value(row: Option<Binary>): Result<u64, String> ->
+    return case row of Some(bytes) -> decode_value(bytes); None -> Err("missing table key") end
+.
 
-fn sum_rows(rows: Vec<{Binary, Binary}>) -> Result<u64, String> {
-    sum: u64 = 0;
-    for row in rows { {_, bytes} = row, sum += decode_value(bytes)? }
-    return Ok(sum);
-}
+sum_rows(rows: Vec<{Binary, Binary}>): Result<u64, String> ->
+    sum: u64 = 0,
+    for row in rows { {_, bytes} = row, sum += decode_value(bytes)? },
+    return Ok(sum)
+.
 
-fn scan_hash_table(table: u64) -> Result<u64, String> {
-    cursor: u64 = 0;
-    scanning = true;
-    sum: u64 = 0;
+scan_hash_table(table: u64): Result<u64, String> ->
+    cursor: u64 = 0,
+    scanning = true,
+    sum: u64 = 0,
     while scanning {
         {after_page, rows} = table:scan(table, cursor, 256)?,
         sum += sum_rows(rows)?,
         cursor = after_page,
         scanning = cursor != 0
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn scan_ordered_table(table: u64) -> Result<u64, String> {
-    row = ordered_set_table:first(table)?;
-    sum: u64 = 0;
+scan_ordered_table(table: u64): Result<u64, String> ->
+    row = ordered_set_table:first(table)?,
+    sum: u64 = 0,
     while true {
         case row of
             Some(entry) -> begin
-                {key, bytes} = entry;
-                sum += decode_value(bytes)?;
-                row = ordered_set_table:next(table, key)?;
+                {key, bytes} = entry,
+                sum += decode_value(bytes)?,
+                row = ordered_set_table:next(table, key)?
             end;
-            None -> begin return Ok(sum); end
+            None -> begin return Ok(sum) end
         end
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn hash_table(size: u64) -> Result<Batch, String> {
-    table = table:new()?;
-    defer { _ = table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+hash_table(size: u64): Result<Batch, String> ->
+    table = table:new()?,
+    defer { _ = table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i <= size { sum += row_value(table:get(table, <<i:64/big>>)?)?, i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = 1,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i <= size { sum += row_value(table:get(table, <<i:64/big>>)?)?, i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { table:put(table, <<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
-    assert(table:size(table)? == size);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { table:put(table, <<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
+    assert(table:size(table)? == size),
 
-    start = time:monotonic_ns();
-    sum = scan_hash_table(table)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) + size);
+    start = time:monotonic_ns(),
+    sum = scan_hash_table(table)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) + size),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { table:remove(table, <<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(table:size(table)? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { table:remove(table, <<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn ordered_table(size: u64) -> Result<Batch, String> {
-    table = ordered_set_table:new()?;
-    defer { _ = ordered_set_table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+ordered_table(size: u64): Result<Batch, String> ->
+    table = ordered_set_table:new()?,
+    defer { _ = ordered_set_table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i <= size { sum += row_value(ordered_set_table:get(table, <<i:64/big>>)?)?, i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = 1,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i <= size { sum += row_value(ordered_set_table:get(table, <<i:64/big>>)?)?, i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == size);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == size),
 
-    start = time:monotonic_ns();
-    sum = scan_ordered_table(table)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) + size);
+    start = time:monotonic_ns(),
+    sum = scan_ordered_table(table)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) + size),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn close_atomics(handles: Vec<u64>) -> void {
+close_atomics(handles: Vec<u64>): void ->
     for handle in handles { _ = atomic:close(handle) }
-}
+.
 
-fn atomics(size: u64) -> Result<Batch, String> {
-    if size > 4096 -> begin return Err("atomic benchmark supports up to 4096 handles"); end end
-    handles: Vec<u64> = vec:with_capacity(size);
-    defer { close_atomics(clone(handles)) }
-    while len(handles) < size { vec:push(handles, atomic:new_u64(0)?) }
+atomics(size: u64): Result<Batch, String> ->
+    if size > 4096 -> begin return Err("atomic benchmark supports up to 4096 handles") end end,
+    handles: Vec<u64> = vec:with_capacity(size),
+    defer { close_atomics(clone(handles)) },
+    while len(handles) < size { vec:push(handles, atomic:new_u64(0)?) },
 
-    i: u64 = 0;
-    start = time:monotonic_ns();
-    while i < size { atomic:store_u64(handles[i], i + 1)?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+    i: u64 = 0,
+    start = time:monotonic_ns(),
+    while i < size { atomic:store_u64(handles[i], i + 1)?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 0;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i < size { sum += atomic:load_u64(handles[i])?, i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = 0,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i < size { sum += atomic:load_u64(handles[i])?, i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 0;
-    start = time:monotonic_ns();
-    while i < size { atomic:fetch_add_u64(handles[i], 1)?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
+    i = 0,
+    start = time:monotonic_ns(),
+    while i < size { atomic:fetch_add_u64(handles[i], 1)?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
 
-    sum = 0;
-    traversal = clone(handles);
-    start = time:monotonic_ns();
-    for handle in traversal { sum += atomic:load_u64(handle)? }
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) + size);
+    sum = 0,
+    traversal = clone(handles),
+    start = time:monotonic_ns(),
+    for handle in traversal { sum += atomic:load_u64(handle)? },
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) + size),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: None });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: None })
+.
 
-fn process_dictionary(size: u64) -> Result<Batch, String> {
-    if size > 4096 -> begin return Err("process dictionary benchmark supports up to 4096 entries"); end end
-    assert(process_dict:size()? == 0);
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { process_dict:put(<<i:64/big>>, <<i:64/big>>)?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
-    assert(process_dict:size()? == size);
+process_dictionary(size: u64): Result<Batch, String> ->
+    if size > 4096 -> begin return Err("process dictionary benchmark supports up to 4096 entries") end end,
+    assert(process_dict:size()? == 0),
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { process_dict:put(<<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
+    assert(process_dict:size()? == size),
 
-    i = 1;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i <= size { sum += row_value(process_dict:get(<<i:64/big>>)?)?, i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = 1,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i <= size { sum += row_value(process_dict:get(<<i:64/big>>)?)?, i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { process_dict:put(<<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { process_dict:put(<<i:64/big>>, <<(i + 1):64/big>>)?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
 
-    start = time:monotonic_ns();
-    walk_sum = sum_rows(process_dict:get()?)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(walk_sum == sum_keys(size) + size);
+    start = time:monotonic_ns(),
+    walk_sum = sum_rows(process_dict:get()?)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(walk_sum == sum_keys(size) + size),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { process_dict:erase(<<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(process_dict:size()? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { process_dict:erase(<<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(process_dict:size()? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
 
-fn make_blob_128(value: u64) -> Binary {
+make_blob_128(value: u64): Binary ->
     return <<value:64/big, 1:64/big, 2:64/big, 3:64/big, 4:64/big, 5:64/big, 6:64/big, 7:64/big,
-             8:64/big, 9:64/big, 10:64/big, 11:64/big, 12:64/big, 13:64/big, 14:64/big, 15:64/big>>;
-}
+             8:64/big, 9:64/big, 10:64/big, 11:64/big, 12:64/big, 13:64/big, 14:64/big, 15:64/big>>
+.
 
-fn decode_blob_128(bytes: Binary) -> Result<u64, String> {
+decode_blob_128(bytes: Binary): Result<u64, String> ->
     return case bytes of
         <<value:64/big, rest/binary>> -> begin
             if len(rest) == 120 -> begin Ok(value) end; _ -> begin Err("invalid blob length") end end
         end;
         _ -> Err("invalid blob value")
-    end;
-}
+    end
+.
 
-fn row_blob_128(row: Option<Binary>) -> Result<u64, String> {
-    return case row of Some(bytes) -> decode_blob_128(bytes); None -> Err("missing blob key") end;
-}
+row_blob_128(row: Option<Binary>): Result<u64, String> ->
+    return case row of Some(bytes) -> decode_blob_128(bytes); None -> Err("missing blob key") end
+.
 
-fn sum_blob_rows(rows: Vec<{Binary, Binary}>) -> Result<u64, String> {
-    sum: u64 = 0;
-    for row in rows { {_, bytes} = row, sum += decode_blob_128(bytes)? }
-    return Ok(sum);
-}
+sum_blob_rows(rows: Vec<{Binary, Binary}>): Result<u64, String> ->
+    sum: u64 = 0,
+    for row in rows { {_, bytes} = row, sum += decode_blob_128(bytes)? },
+    return Ok(sum)
+.
 
-fn scan_hash_table_blob(table: u64) -> Result<u64, String> {
-    cursor: u64 = 0;
-    scanning = true;
-    sum: u64 = 0;
+scan_hash_table_blob(table: u64): Result<u64, String> ->
+    cursor: u64 = 0,
+    scanning = true,
+    sum: u64 = 0,
     while scanning {
         {after_page, rows} = table:scan(table, cursor, 256)?,
         sum += sum_blob_rows(rows)?,
         cursor = after_page,
         scanning = cursor != 0
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn scan_ordered_table_blob(table: u64) -> Result<u64, String> {
-    row = ordered_set_table:first(table)?;
-    sum: u64 = 0;
+scan_ordered_table_blob(table: u64): Result<u64, String> ->
+    row = ordered_set_table:first(table)?,
+    sum: u64 = 0,
     while true {
         case row of
             Some(entry) -> begin
-                {key, bytes} = entry;
-                sum += decode_blob_128(bytes)?;
-                row = ordered_set_table:next(table, key)?;
+                {key, bytes} = entry,
+                sum += decode_blob_128(bytes)?,
+                row = ordered_set_table:next(table, key)?
             end;
-            None -> begin return Ok(sum); end
+            None -> begin return Ok(sum) end
         end
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn hash_table_blob(size: u64) -> Result<Batch, String> {
-    table = table:new()?;
-    defer { _ = table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { table:put(table, <<i:64/big>>, make_blob_128(i))?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+hash_table_blob(size: u64): Result<Batch, String> ->
+    table = table:new()?,
+    defer { _ = table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { table:put(table, <<i:64/big>>, make_blob_128(i))?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i <= size { sum += row_blob_128(table:get(table, <<i:64/big>>)?)?, i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = 1,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i <= size { sum += row_blob_128(table:get(table, <<i:64/big>>)?)?, i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { table:put(table, <<i:64/big>>, make_blob_128(i + 1))?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
-    assert(table:size(table)? == size);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { table:put(table, <<i:64/big>>, make_blob_128(i + 1))?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
+    assert(table:size(table)? == size),
 
-    start = time:monotonic_ns();
-    sum = scan_hash_table_blob(table)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) + size);
+    start = time:monotonic_ns(),
+    sum = scan_hash_table_blob(table)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) + size),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { table:remove(table, <<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(table:size(table)? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { table:remove(table, <<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn ordered_table_blob(size: u64) -> Result<Batch, String> {
-    table = ordered_set_table:new()?;
-    defer { _ = ordered_set_table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i))?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+ordered_table_blob(size: u64): Result<Batch, String> ->
+    table = ordered_set_table:new()?,
+    defer { _ = ordered_set_table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i))?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
-    while i <= size { sum += row_blob_128(ordered_set_table:get(table, <<i:64/big>>)?)?, i += 1 }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    i = 1,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
+    while i <= size { sum += row_blob_128(ordered_set_table:get(table, <<i:64/big>>)?)?, i += 1 },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i + 1))?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == size);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i + 1))?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == size),
 
-    start = time:monotonic_ns();
-    sum = scan_ordered_table_blob(table)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size) + size);
+    start = time:monotonic_ns(),
+    sum = scan_ordered_table_blob(table)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size) + size),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn scan_ordered_table_rev(table: u64) -> Result<u64, String> {
-    row = ordered_set_table:last(table)?;
-    sum: u64 = 0;
+scan_ordered_table_rev(table: u64): Result<u64, String> ->
+    row = ordered_set_table:last(table)?,
+    sum: u64 = 0,
     while true {
         case row of
             Some(entry) -> begin
-                {key, bytes} = entry;
-                sum += decode_value(bytes)?;
-                row = ordered_set_table:prev(table, key)?;
+                {key, bytes} = entry,
+                sum += decode_value(bytes)?,
+                row = ordered_set_table:prev(table, key)?
             end;
-            None -> begin return Ok(sum); end
+            None -> begin return Ok(sum) end
         end
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn scan_ordered_table_range(table: u64, size: u64) -> Result<u64, String> {
-    lo: u64 = 1;
-    sum: u64 = 0;
+scan_ordered_table_range(table: u64, size: u64): Result<u64, String> ->
+    lo: u64 = 1,
+    sum: u64 = 0,
     while lo <= size {
         hi = lo + 255,
-        if hi > size -> begin hi = size; end end,
+        if hi > size -> begin hi = size end end,
         rows = ordered_set_table:range(table, <<lo:64/big>>, <<hi:64/big>>, 256)?,
         sum += sum_rows(rows)?,
         lo = hi + 1
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn ordered_table_nav(size: u64) -> Result<Batch, String> {
-    table = ordered_set_table:new()?;
-    defer { _ = ordered_set_table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+ordered_table_nav(size: u64): Result<Batch, String> ->
+    table = ordered_set_table:new()?,
+    defer { _ = ordered_set_table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    start = time:monotonic_ns();
-    fwd_sum = scan_ordered_table(table)?;
-    read_ns = time:monotonic_ns() - start;
-    assert(fwd_sum == sum_keys(size));
+    start = time:monotonic_ns(),
+    fwd_sum = scan_ordered_table(table)?,
+    read_ns = time:monotonic_ns() - start,
+    assert(fwd_sum == sum_keys(size)),
 
-    start = time:monotonic_ns();
-    range_sum = scan_ordered_table_range(table, size)?;
-    update_ns = time:monotonic_ns() - start;
-    assert(range_sum == sum_keys(size));
+    start = time:monotonic_ns(),
+    range_sum = scan_ordered_table_range(table, size)?,
+    update_ns = time:monotonic_ns() - start,
+    assert(range_sum == sum_keys(size)),
 
-    start = time:monotonic_ns();
-    rev_sum = scan_ordered_table_rev(table)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(rev_sum == sum_keys(size));
+    start = time:monotonic_ns(),
+    rev_sum = scan_ordered_table_rev(table)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(rev_sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
 
-fn scan_ordered_table_prefix(table: u64, size: u64) -> Result<u64, String> {
-    p: u64 = 0;
-    max_p = size / 256;
-    sum: u64 = 0;
+scan_ordered_table_prefix(table: u64, size: u64): Result<u64, String> ->
+    p: u64 = 0,
+    max_p = size / 256,
+    sum: u64 = 0,
     while p <= max_p {
         rows = ordered_set_table:prefix(table, <<0:32/big, (p / 256):16/big, (p % 256):8>>, 256)?,
         sum += sum_rows(rows)?,
         p += 1
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn scan_ordered_table_prefix_blob(table: u64, size: u64) -> Result<u64, String> {
-    p: u64 = 0;
-    max_p = size / 256;
-    sum: u64 = 0;
+scan_ordered_table_prefix_blob(table: u64, size: u64): Result<u64, String> ->
+    p: u64 = 0,
+    max_p = size / 256,
+    sum: u64 = 0,
     while p <= max_p {
         rows = ordered_set_table:prefix(table, <<0:32/big, (p / 256):16/big, (p % 256):8>>, 256)?,
         sum += sum_blob_rows(rows)?,
         p += 1
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn ordered_table_prefix(size: u64) -> Result<Batch, String> {
-    table = ordered_set_table:new()?;
-    defer { _ = ordered_set_table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 }
-    insert_ns = time:monotonic_ns() - start;
+ordered_table_prefix(size: u64): Result<Batch, String> ->
+    table = ordered_set_table:new()?,
+    defer { _ = ordered_set_table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, <<i:64/big>>)?, i += 1 },
+    insert_ns = time:monotonic_ns() - start,
 
-    start = time:monotonic_ns();
-    pref_sum = scan_ordered_table_prefix(table, size)?;
-    read_ns = time:monotonic_ns() - start;
-    assert(pref_sum == sum_keys(size));
+    start = time:monotonic_ns(),
+    pref_sum = scan_ordered_table_prefix(table, size)?,
+    read_ns = time:monotonic_ns() - start,
+    assert(pref_sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i + 1))?, i += 1 }
-    update_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == size);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:put(table, <<i:64/big>>, make_blob_128(i + 1))?, i += 1 },
+    update_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == size),
 
-    start = time:monotonic_ns();
-    blob_sum = scan_ordered_table_prefix_blob(table, size)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(blob_sum == sum_keys(size) + size);
+    start = time:monotonic_ns(),
+    blob_sum = scan_ordered_table_prefix_blob(table, size)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(blob_sum == sum_keys(size) + size),
 
-    i = 1;
-    start = time:monotonic_ns();
-    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 }
-    delete_ns = time:monotonic_ns() - start;
-    assert(ordered_set_table:size(table)? == 0);
+    i = 1,
+    start = time:monotonic_ns(),
+    while i <= size { ordered_set_table:remove(table, <<i:64/big>>)?, i += 1 },
+    delete_ns = time:monotonic_ns() - start,
+    assert(ordered_set_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn map_cow_fork_update(entries: Map<u64, u64>, size: u64) -> Map<u64, u64> {
-    out = clone(entries);
-    i: u64 = 1;
+map_cow_fork_update(entries: Map<u64, u64>, size: u64): Map<u64, u64> ->
+    out = clone(entries),
+    i: u64 = 1,
     while i <= size {
         maps:put(out, i, i + 100),
         i += 10
-    }
-    return out;
-}
+    },
+    return out
+.
 
-fn map_cow(size: u64) -> Result<Batch, String> {
-    empty: Map<u64, u64> = maps:new();
-    start = time:monotonic_ns();
-    base = map_write(empty, size, 0);
-    insert_ns = time:monotonic_ns() - start;
+map_cow(size: u64): Result<Batch, String> ->
+    empty: Map<u64, u64> = maps:new(),
+    start = time:monotonic_ns(),
+    base = map_write(empty, size, 0),
+    insert_ns = time:monotonic_ns() - start,
 
-    reading = clone(base);
-    start = time:monotonic_ns();
-    read_sum = map_read(reading, size);
-    read_ns = time:monotonic_ns() - start;
-    assert(read_sum == sum_keys(size));
+    reading = clone(base),
+    start = time:monotonic_ns(),
+    read_sum = map_read(reading, size),
+    read_ns = time:monotonic_ns() - start,
+    assert(read_sum == sum_keys(size)),
 
-    snap = clone(base);
-    start = time:monotonic_ns();
-    forked = map_cow_fork_update(base, size);
-    update_ns = time:monotonic_ns() - start;
-    assert(map_read(snap, size) == sum_keys(size));
-    mutated: u64 = 0;
-    if size > 0 -> begin mutated = (size - 1) / 10 + 1; end end
+    snap = clone(base),
+    start = time:monotonic_ns(),
+    forked = map_cow_fork_update(base, size),
+    update_ns = time:monotonic_ns() - start,
+    assert(map_read(snap, size) == sum_keys(size)),
+    mutated: u64 = 0,
+    if size > 0 -> begin mutated = (size - 1) / 10 + 1 end end,
 
-    traversal = clone(forked);
-    start = time:monotonic_ns();
-    walk_sum = map_walk(traversal);
-    traverse_ns = time:monotonic_ns() - start;
-    assert(walk_sum == sum_keys(size) + 100 * mutated);
+    traversal = clone(forked),
+    start = time:monotonic_ns(),
+    walk_sum = map_walk(traversal),
+    traverse_ns = time:monotonic_ns() - start,
+    assert(walk_sum == sum_keys(size) + 100 * mutated),
 
-    start = time:monotonic_ns();
-    final_entries = map_delete(forked, size);
-    delete_ns = time:monotonic_ns() - start;
-    assert(len(final_entries) == 0);
+    start = time:monotonic_ns(),
+    final_entries = map_delete(forked, size),
+    delete_ns = time:monotonic_ns() - start,
+    assert(len(final_entries) == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
 
-fn sum_zset_rows(rows: Vec<{Binary, f64}>) -> Result<u64, String> {
-    sum: u64 = 0;
-    for row in rows { {bytes, _} = row, sum += decode_value(bytes)? }
-    return Ok(sum);
-}
+sum_zset_rows(rows: Vec<{Binary, f64}>): Result<u64, String> ->
+    sum: u64 = 0,
+    for row in rows { {bytes, _} = row, sum += decode_value(bytes)? },
+    return Ok(sum)
+.
 
-fn scan_zset_range(table: u64, size: u64) -> Result<u64, String> {
-    lo: u64 = 0;
-    sum: u64 = 0;
+scan_zset_range(table: u64, size: u64): Result<u64, String> ->
+    lo: u64 = 0,
+    sum: u64 = 0,
     while lo < size {
         hi = lo + 255,
-        if hi >= size -> begin hi = size - 1; end end,
+        if hi >= size -> begin hi = size - 1 end end,
         rows = zset_table:zrange(table, lo, hi)?,
         sum += sum_zset_rows(rows)?,
         lo = hi + 1
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn bench_zset_table(size: u64) -> Result<Batch, String> {
-    table = zset_table:new(size * 2, size * 256)?;
-    defer { _ = zset_table:close(table) }
-    i: u64 = 1;
-    score: f64 = 1.0;
-    start = time:monotonic_ns();
+bench_zset_table(size: u64): Result<Batch, String> ->
+    table = zset_table:new(size * 2, size * 256)?,
+    defer { _ = zset_table:close(table) },
+    i: u64 = 1,
+    score: f64 = 1.0,
+    start = time:monotonic_ns(),
     while i <= size {
         _ = zset_table:zadd(table, <<i:64/big>>, score)?,
         i += 1,
         score += 1.0
-    }
-    insert_ns = time:monotonic_ns() - start;
+    },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    rank_sum: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    rank_sum: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
         case zset_table:zrank(table, <<i:64/big>>)? of
             Some(r) -> rank_sum += r;
             None -> assert(false)
         end,
         i += 1
-    }
-    read_ns = time:monotonic_ns() - start;
-    assert(rank_sum == size * (size - 1) / 2);
+    },
+    read_ns = time:monotonic_ns() - start,
+    assert(rank_sum == size * (size - 1) / 2),
 
-    i = 1;
-    start = time:monotonic_ns();
+    i = 1,
+    start = time:monotonic_ns(),
     while i <= size {
         _ = zset_table:zincrby(table, <<i:64/big>>, 1.0)?,
         i += 1
-    }
-    update_ns = time:monotonic_ns() - start;
-    assert(zset_table:size(table)? == size);
+    },
+    update_ns = time:monotonic_ns() - start,
+    assert(zset_table:size(table)? == size),
 
-    start = time:monotonic_ns();
-    range_sum = scan_zset_range(table, size)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(range_sum == sum_keys(size));
+    start = time:monotonic_ns(),
+    range_sum = scan_zset_range(table, size)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(range_sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
+    i = 1,
+    start = time:monotonic_ns(),
     while i <= size {
         assert(zset_table:zrem(table, <<i:64/big>>)?),
         i += 1
-    }
-    delete_ns = time:monotonic_ns() - start;
-    assert(zset_table:size(table)? == 0);
+    },
+    delete_ns = time:monotonic_ns() - start,
+    assert(zset_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn sum_bin_values(vals: Vec<Binary>) -> Result<u64, String> {
-    sum: u64 = 0;
-    for bytes in vals { sum += decode_value(bytes)? }
-    return Ok(sum);
-}
+sum_bin_values(vals: Vec<Binary>): Result<u64, String> ->
+    sum: u64 = 0,
+    for bytes in vals { sum += decode_value(bytes)? },
+    return Ok(sum)
+.
 
-fn scan_bag_lookup(table: u64, size: u64) -> Result<u64, String> {
-    k: u64 = 0;
-    groups = (size + 3) / 4;
-    sum: u64 = 0;
+scan_bag_lookup(table: u64, size: u64): Result<u64, String> ->
+    k: u64 = 0,
+    groups = (size + 3) / 4,
+    sum: u64 = 0,
     while k < groups {
         vals = bag_table:lookup(table, <<k:64/big>>)?,
         sum += sum_bin_values(vals)?,
         k += 1
-    }
-    return Ok(sum);
-}
+    },
+    return Ok(sum)
+.
 
-fn bench_bag_table(size: u64) -> Result<Batch, String> {
-    table = bag_table:new(size * 2, size * 256)?;
-    defer { _ = bag_table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
+bench_bag_table(size: u64): Result<Batch, String> ->
+    table = bag_table:new(size * 2, size * 256)?,
+    defer { _ = bag_table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
     while i <= size {
         k = (i - 1) / 4,
         _ = bag_table:insert(table, <<k:64/big>>, <<i:64/big>>)?,
         i += 1
-    }
-    insert_ns = time:monotonic_ns() - start;
+    },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    hits: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    hits: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
         k = (i - 1) / 4,
-        if bag_table:contains(table, <<k:64/big>>, <<i:64/big>>)? -> begin hits += 1; end end,
+        if bag_table:contains(table, <<k:64/big>>, <<i:64/big>>)? -> begin hits += 1 end end,
         i += 1
-    }
-    read_ns = time:monotonic_ns() - start;
-    assert(hits == size);
+    },
+    read_ns = time:monotonic_ns() - start,
+    assert(hits == size),
 
-    start = time:monotonic_ns();
-    lookup_sum = scan_bag_lookup(table, size)?;
-    traverse_ns = time:monotonic_ns() - start;
-    assert(lookup_sum == sum_keys(size));
+    start = time:monotonic_ns(),
+    lookup_sum = scan_bag_lookup(table, size)?,
+    traverse_ns = time:monotonic_ns() - start,
+    assert(lookup_sum == sum_keys(size)),
 
-    i = 1;
-    start = time:monotonic_ns();
+    i = 1,
+    start = time:monotonic_ns(),
     while i <= size {
         k = (i - 1) / 4,
         _ = bag_table:delete_object(table, <<k:64/big>>, <<i:64/big>>)?,
         i += 1
-    }
-    delete_ns = time:monotonic_ns() - start;
-    assert(bag_table:size(table)? == 0);
+    },
+    delete_ns = time:monotonic_ns() - start,
+    assert(bag_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: None,
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn bench_cache_table(size: u64) -> Result<Batch, String> {
-    table = cache_table:new(size * 2, size * 256)?;
-    defer { _ = cache_table:close(table) }
-    i: u64 = 1;
-    start = time:monotonic_ns();
+bench_cache_table(size: u64): Result<Batch, String> ->
+    table = cache_table:new(size * 2, size * 256)?,
+    defer { _ = cache_table:close(table) },
+    i: u64 = 1,
+    start = time:monotonic_ns(),
     while i <= size {
         _ = cache_table:put_ex(table, <<i:64/big>>, <<i:64/big>>, 60000)?,
         i += 1
-    }
-    insert_ns = time:monotonic_ns() - start;
+    },
+    insert_ns = time:monotonic_ns() - start,
 
-    i = 1;
-    sum: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    sum: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
         sum += row_value(cache_table:get(table, <<i:64/big>>)?)?,
         i += 1
-    }
-    read_ns = time:monotonic_ns() - start;
-    assert(sum == sum_keys(size));
+    },
+    read_ns = time:monotonic_ns() - start,
+    assert(sum == sum_keys(size)),
 
-    i = 1;
-    touched: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    touched: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
-        if cache_table:touch(table, <<i:64/big>>)? -> begin touched += 1; end end,
+        if cache_table:touch(table, <<i:64/big>>)? -> begin touched += 1 end end,
         i += 1
-    }
-    update_ns = time:monotonic_ns() - start;
-    assert(touched == size);
+    },
+    update_ns = time:monotonic_ns() - start,
+    assert(touched == size),
 
-    i = 1;
-    live: u64 = 0;
-    start = time:monotonic_ns();
+    i = 1,
+    live: u64 = 0,
+    start = time:monotonic_ns(),
     while i <= size {
         case cache_table:ttl(table, <<i:64/big>>)? of
-            Some(ms) -> begin if ms > 0 -> begin live += 1; end end; end;
+            Some(ms) -> begin if ms > 0 -> begin live += 1 end end end;
             None -> assert(false)
         end,
         i += 1
-    }
-    traverse_ns = time:monotonic_ns() - start;
-    assert(live == size);
+    },
+    traverse_ns = time:monotonic_ns() - start,
+    assert(live == size),
 
-    i = 1;
-    start = time:monotonic_ns();
+    i = 1,
+    start = time:monotonic_ns(),
     while i <= size {
         assert(cache_table:remove(table, <<i:64/big>>)?),
         i += 1
-    }
-    delete_ns = time:monotonic_ns() - start;
-    assert(cache_table:size(table)? == 0);
+    },
+    delete_ns = time:monotonic_ns() - start,
+    assert(cache_table:size(table)? == 0),
     return Ok(Batch { insert_ns: insert_ns, read_ns: Some(read_ns), update_ns: Some(update_ns),
-        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) });
-}
+        traverse_ns: Some(traverse_ns), delete_ns: Some(delete_ns) })
+.
 
-fn sample(kind: String, size: u64) -> Result<Batch, String> {
+sample(kind: String, size: u64): Result<Batch, String> ->
     return case kind of
         "vector" -> vector(size);
         "struct" -> record_vector(size);
@@ -1123,12 +1123,12 @@ fn sample(kind: String, size: u64) -> Result<Batch, String> {
         "bag_table" -> bench_bag_table(size);
         "cache_table" -> bench_cache_table(size);
         _ -> Err("unknown data structure")
-    end;
-}
+    end
+.
 
-fn add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String) -> Result<Vec<Phase>, String> {
-    times: Vec<u64> = vec:with_capacity(len(batches));
-    total: u64 = 0;
+add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String): Result<Vec<Phase>, String> ->
+    times: Vec<u64> = vec:with_capacity(len(batches)),
+    total: u64 = 0,
     for batch in batches {
         duration: Option<u64> = case operation of
             "insert" -> Some(batch.insert_ns);
@@ -1139,38 +1139,38 @@ fn add_phase(out: Vec<Phase>, batches: Vec<Batch>, operation: String) -> Result<
             _ -> None
         end,
         case duration of
-            Some(ns) -> begin total += ns; vec:push(times, ns); end;
+            Some(ns) -> begin total += ns, vec:push(times, ns) end;
             None -> _ = 0
         end
-    }
+    },
     if len(times) > 0 -> begin
-        stats = utTc:summarize(times, total)?;
-        vec:push(out, Phase { operation: operation, stats: stats });
-    end end
-    return Ok(out);
-}
+        stats = utTc:summarize(times, total)?,
+        vec:push(out, Phase { operation: operation, stats: stats })
+    end end,
+    return Ok(out)
+.
 
-fn measure(kind: String, size: u64, rounds: u64) -> Result<Vec<Phase>, String> {
-    i: u64 = 0;
-    while i < 4 { sample(clone(kind), size)?, i += 1 }
+measure(kind: String, size: u64, rounds: u64): Result<Vec<Phase>, String> ->
+    i: u64 = 0,
+    while i < 4 { sample(clone(kind), size)?, i += 1 },
 
-    batches: Vec<Batch> = vec:with_capacity(rounds);
-    i = 0;
-    while i < rounds { vec:push(batches, sample(clone(kind), size)?), i += 1 }
+    batches: Vec<Batch> = vec:with_capacity(rounds),
+    i = 0,
+    while i < rounds { vec:push(batches, sample(clone(kind), size)?), i += 1 },
 
-    phases: Vec<Phase> = vec:with_capacity(5);
-    phases = add_phase(phases, batches, "insert")?;
-    phases = add_phase(phases, batches, "read")?;
-    phases = add_phase(phases, batches, "update")?;
-    phases = add_phase(phases, batches, "traverse")?;
-    return add_phase(phases, batches, "delete");
-}
+    phases: Vec<Phase> = vec:with_capacity(5),
+    phases = add_phase(phases, batches, "insert")?,
+    phases = add_phase(phases, batches, "read")?,
+    phases = add_phase(phases, batches, "update")?,
+    phases = add_phase(phases, batches, "traverse")?,
+    return add_phase(phases, batches, "delete")
+.
 
-fn main() -> Result<Vec<Phase>, String> {
-    args = os:args();
-    if len(args) == 0 -> begin return measure("vector", 8, 2); end end
-    if len(args) != 3 -> begin return Err("expected DATA_STRUCTURE REPETITIONS SIZE"); end end
-    rounds = measure_args:number(args[1], 10000)?;
-    size = measure_args:number(args[2], 65536)?;
-    return measure(args[0], size, rounds);
-}
+main(): Result<Vec<Phase>, String> ->
+    args = os:args(),
+    if len(args) == 0 -> begin return measure("vector", 8, 2) end end,
+    if len(args) != 3 -> begin return Err("expected DATA_STRUCTURE REPETITIONS SIZE") end end,
+    rounds = measure_args:number(args[1], 10000)?,
+    size = measure_args:number(args[2], 65536)?,
+    return measure(args[0], size, rounds)
+.

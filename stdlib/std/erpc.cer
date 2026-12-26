@@ -1,7 +1,7 @@
 //! serve-node 可将 erpc::Endpoint 以 cel.erpc 名导出，仅公开 Invoke，并用启动参数列出 module:function/arity。
 //! 对已注册的 Cel 节点调用公开函数。服务端启动时明确指定模块、函数、元数和允许解码的 atom。
 module erpc.
-import term;
+import term.
 export [Endpoint, start/2, call/5, call_bytes/5, multicall/5].
 
 /// 只执行已配置的模块函数，入参和回复使用 UCT 编码。

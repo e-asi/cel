@@ -1,8 +1,8 @@
-trait Extract{type Item;extract(value:Self): Self::Item;}
-trait Check{check(value:Self): bool;}
+trait Extract{type Item.extract(value:Self): Self::Item.}
+trait Check{check(value:Self): bool.}
 struct Pair{left:u64,right:u64}
 impl Extract for Pair{
-    type Item=Result<u64,String>;
+    type Item=Result<u64,String>.
     extract(value:Self): Self::Item -> Ok(value.left+value.right).
 }
 impl Check for Pair{check(value:Self): bool -> value.left<100 andalso value.right<100.}

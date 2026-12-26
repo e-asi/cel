@@ -2,8 +2,8 @@ module game.
 
 actor Wallet {
     state {
-        balance:u64 = 100;
-        active:bool = true;
+        balance:u64 = 100,
+        active:bool = true
     }
 
     // Synchronous native Handler updates the authoritative Actor state.

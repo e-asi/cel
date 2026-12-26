@@ -1,22 +1,22 @@
-module protocol.typed_codec;
+module protocol.typed_codec.
 export [Decoded, decode_request/2].
 
 trait Validate{
-    validate(value:Self): Result<bool,String>;
+    validate(value:Self): Result<bool,String>.
 }
 trait Encode{
-    encode(value:Self): String;
+    encode(value:Self): String.
 }
 trait Decode{
-    type Item:Validate+Encode;
-    decode(codec:Self,text:String): Result<Self::Item,String>;
+    type Item:Validate+Encode.
+    decode(codec:Self,text:String): Result<Self::Item,String>.
     checked(codec:Self,text:String): Result<Self::Item,String> ->
         value=Decode::decode(codec,text)?,
         if not Validate::validate(value)? -> return Err("validation rejected") end,
         Ok(value).
 }
 trait CodecInfo{
-    name(codec:Self): String;
+    name(codec:Self): String.
 }
 enum Decoded<C:Decode+CodecInfo>{Item(C::Item)}
 

@@ -1,11 +1,11 @@
 //! 生产级 HTTP/1.1 服务模板：真实 `std/tcp` 监听 + `std/http` 响应构建 + W3C Trace 中间件 + /healthz + /readyz + /metrics + 优雅停机。
 module http_router.
-import logger;
-import tcp;
-import http;
-import json;
-import binary;
-import os;
+import logger.
+import tcp.
+import http.
+import json.
+import binary.
+import os.
 export [main/0, route/2, serve/2].
 
 actor Metrics {
@@ -15,18 +15,18 @@ actor Metrics {
         not_found_count: u64 = 0
     }
 
-    on Record(status: u64) -> u64 {
-        state.requests = state.requests + 1;
-        if status == 200 -> state.ok_count = state.ok_count + 1; _ -> state.not_found_count = state.not_found_count + 1 end;
-        return state.requests;
-    }
+    Record(status: u64): u64 ->
+        state.requests = state.requests + 1,
+        if status == 200 -> state.ok_count = state.ok_count + 1; _ -> state.not_found_count = state.not_found_count + 1 end,
+        return state.requests
+    .
 
-    on Render() -> String {
-        r = state.requests;
-        ok = state.ok_count;
-        nf = state.not_found_count;
-        return "cel_http_requests_total ${r}\ncel_http_200_total ${ok}\ncel_http_404_total ${nf}\n";
-    }
+    Render(): String ->
+        r = state.requests,
+        ok = state.ok_count,
+        nf = state.not_found_count,
+        return "cel_http_requests_total ${r}\ncel_http_200_total ${ok}\ncel_http_404_total ${nf}\n"
+    .
 }
 
 /// 纯函数路由与响应构造（便于单测与真实连接复用）。
@@ -53,10 +53,10 @@ build_http_reply(status: u64, content_type: String, body: String): Result<Binary
     http:build_response(status, json:object(headers), binary:from_utf8(body)).
 
 /// 启动真实 TCP/HTTP 监听；`max_requests > 0` 时处理完指定请求数后优雅停机并关闭监听器。
-async fn serve(addr: String, max_requests: u64) -> Result<u64, String> {
-    listener = tcp:listen(addr)?;
-    metrics: ActorRef<Metrics> = await spawn(Metrics);
-    handled: u64 = 0;
+async serve(addr: String, max_requests: u64): Result<u64, String> ->
+    listener = tcp:listen(addr)?,
+    metrics: ActorRef<Metrics> = await spawn(Metrics),
+    handled: u64 = 0,
     while max_requests == 0 orelse handled < max_requests {
         socket = tcp:accept(listener)?,
         _ = logger:set_trace_context("http-req", "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true),
@@ -70,10 +70,10 @@ async fn serve(addr: String, max_requests: u64) -> Result<u64, String> {
         _ = tcp:write(socket, wire)?,
         _ = tcp:close(socket),
         handled = handled + 1
-    }
-    _ = tcp:close(listener);
-    return Ok(handled);
-}
+    },
+    _ = tcp:close(listener),
+    return Ok(handled)
+.
 
 async main(): Result<String, String> ->
     args = os:args(),

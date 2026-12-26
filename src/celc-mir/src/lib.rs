@@ -51,7 +51,7 @@ pub fn needs_recursive_values(program:&Program)->bool{
      "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
      "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")||n.starts_with("vec_"))||
      expr(callee)||arguments.iter().any(expr),
-   Expr::Unary{operator,operand}=>operator=="bnot"||celc_parser::list_patterns::pack_word_endian(operator).is_some()||celc_parser::narrow::checked_cast_target(operator).is_some()||expr(operand),
+   Expr::Unary{operator,operand}=>operator=="bnot"||celc_parser::list_patterns::pack_word_endian(operator).is_some()||celc_parser::narrow::checked_cast_target(operator).is_some()||celc_parser::narrow::typed_int_literal_target(operator).is_some_and(|t|!matches!(t,"i64"|"u64"))||expr(operand),
    Expr::Group(operand)|Expr::Field{base:operand,..}=>expr(operand),
    Expr::Binary{operator,left,right}=>Bitwise::from_operator(operator).is_some()||expr(left)||expr(right),
    _=>false,
@@ -308,6 +308,14 @@ impl Builder{
    }
    Expr::Group(inner)=>self.expr(inner),
    Expr::Unary{operator,operand}=>{
+    if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
+     let expected=match target{
+      "i64"=>ValueType::I64,
+      "u64"=>ValueType::U64,
+      _=>return fail("narrow/wide typed integer literals require recursive MIR"),
+     };
+     return self.expr_as(operand,expected);
+    }
     let src=self.expr(operand)?;
     if operator=="bnot"{return self.bit_not(src);}
     let (kind,op)=match operator.as_str(){
@@ -834,8 +842,12 @@ pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
  let expanded=if has_templates||crate::monomorphize::nominal::needed(program){
   Some(monomorphize::specialize(program)
    .map_err(|e|Error{message:e.0})?)
- }else{None};
+ }else{
+  celc_parser::local_infer::normalize_program(program)
+ };
  let program=expanded.as_ref().unwrap_or(program);
+ let dce=celc_parser::dead_bindings::eliminate_program(program);
+ let program=dce.as_ref().unwrap_or(program);
  let mut signatures=HashMap::new();
  // Built-in output. The HIR checker already treats `print` as a
  // compiler-known unit function over any argument; the scalar MIR fixes
@@ -913,20 +925,20 @@ mod loop_control_regressions{
  #[test]
  fn scalar_mir_break_continue_use_innermost_loop_targets(){
   let ast=parse(r#"
-   fn main()->i64{
-    outer:i64=0;
+   main():i64 ->
+    outer:i64=0,
     while outer<4{
      inner:i64=0,
      while inner<3{
       inner+=1,
-      if inner==2 -> begin continue; end end,
-      if inner==3 -> begin break; end end
+      if inner==2 -> begin continue end end,
+      if inner==3 -> begin break end end
      },
      outer+=1,
-     if outer==3 -> begin break; end end
-    }
-    return outer;
-   }
+     if outer==3 -> begin break end end
+    },
+    return outer
+   .
   "#).unwrap();
   let lowered=lower_functions(&ast).unwrap();
   assert_eq!(lowered.len(),1);
@@ -936,8 +948,8 @@ mod loop_control_regressions{
  }
  #[test]
  fn scalar_mir_rejects_break_and_continue_outside_while(){
-  for src in ["fn main()->i64{break;return 0;}",
-              "fn main()->i64{continue;return 0;}"]{
+  for src in ["main():i64 -> break,return 0.",
+              "main():i64 -> continue,return 0."]{
    assert!(lower_functions(&parse(src).unwrap()).is_err());
   }
  }
@@ -949,7 +961,7 @@ mod tests{
  #[test]
  fn wide_u64_literal_and_pattern_generate_real_scalar_mir(){
   let ast=celc_parser::parse(
-   "fn main()->u64{n:u64=18446744073709551615;case n of 18446744073709551615 -> begin return n; end; _ -> begin return 0; end end}"
+   "main():u64 -> n:u64=18446744073709551615,case n of 18446744073709551615 -> begin return n end; _ -> begin return 0 end end."
   ).unwrap();
   let functions=lower_functions(&ast).unwrap();
   assert!(functions[0].blocks.iter().flat_map(|b|b.instructions.iter())
@@ -958,9 +970,9 @@ mod tests{
  #[test]
  fn tagged_sum_values_fail_closed_until_native_mir_abi_is_implemented(){
   for source in [
-   "fn some()->Option<i64>{return Some(2);}",
-   "fn result()->Result<i64,bool>{return Ok(3);}",
-   "fn get()->Result<i64,bool>{return Ok(3);} fn main()->Result<i64,bool>{n:i64=get()?;return Ok(n);}",
+   "some():Option<i64> -> return Some(2).",
+   "result():Result<i64,bool> -> return Ok(3).",
+   "get():Result<i64,bool> -> return Ok(3). main():Result<i64,bool> -> n:i64=get()?,return Ok(n).",
   ]{
    let ast=celc_parser::parse(source).unwrap();
    assert!(lower_functions(&ast).is_err(),"sum must not become scalar: {source}");
@@ -969,7 +981,7 @@ mod tests{
  #[test]
  fn standalone_unit_function_call_has_void_mir_instruction(){
   let ast=celc_parser::parse(
-   "fn noop(x:i64) { y:i64=x; } fn main()->i64 { noop(8); return 0; }"
+   "noop(x:i64) -> y:i64=x . main():i64 -> noop(8), return 0 ."
   ).unwrap();
   let lowered=lower_functions(&ast).unwrap();
   let main=lowered.iter().find(|f|f.name=="main").unwrap();
@@ -981,20 +993,20 @@ mod tests{
  #[test]
  fn unit_calls_cannot_be_used_as_values(){
   let ast=celc_parser::parse(
-   "fn noop() {} fn main()->i64 { n:i64=noop(); return n; }"
+   "noop() -> {}. main():i64 -> n:i64=noop(), return n ."
   ).unwrap();
   assert!(lower_functions(&ast).is_err());
  }
  #[test]
  fn unresolved_imports_are_not_silently_ignored_by_native_backend(){
   let ast=celc_parser::parse(
-   "module app.main; import app.math; fn main()->i64{return 0;}"
+   "module app.main. import app.math. main():i64 -> return 0."
   ).unwrap();
   assert!(lower_functions(&ast).is_err());
  }
  #[test]
  fn scalar_match_uses_typed_branch_chain_and_exhaustive_fallback(){
-  let ast=parse("fn choose(n:i64)->i64 { case n of -1 -> begin return 7; end; 0 -> begin return 8; end; _ -> begin return 9; end end }").unwrap();
+  let ast=parse("choose(n:i64):i64 -> case n of -1 -> begin return 7 end; 0 -> begin return 8 end; _ -> begin return 9 end end .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let ir=lower_function(f).unwrap();
   verify(&ir).unwrap();
@@ -1006,19 +1018,19 @@ mod tests{
  }
  #[test]
  fn scalar_backend_rejects_sum_patterns_instead_of_miscompiling(){
-  let ast=parse("fn main()->i64{case true of Some(value) -> begin return 1; end; _ -> begin return 0; end end}").unwrap();
+  let ast=parse("main():i64 -> case true of Some(value) -> begin return 1 end; _ -> begin return 0 end end.").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function")};
   assert!(lower_function(f).is_err());
  }
  #[test]
  fn boolean_match_does_not_require_wildcard(){
-  let ast=parse("fn choose(n:bool)->i64 { case n of true -> begin return 1; end; false -> begin return 0; end end }").unwrap();
+  let ast=parse("choose(n:bool):i64 -> case n of true -> begin return 1 end; false -> begin return 0 end end .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   assert!(verify(&lower_function(f).unwrap()).is_ok());
  }
  #[test]
  fn native_actor_match_reads_versioned_state_slots(){
-  let ast=parse("actor Counter { state { active:bool=true, hits:u64=0 } on Hit()->u64 { case state.active of true -> begin state.hits += 1; end; false -> begin state.hits += 0; end end return state.hits; } }").unwrap();
+  let ast=parse("actor Counter { state { active:bool=true, hits:u64=0 } Hit():u64 -> case state.active of true -> begin state.hits += 1 end; false -> begin state.hits += 0 end end, return state.hits . }").unwrap();
   let Item::Actor(actor)=&ast.items[0] else{panic!();};
   let ir=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
   verify(&ir).unwrap();
@@ -1027,13 +1039,13 @@ mod tests{
  }
  #[test]
  fn lowering_rejects_nonexhaustive_match_even_if_hir_bypassed(){
-  let ast=parse("fn choose(n:i64)->i64 { case n of 1 -> begin return 1; end end }").unwrap();
+  let ast=parse("choose(n:i64):i64 -> case n of 1 -> begin return 1 end end .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   assert!(lower_function(f).is_err());
  }
  #[test]
  fn lowers_checked_unsigned_assignments_and_comparisons(){
-  let ast=parse("fn main()->u64 { n:u64=5; n+=6; if n>10  -> begin  return n;  end;   _ -> begin  return 0;  end end  }").unwrap();
+  let ast=parse("main():u64 -> n:u64=5, n+=6, if n>10  -> begin  return n  end;   _ -> begin  return 0  end end  .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let ir=lower_function(f).unwrap();
   assert_eq!(ir.result,Some(ValueType::U64));
@@ -1042,7 +1054,7 @@ mod tests{
  }
  #[test]
  fn lowers_if_while_with_budget(){
-  let ast=parse("fn main()->i64 { n:i64 = 0; while n < 3 { n += 1 } if n == 3  -> begin  return n;  end;   _ -> begin  return 0;  end end  }").unwrap();
+  let ast=parse("main():i64 -> n:i64 = 0, while n < 3 { n += 1 }, if n == 3  -> begin  return n  end;   _ -> begin  return 0  end end  .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let mir=lower_function(f).unwrap();
   assert!(mir.blocks.iter().any(|b|b.instructions.iter().any(
@@ -1052,7 +1064,7 @@ mod tests{
 
  #[test]
  fn supports_bool_function_parameters_and_returns(){
-  let ast=parse("fn negate(flag:bool)->bool { return not flag; } fn main()->bool { return true; }").unwrap();
+  let ast=parse("negate(flag:bool):bool -> return not flag . main():bool -> return true .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let ir=lower_function(f).unwrap();
   assert_eq!(ir.slots[ir.parameter_slots[0].0],ValueType::Bool);
@@ -1062,7 +1074,7 @@ mod tests{
 
  #[test]
  fn typed_calls_validate_bool_and_unsigned_result_registers(){
-  let ast=parse("fn invert(flag:bool)->bool { return not flag; } fn twice(n:u64)->u64 { return n+n; } fn main()->bool { return invert(true); }").unwrap();
+  let ast=parse("invert(flag:bool):bool -> return not flag . twice(n:u64):u64 -> return n+n . main():bool -> return invert(true) .").unwrap();
   let functions=lower_functions(&ast).unwrap();
   assert_eq!(functions.len(),3);
   let main=&functions[2];
@@ -1070,7 +1082,7 @@ mod tests{
   assert!(main.blocks.iter().flat_map(|b|b.instructions.iter())
    .any(|op|matches!(op,Instruction::Call{dest,..}
     if main.register_types[dest.0]==ValueType::Bool)));
-  let unsigned=parse("fn twice(n:u64)->u64 { return n+n; } fn main()->u64 { return twice(3); }").unwrap();
+  let unsigned=parse("twice(n:u64):u64 -> return n+n . main():u64 -> return twice(3) .").unwrap();
   let functions=lower_functions(&unsigned).unwrap();
   assert_eq!(functions[1].result,Some(ValueType::U64));
   assert!(functions[1].blocks.iter().flat_map(|b|b.instructions.iter())
@@ -1078,15 +1090,15 @@ mod tests{
  }
  #[test]
  fn typed_calls_refuse_incompatible_guest_signatures(){
-  let invalid=parse("fn flip(b:bool)->bool { return not b; } fn main()->bool { return flip(1); }").unwrap();
+  let invalid=parse("flip(b:bool):bool -> return not b . main():bool -> return flip(1) .").unwrap();
   assert!(lower_functions(&invalid).is_err());
-  let missing=parse("fn main()->i64 { return missing(1); }").unwrap();
+  let missing=parse("main():i64 -> return missing(1) .").unwrap();
   assert!(lower_functions(&missing).is_err());
  }
 
  #[test]
  fn actor_scalar_fields_lower_as_state_inputs_and_mutable_result_slots(){
-  let ast=parse("actor Bank { state { funds:u64=0, active:bool=true } on Add(n:u64)->u64 { if state.active  -> begin  state.funds += n;  end end  return state.funds; } }").unwrap();
+  let ast=parse("actor Bank { state { funds:u64=0, active:bool=true } Add(n:u64):u64 -> if state.active  -> begin  state.funds += n  end end,  return state.funds . }").unwrap();
   let Item::Actor(actor)=&ast.items[0] else{panic!();};
   let lowered=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
   assert_eq!(lowered.parameter_slots.len(),3);
@@ -1099,7 +1111,7 @@ mod tests{
  }
  #[test]
  fn actor_scalar_lowering_refuses_unknown_state_and_reserved_names(){
-  let source="actor A { state { n:i64=0 } on Bad()->i64 { return state.missing; } }";
+  let source="actor A { state { n:i64=0 } Bad():i64 -> return state.missing . }";
   let ast=parse(source).unwrap();
   let Item::Actor(actor)=&ast.items[0] else{panic!();};
   assert!(lower_actor_handler(actor,&actor.handlers[0]).is_err());
@@ -1107,7 +1119,7 @@ mod tests{
 
  #[test]
  fn nested_short_circuit_is_explicit_cfg_and_skips_rhs_evaluation(){
-  let ast=parse("fn main()->bool { n:i64=0; return false andalso (1/n>0) orelse true; }").unwrap();
+  let ast=parse("main():bool -> n:i64=0, return false andalso (1/n>0) orelse true .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!()};
   let mir=lower_function(function).unwrap();
   verify(&mir).unwrap();
@@ -1119,7 +1131,7 @@ mod tests{
  }
  #[test]
  fn actor_bool_short_circuit_uses_same_typed_cfg(){
-  let ast=parse("actor Gate { state { enabled:bool=true } on Check(flag:bool)->bool { return flag andalso state.enabled; } }").unwrap();
+  let ast=parse("actor Gate { state { enabled:bool=true } Check(flag:bool):bool -> return flag andalso state.enabled . }").unwrap();
   let Item::Actor(actor)=&ast.items[0] else{panic!()};
   let mir=lower_actor_handler(actor,&actor.handlers[0]).unwrap();
   assert!(mir.blocks.iter().any(|b|
@@ -1134,7 +1146,7 @@ mod text_output{
  use celc_parser::parse;
  #[test]
  fn print_of_a_string_literal_lowers_to_a_text_constant_and_a_unit_call(){
-  let ast=parse("fn main()->i64{ print(\"hi\\n\"); return 0; }").unwrap();
+  let ast=parse("main():i64 -> print(\"hi\\n\"), return 0 .").unwrap();
   let functions=lower_functions(&ast).unwrap();
   let main=functions.iter().find(|f|f.name=="main").unwrap();
   let ops=&main.blocks[0].instructions;
@@ -1148,7 +1160,7 @@ mod text_output{
  #[test]
  fn string_parameters_become_text_slots(){
   let ast=parse(
-   "fn emit(label:String){ print(label); } fn main()->i64{ emit(\"x\"); return 0; }"
+   "emit(label:String) -> print(label) . main():i64 -> emit(\"x\"), return 0 ."
   ).unwrap();
   let functions=lower_functions(&ast).unwrap();
   let emit=functions.iter().find(|f|f.name=="emit").unwrap();
@@ -1158,18 +1170,18 @@ mod text_output{
  fn print_rejects_non_string_arguments(){
   // print is exactly one String. Integers must be formatted by the
   // caller; silently stringifying them would hide a type error.
-  let ast=parse("fn main()->i64{ print(1); return 0; }").unwrap();
+  let ast=parse("main():i64 -> print(1), return 0 .").unwrap();
   assert!(lower_functions(&ast).is_err());
  }
  #[test]
  fn word_pack_selects_recursive_abi_with_scalar_signature(){
-  let ast=parse("fn main()->bool{a=<<1:64/big>>;return true;}").unwrap();
+  let ast=parse("main():bool -> a=<<1:64/big>>,return true.").unwrap();
   assert!(needs_recursive_values(&ast));
   nested::lower(&ast).unwrap();
  }
  #[test]
  fn main_cannot_return_a_string(){
-  let ast=parse("fn main()->String{ return \"x\"; }").unwrap();
+  let ast=parse("main():String -> return \"x\" .").unwrap();
   assert!(lower_functions(&ast).is_ok());
   // MIR keeps the value typed; the LLVM entry shim is what rejects it.
   let functions=lower_functions(&ast).unwrap();

@@ -1,22 +1,22 @@
 actor Rows {
-    on Open()->u64 { return case table:new() of Ok(t)->t; Err(_)->0 end; }
-    on Size(t:u64)->u64 { return case table:size(t) of Ok(n)->n; Err(_)->0 end; }
-    on Seed(t:u64,a:u64,b:u64)->bool {
-        i:u64=a;
+    Open():u64 -> return case table:new() of Ok(t)->t; Err(_)->0 end .
+    Size(t:u64):u64 -> return case table:size(t) of Ok(n)->n; Err(_)->0 end .
+    Seed(t:u64,a:u64,b:u64):bool ->
+        i:u64=a,
         while i<b {
             v=i*4294967296,
             assert(case table:put(t,<<i:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->false end),
             i+=1
-        }
-        return true;
-    }
-    on Get(t:u64,k:u64)->u64 {
+        },
+        return true
+    .
+    Get(t:u64,k:u64):u64 ->
         return case table:get(t,<<k:64/big>>) of
-            Ok(Some(v))->begin <<word:64/big>> = v; word end;
-            _->begin assert(false); 0 end
-        end;
-    }
-    on Put(t:u64,k:u64,v:u64)->bool {
-        return case table:put(t,<<k:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->false end;
-    }
+            Ok(Some(v))->begin <<word:64/big>> = v, word end;
+            _->begin assert(false), 0 end
+        end
+    .
+    Put(t:u64,k:u64,v:u64):bool ->
+        return case table:put(t,<<k:64/big>>,<<v:64/big>>) of Ok(ok)->ok; Err(_)->false end
+    .
 }

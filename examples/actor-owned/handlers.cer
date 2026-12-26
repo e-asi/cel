@@ -4,10 +4,10 @@ enum Selection { Empty, Pick(Document) }
 
 actor Library {
     state {
-        documents:Vec<Document>=vec_new()
-        by_title:Map<String,Document>=#{}
-        last:Selection=Selection::Empty
-        label:String=""
+        documents:Vec<Document>=vec_new(),
+        by_title:Map<String,Document>=#{},
+        last:Selection=Selection::Empty,
+        label:String="",
         payload:Binary=<<>>
     }
 

@@ -1,39 +1,39 @@
-build_request(args: Vec<String>) -> Result<Json, String> {
-    if len(args) < 2 -> return Err("usage: PORT OP [ID [DELAY_MS]]"); end
-    op = clone(args[1]);
-    fields: Map<String, Json> = #{};
-    map:put(fields, "op", std_json:str(clone(op)));
+build_request(args: Vec<String>): Result<Json, String> ->
+    if len(args) < 2 -> return Err("usage: PORT OP [ID [DELAY_MS]]") end,
+    op = clone(args[1]),
+    fields: Map<String, Json> = #{},
+    map:put(fields, "op", std_json:str(clone(op))),
     case op of
         "schedule" -> begin
-            if len(args) != 4 -> return Err("schedule requires ID and DELAY_MS"); end
-            map:put(fields, "id", std_json:parse(clone(args[2]))?);
-            map:put(fields, "delay_ms", std_json:parse(clone(args[3]))?);
+            if len(args) != 4 -> return Err("schedule requires ID and DELAY_MS") end,
+            map:put(fields, "id", std_json:parse(clone(args[2]))?),
+            map:put(fields, "delay_ms", std_json:parse(clone(args[3]))?)
         end;
         "cancel" -> begin
-            if len(args) != 3 -> return Err("cancel requires ID"); end
-            map:put(fields, "id", std_json:parse(clone(args[2]))?);
+            if len(args) != 3 -> return Err("cancel requires ID") end,
+            map:put(fields, "id", std_json:parse(clone(args[2]))?)
         end;
         _ -> begin
-            if len(args) != 2 -> return Err("this operation only takes PORT"); end
+            if len(args) != 2 -> return Err("this operation only takes PORT") end
         end
-    end
-    return Ok(std_json:object(fields));
-}
+    end,
+    return Ok(std_json:object(fields))
+.
 
-exchange(socket: u64, document: Json) -> Result<Json, String> {
-    bytes = std::text::encode_utf8(std_json:stringify(document));
-    std::net::tcp_write_line_timeout(socket, bytes, 3000)?;
+exchange(socket: u64, document: Json): Result<Json, String> ->
+    bytes = std::text::encode_utf8(std_json:stringify(document)),
+    std::net::tcp_write_line_timeout(socket, bytes, 3000)?,
     return case std::net::tcp_read_line_timeout(socket, 16384, 3000)? of
         Some(packet) -> std_json:parse(std::text::decode_utf8(packet)?);
         None -> Err("service closed the connection before replying")
-    end;
-}
+    end
+.
 
-main() -> Result<Json, String> {
-    args = std_application:args();
-    document = build_request(clone(args))?;
-    socket = std_tcp:connect_timeout(str_concat("127.0.0.1:", clone(args[0])), 2000)?;
-    response = exchange(socket, document);
-    std_tcp:close(socket);
-    return response;
-}
+main(): Result<Json, String> ->
+    args = std_application:args(),
+    document = build_request(clone(args))?,
+    socket = std_tcp:connect_timeout(str_concat("127.0.0.1:", clone(args[0])), 2000)?,
+    response = exchange(socket, document),
+    std_tcp:close(socket),
+    return response
+.

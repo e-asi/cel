@@ -17,13 +17,14 @@ use celc_parser::{Item, MacroDefinitions, Type, TUPLE_TYPE};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::ensure_deps;
 
-const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--failed-only] [--coverage] [--allow-io] [--no-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
+const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--failed-only] [--coverage] [--warn-unused] [--allow-io] [--no-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
 
 struct TestArgs {
     target: PathBuf,
     filter: Option<String>,
     failed_only: bool,
     coverage: bool,
+    warn_unused: bool,
     json: bool,
     allow_io: bool,
     explicit_io: bool,
@@ -83,6 +84,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut filter: Option<String> = None;
     let mut failed_only = false;
     let mut coverage = false;
+    let mut warn_unused = false;
     let mut json = false;
     let mut allow_io = true;
     let mut explicit_io = false;
@@ -103,6 +105,10 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--coverage" => {
                 coverage = true;
+                i += 1;
+            }
+            "--warn-unused" => {
+                warn_unused = true;
                 i += 1;
             }
             "--allow-io" => {
@@ -191,6 +197,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
         filter,
         failed_only,
         coverage,
+        warn_unused,
         json,
         allow_io,
         explicit_io,
@@ -458,6 +465,21 @@ fn is_test_fn_name(name: &str) -> bool {
     name.starts_with("test_") || name.ends_with("_test")
 }
 
+fn emit_test_file_unused_warnings(files: &[PathBuf], project_macros: &MacroDefinitions) {
+    for p in files {
+        if let Ok(source) = fs::read_to_string(p) {
+            if let Ok((ast, _)) = celc_parser::parse_module_file_with_macros(&source, p, project_macros) {
+                for w in celc_hir::check_unused_vars(&ast) {
+                    match w.location {
+                        Some(loc) => eprintln!("{}:{}:{}: warning[{}]: {}", p.display(), loc.line, loc.column, w.code, w.message),
+                        None => eprintln!("{}: warning[{}]: {}", p.display(), w.code, w.message),
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn run_suite(args: TestArgs) -> i32 {
     let started = Instant::now();
     let files = match discover_files(&args.target) {
@@ -496,6 +518,9 @@ fn run_suite(args: TestArgs) -> i32 {
         .as_ref()
         .map(collect_project_macros)
         .unwrap_or_default();
+    if args.warn_unused {
+        emit_test_file_unused_warnings(&files, &project_macros);
+    }
 
     let base_options = Options::default();
     let failed_filter: Option<std::collections::HashSet<String>> = if args.failed_only {
@@ -1049,39 +1074,39 @@ broken(): i64 -> "not an integer".
 actor Worker {
     state { count: i64 = 0 }
 
-    on BumpAndSpin(steps: i64) -> i64 {
-        print("once:");
-        state.count = state.count + 1;
-        i: i64 = 0;
-        acc: i64 = 0;
+    BumpAndSpin(steps: i64): i64 ->
+        print("once:"),
+        state.count = state.count + 1,
+        i: i64 = 0,
+        acc: i64 = 0,
         while i < steps {
             acc = acc + 1,
             i = i + 1
-        }
-        return state.count * 10000 + acc;
-    }
+        },
+        return state.count * 10000 + acc
+    .
 
-    on GetCount() -> i64 {
-        return state.count;
-    }
+    GetCount(): i64 ->
+        return state.count
+    .
 }
 
 actor Caller {
     state { total: i64 = 0 }
 
-    async on Run(w: ActorRef<Worker>) -> i64 {
-        r = await call(w, Worker::BumpAndSpin(400));
-        c = await call(w, Worker::GetCount());
-        state.total = r + c;
-        return state.total;
-    }
+    async Run(w: ActorRef<Worker>): i64 ->
+        r = await call(w, Worker::BumpAndSpin(400)),
+        c = await call(w, Worker::GetCount()),
+        state.total = r + c,
+        return state.total
+    .
 }
 
-async fn main() -> i64 {
-    w: ActorRef<Worker> = await spawn(Worker);
-    caller: ActorRef<Caller> = await spawn(Caller);
-    return await call(caller, Caller::Run(w));
-}
+async main(): i64 ->
+    w: ActorRef<Worker> = await spawn(Worker),
+    caller: ActorRef<Caller> = await spawn(Caller),
+    return await call(caller, Caller::Run(w))
+.
 "#;
         let exec = crate::evaluate(source, Mode::Program, Options::default()).unwrap();
         assert_eq!(exec.outcome.error, None);
@@ -1099,20 +1124,20 @@ async fn main() -> i64 {
             check_only: true,
             ..Default::default()
         };
-        let valid_sync = "module math_lib; pub fn add(a: i64, b: i64) -> i64 { return a + b; }";
+        let valid_sync = "module math_lib. add(a: i64, b: i64): i64 -> return a + b .";
         let ok = crate::evaluate_with_runtime(valid_sync, Mode::Program, Options::default(), check_rt.clone()).unwrap();
         assert!(ok.checked_only);
         assert_eq!(ok.outcome.error, None);
 
-        let broken_sync = "module broken_lib; pub fn bad() -> i64 { return false; }";
+        let broken_sync = "module broken_lib. bad(): i64 -> return false .";
         let Err(err) = crate::evaluate_with_runtime(broken_sync, Mode::Program, Options::default(), check_rt.clone()) else { panic!("expected typecheck error"); };
         assert!(!err.is_empty(), "expected typecheck diagnostics for broken library");
 
-        let valid_actor = "module worker_lib; actor Counter { state { n: i64 = 0 } on Inc(d: i64) -> i64 { state.n = state.n + d; return state.n; } }";
+        let valid_actor = "module worker_lib. actor Counter { state { n: i64 = 0 } Inc(d: i64): i64 -> state.n = state.n + d, return state.n . }";
         let ok_actor = crate::evaluate_with_runtime(valid_actor, Mode::Program, Options::default(), check_rt.clone()).unwrap();
         assert!(ok_actor.checked_only);
 
-        let broken_actor = "module broken_actor; actor Counter { state { n: i64 = 0 } on Bad() -> i64 { return false; } }";
+        let broken_actor = "module broken_actor. actor Counter { state { n: i64 = 0 } Bad(): i64 -> return false . }";
         assert!(crate::evaluate_with_runtime(broken_actor, Mode::Program, Options::default(), check_rt).is_err());
     }
 
@@ -1122,9 +1147,9 @@ async fn main() -> i64 {
         let src = dir.join("src");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("math.cer"), "module math; pub fn val() -> i64 { return 10; }").unwrap();
-        std::fs::write(src.join("app.cer"), "module app; import math; fn main() -> i64 { return math:val() + 1; }").unwrap();
-        std::fs::write(src.join("util.cer"), "module util; pub fn id(x: i64) -> i64 { return x; }").unwrap();
+        std::fs::write(src.join("math.cer"), "module math. val(): i64 -> return 10 .").unwrap();
+        std::fs::write(src.join("app.cer"), "module app. import math. main(): i64 -> return math:val() + 1 .").unwrap();
+        std::fs::write(src.join("util.cer"), "module util. id(x: i64): i64 -> return x .").unwrap();
 
         let cfg = celc_project::config::ProjectConfig::default_for(&dir);
         // Run 1: cold cache checks all 3 modules.
@@ -1138,14 +1163,14 @@ async fn main() -> i64 {
         assert!(r2.diagnostics.is_empty());
 
         // Change math.cer return type to bool -> invalidates math & app, keeps util cached!
-        std::fs::write(src.join("math.cer"), "module math; pub fn val() -> bool { return true; }").unwrap();
+        std::fs::write(src.join("math.cer"), "module math. val(): bool -> return true .").unwrap();
         let r3 = celc_project::bundle::check_project_incremental(&cfg, false, crate::check_linked_jit).unwrap();
         assert_eq!((r3.total, r3.checked, r3.cached), (3, 2, 1));
         assert_eq!(r3.diagnostics.len(), 1, "{:?}", r3.diagnostics);
         assert_eq!(r3.diagnostics[0].module, "app");
 
         // Fix math.cer -> util stays cached, math & app re-check cleanly.
-        std::fs::write(src.join("math.cer"), "module math; pub fn val() -> i64 { return 20; }").unwrap();
+        std::fs::write(src.join("math.cer"), "module math. val(): i64 -> return 20 .").unwrap();
         let r4 = celc_project::bundle::check_project_incremental(&cfg, false, crate::check_linked_jit).unwrap();
         assert_eq!((r4.total, r4.checked, r4.cached), (3, 2, 1));
         assert!(r4.diagnostics.is_empty(), "{:?}", r4.diagnostics);
@@ -1197,7 +1222,7 @@ async fn main() -> i64 {
         };
 
         // 1. Multi-line Rust-style function: TypeMismatch on line 4 (`return x + y;`)
-        let src_add = "fn main() -> i64 {\n    x: i64 = 1;\n    y: String = \"a\";\n    return x + y;\n}\n";
+        let src_add = "main(): i64 ->\n    x: i64 = 1,\n    y: String = \"a\",\n    return x + y\n.\n";
         let Err(diags) = crate::evaluate_with_runtime(src_add, Mode::Program, Options::default(), check_rt.clone()) else {
             panic!("expected TypeMismatch");
         };

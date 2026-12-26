@@ -149,17 +149,16 @@ mod tests{
   let source=format!(r#"
    actor Worker version {version} {{
     state {{ total: i64 = 0 {field} }}
-    Add(n: i64) -> i64 {{ state.total += n {bias}; state.total }}
-    Hold(token: Ref) -> i64 {{
-     amount = receive token, Worker::Signal of value -> value; Err(reason) -> -1 after 10000 -> -2 end;
-     state.total += amount;
-     state.total
-    }}
-    Signal(n: i64) -> i64 {{ n }}
+    Add(n: i64): i64 -> state.total += n {bias}, state.total.
+    Hold(token: Ref): i64 ->
+     amount = receive token, Worker::Signal of value -> value; Err(reason) -> -1 after 10000 -> -2 end,
+     state.total += amount,
+     state.total.
+    Signal(n: i64): i64 -> n.
     {migration}
    }}
    actor Release {{
-    Open(worker: ActorRef<Worker>, token: Ref) {{ post(worker, token, Worker::Signal(20)); }}
+    Open(worker: ActorRef<Worker>, token: Ref) -> post(worker, token, Worker::Signal(20)).
    }}
   "#);
   let prepared=celc_actor::local_actor::prepare_shell_session(&celc_parser::parse(&source).unwrap()).unwrap();
@@ -223,7 +222,7 @@ mod tests{
  fn shell_queued_migration_failure_resumes_old_code_and_mailboxes(){queued_state_update(QueuedOutcome::MigrationFailed);}
  fn catalog(version:u32)->Arc<crate::local_actor::Catalog>{
   let bump=if version==1{0}else{100};
-  let source=format!("actor Counter{{state{{total:i64=0}} on Add(value:i64)->i64{{state.total+=value+{bump};return state.total;}} async on Hold()->i64{{await std::time::sleep_ms(60000);return state.total;}}}}");
+  let source=format!("actor Counter{{state{{total:i64=0}} Add(value:i64):i64 -> state.total+=value+{bump},return state.total. async Hold():i64 -> await std::time::sleep_ms(60000),return state.total.}}");
   let prepared=celc_actor::local_actor::prepare(&celc_parser::parse(&source).unwrap()).unwrap();
   Arc::new(crate::local_actor::Catalog::compile(&prepared,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())
  }

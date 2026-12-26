@@ -1,4 +1,4 @@
-module app.helpers;
+module app.helpers.
 
 twice(x:i64): i64 ->
     x + x.

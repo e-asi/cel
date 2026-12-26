@@ -1277,9 +1277,9 @@ mod tests {
         use crate::eval::{Engine, Options, Program};
         let source = r#"
             struct Player { id: u64, score: i64, kills: u64, name: String }
-            fn check() -> u64 {
-                return #Player.id * 1000 + #Player.score * 100 + #Player.kills * 10 + #Player.name;
-            }
+            check(): u64 ->
+                return #Player.id * 1000 + #Player.score * 100 + #Player.kills * 10 + #Player.name
+            .
         "#;
         let ast = celc_parser::parse(source).expect("parse #Player.field");
         let mir = celc_mir::nested::lower(&ast).expect("lower #Player.field");

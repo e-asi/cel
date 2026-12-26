@@ -5487,6 +5487,9 @@ impl VmProcessState {
                     self.shared
                         .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
                     let eval_err = map_frame_error(err);
+                    if matches!(eval_err, crate::eval::Error::OutputExceeded) {
+                        self.shared.frame_opts.fail_output_exceeded();
+                    }
                     let reason = ExitReason::Custom(Arc::from(format!("{eval_err:?}")));
                     if let Some(ack) = self.gs_init_ack.take() {
                         ack.resolve(Err(reason.clone()));
@@ -8055,6 +8058,9 @@ fn step_cold_jit_proc(
             Err(reason)
         }
         StacklessTurnExit::Failed(eval_err) => {
+            if matches!(eval_err, crate::eval::Error::OutputExceeded) {
+                cold.shared.frame_opts.fail_output_exceeded();
+            }
             let forced = pending_self_exit
                 .take()
                 .or_else(|| ctx.is_force_exiting().then(|| ctx.take_forced_exit_reason()));
@@ -9314,6 +9320,9 @@ unsafe fn step_pcb_cold_jit_proc(
             Err(reason)
         }
         StacklessTurnExit::Failed(eval_err) => {
+            if matches!(eval_err, crate::eval::Error::OutputExceeded) {
+                shared.frame_opts.fail_output_exceeded();
+            }
             let forced = pending_self_exit
                 .take()
                 .or_else(|| ctx.is_force_exiting().then(|| ctx.take_forced_exit_reason()));
@@ -9826,11 +9835,18 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                     if let Some(outcome) = out_opt.filter(|_| !fallback) {
                         drop(closure_val);
                         if !outcome.output.is_empty() {
-                            shared
-                                .output
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .extend_from_slice(&outcome.output);
+                            if shared.frame_opts.charge_output(outcome.output.len()).is_err() {
+                                shared.frame_opts.fail_output_exceeded();
+                            } else {
+                                shared
+                                    .output
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .extend_from_slice(&outcome.output);
+                            }
+                        }
+                        if matches!(outcome.error, Some(crate::eval::Error::OutputExceeded)) {
+                            shared.frame_opts.fail_output_exceeded();
                         }
                         let fuel = outcome.stats.fuel_used.max(1);
                         shared.total_fuel.fetch_add(fuel, Ordering::Relaxed);
@@ -10423,6 +10439,19 @@ pub fn execute_prepared(
         ..Default::default()
     };
 
+    let mut output = output;
+    let output_exceeded = output.len() > shared.frame_opts.max_output_bytes
+        || shared
+            .frame_opts
+            .shared_output
+            .as_ref()
+            .is_some_and(|b| b.exceeded());
+    if output.len() > shared.frame_opts.max_output_bytes {
+        output.truncate(shared.frame_opts.max_output_bytes);
+    }
+    if output_exceeded {
+        return (None, output, stats, Some(crate::eval::Error::OutputExceeded));
+    }
     match final_res {
         Ok(val) => (val, output, stats, None),
         Err(err) => (None, output, stats, Some(err)),

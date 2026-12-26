@@ -1,11 +1,11 @@
 //! Mass-exit process group probe actor written against `stdlib/std` (`pg:` and `vec:`).
 
 actor Leaf {
-    state { v: u64 = 0; }
-    on Join(id: u64) -> Result<bool, String> {
-        pids: Vec<u64> = vec:new();
-        vec:push(pids, id);
-        _ = pg:start('bench')?;
-        return pg:join('bench', "grp", pids);
-    }
+    state { v: u64 = 0 }
+    Join(id: u64): Result<bool, String> ->
+        pids: Vec<u64> = vec:new(),
+        vec:push(pids, id),
+        _ = pg:start('bench')?,
+        return pg:join('bench', "grp", pids)
+    .
 }

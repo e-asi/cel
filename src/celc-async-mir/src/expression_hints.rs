@@ -45,6 +45,9 @@ impl<'a> Hints<'a>{
   Expr::Unary{operator,operand}if operator=="try"=>child(self.ty(operand,self.result.as_ref()).as_ref(),0),
   Expr::Unary{operator,..}if celc_parser::list_patterns::pack_word_endian(operator).is_some()=>Some(plain("Binary")),
   Expr::Unary{operator,..}if operator=="!"=>Some(plain("bool")),
+  Expr::Unary{operator,..}if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>{
+   Some(plain(celc_parser::narrow::typed_int_literal_target(operator).unwrap()))
+  }
   Expr::Unary{operator,..}if celc_parser::narrow::checked_cast_target(operator).is_some()=>{
    let t=celc_parser::narrow::checked_cast_target(operator).unwrap();
    Some(celc_parser::Type{name:"Option".into(),arguments:vec![plain(t)]})

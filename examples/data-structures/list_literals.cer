@@ -1,5 +1,5 @@
 module list_literals.
-import list;
+import list.
 
 first_or<T>(items: List<T>, fallback: T): T ->
     case items of [] -> fallback; [head | _] -> head end.

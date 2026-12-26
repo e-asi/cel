@@ -13,7 +13,7 @@ bench_ets_set(n: u64): Result<u64, String> ->
     i = 0,
     hits: u64 = 0,
     while i < n {
-        case ets:lookup(t, term:uint(i))? of Some(_) -> begin hits += 1; end; None -> begin end end,
+        case ets:lookup(t, term:uint(i))? of Some(_) -> begin hits += 1 end; None -> begin end end,
         i += 1
     },
     _ = ets:close(t)?,
@@ -33,7 +33,7 @@ bench_table_kv(n: u64): Result<u64, String> ->
     hits: u64 = 0,
     while i < n {
         case table:get(t, <<i:64/big>>)? of
-            Some(_) -> begin hits += 1; end;
+            Some(_) -> begin hits += 1 end;
             None -> begin end
         end,
         i += 1

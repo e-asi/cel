@@ -1,6 +1,6 @@
 //! 滚动升级与状态迁移模板：有状态 Actor 支持 v1->v2 在线 schema 升级、灰度流量校验与一键回滚。
 module rolling_upgrade.
-import os;
+import os.
 export [main/0, run_upgrade_and_rollback/0].
 
 actor StatefulWorker {
@@ -11,13 +11,13 @@ actor StatefulWorker {
         schema_tag: String = "v1-flat"
     }
 
-    on Add(delta: i64) -> i64 {
-        state.counter = state.counter + delta;
-        return state.counter;
-    }
+    Add(delta: i64): i64 ->
+        state.counter = state.counter + delta,
+        return state.counter
+    .
 
     /// 在线升级：保留业务状态、记录回滚快照并切换 schema 版本。
-    on UpgradeToV2() -> Result<String, String> {
+    UpgradeToV2(): Result<String, String> ->
         return if state.version >= 2 ->
             Err("already_v2");
         _ ->
@@ -25,11 +25,11 @@ actor StatefulWorker {
             state.version = 2,
             state.schema_tag = "v2-sharded",
             Ok("upgraded:v1->v2")
-        end;
-    }
+        end
+    .
 
     /// 灰度异常时回滚到升级前快照。
-    on RollbackToV1() -> Result<String, String> {
+    RollbackToV1(): Result<String, String> ->
         return if state.version != 2 ->
             Err("not_on_v2");
         _ ->
@@ -37,26 +37,26 @@ actor StatefulWorker {
             state.counter = state.prev_counter,
             state.schema_tag = "v1-flat",
             Ok("rolled_back:v2->v1")
-        end;
-    }
+        end
+    .
 
-    on Info() -> {i64, i64, String} {
-        return {state.version, state.counter, state.schema_tag};
-    }
+    Info(): {i64, i64, String} ->
+        return {state.version, state.counter, state.schema_tag}
+    .
 }
 
-async fn run_upgrade_and_rollback() -> Result<String, String> {
-    w: ActorRef<StatefulWorker> = await spawn(StatefulWorker);
-    _ = await call(w, StatefulWorker::Add(40));
-    up_res = await call(w, StatefulWorker::UpgradeToV2());
-    _ = up_res?;
-    _ = await call(w, StatefulWorker::Add(10));
-    {v_up, c_up, _} = await call(w, StatefulWorker::Info());
-    rb_res = await call(w, StatefulWorker::RollbackToV1());
-    _ = rb_res?;
-    {v_rb, c_rb, _} = await call(w, StatefulWorker::Info());
-    return Ok("v2_counter=${c_up},v2_ver=${v_up},rb_counter=${c_rb},rb_ver=${v_rb}");
-}
+async run_upgrade_and_rollback(): Result<String, String> ->
+    w: ActorRef<StatefulWorker> = await spawn(StatefulWorker),
+    _ = await call(w, StatefulWorker::Add(40)),
+    up_res = await call(w, StatefulWorker::UpgradeToV2()),
+    _ = up_res?,
+    _ = await call(w, StatefulWorker::Add(10)),
+    {v_up, c_up, _} = await call(w, StatefulWorker::Info()),
+    rb_res = await call(w, StatefulWorker::RollbackToV1()),
+    _ = rb_res?,
+    {v_rb, c_rb, _} = await call(w, StatefulWorker::Info()),
+    return Ok("v2_counter=${c_up},v2_ver=${v_up},rb_counter=${c_rb},rb_ver=${v_rb}")
+.
 
 async main(): Result<String, String> ->
     _ = os:args(),

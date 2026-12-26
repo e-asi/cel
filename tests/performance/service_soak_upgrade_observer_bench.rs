@@ -134,11 +134,11 @@ fn compile_versioned_plan(version: u32) -> (Arc<Plan>, Arc<CodeImage>) {
     let source = format!(
         r#"
         actor LiveService {{
-            state {{ count: i64 = 0; }}
-            on Step(delta: i64) -> i64 {{
-                state.count = state.count + delta;
-                return state.count * 100 + {version};
-            }}
+            state {{ count: i64 = 0 }}
+            Step(delta: i64): i64 ->
+                state.count = state.count + delta,
+                return state.count * 100 + {version}
+            .
         }}
         "#
     );

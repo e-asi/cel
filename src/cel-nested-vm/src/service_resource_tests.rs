@@ -2,7 +2,7 @@ use super::*;
 use crate::local_actor::Catalog;
 #[test]
 fn frozen_live_output_is_not_charged_twice_and_disabled_mode_stays_quiet(){
- let source="actor Probe{on Run()->u64{print(\"12345678\");return 9;}}";
+ let source="actor Probe{Run():u64 -> print(\"12345678\"),return 9.}";
  for enabled in [false,true]{
   let prepared=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();let image=Arc::new(CodeImage::new(1,[0;32],1,()));let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());let mut vm=Vm::new(1,32).unwrap();
   let service=Service::attach_local(&vm,Config{max_actors:8,frame:Options{max_output_bytes:8,..Default::default()},..Default::default()},catalog.clone(),8,None).unwrap();if enabled{service.enable_events();}let actor=service.spawn(catalog.plans()["Probe"].clone(),image,8).unwrap();let call=actor.try_call(1,vec![]).unwrap();assert_eq!(call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),WireValue::U64(9));assert_eq!(call.report().output,b"12345678");assert_eq!(call.report().stats.backend,"cranelift-jit");
@@ -11,14 +11,14 @@ fn frozen_live_output_is_not_charged_twice_and_disabled_mode_stays_quiet(){
 }
 #[test]
 fn frozen_live_expired_queued_turn_reports_admission_without_inventing_a_stack(){
- let source="actor Probe{on Block(){std::time::sleep_ms(100);}on Ping()->u64{return 9;}}";
+ let source="actor Probe{Block() -> std::time::sleep_ms(100). Ping():u64 -> return 9.}";
  let prepared=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();let image=Arc::new(CodeImage::new(1,[0;32],1,()));let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());let mut vm=Vm::new(1,32).unwrap();let service=Service::attach_local(&vm,Config{max_actors:8,..Default::default()},catalog.clone(),8,None).unwrap();service.enable_events();let actor=service.spawn(catalog.plans()["Probe"].clone(),image,8).unwrap();let first=actor.try_call(1,vec![]).unwrap();wait(&service,||service.wait_stats().pending>0);
  let queued=actor.try_call_with_options(2,vec![],Options{deadline:Some(Instant::now()+Duration::from_millis(10)),..Default::default()}).unwrap();assert!(first.receiver().recv_timeout(Duration::from_secs(2)).unwrap().is_ok());assert!(queued.receiver().recv_timeout(Duration::from_secs(2)).unwrap().is_err());
  let events=service.take_events();let event=events.events.iter().find(|event|event.turn.handler_id==2).unwrap();assert_eq!(event.turn.invocation,0);assert!(matches!(&event.kind,crate::service_events::Kind::Failure{phase:"admission",stack,..} if stack.is_empty()));service.shutdown();vm.shutdown();
 }
 #[test]
 fn frozen_live_logs_arrive_while_parked_and_failure_keeps_sync_and_async_locations(){
- let source="fn broken()->u64{print(\"helper\");assert(false);return 0;}fn middle()->u64{print(\"before\");std::time::sleep_ms(150);return broken();}actor Probe{state{n:u64=0;}on Run()->u64{state.n+=1;return middle();}on Count()->u64{return state.n;}}";
+ let source="broken():u64 -> print(\"helper\"),assert(false),return 0. middle():u64 -> print(\"before\"),std::time::sleep_ms(150),return broken(). actor Probe{state{n:u64=0} Run():u64 -> state.n+=1,return middle(). Count():u64 -> return state.n.}";
  let prepared=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();let image=Arc::new(CodeImage::new(7,[7;32],1,()));let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());
  let mut vm=Vm::new(1,32).unwrap();let service=Service::attach_local(&vm,Config{max_actors:8,..Default::default()},catalog.clone(),8,None).unwrap();service.enable_events();
  let actor=service.spawn(catalog.plans()["Probe"].clone(),image,8).unwrap();let call=actor.try_call(1,vec![]).unwrap();wait(&service,||service.wait_stats().pending>0);
@@ -32,13 +32,13 @@ fn frozen_live_logs_arrive_while_parked_and_failure_keeps_sync_and_async_locatio
 }
 #[test]
 fn frozen_live_cancel_captures_parked_location_before_releasing_frame(){
- let prepared=celc_actor::local_actor::prepare(&celc_parser::parse("actor Probe{on Run(){print(\"parked\");std::time::sleep_ms(60000);}}").unwrap()).unwrap();let image=Arc::new(CodeImage::new(1,[0;32],1,()));let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());
+ let prepared=celc_actor::local_actor::prepare(&celc_parser::parse("actor Probe{Run() -> print(\"parked\"),std::time::sleep_ms(60000).}").unwrap()).unwrap();let image=Arc::new(CodeImage::new(1,[0;32],1,()));let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());
  let mut vm=Vm::new(1,32).unwrap();let service=Service::attach_local(&vm,Config{max_actors:8,..Default::default()},catalog.clone(),8,None).unwrap();service.enable_events();let actor=service.spawn(catalog.plans()["Probe"].clone(),image,8).unwrap();let call=actor.try_call(1,vec![]).unwrap();wait(&service,||service.wait_stats().pending>0);call.cancel();assert!(call.receiver().recv_timeout(Duration::from_secs(2)).unwrap().is_err());
  let events=service.take_events();assert!(events.events.iter().any(|event|match &event.kind{crate::service_events::Kind::Failure{phase,stack,..}=>*phase=="retire"&&stack.iter().any(|frame|frame.waiting_for.as_deref()==Some("std::time::sleep_ms")),_=>false}));assert_eq!(call.report().output,b"parked");service.shutdown();vm.shutdown();
 }
 #[test]
 fn frozen_service_diagnostics_observe_nested_wait_without_consuming_or_replaying_it(){
- let source="fn pause()->u64{std::time::sleep_ms(150);return 7;}actor Probe{state{calls:u64=0;}on Run()->u64{state.calls+=1;return pause();}on Count()->u64{return state.calls;}}";
+ let source="pause():u64 -> std::time::sleep_ms(150),return 7. actor Probe{state{calls:u64=0} Run():u64 -> state.calls+=1,return pause(). Count():u64 -> return state.calls.}";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(9,[9;32],1,()));let catalog=Arc::new(Catalog::compile(&ast,image.clone()).unwrap());
  let mut vm=Vm::new(1,32).unwrap();let service=Service::attach_local(&vm,Config{max_actors:8,..Default::default()},catalog.clone(),8,None).unwrap();
@@ -68,13 +68,13 @@ fn frozen_node_remote_business_budget_is_finite_and_does_not_poison_control(){
  service.shutdown();vm.shutdown();
 }
 fn catalog(version:u32)->Arc<Catalog>{
- let extra=if version>1{"generation:u64=2;"}else{""};
+ let extra=if version>1{", generation:u64=2"}else{""};
  let suffix=if version>1{"\"v2\""}else{"\"v1\""};
- let source=format!(r#"actor Root{{on Ping()->u64{{return 1;}}}}
- actor Resource{{state{{socket:u64=0;table:u64=0;{extra}}}
- on Init(address:String)->Result<bool,String>{{state.socket=std::net::tcp_listen(address)?;t:u64=std::table::new(8,1024)?;assert(std::table::put(t,<<1>>,<<"kept">>)?) ;state.table=t;return Ok(true);}}
- on Peek()->Result<String,String>{{case std::table::get(state.table,<<1>>)? of Some(bytes) -> begin assert(len(bytes)==4);address=std::net::tcp_local_addr(state.socket)?;return Ok(str_concat(str_concat(address,"kept"),{suffix})); end; None -> begin return Err("missing table state"); end end}}
- on Hold()->Result<u64,String>{{return std::net::tcp_accept_or_shutdown(state.socket);}}
+ let source=format!(r#"actor Root{{Ping():u64 -> return 1.}}
+ actor Resource{{state{{socket:u64=0,table:u64=0{extra}}}
+ Init(address:String):Result<bool,String> -> state.socket=std::net::tcp_listen(address)?,t:u64=std::table::new(8,1024)?,assert(std::table::put(t,<<1>>,<<"kept">>)?),state.table=t,return Ok(true).
+ Peek():Result<String,String> -> case std::table::get(state.table,<<1>>)? of Some(bytes) -> begin assert(len(bytes)==4),address=std::net::tcp_local_addr(state.socket)?,return Ok(str_concat(str_concat(address,"kept"),{suffix})) end; None -> begin return Err("missing table state") end end.
+ Hold():Result<u64,String> -> return std::net::tcp_accept_or_shutdown(state.socket).
  }}"#);
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(&source).unwrap()).unwrap();
  Arc::new(Catalog::compile(&ast,Arc::new(CodeImage::new(version as u64,[version as u8;32],version,()))).unwrap())
@@ -174,12 +174,12 @@ fn grouped_restart(strategy:RestartStrategy){
 
 #[test]
 fn shared_is_rejected_at_compile_and_plan_load_entry_points(){
- let user_source="actor Bad{on Create()->Result<bool,String>{c:Shared<u64>=shared_new(1)?;return Ok(true);}}";
+ let user_source="actor Bad{Create():Result<bool,String> -> c:Shared<u64>=shared_new(1)?,return Ok(true).}";
  let parsed=celc_parser::parse(user_source).unwrap();
  let compile_err=celc_actor::local_actor::prepare(&parsed).err().expect("Shared<T> must be rejected at compile entry");
  assert!(compile_err.0.contains("Shared<T> is disabled"),"unexpected compile error: {}",compile_err.0);
 
- let forged_source="actor __cel_shared_actor_forged{on Ping()->u64{return 1;}}";
+ let forged_source="actor __cel_shared_actor_forged{Ping():u64 -> return 1.}";
  let forged_program=celc_parser::parse(forged_source).unwrap();
  let load_err=Plan::compile(&forged_program,"__cel_shared_actor_forged",1).err().expect("forged __cel_shared_* actor must be rejected at load entry");
  assert!(format!("{load_err:?}").contains("Shared<T> is disabled"),"unexpected load error: {load_err:?}");
@@ -189,24 +189,24 @@ fn shared_is_rejected_at_compile_and_plan_load_entry_points(){
 fn leaderboard_table_update_never_acquires_unrelated_player_actor_lock(){
  let source=r#"
  actor Leaderboard{
-  state{table:u64=0;}
-  on Init()->Result<u64,String>{
-   t=std::table::new(16,65536)?;
-   assert(std::table::put(t,<<1>>,<<"init">>)?) ;
-   state.table=t;
-   return Ok(t);
-  }
-  on Publish(snapshot:Binary)->Result<bool,String>{
-   return std::table::put(state.table,<<1>>,snapshot);
-  }
+  state{table:u64=0}
+  Init():Result<u64,String> ->
+   t=std::table::new(16,65536)?,
+   assert(std::table::put(t,<<1>>,<<"init">>)?) ,
+   state.table=t,
+   return Ok(t)
+  .
+  Publish(snapshot:Binary):Result<bool,String> ->
+   return std::table::put(state.table,<<1>>,snapshot)
+  .
  }
  actor Player{
-  on ReadBoard(table:u64)->Result<u64,String>{
+  ReadBoard(table:u64):Result<u64,String> ->
    case std::table::get(table,<<1>>)? of
-    Some(bytes) -> begin return Ok(len(bytes)); end;
-    None -> begin return Err("missing snapshot"); end
+    Some(bytes) -> begin return Ok(len(bytes)) end;
+    None -> begin return Err("missing snapshot") end
    end
-  }
+  .
  }
  "#;
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
@@ -261,7 +261,7 @@ fn one_vm_allows_only_one_actor_system_and_preserves_vm_instance_identity(){
 
 #[test]
 fn lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_messages(){
- let source="actor Accum{state{total:u64=0;}on Add(v:u64){state.total+=v;}on Read()->u64{return state.total;}}";
+ let source="actor Accum{state{total:u64=0} Add(v:u64) -> state.total+=v. Read():u64 -> return state.total.}";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
@@ -292,7 +292,7 @@ fn lock_free_direct_send_never_blocks_on_busy_target_actor_and_delivers_all_mess
 #[test]
 fn spawn_ten_thousand_actors_beyond_old_128_and_4096_caps(){
  assert!(std::mem::size_of::<ScheduledActor>()<=1024,"expected slim ScheduledActor, got {} bytes",std::mem::size_of::<ScheduledActor>());
- let source="actor Leaf{state{v:u64=0;}on Set(x:u64){state.v=x;}on Get()->u64{return state.v;}}";
+ let source="actor Leaf{state{v:u64=0} Set(x:u64) -> state.v=x. Get():u64 -> return state.v.}";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
@@ -317,7 +317,7 @@ fn spawn_ten_thousand_actors_beyond_old_128_and_4096_caps(){
 
 #[test]
 fn local_zero_copy_call_passes_binary_value_directly_and_validates_shape(){
- let source="actor Echo{on Bounce(data:Binary)->Binary{return data;}}";
+ let source="actor Echo{Bounce(data:Binary):Binary -> return data.}";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
@@ -345,20 +345,20 @@ fn mutual_concurrent_direct_requests_never_deadlock_workers(){
  // request falls back to the local_actor Driver so neither worker blocks.
  let source=r#"
  actor Peer {
-  state { hits: u64 = 0; }
-  on Echo(v: u64) -> u64 {
-   state.hits += 1;
-   return v + 1;
-  }
-  on BlastRequests(peer: ActorRef<Peer>, rounds: u64) -> u64 {
-   i: u64 = 0;
+  state { hits: u64 = 0 }
+  Echo(v: u64): u64 ->
+   state.hits += 1,
+   return v + 1
+  .
+  BlastRequests(peer: ActorRef<Peer>, rounds: u64): u64 ->
+   i: u64 = 0,
    while i < rounds {
     _p = request(peer, Peer::Echo(i)),
     i += 1
-   }
-   return rounds;
-  }
-  on Hits() -> u64 { return state.hits; }
+   },
+   return rounds
+  .
+  Hits(): u64 -> return state.hits .
  }
  "#;
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
@@ -400,19 +400,19 @@ fn direct_receive_timeout_wakes_without_reply_or_subsequent_messages(){
  // even when the target never replies and no other message arrives.
  let source=r#"
  actor Slow {
-  on Hold() -> u64 {
-   std::time::sleep_ms(2000);
-   return 42;
-  }
+  Hold(): u64 ->
+   std::time::sleep_ms(2000),
+   return 42
+  .
  }
  actor Caller {
-  on WaitTimeout(target: ActorRef<Slow>) -> Result<u64, String> {
-   pending = request(target, Slow::Hold());
+  WaitTimeout(target: ActorRef<Slow>): Result<u64, String> ->
+   pending = request(target, Slow::Hold()),
    case receive(pending, Slow::Hold, 30)? of
-    Some(v) -> begin return Ok(v); end;
-    None -> begin return Ok(0); end
+    Some(v) -> begin return Ok(v) end;
+    None -> begin return Ok(0) end
    end
-  }
+  .
  }
  "#;
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
@@ -441,17 +441,17 @@ fn fast_burst_yielding_across_slices_commits_state_without_panic(){
  // so completing on a later slice commits cleanly without panicking.
  let source=r#"
  actor HeavySink {
-  state { total: u64 = 0; }
-  on Work(iters: u64) {
-   i: u64 = 0;
-   acc: u64 = 0;
+  state { total: u64 = 0 }
+  Work(iters: u64) ->
+   i: u64 = 0,
+   acc: u64 = 0,
    while i < iters {
     acc += 1,
     i += 1
-   }
-   state.total += acc;
-  }
-  on Read() -> u64 { return state.total; }
+   },
+   state.total += acc
+  .
+  Read(): u64 -> return state.total .
  }
  "#;
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
@@ -482,7 +482,7 @@ fn fast_burst_yielding_across_slices_commits_state_without_panic(){
 
 #[test]
 fn mailbox_quota_mixes_direct_and_ordinary_messages_without_over_admission(){
- let source="actor Accum{state{total:u64=0;}on Hold()->u64{std::time::sleep_ms(2000);return state.total;}on Add(v:u64){state.total+=v;}on Read()->u64{return state.total;}}";
+ let source="actor Accum{state{total:u64=0} Hold():u64 -> std::time::sleep_ms(2000),return state.total. Add(v:u64) -> state.total+=v. Read():u64 -> return state.total.}";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
@@ -511,7 +511,7 @@ fn mailbox_quota_mixes_direct_and_ordinary_messages_without_over_admission(){
 fn actor_exit_events_retire_once_and_preserve_live_directory_entries(){
  let mut vm=Vm::new(2,32).unwrap();
  let service=Service::attach(&vm,Config{max_actors:128,..Default::default()}).unwrap();
- let plan=Arc::new(Plan::compile(&celc_parser::parse("actor Root{on Ping()->u64{return 1;}}").unwrap(),"Root",1).unwrap());
+ let plan=Arc::new(Plan::compile(&celc_parser::parse("actor Root{Ping():u64 -> return 1.}").unwrap(),"Root",1).unwrap());
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let actors=(0..64).map(|_|service.spawn(plan.clone(),image.clone(),8).unwrap()).collect::<Vec<_>>();
  assert!(lock(&service.owner.exits).is_empty());
@@ -533,7 +533,7 @@ fn actor_exit_events_retire_once_and_preserve_live_directory_entries(){
 
 #[test]
 fn fused_send_final_wake_drains_after_the_receiver_goes_idle() {
- let source="actor Accum{state{total:u64=0;}on Add(v:u64){state.total+=v;}on Read()->u64{return state.total;}}";
+ let source="actor Accum{state{total:u64=0} Add(v:u64) -> state.total+=v. Read():u64 -> return state.total.}";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
@@ -565,7 +565,7 @@ fn fused_send_final_wake_drains_after_the_receiver_goes_idle() {
 
 #[test]
 fn ordered_host_markers_preserve_unlinked_prefix_multiple_cuts_and_cancel(){
- let ast=celc_parser::parse("actor Room{state{n:u64=0;}on Block(){std::time::sleep_ms(60000);}on Add(v:u64){state.n+=v;}on Read()->u64{return state.n;}}").unwrap();
+ let ast=celc_parser::parse("actor Room{state{n:u64=0} Block() -> std::time::sleep_ms(60000). Add(v:u64) -> state.n+=v. Read():u64 -> return state.n.}").unwrap();
  let prepared=celc_actor::local_actor::prepare(&ast).unwrap();
  let image=Arc::new(CodeImage::new(1,[1;32],1,()));
  let catalog=Arc::new(Catalog::compile(&prepared,image.clone()).unwrap());
@@ -612,9 +612,9 @@ fn ordered_host_markers_preserve_unlinked_prefix_multiple_cuts_and_cancel(){
 #[test]
 fn child_shutdown_ms_drains_inflight_and_kills_on_timeout(){
  let source="
-  actor Parent { on Ping()->u64 { return 1; } }
+  actor Parent { Ping():u64 -> return 1 . }
   actor Worker {
-   on Work(ms:u64)->u64 { std::time::sleep_ms(ms); return 42; }
+   Work(ms:u64):u64 -> std::time::sleep_ms(ms), return 42 .
   }
  ";
  let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();

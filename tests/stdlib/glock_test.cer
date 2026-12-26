@@ -1,117 +1,117 @@
 actor Contender {
-    on Probe(pool: std_glock::LockPool, keys: Vec<Binary>, timeout: u64) -> Result<bool, String> {
-        return std_glock:lock_many(pool, keys, timeout);
-    }
+    Probe(pool: std_glock::LockPool, keys: Vec<Binary>, timeout: u64): Result<bool, String> ->
+        return std_glock:lock_many(pool, keys, timeout)
+    .
 
-    on Hold(pool: std_glock::LockPool, target: Binary, ready: u64, hold_ms: u64) -> Result<bool, String> {
-        assert(std_glock:try_lock(pool, target)?);
-        std_atomic:store_bool(ready, true)?;
-        std_time:sleep_ms(hold_ms);
-        assert(false);
-        return Ok(true);
-    }
+    Hold(pool: std_glock::LockPool, target: Binary, ready: u64, hold_ms: u64): Result<bool, String> ->
+        assert(std_glock:try_lock(pool, target)?),
+        std_atomic:store_bool(ready, true)?,
+        std_time:sleep_ms(hold_ms),
+        assert(false),
+        return Ok(true)
+    .
 }
 
-fn ok() -> Result<u64, String> { return Ok(42); }
-fn fail() -> Result<u64, String> { return Err("callback failed"); }
+ok(): Result<u64, String> -> return Ok(42) .
+fail(): Result<u64, String> -> return Err("callback failed") .
 
-fn byte_is(value: Option<Binary>, expected: u64) -> bool {
-    return case value of Some(bytes) -> len(bytes) == 1 andalso bytes[0] == expected; None -> false end;
-}
+byte_is(value: Option<Binary>, expected: u64): bool ->
+    return case value of Some(bytes) -> len(bytes) == 1 andalso bytes[0] == expected; None -> false end
+.
 
-fn test_lock_apply_releases_on_callback_error() -> Result<bool, String> {
-    pool = std_glock:new(4)?;
-    assert(std_glock:lock_apply(clone(pool), <<1>>, fn_ref(ok))? == 42);
-    result = std_glock:lock_apply(clone(pool), <<1>>, fn_ref(fail), 0);
-    assert(case result of Err(_) -> true; Ok(_) -> false end);
-    assert(std_glock:try_lock(clone(pool), <<1>>)?);
-    actor_id = std_table:self_id()?;
-    assert(case std_glock:holder(clone(pool), <<1>>)? of Some(id) -> id == actor_id; None -> false end);
-    assert(std_glock:release(clone(pool), <<1>>)?);
-    assert(case std_glock:holder(clone(pool), <<1>>)? of None -> true; Some(_) -> false end);
-    return std_glock:close(pool);
-}
+test_lock_apply_releases_on_callback_error(): Result<bool, String> ->
+    pool = std_glock:new(4)?,
+    assert(std_glock:lock_apply(clone(pool), <<1>>, fn_ref(ok))? == 42),
+    result = std_glock:lock_apply(clone(pool), <<1>>, fn_ref(fail), 0),
+    assert(case result of Err(_) -> true; Ok(_) -> false end),
+    assert(std_glock:try_lock(clone(pool), <<1>>)?),
+    actor_id = std_table:self_id()?,
+    assert(case std_glock:holder(clone(pool), <<1>>)? of Some(id) -> id == actor_id; None -> false end),
+    assert(std_glock:release(clone(pool), <<1>>)?),
+    assert(case std_glock:holder(clone(pool), <<1>>)? of None -> true; Some(_) -> false end),
+    return std_glock:close(pool)
+.
 
-fn test_duplicate_slots_and_partial_acquisition_rollback() -> Result<bool, String> {
-    pool = std_glock:new(4)?;
-    keys: Vec<Binary> = vec_new();
-    vec_push(keys, <<3>>);
-    vec_push(keys, <<7>>);
-    vec_push(keys, <<3>>);
-    assert(std_glock:try_lock_many(clone(pool), clone(keys))?);
-    assert(std_glock:release_many(clone(pool), keys)?);
-    child = spawn(Contender);
-    assert(std_glock:try_lock(clone(pool), <<1>>)?);
-    pair: Vec<Binary> = vec_new();
-    vec_push(pair, <<1>>);
-    vec_push(pair, <<0>>);
-    got = call(child, Contender::Probe(clone(pool), pair, 0));
-    assert(not got?);
-    assert(std_glock:try_lock(clone(pool), <<0>>)?);
-    assert(std_glock:release(clone(pool), <<0>>)?);
-    assert(std_glock:release(clone(pool), <<1>>)?);
-    stop(child, Contender);
-    return std_glock:close(pool);
-}
+test_duplicate_slots_and_partial_acquisition_rollback(): Result<bool, String> ->
+    pool = std_glock:new(4)?,
+    keys: Vec<Binary> = vec_new(),
+    vec_push(keys, <<3>>),
+    vec_push(keys, <<7>>),
+    vec_push(keys, <<3>>),
+    assert(std_glock:try_lock_many(clone(pool), clone(keys))?),
+    assert(std_glock:release_many(clone(pool), keys)?),
+    child = spawn(Contender),
+    assert(std_glock:try_lock(clone(pool), <<1>>)?),
+    pair: Vec<Binary> = vec_new(),
+    vec_push(pair, <<1>>),
+    vec_push(pair, <<0>>),
+    got = call(child, Contender::Probe(clone(pool), pair, 0)),
+    assert(not got?),
+    assert(std_glock:try_lock(clone(pool), <<0>>)?),
+    assert(std_glock:release(clone(pool), <<0>>)?),
+    assert(std_glock:release(clone(pool), <<1>>)?),
+    stop(child, Contender),
+    return std_glock:close(pool)
+.
 
-fn test_grant_after_fault_and_holder_snapshot() -> Result<bool, String> {
-    pool = std_glock:new(2)?;
-    ready = std_atomic:new_bool(false)?;
-    owner = spawn(Contender);
-    waiter = spawn(Contender);
-    pending = request(owner, Contender::Hold(clone(pool), <<0>>, ready, 200));
-    start = std_time:monotonic_ms();
+test_grant_after_fault_and_holder_snapshot(): Result<bool, String> ->
+    pool = std_glock:new(2)?,
+    ready = std_atomic:new_bool(false)?,
+    owner = spawn(Contender),
+    waiter = spawn(Contender),
+    pending = request(owner, Contender::Hold(clone(pool), <<0>>, ready, 200)),
+    start = std_time:monotonic_ms(),
     while (not std_atomic:load_bool(ready)?) andalso std_time:monotonic_ms() - start < 1000 {
         std_time:sleep_ms(1)
-    }
-    assert(std_atomic:load_bool(ready)?);
-    assert(case std_glock:holder(clone(pool), <<0>>)? of Some(_) -> true; None -> false end);
-    assert(not std_glock:try_lock(clone(pool), <<0>>)?);
-    one: Vec<Binary> = vec_new();
-    vec_push(one, <<0>>);
-    got = call(waiter, Contender::Probe(clone(pool), one, 1000));
-    assert(got?);
-    assert(case std_glock:holder(clone(pool), <<0>>)? of None -> true; Some(_) -> false end);
-    _ = receive(pending, Contender::Hold, 1000);
-    stop(waiter, Contender);
-    std_atomic:close(ready)?;
-    return std_glock:close(pool);
-}
+    },
+    assert(std_atomic:load_bool(ready)?),
+    assert(case std_glock:holder(clone(pool), <<0>>)? of Some(_) -> true; None -> false end),
+    assert(not std_glock:try_lock(clone(pool), <<0>>)?),
+    one: Vec<Binary> = vec_new(),
+    vec_push(one, <<0>>),
+    got = call(waiter, Contender::Probe(clone(pool), one, 1000)),
+    assert(got?),
+    assert(case std_glock:holder(clone(pool), <<0>>)? of None -> true; Some(_) -> false end),
+    _ = receive(pending, Contender::Hold, 1000),
+    stop(waiter, Contender),
+    std_atomic:close(ready)?,
+    return std_glock:close(pool)
+.
 
-fn insert(table: u64, values: Vec<Option<Binary>>) -> Result<std_glock::Txn<bool>, String> {
-    assert(byte_is(values[0], 0));
-    assert(case values[1] of None -> true; Some(_) -> false end);
-    writes = two_writes(table);
-    return Ok(std_glock::Txn::Write({true, writes}));
-}
+insert(table: u64, values: Vec<Option<Binary>>): Result<std_glock::Txn<bool>, String> ->
+    assert(byte_is(values[0], 0)),
+    assert(case values[1] of None -> true; Some(_) -> false end),
+    writes = two_writes(table),
+    return Ok(std_glock::Txn::Write({true, writes}))
+.
 
-fn test_transaction_writes_only_locked_rows() -> Result<bool, String> {
-    pool = std_glock:new(8)?;
-    table = std_table:new()?;
-    first = std_glock::LockRead { target: std_glock:table_key(table, <<1>>), fallback: Some(<<0>>) };
-    second = std_glock::LockRead { target: std_glock:table_key(table, <<2>>), fallback: None };
-    only_first: Vec<std_glock::LockRead> = vec_new();
-    vec_push(only_first, clone(first));
-    result = std_glock:txn(clone(pool), only_first, fn_ref(unauthorized_write, table), 1000);
-    assert(case result of Err(_) -> true; Ok(_) -> false end);
-    assert(std_table:size(table)? == 0);
-    both: Vec<std_glock::LockRead> = vec_new();
-    vec_push(both, first);
-    vec_push(both, second);
-    assert(std_glock:txn(clone(pool), clone(both), fn_ref(insert, table), 1000)?);
-    values = std_glock:lock_get(clone(pool), both, 1000)?;
-    assert(byte_is(values[0], 9) andalso byte_is(values[1], 8));
-    std_table:close(table)?;
-    return std_glock:close(pool);
-}
+test_transaction_writes_only_locked_rows(): Result<bool, String> ->
+    pool = std_glock:new(8)?,
+    table = std_table:new()?,
+    first = std_glock::LockRead { target: std_glock:table_key(table, <<1>>), fallback: Some(<<0>>) },
+    second = std_glock::LockRead { target: std_glock:table_key(table, <<2>>), fallback: None },
+    only_first: Vec<std_glock::LockRead> = vec_new(),
+    vec_push(only_first, clone(first)),
+    result = std_glock:txn(clone(pool), only_first, fn_ref(unauthorized_write, table), 1000),
+    assert(case result of Err(_) -> true; Ok(_) -> false end),
+    assert(std_table:size(table)? == 0),
+    both: Vec<std_glock::LockRead> = vec_new(),
+    vec_push(both, first),
+    vec_push(both, second),
+    assert(std_glock:txn(clone(pool), clone(both), fn_ref(insert, table), 1000)?),
+    values = std_glock:lock_get(clone(pool), both, 1000)?,
+    assert(byte_is(values[0], 9) andalso byte_is(values[1], 8)),
+    std_table:close(table)?,
+    return std_glock:close(pool)
+.
 
-fn unauthorized_write(table: u64, _values: Vec<Option<Binary>>) -> Result<std_glock::Txn<bool>, String> {
-    return Ok(std_glock::Txn::Write({true, two_writes(table)}));
-}
+unauthorized_write(table: u64, _values: Vec<Option<Binary>>): Result<std_glock::Txn<bool>, String> ->
+    return Ok(std_glock::Txn::Write({true, two_writes(table)}))
+.
 
-fn two_writes(table: u64) -> Vec<std_glock::LockWrite> {
-    writes: Vec<std_glock::LockWrite> = vec_new();
-    vec_push(writes, std_glock::LockWrite { target: std_glock:table_key(table, <<1>>), value: Some(<<9>>) });
-    vec_push(writes, std_glock::LockWrite { target: std_glock:table_key(table, <<2>>), value: Some(<<8>>) });
-    return writes;
-}
+two_writes(table: u64): Vec<std_glock::LockWrite> ->
+    writes: Vec<std_glock::LockWrite> = vec_new(),
+    vec_push(writes, std_glock::LockWrite { target: std_glock:table_key(table, <<1>>), value: Some(<<9>>) }),
+    vec_push(writes, std_glock::LockWrite { target: std_glock:table_key(table, <<2>>), value: Some(<<8>>) }),
+    return writes
+.

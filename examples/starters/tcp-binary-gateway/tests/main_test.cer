@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 test_frame_heartbeat(): Result<bool, String> ->
     case gateway:encode_frame("PING", "") of

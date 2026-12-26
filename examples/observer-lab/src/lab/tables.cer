@@ -1,5 +1,5 @@
-module lab.tables;
-import lab.format;
+module lab.tables.
+import lab.format.
 
 fill(table: u64, start: u64, target: u64): Result<u64, String> ->
     keys: Vec<Binary> = vec_new(),
@@ -7,8 +7,8 @@ fill(table: u64, start: u64, target: u64): Result<u64, String> ->
     i = start,
     while i < target andalso len(keys) < 128 {
         if i < 1024 -> begin
-            suffix = number(i);
-            vec_push(keys, binary:from_utf8("session-${suffix}"));
+            suffix = number(i),
+            vec_push(keys, binary:from_utf8("session-${suffix}"))
         end;
         _ -> vec_push(keys, <<i / 65536, (i / 256) % 256, i % 256>>)
         end,
@@ -23,7 +23,7 @@ fill(table: u64, start: u64, target: u64): Result<u64, String> ->
 
 actor SampleTables {
     state {
-        sessions: u64 = 0
+        sessions: u64 = 0,
         rows: u64 = 0
     }
 
@@ -63,15 +63,15 @@ actor SampleTables {
     Resize(count: u64): Result<u64, String> ->
         if count > 1000000 -> return Err("rows must be at most 1000000") end,
         if count < state.rows -> begin
-            table:clear(state.sessions)?;
-            state.rows = 0;
+            table:clear(state.sessions)?,
+            state.rows = 0
         end end,
         limit = state.rows + 16384,
         target = if count < limit -> count; _ -> limit end,
         while state.rows < target {
             previous = state.rows,
             state.rows = fill(state.sessions, state.rows, target)?,
-            if state.rows / 1024 > previous / 1024 -> begin time:sleep_ms(1); end end
+            if state.rows / 1024 > previous / 1024 -> begin time:sleep_ms(1) end end
         },
         Ok(state.rows).
 }

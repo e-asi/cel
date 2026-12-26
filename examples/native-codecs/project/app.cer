@@ -1,5 +1,5 @@
 module app.
-import codec;
+import codec.
 main(): Result<Json,String> ->
     value:Json=json:null(),
     case codec::document("{\"text\":\"你好\",\"number\":18446744073709551615}") of

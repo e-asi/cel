@@ -1,4 +1,4 @@
-module examples.tagged_option;
+module examples.tagged_option.
 
 available(flag:bool): Option<i64> ->
     if flag  -> 

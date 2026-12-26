@@ -1,4 +1,4 @@
-module app.api;
+module app.api.
 
 // All linked functions return shallow tagged results in the
 // restricted static native LLVM aggregate ABI profile.

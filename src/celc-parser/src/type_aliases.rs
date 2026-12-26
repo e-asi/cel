@@ -376,10 +376,10 @@ mod tests {
     #[test]
     fn aliases_expand_chains_and_respect_generic_scope() {
         let program = parse("
-            type Id = u64;
-            type Items<T> = Vec<T>;
-            type Nested<T> = Items<Items<T>>;
-            const VALUE: Id = 42;
+            type Id = u64.
+            type Items<T> = Vec<T>.
+            type Nested<T> = Items<Items<T>>.
+            const VALUE: Id = 42.
             identity<Id>(value: Id): Id -> value.
             test(value: Nested<Id>): Id -> VALUE.
         ").unwrap();
@@ -394,13 +394,13 @@ mod tests {
     #[test]
     fn cyclic_wrong_arity_and_invalid_unused_aliases_are_rejected() {
         for (source, message) in [
-            ("type A = A;", "cyclic type alias"),
-            ("type A<T> = B<T>; type B<T> = Vec<A<T>>;", "cyclic type alias"),
-            ("type Items<T> = Vec<T>; read(items: Items): u64 -> 0.", "expects 1 type arguments"),
-            ("type Bad = Unknown;", "unknown type Unknown"),
-            ("type Bad = Vec<u64, bool>;", "type Vec expects 1 type arguments"),
-            ("type Bad = void;", "use void directly"),
-            ("type Id = u64; struct Id { value: u64 }", "duplicate top-level declaration"),
+            ("type A = A.", "cyclic type alias"),
+            ("type A<T> = B<T>. type B<T> = Vec<A<T>>.", "cyclic type alias"),
+            ("type Items<T> = Vec<T>. read(items: Items): u64 -> 0.", "expects 1 type arguments"),
+            ("type Bad = Unknown.", "unknown type Unknown"),
+            ("type Bad = Vec<u64, bool>.", "type Vec expects 1 type arguments"),
+            ("type Bad = void.", "use void directly"),
+            ("type Id = u64. struct Id { value: u64 }", "duplicate top-level declaration"),
         ] {
             let errors = parse(source).unwrap_err();
             assert!(errors.iter().any(|error| error.message.contains(message)), "{source}: {errors:?}");

@@ -1,4 +1,4 @@
-module examples.tagged_forwarding;
+module examples.tagged_forwarding.
 
 // Option/Result are FIRST-CLASS typed values in this restricted
 // synchronous native profile, not sentinel integers or erased i64.

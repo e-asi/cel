@@ -1,7 +1,7 @@
-module audit.model;
+module audit.model.
 
 struct Point { x: u64 }
-type Alias = Point;
+type Alias = Point.
 
 impl Alias {
     get(self): u64 -> self.x.

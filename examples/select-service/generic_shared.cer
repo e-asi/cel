@@ -1,5 +1,5 @@
 module generic_shared.
-import service.shared_documents;
+import service.shared_documents.
 
 created(pending:Ref): Result<Fn<Result<Document,String>>,String> ->
     case receive(pending,DocumentMaker::Create,1000)? of

@@ -1,4 +1,4 @@
-module demo.asyncwake;
+module demo.asyncwake.
 
 // Source async function; effects are supplied by a separate Host.
 // No blocking operation runs on an Actor scheduler worker.

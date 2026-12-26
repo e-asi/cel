@@ -1,97 +1,97 @@
 //! Multi-protocol benchmark workload (tls_small_16conn.cer) written against `stdlib/std`.
 
 actor TlsWorker {
-    async on Serve(sock: u64, reqs: u64) -> Result<u64, String> {
-        _ = tcp:set_nodelay(sock, true);
-        resp = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong">>;
-        i: u64 = 0;
+    async Serve(sock: u64, reqs: u64): Result<u64, String> ->
+        _ = tcp:set_nodelay(sock, true),
+        resp = <<"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong">>,
+        i: u64 = 0,
         while i < reqs {
             data = tcp:recv(sock, 256)?,
-            if len(data) == 0 -> begin break; end end,
+            if len(data) == 0 -> begin break end end,
             _ = (tcp:write(sock, clone(resp)))?,
             i += 1
-        }
-        _ = tcp:close(sock);
-        return Ok(i);
-    }
+        },
+        _ = tcp:close(sock),
+        return Ok(i)
+    .
 }
 actor TlsAcceptLoop {
-    async on Run(listener: u64, conns: u64, reqs: u64) -> Result<u64, String> {
-        i: u64 = 0;
+    async Run(listener: u64, conns: u64, reqs: u64): Result<u64, String> ->
+        i: u64 = 0,
         while i < conns {
             sock = tcp:accept(listener)?,
             w = await spawn(TlsWorker),
             _ = await controlling_process(w, TlsWorker, sock),
             send(w, TlsWorker::Serve(sock, reqs)),
             i += 1
-        }
-        return Ok(conns);
-    }
+        },
+        return Ok(conns)
+    .
 }
 actor TlsClient {
-    async on Run(addr: String, ca: String, reqs: u64) -> Result<u64, String> {
-        sock = tls:connect_with_ca(addr, "localhost", ca)?;
-        _ = tcp:set_nodelay(sock, true);
-        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n">>;
-        i: u64 = 0;
+    async Run(addr: String, ca: String, reqs: u64): Result<u64, String> ->
+        sock = tls:connect_with_ca(addr, "localhost", ca)?,
+        _ = tcp:set_nodelay(sock, true),
+        req = <<"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n">>,
+        i: u64 = 0,
         while i < reqs {
             _ = (tcp:write(sock, clone(req)))?,
             reply = tcp:recv(sock, 256)?,
             assert(len(reply) > 0),
             i += 1
-        }
-        _ = tcp:close(sock);
-        return Ok(i);
-    }
+        },
+        _ = tcp:close(sock),
+        return Ok(i)
+    .
 }
-async fn main() -> Result<u64, String> {
-    cert = fs:read_text_limited("cert.pem", 65536)?;
-    key = fs:read_text_limited("key.pem", 65536)?;
-    ca = fs:read_text_limited("ca.pem", 65536)?;
-    listener = tls:listen("127.0.0.1:0", cert, key)?;
-    addr = tcp:sockname(listener)?;
-    conns: u64 = 16;
-    reqs: u64 = 100;
-    acceptor = await spawn(TlsAcceptLoop);
-    _ = await controlling_process(acceptor, TlsAcceptLoop, listener);
-    p_acc = await request(acceptor, TlsAcceptLoop::Run(listener, conns, reqs));
-    t0 = time:monotonic_ns();
-    clients: Vec<u64> = vec:new();
+async main(): Result<u64, String> ->
+    cert = fs:read_text_limited("cert.pem", 65536)?,
+    key = fs:read_text_limited("key.pem", 65536)?,
+    ca = fs:read_text_limited("ca.pem", 65536)?,
+    listener = tls:listen("127.0.0.1:0", cert, key)?,
+    addr = tcp:sockname(listener)?,
+    conns: u64 = 16,
+    reqs: u64 = 100,
+    acceptor = await spawn(TlsAcceptLoop),
+    _ = await controlling_process(acceptor, TlsAcceptLoop, listener),
+    p_acc = await request(acceptor, TlsAcceptLoop::Run(listener, conns, reqs)),
+    t0 = time:monotonic_ns(),
+    clients: Vec<u64> = vec:new(),
     // Spawn 16 concurrent TLS clients
-    c0 = await spawn(TlsClient); r0 = await request(c0, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c1 = await spawn(TlsClient); r1 = await request(c1, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c2 = await spawn(TlsClient); r2 = await request(c2, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c3 = await spawn(TlsClient); r3 = await request(c3, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c4 = await spawn(TlsClient); r4 = await request(c4, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c5 = await spawn(TlsClient); r5 = await request(c5, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c6 = await spawn(TlsClient); r6 = await request(c6, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c7 = await spawn(TlsClient); r7 = await request(c7, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c8 = await spawn(TlsClient); r8 = await request(c8, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c9 = await spawn(TlsClient); r9 = await request(c9, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c10 = await spawn(TlsClient); r10 = await request(c10, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c11 = await spawn(TlsClient); r11 = await request(c11, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c12 = await spawn(TlsClient); r12 = await request(c12, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c13 = await spawn(TlsClient); r13 = await request(c13, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c14 = await spawn(TlsClient); r14 = await request(c14, TlsClient::Run(clone(addr), clone(ca), reqs));
-    c15 = await spawn(TlsClient); r15 = await request(c15, TlsClient::Run(addr, ca, reqs));
-    _ = (await receive(r0, TlsClient::Run, 10000))?;
-    _ = (await receive(r1, TlsClient::Run, 10000))?;
-    _ = (await receive(r2, TlsClient::Run, 10000))?;
-    _ = (await receive(r3, TlsClient::Run, 10000))?;
-    _ = (await receive(r4, TlsClient::Run, 10000))?;
-    _ = (await receive(r5, TlsClient::Run, 10000))?;
-    _ = (await receive(r6, TlsClient::Run, 10000))?;
-    _ = (await receive(r7, TlsClient::Run, 10000))?;
-    _ = (await receive(r8, TlsClient::Run, 10000))?;
-    _ = (await receive(r9, TlsClient::Run, 10000))?;
-    _ = (await receive(r10, TlsClient::Run, 10000))?;
-    _ = (await receive(r11, TlsClient::Run, 10000))?;
-    _ = (await receive(r12, TlsClient::Run, 10000))?;
-    _ = (await receive(r13, TlsClient::Run, 10000))?;
-    _ = (await receive(r14, TlsClient::Run, 10000))?;
-    _ = (await receive(r15, TlsClient::Run, 10000))?;
-    elapsed_ns = time:monotonic_ns() - t0;
-    _ = (await receive(p_acc, TlsAcceptLoop::Run, 10000))?;
-    _ = tcp:close(listener);
-    return Ok(elapsed_ns);
-}
+    c0 = await spawn(TlsClient), r0 = await request(c0, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c1 = await spawn(TlsClient), r1 = await request(c1, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c2 = await spawn(TlsClient), r2 = await request(c2, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c3 = await spawn(TlsClient), r3 = await request(c3, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c4 = await spawn(TlsClient), r4 = await request(c4, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c5 = await spawn(TlsClient), r5 = await request(c5, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c6 = await spawn(TlsClient), r6 = await request(c6, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c7 = await spawn(TlsClient), r7 = await request(c7, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c8 = await spawn(TlsClient), r8 = await request(c8, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c9 = await spawn(TlsClient), r9 = await request(c9, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c10 = await spawn(TlsClient), r10 = await request(c10, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c11 = await spawn(TlsClient), r11 = await request(c11, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c12 = await spawn(TlsClient), r12 = await request(c12, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c13 = await spawn(TlsClient), r13 = await request(c13, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c14 = await spawn(TlsClient), r14 = await request(c14, TlsClient::Run(clone(addr), clone(ca), reqs)),
+    c15 = await spawn(TlsClient), r15 = await request(c15, TlsClient::Run(addr, ca, reqs)),
+    _ = (await receive(r0, TlsClient::Run, 10000))?,
+    _ = (await receive(r1, TlsClient::Run, 10000))?,
+    _ = (await receive(r2, TlsClient::Run, 10000))?,
+    _ = (await receive(r3, TlsClient::Run, 10000))?,
+    _ = (await receive(r4, TlsClient::Run, 10000))?,
+    _ = (await receive(r5, TlsClient::Run, 10000))?,
+    _ = (await receive(r6, TlsClient::Run, 10000))?,
+    _ = (await receive(r7, TlsClient::Run, 10000))?,
+    _ = (await receive(r8, TlsClient::Run, 10000))?,
+    _ = (await receive(r9, TlsClient::Run, 10000))?,
+    _ = (await receive(r10, TlsClient::Run, 10000))?,
+    _ = (await receive(r11, TlsClient::Run, 10000))?,
+    _ = (await receive(r12, TlsClient::Run, 10000))?,
+    _ = (await receive(r13, TlsClient::Run, 10000))?,
+    _ = (await receive(r14, TlsClient::Run, 10000))?,
+    _ = (await receive(r15, TlsClient::Run, 10000))?,
+    elapsed_ns = time:monotonic_ns() - t0,
+    _ = (await receive(p_acc, TlsAcceptLoop::Run, 10000))?,
+    _ = tcp:close(listener),
+    return Ok(elapsed_ns)
+.

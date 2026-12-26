@@ -175,7 +175,7 @@ fn arguments(args:&[String])->std::result::Result<Arguments,String>{
     }
     "--observer"=>{index+=1;let addr=args.get(index).ok_or("--observer requires IP:PORT")?.parse().map_err(|_|"invalid Observer listen address")?;
      if result.runtime.observer.replace(addr).is_some(){return Err("duplicate --observer".into());}}
-    "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--no-io"=>allow_io=false,"--check"=>result.runtime.check_only=true,
+    "--async"=>result.runtime.async_snippet=true,"--allow-io"=>allow_io=true,"--no-io"=>allow_io=false,"--check"=>result.runtime.check_only=true,"--warn-unused"=>result.runtime.warn_unused=true,
     "--service"=>{if result.runtime.service.is_some(){return Err("duplicate --service".into());}result.runtime.service=Some(Default::default());},
     "--control-stdin"=>{if result.control_stdin{return Err("duplicate --control-stdin".into());}result.control_stdin=true;},
     "--service-status-ms"=>{
@@ -781,7 +781,7 @@ mod stats_report_tests{
  /// execution backend by default without setting an env flag.
  #[test]
  fn unaccounted_jit_stats_are_labelled_in_json(){
-  let source="fn main()->u64{return 7;}";
+  let source="main():u64 -> return 7.";
   let plain=encode_report(&crate::evaluate(source,Mode::Program,Options::default())).unwrap();
   let mut jitted=crate::evaluate(source,Mode::Program,Options::default()).unwrap();
   // Flip only the marker: the rest of the report must stay identical.

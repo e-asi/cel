@@ -318,6 +318,7 @@ fn constant_integer(expr:&Expr)->Option<i128>{
  match expr{
   Expr::Integer(n)=>Some(i128::from(*n)),Expr::UnsignedInteger(n)=>Some(i128::from(*n)),
   Expr::Group(inner)=>constant_integer(inner),
+  Expr::Unary{operator,operand} if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>constant_integer(operand),
   Expr::Unary{operator,operand} if operator=="-"=>constant_integer(operand)?.checked_neg(),
   _=>None,
  }
@@ -400,11 +401,22 @@ impl Context<'_>{
   }
  }
  fn array_value(&mut self,values:&[Expr],expected:Option<&Ty>)->Ty{
+  if let Some(Ty::Vec(inner))=expected{
+   for value in values{
+    let actual=self.resolve_expected(value,Some(inner));
+    if !compatible(inner,&actual,value){
+     self.diagnostics.push(err("TypeMismatch",format!("Vec element must have type `{inner}`, but got `{actual}`")));
+    }
+   }
+   let ty=Ty::Vec(inner.clone());
+   self.sequence_type(&ty);self.reject_restricted_aggregate(&ty);
+   return ty;
+  }
   let context=match expected{Some(Ty::Array(inner,n))=>Some((inner.as_ref().clone(),*n)),_=>None};
   if let Some((_,n))=&context{
    if *n!=values.len(){self.diagnostics.push(err("ArrayLengthMismatch",format!("expected {n} array elements, got {}",values.len())));}
   }
-  let mut element=context.map(|(element,_)|element);
+  let mut element=context.as_ref().map(|(element,_)|element.clone());
   for value in values{
    let actual=self.resolve_expected(value,element.as_ref());
    if let Some(expected)=&element{
@@ -412,9 +424,20 @@ impl Context<'_>{
    }else{element=Some(actual);}
   }
   let element=element.unwrap_or_else(||{
-   self.diagnostics.push(err("ArrayContext","empty array literals require an explicit array element type"));
+   self.diagnostics.push(err("ArrayContext","empty `[]` literal requires a `Vec<T>` / `[T; N]` type context or subsequent `.push(value)`"));
    Ty::Other("<error>".into())
   });
+  // Unannotated `[e1, ...]` with valid non-Copy elements (e.g. `["alice", "bob"]`) automatically types as `Vec<T>`.
+  if context.is_none()
+   && !values.is_empty()
+   && element != Ty::Other("<error>".into())
+   && self.types.copy_layout(&element.to_ast()).is_none()
+   && self.types.value_layout(&element.to_ast()).is_some_and(|l|l.size>0)
+  {
+   let ty=Ty::Vec(Box::new(element));
+   self.sequence_type(&ty);self.reject_restricted_aggregate(&ty);
+   return ty;
+  }
   let ty=Ty::Array(Box::new(element),values.len());
   self.sequence_type(&ty);self.reject_restricted_aggregate(&ty);
   ty
@@ -1139,6 +1162,17 @@ impl Context<'_>{
      }
      self.sequence_type(&Ty::Binary);self.reject_restricted_aggregate(&Ty::Binary);return Ty::Binary;
     }
+    if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
+     let target_ty=match target{
+      "i64"=>Ty::I64,
+      "u64"=>Ty::U64,
+      "i128"=>Ty::Wide(WideInt::I128),
+      "u128"=>Ty::Wide(WideInt::U128),
+      other=>Ty::Narrow(NarrowInt::from_name(other).expect("validated narrow literal target")),
+     };
+     let _=self.resolve_expected(operand,Some(&target_ty));
+     return target_ty;
+    }
     if let Some(target)=celc_parser::narrow::checked_cast_target(operator){
      let value=self.resolve(operand);
      if !matches!(value,Ty::I64|Ty::U64|Ty::Narrow(_)|Ty::Wide(_)){
@@ -1182,6 +1216,26 @@ impl Context<'_>{
      return self.resolve_expected(expr,None);
     }
     let Expr::Variable(name)=callee.as_ref() else{
+     if let Expr::Field{base,name:method}=callee.as_ref(){
+      let base_ty=self.resolve(base);
+      for arg in arguments{let _=self.resolve(arg);}
+      let is_vec_method=matches!(method.as_str(),"push"|"pop"|"insert"|"remove"|"reserve"|"clear"|"extend"|"truncate"|"reverse"|"swap"|"capacity"|"is_empty"|"clone");
+      match &base_ty{
+       Ty::Array(elem,len) if is_vec_method=>{
+        self.diagnostics.push(err("FixedArrayMutation",format!(
+         "cannot call `.{method}()` on fixed-size array `[{elem}; {len}]`; remove the `: [{elem}; {len}]` annotation or use `: Vec<{elem}>` for a growable Vec"
+        )));
+        return Ty::Other("<error>".into());
+       }
+       Ty::Slice(elem) if is_vec_method=>{
+        self.diagnostics.push(err("SliceMutation",format!(
+         "cannot call `.{method}()` on immutable slice `Slice<{elem}>`; convert to `Vec<{elem}>` first"
+        )));
+        return Ty::Other("<error>".into());
+       }
+       _=>{}
+      }
+     }
      self.diagnostics.push(err("InvalidCall","call target must be a function name"));return Ty::Other("<error>".into());
     };
     if name==celc_parser::list_patterns::VARIANT_PROBE{
@@ -1983,6 +2037,9 @@ fn check_actor(actor:&Actor,funcs:&HashMap<String,(Vec<Ty>,Ty)>,types:&Aggregate
    let actual=initial.resolve_expected(&field.initial,Some(&ty));
    errs.extend(initial.diagnostics);actual
   }else{match &field.initial{
+   Expr::Unary{operator,..} if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>{
+    Ty::from_ast(&Type{name:celc_parser::narrow::typed_int_literal_target(operator).unwrap().into(),arguments:vec![]})
+   }
    Expr::Integer(_)=>Ty::I64,Expr::UnsignedInteger(_)=>Ty::U64,
    Expr::WideInteger(_)=>Ty::Wide(WideInt::U128),
    Expr::Char(_)=>Ty::Char,
@@ -2051,6 +2108,8 @@ pub fn infer_async_body(program:&Program,name:&str)->Result<Function,Vec<Diagnos
  infer_async_function(program,name,true)
 }
 fn infer_async_function(program:&Program,name:&str,all:bool)->Result<Function,Vec<Diagnostic>>{
+ let normalized=celc_parser::local_infer::normalize_program(program);
+ let program=normalized.as_ref().unwrap_or(program);
  if !program.imports.is_empty(){
   return Err(vec![err("UnlinkedImports","link async imports before inferring locals")]);
  }
@@ -2143,6 +2202,8 @@ fn is_assignment(expr:&Expr)->bool{
  }
 }
 fn infer_shell_profile(program:&Program,name:&str,allow_async:bool)->Result<(Option<Type>,Vec<Parameter>),Vec<Diagnostic>>{
+ let normalized=celc_parser::local_infer::normalize_program(program);
+ let program=normalized.as_ref().unwrap_or(program);
  let (types,errors)=AggregateTypes::build(program);
  if !errors.is_empty(){return Err(errors);}
  let Some(function)=program.items.iter().find_map(|item|match item{
@@ -2192,6 +2253,8 @@ fn infer_shell_profile(program:&Program,name:&str,allow_async:bool)->Result<(Opt
  Ok((if result==Ty::Unit{None}else{Some(result.to_ast())},bindings))
 }
 fn infer_tail_profile(program:&Program,name:&str,allow_async:bool)->Result<Option<Type>,Vec<Diagnostic>>{
+ let normalized=celc_parser::local_infer::normalize_program(program);
+ let program=normalized.as_ref().unwrap_or(program);
  let (types,errors)=AggregateTypes::build(program);
  if !errors.is_empty(){return Err(errors);}
  let Some(function)=program.items.iter().find_map(|item|match item{
@@ -2225,6 +2288,15 @@ fn infer_tail_profile(program:&Program,name:&str,allow_async:bool)->Result<Optio
  }
  Ok(if result==Ty::Unit{None}else{Some(result.to_ast())})
 }
+pub fn check_unused_vars(program:&Program)->Vec<Diagnostic>{
+ celc_parser::dead_bindings::collect_unused_warnings(program).into_iter().map(|w|Diagnostic{
+  severity:Severity::Warning,
+  code:"W_UNUSED_VAR",
+  message:w.message(),
+  location:w.location,
+  file:w.file,
+ }).collect()
+}
 pub fn check(program:&Program)->Vec<Diagnostic>{check_profile(program,true,false,false)}
 /// The dynamic entry returns a typed value rather than a C process status.
 /// All ordinary type/effect/ownership and Actor/async restrictions remain.
@@ -2237,6 +2309,8 @@ pub fn check_actor_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,f
 pub fn check_owned_async_vm(program:&Program)->Vec<Diagnostic>{check_profile(program,false,false,true)}
 fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm:bool)->Vec<Diagnostic>{
  if let Err(e)=celc_parser::ast_budget::validate_program(program){return vec![err("AstBudget",e.message)];}
+ let normalized=celc_parser::local_infer::normalize_program(program);
+ let program=normalized.as_ref().unwrap_or(program);
  let (types,mut errors)=AggregateTypes::build(program);
  let pool=TypePool::default();
  let mut functions=HashMap::new();let mut names=HashSet::new();
@@ -2290,23 +2364,23 @@ mod tests{
   let source=r#"
    struct Point{x:i64}
    struct Grid{rows:[[Point;2];2],flags:[bool]}
-   fn edit(mutator:Grid)->i64{
-    mutator.rows[1][0].x += 4;
-    mutator.flags[0]=false;
-    return mutator.rows[1][0].x;
-   }
-   fn count(values:[i64])->u64{return len(values);}
-   fn run()->u64{
-    values=[1,2,3];
-    values[1]+=2;
-    part=values[1..];
-    part[0]=9;
-    nested:[[i64;2];2]=[[1,2],[3,4]];
-    nested[1][0]=7;
-    empty:[i64;0]=[];
-    sums:[Option<i64>;2]=[Some(1),None];
-    return len(empty)+len(sums)+count(part);
-   }
+   edit(mutator:Grid):i64 ->
+    mutator.rows[1][0].x += 4,
+    mutator.flags[0]=false,
+    return mutator.rows[1][0].x
+   .
+   count(values:[i64]):u64 -> return len(values).
+   run():u64 ->
+    values=[1,2,3],
+    values[1]+=2,
+    part=values[1..],
+    part[0]=9,
+    nested:[[i64;2];2]=[[1,2],[3,4]],
+    nested[1][0]=7,
+    empty:[i64;0]=[],
+    sums:[Option<i64>;2]=[Some(1),None],
+    return len(empty)+len(sums)+count(part)
+   .
   "#;
   let errors=check(&parse(source).unwrap());
   assert!(errors.is_empty(),"{errors:?}");
@@ -2314,72 +2388,72 @@ mod tests{
  #[test]
  fn arrays_need_copy_elements_homogeneous_types_and_empty_context(){
   for (body,code) in [
-   ("a=[];","ArrayContext"),
-   ("a:[i64;2]=[1];","ArrayLengthMismatch"),
-   ("a=[1,true];","TypeMismatch"),
-   ("a=[\"x\"];","SequenceLayout"),
-   ("a:[String;1]=[\"x\"];","InvalidAggregateType"),
-   ("a:[[i64;0];1]=[[]];","InvalidAggregateType"),
-   ("a:[i64]=[1,2];","TypeMismatch"),
+   ("a=[]","ArrayContext"),
+   ("a:[i64;2]=[1]","ArrayLengthMismatch"),
+   ("a=[1,true]","TypeMismatch"),
+   ("a:[i64;2]=[1,2],a.push(3)","FixedArrayMutation"),
+   ("a:[String;1]=[\"x\"]","InvalidAggregateType"),
+   ("a:[[i64;0];1]=[[]]","InvalidAggregateType"),
+   ("a:[i64]=[1,2]","TypeMismatch"),
   ]{
-   let source=format!("fn f(){{{body}}}");
+   let source=format!("f() -> {body}.");
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
   }
-  assert!(check(&parse("fn f(a:[[i64;2];17]){}").unwrap()).is_empty());
+  assert!(check(&parse("f(a:[[i64;2];17]) -> {}.").unwrap()).is_empty());
  }
  #[test]
  fn constant_indices_and_ranges_reject_bounds_types_and_invalid_utf8_boundaries(){
   for (body,code) in [
-   ("a=[1,2];x=a[-1];","IndexOutOfBounds"),
-   ("a=[1,2];x=a[2];","IndexOutOfBounds"),
-   ("a=[1,2];x=a[true];","IndexType"),
-   ("a=[1,2];x=a[0..3];","IndexOutOfBounds"),
-   ("a=[1,2];x=a[2..1];","InvalidSliceRange"),
-   ("a:[i64;0]=[];x=a[0];","IndexOutOfBounds"),
-   ("a=[1,2];s=a[0..1];x=s[1];","IndexOutOfBounds"),
-   ("s=\"你好\";x=s[0];","StringIndexUnsupported"),
-   ("s=\"你好\";x=s[1..3];","StringBoundary"),
-   ("s=\"你好\";x=str_slice(s,0,4);","StringBoundary"),
-   ("x=str_slice(\"x\",-1,1);","IndexOutOfBounds"),
+   ("a=[1,2],x=a[-1]","IndexOutOfBounds"),
+   ("a=[1,2],x=a[2]","IndexOutOfBounds"),
+   ("a=[1,2],x=a[true]","IndexType"),
+   ("a=[1,2],x=a[0..3]","IndexOutOfBounds"),
+   ("a=[1,2],x=a[2..1]","InvalidSliceRange"),
+   ("a:[i64;0]=[],x=a[0]","IndexOutOfBounds"),
+   ("a=[1,2],s=a[0..1],x=s[1]","IndexOutOfBounds"),
+   ("s=\"你好\",x=s[0]","StringIndexUnsupported"),
+   ("s=\"你好\",x=s[1..3]","StringBoundary"),
+   ("s=\"你好\",x=str_slice(s,0,4)","StringBoundary"),
+   ("x=str_slice(\"x\",-1,1)","IndexOutOfBounds"),
   ]{
-   let source=format!("fn f(){{{body}}}");
+   let source=format!("f() -> {body}.");
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
   }
-  let valid=r#"fn f(index:u64){a=[1,2];x=a[index];text="你好";first=text[..3];tail=str_slice(text,3,6);}"#;
+  let valid=r#"f(index:u64) -> a=[1,2],x=a[index],text="你好",first=text[..3],tail=str_slice(text,3,6)."#;
   assert!(check(&parse(valid).unwrap()).is_empty());
  }
  #[test]
  fn strings_and_sequence_intrinsics_have_exact_argument_and_result_types(){
   let good=r#"
-   fn text()->String{
-    source="你好";
-    length:u64=len(source)+str_len(source);
-    equal:bool=str_eq(source,"你好") andalso (source=="你好") andalso (source!="other");
-    result:String=str_concat(source,str_slice(source,0,3));
-    print(result);
-    return result;
-   }
+   text():String ->
+    source="你好",
+    length:u64=len(source)+str_len(source),
+    equal:bool=str_eq(source,"你好") andalso (source=="你好") andalso (source!="other"),
+    result:String=str_concat(source,str_slice(source,0,3)),
+    print(result),
+    return result
+   .
   "#;
   assert!(check(&parse(good).unwrap()).is_empty());
-  for body in ["len(1);","str_len(true);","str_eq(\"x\");",
-   "str_eq(\"x\",1);","str_concat(\"x\",false);","str_slice(\"x\",true,1);",
-   "str_slice(\"x\",0);","len(\"x\",\"y\");"]{
-   assert!(!check(&parse(&format!("fn f(){{{body}}}")).unwrap()).is_empty(),"{body}");
+  for body in ["len(1)","str_len(true)","str_eq(\"x\")",
+   "str_eq(\"x\",1)","str_concat(\"x\",false)","str_slice(\"x\",true,1)",
+   "str_slice(\"x\",0)","len(\"x\",\"y\")"]{
+   assert!(!check(&parse(&format!("f() -> {body}.")).unwrap()).is_empty(),"{body}");
   }
   for name in ["len","str_len","str_eq","str_concat","str_slice","print","print_i64"]{
-   let source=format!("fn {name}(){{}}");
+   let source=format!("{name}() -> {{}}.");
    assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="ReservedIntrinsic"));
   }
  }
  #[test]
  fn heap_strings_accept_utf8_values_beyond_the_former_inline_limit(){
   let formerly_at_limit="你".repeat(80);
-  assert!(check(&parse(&format!("fn f(){{s=\"{formerly_at_limit}\";}}")).unwrap()).is_empty());
+  assert!(check(&parse(&format!("f() -> s=\"{formerly_at_limit}\".")).unwrap()).is_empty());
   let formerly_over_limit="你".repeat(81);
-  assert!(check(&parse(&format!("fn f(){{s=\"{formerly_over_limit}\";}}")).unwrap()).is_empty());
-  let source=format!("fn f(){{s=\"{formerly_at_limit}\";extra=str_concat(s,\"x\");}}");
+  assert!(check(&parse(&format!("f() -> s=\"{formerly_over_limit}\".")).unwrap()).is_empty());
+  let source=format!("f() -> s=\"{formerly_at_limit}\",extra=str_concat(s,\"x\").");
   assert!(check(&parse(&source).unwrap()).is_empty());
  }
  #[test]
@@ -2388,7 +2462,7 @@ mod tests{
   let (types,errors)=AggregateTypes::build(&program);
   assert!(errors.is_empty(),"{errors:?}");
   let ty=|source:&str|{
-   let p=parse(&format!("fn f(value:{source}){{}}")).unwrap();
+   let p=parse(&format!("f(value:{source}) -> {{}}.")).unwrap();
    let Item::Function(f)=&p.items[0] else{panic!()};f.params[0].ty.clone()
   };
   assert_eq!(types.value_layout(&ty("[i64]")).unwrap().size,8);
@@ -2404,14 +2478,14 @@ mod tests{
  #[test]
  fn sequence_profiles_reject_actor_async_and_direct_main_returns(){
   for source in [
-   "async fn f(a:[i64;2]){}",
-   "async fn f(){a=[1,2];}",
-   "async fn f(s:String){n=str_len(s);}",
-   "actor A{state{} on F(a:[bool]){}}",
+   "async f(a:[i64;2]) -> {}.",
+   "async f() -> a=[1,2].",
+   "async f(s:String) -> n=str_len(s).",
+   "actor A{state{} F(a:[bool]) -> {}.}",
    "actor A{state{a:[i64;1]=[1]}}",
-   "fn main()->[i64;1]{return [1];}",
-   "fn main()->[bool]{a=[true];return a[..];}",
-   "fn main()->String{return \"text\";}",
+   "main():[i64;1] -> return [1].",
+   "main():[bool] -> a=[true],return a[..].",
+   "main():String -> return \"text\".",
   ]{
    let errors=check(&parse(source).unwrap());
    assert!(errors.iter().any(|e|matches!(e.code,"AggregateBackendUnsupported"|"SequenceBackendUnsupported"|"MainAggregateReturn")),"{source}: {errors:?}");
@@ -2420,11 +2494,11 @@ mod tests{
  #[test]
  fn assignments_and_branches_invalidate_static_slice_length_facts(){
   let source=r#"
-   fn f(flag:bool){
-    a=[1,2,3];s=a[..1];s=a[..];x=s[2];
-    text="x";text="long";part=text[0..4];
-    t=a[..1];if flag -> begin t=a[..]; end end value=t[2];
-   }
+   f(flag:bool) ->
+    a=[1,2,3],s=a[..1],s=a[..],x=s[2],
+    text="x",text="long",part=text[0..4],
+    t=a[..1],if flag -> begin t=a[..] end end, value=t[2]
+   .
   "#;
   let errors=check(&parse(source).unwrap());
   assert!(errors.is_empty(),"{errors:?}");
@@ -2435,46 +2509,46 @@ mod tests{
    struct Point { x:i64, active:bool }
    struct Packet { point:Point, count:Option<Result<u64,bool>> }
    enum Choice { Empty, Value(Packet), Failed(bool) }
-   fn forward(value:Choice)->Choice { return value; }
-   fn run()->u64 {
-    point=Point { active:true, x:4 };
-    point.x += 1;
-    packet=Packet { point:point, count:Some(Ok(9)) };
-    packet.point.x = 7;
-    selected=forward(Choice::Value(packet));
+   forward(value:Choice):Choice -> return value .
+   run():u64 ->
+    point=Point { active:true, x:4 },
+    point.x += 1,
+    packet=Packet { point:point, count:Some(Ok(9)) },
+    packet.point.x = 7,
+    selected=forward(Choice::Value(packet)),
     case selected of
-     Choice::Empty -> begin return 0; end;
+     Choice::Empty -> begin return 0 end;
      Choice::Value(value) -> begin
       case value.count of
-       Some(sum) -> begin case sum of Ok(n) -> begin return n; end; Err(e) -> begin return 1; end end end;
-       None -> begin return 2; end
+       Some(sum) -> begin case sum of Ok(n) -> begin return n end; Err(e) -> begin return 1 end end end;
+       None -> begin return 2 end
       end
      end;
-     Choice::Failed(reason) -> begin return 3; end
+     Choice::Failed(reason) -> begin return 3 end
     end
-   }
+   .
   "#;
   let errors=check(&parse(source).unwrap());
   assert!(errors.is_empty(),"{errors:?}");
-  assert!(check(&parse("struct P{x:i64} fn f(state:P)->i64{return state.x;}").unwrap()).is_empty());
+  assert!(check(&parse("struct P{x:i64} f(state:P):i64 -> return state.x.").unwrap()).is_empty());
  }
  #[test]
  fn struct_initializers_access_and_assignment_reject_invalid_fields(){
   for (body,code) in [
-   ("p=Point{x:1};","MissingField"),
-   ("p=Point{x:1,enabled:true,other:2};","UnknownField"),
-   ("p=Point{x:true,enabled:true};","TypeMismatch"),
-   ("p=Point{x:1,enabled:true};p.missing=2;","UnknownField"),
-   ("p=Point{x:1,enabled:true};p.enabled=2;","TypeMismatch"),
-   ("Point{x:1,enabled:true}.x=2;","InvalidAssignment"),
-   ("p=Missing{x:1};","UnknownStruct"),
+   ("p=Point{x:1}","MissingField"),
+   ("p=Point{x:1,enabled:true,other:2}","UnknownField"),
+   ("p=Point{x:true,enabled:true}","TypeMismatch"),
+   ("p=Point{x:1,enabled:true},p.missing=2","UnknownField"),
+   ("p=Point{x:1,enabled:true},p.enabled=2","TypeMismatch"),
+   ("Point{x:1,enabled:true}.x=2","InvalidAssignment"),
+   ("p=Missing{x:1}","UnknownStruct"),
   ]{
-   let source=format!("struct Point{{x:i64,enabled:bool}} fn f(){{{body}}}");
+   let source=format!("struct Point{{x:i64,enabled:bool}} f() -> {body}.");
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
   }
   // Exercise semantic duplicate checks even for a programmatically built AST.
-  let mut program=parse("struct Point{x:i64} fn f(){p=Point{x:1};}").unwrap();
+  let mut program=parse("struct Point{x:i64} f() -> p=Point{x:1}.").unwrap();
   let Item::Function(f)=&mut program.items[0] else{panic!()};
   let Statement::Let{value:Expr::Record{fields,..},..}=&mut f.body[0] else{panic!()};
   fields.push(fields[0].clone());
@@ -2483,11 +2557,11 @@ mod tests{
  #[test]
  fn declared_aggregate_names_are_nominal_and_unknown_types_are_rejected(){
   for source in [
-   "struct A{x:i64} struct B{x:i64} fn f(value:A)->B{return value;}",
-   "fn f(value:Missing){}",
-   "fn f()->Missing{return 1;}",
-   "fn f(){value:Missing=1;}",
-   "struct A{x:i64} fn f(value:A<i64>){}",
+   "struct A{x:i64} struct B{x:i64} f(value:A):B -> return value.",
+   "f(value:Missing) -> {}.",
+   "f():Missing -> return 1.",
+   "f() -> value:Missing=1.",
+   "struct A{x:i64} f(value:A<i64>) -> {}.",
   ]{
    let errors=check(&parse(source).unwrap());
    assert!(!errors.is_empty(),"invalid nominal type admitted: {source}");
@@ -2496,23 +2570,23 @@ mod tests{
  #[test]
  fn enum_constructor_and_match_validation_is_exhaustive(){
   for (body,code) in [
-   ("c=Choice::Value;","VariantArity"),
-   ("c=Choice::Value();","VariantArity"),
-   ("c=Choice::Empty(1);","VariantArity"),
-   ("c=Choice::Value(true);","TypeMismatch"),
-   ("c=Choice::Missing;","UnknownVariant"),
-   ("c=Choice::Missing(1);","UnknownVariant"),
+   ("c=Choice::Value","VariantArity"),
+   ("c=Choice::Value()","VariantArity"),
+   ("c=Choice::Empty(1)","VariantArity"),
+   ("c=Choice::Value(true)","TypeMismatch"),
+   ("c=Choice::Missing","UnknownVariant"),
+   ("c=Choice::Missing(1)","UnknownVariant"),
    ("case c of Choice::Empty -> begin end end","NonExhaustiveMatch"),
    ("case c of Choice::Empty -> begin end; Choice::Value(n) -> begin end; Choice::Value(m) -> begin end end","UnreachablePattern"),
    ("case c of Other::Value(n) -> begin end; _ -> begin end end","PatternTypeMismatch"),
    ("case c of Choice::Value -> begin end; Choice::Empty -> begin end end","PatternTypeMismatch"),
    ("case c of Choice::Empty(n) -> begin end; Choice::Value(v) -> begin end end","PatternTypeMismatch"),
   ]{
-   let source=format!("enum Choice{{Empty,Value(i64)}} enum Other{{Value(i64)}} fn f(c:Choice){{{body}}}");
+   let source=format!("enum Choice{{Empty,Value(i64)}} enum Other{{Value(i64)}} f(c:Choice) -> {body}.");
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
   }
-  let valid=parse("enum E{Empty,Value(i64)} fn f(e:E)->i64{case e of E::Empty -> begin return 0; end; E::Value(n) -> begin return n; end end}").unwrap();
+  let valid=parse("enum E{Empty,Value(i64)} f(e:E):i64 -> case e of E::Empty -> begin return 0 end; E::Value(n) -> begin return n end end.").unwrap();
   assert!(check(&valid).is_empty());
  }
  #[test]
@@ -2545,7 +2619,7 @@ mod tests{
   let count=celc_parser::value_limits::max_inline_bytes().unwrap()/8+1;
   let oversized=parse(&format!("struct Large{{a:[i64;{count}]}}")).unwrap();
   assert!(check(&oversized).iter().any(|e|e.code=="AggregateSize"));
-  let wrapped=parse(&format!("struct Fits{{{}}} fn f(x:Option<Fits>){{}}",fields(32))).unwrap();
+  let wrapped=parse(&format!("struct Fits{{{}}} f(x:Option<Fits>) -> {{}}.",fields(32))).unwrap();
   // A built-in sum may add its tag to a 256-byte Copy payload.
   assert!(check(&wrapped).is_empty());
   let depth=celc_parser::value_limits::max_type_depth().unwrap();
@@ -2558,28 +2632,28 @@ mod tests{
  #[test]
  fn aggregate_async_actor_equality_and_direct_main_returns_fail_explicitly(){
   for (body,code) in [
-   ("async fn f(p:P){}","AggregateBackendUnsupported"),
-   ("async fn f(){p=P{x:1};}","AggregateBackendUnsupported"),
+   ("async f(p:P) -> {}.","AggregateBackendUnsupported"),
+   ("async f() -> p=P{x:1}.","AggregateBackendUnsupported"),
    ("actor A(p:P){state{}}","AggregateBackendUnsupported"),
    ("actor A{state{p:P=P{x:1}}}","AggregateBackendUnsupported"),
-   ("actor A{state{} on F(p:P){}}","AggregateBackendUnsupported"),
+   ("actor A{state{} F(p:P) -> {}.}","AggregateBackendUnsupported"),
    ("actor A version 2{state{} code_change(1, old) -> p=P{x:1}, old.}","AggregateBackendUnsupported"),
-   ("fn f(p:P,q:P)->bool{return p==q;}","UnsupportedAggregateEquality"),
-   ("fn f(p:P){borrowed=&p;}","UnsupportedAggregateReference"),
-   ("fn main()->P{return P{x:1};}","MainAggregateReturn"),
+   ("f(p:P,q:P):bool -> return p==q.","UnsupportedAggregateEquality"),
+   ("f(p:P) -> borrowed=&p.","UnsupportedAggregateReference"),
+   ("main():P -> return P{x:1}.","MainAggregateReturn"),
   ]{
    let source=format!("struct P{{x:i64}} {body}");
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code==code),"{source}: {errors:?}");
   }
-  assert!(check(&parse("struct P{x:i64} fn main()->Option<P>{return Some(P{x:1});}").unwrap()).is_empty());
+  assert!(check(&parse("struct P{x:i64} main():Option<P> -> return Some(P{x:1}).").unwrap()).is_empty());
  }
  #[test]
  fn native_entry_rejects_float_atom_and_char_but_managed_entry_can_return_them(){
   for (source,code) in [
    ("main(): f64 -> 42.5.","MainFloatReturn"),
    ("main() :f64 -> 42.5.","MainFloatReturn"),
-   ("type Real = f32; main():Real -> 42.5.","MainFloatReturn"),
+   ("type Real = f32. main():Real -> 42.5.","MainFloatReturn"),
    ("main(): atom -> 'ready'.","MainAtomReturn"),
    ("main(): char -> c'x'.","MainCharReturn"),
   ]{
@@ -2594,21 +2668,21 @@ mod tests{
  #[test]
  fn nested_option_result_construction_and_pattern_binding_keep_types(){
   let source=r#"
-   fn identity(x:Option<Result<u64,bool>>)->Option<Result<u64,bool>>{
+   identity(x:Option<Result<u64,bool>>):Option<Result<u64,bool>> ->
     case x of
      Some(inner) -> begin
       case inner of
-       Ok(number) -> begin return Some(Ok(number)); end;
-       Err(reason) -> begin return Some(Err(reason)); end
+       Ok(number) -> begin return Some(Ok(number)) end;
+       Err(reason) -> begin return Some(Err(reason)) end
       end
      end;
-     None -> begin return None(); end
+     None -> begin return None() end
     end
-   }
-   fn main()->Option<Result<u64,bool>>{
-    original:Option<Result<u64,bool>>=Some(Ok(18446744073709551615));
-    return identity(original);
-   }
+   .
+   main():Option<Result<u64,bool>> ->
+    original:Option<Result<u64,bool>>=Some(Ok(18446744073709551615)),
+    return identity(original)
+   .
   "#;
   let ast=parse(source).unwrap();
   assert!(check(&ast).is_empty(),"{:?}",check(&ast));
@@ -2616,10 +2690,10 @@ mod tests{
  #[test]
  fn nested_sum_constructor_rejects_inner_payload_or_family_mismatch(){
   for source in [
-   "fn main()->Option<Result<u64,bool>>{return Some(Ok(false));}",
-   "fn main()->Option<Result<u64,bool>>{return Some(Some(7));}",
-   "fn main()->Result<Option<i64>,bool>{return Err(7);}",
-   "fn main()->Option<Result<u64,bool>>{return Ok(7);}",
+   "main():Option<Result<u64,bool>> -> return Some(Ok(false)).",
+   "main():Option<Result<u64,bool>> -> return Some(Some(7)).",
+   "main():Result<Option<i64>,bool> -> return Err(7).",
+   "main():Option<Result<u64,bool>> -> return Ok(7).",
   ]{
    let ast=parse(source).unwrap();
    assert!(!check(&ast).is_empty(),"{source}");
@@ -2627,31 +2701,31 @@ mod tests{
  }
  #[test]
  fn full_width_u64_match_patterns_are_typed_and_deduplicated(){
-  let ok=parse("fn main(x:u64)->u64{case x of 18446744073709551615 -> begin return 1; end; _ -> begin return 0; end end}").unwrap();
+  let ok=parse("main(x:u64):u64 -> case x of 18446744073709551615 -> begin return 1 end; _ -> begin return 0 end end.").unwrap();
   assert!(check(&ok).is_empty());
-  let bad=parse("fn main(x:i64)->i64{case x of 18446744073709551615 -> begin return 1; end; _ -> begin return 0; end end}").unwrap();
+  let bad=parse("main(x:i64):i64 -> case x of 18446744073709551615 -> begin return 1 end; _ -> begin return 0 end end.").unwrap();
   assert!(!check(&bad).is_empty());
-  let dupe=parse("fn main(x:u64)->u64{case x of 18446744073709551615 -> begin return 1; end; 18446744073709551615 -> begin return 2; end; _ -> begin return 0; end end}").unwrap();
+  let dupe=parse("main(x:u64):u64 -> case x of 18446744073709551615 -> begin return 1 end; 18446744073709551615 -> begin return 2 end; _ -> begin return 0 end end.").unwrap();
   assert!(!check(&dupe).is_empty());
  }
  #[test]
  fn full_width_u64_is_typed_unsigned_and_rejects_signed_returns(){
-  let accepted=parse("fn main()->u64{return 18446744073709551615;}").unwrap();
+  let accepted=parse("main():u64 -> return 18446744073709551615.").unwrap();
   assert!(check(&accepted).is_empty());
-  let rejected=parse("fn main()->i64{return 18446744073709551615;}").unwrap();
+  let rejected=parse("main():i64 -> return 18446744073709551615.").unwrap();
   assert!(!check(&rejected).is_empty());
  }
 
  #[test]
  fn allows_u64_arithmetic_with_unsigned_literal(){
-  let ast=parse("actor Account { state { balance:u64 = 50 } on Add(delta:u64)->u64 { state.balance += 1; state.balance += delta; return state.balance; } }").unwrap();
+  let ast=parse("actor Account { state { balance:u64 = 50 } Add(delta:u64):u64 -> state.balance += 1, state.balance += delta, return state.balance . }").unwrap();
   assert!(check(&ast).is_empty());
  }
  #[test]
  fn actor_versions_and_stable_ids_are_semantically_checked(){
-  let valid=parse("actor A version 2 { state { n:u64=0, active:bool=true } on Read()->u64 { return state.n; } code_change(1, old) -> old. }").unwrap();
+  let valid=parse("actor A version 2 { state { n:u64=0, active:bool=true } Read():u64 -> return state.n . code_change(1, old) -> old. }").unwrap();
   assert!(check(&valid).is_empty());
-  let mut duplicate=parse("actor A version 2 { state { n:u64=0, m:u64=0 } on Read() {} on Write() {} code_change(1, old) -> old. }").unwrap();
+  let mut duplicate=parse("actor A version 2 { state { n:u64=0, m:u64=0 } Read() -> {}. Write() -> {}. code_change(1, old) -> old. }").unwrap();
   let Item::Actor(actor)=&mut duplicate.items[0]else{panic!("expected Actor");};
   actor.state[1].id=actor.state[0].id;
   actor.handlers[1].message_id=actor.handlers[0].message_id;
@@ -2664,21 +2738,21 @@ mod tests{
  #[test]
  fn typed_sum_assignment_uses_lhs_context_and_checks_compound_ops(){
   let valid=parse(r#"
-   fn main()->Option<i64>{
-    count:i64=0;
-    maybe:Option<i64>=None();
-    if true -> begin count+=1;maybe=Some(count); end;
-     _ -> begin count=2;maybe=None(); end end
-    return maybe;
-   }
+   main():Option<i64> ->
+    count:i64=0,
+    maybe:Option<i64>=None(),
+    if true -> begin count+=1,maybe=Some(count) end;
+     _ -> begin count=2,maybe=None() end end,
+    return maybe
+   .
   "#).unwrap();
   assert!(check(&valid).is_empty());
   let invalid=parse(r#"
-   fn main()->Option<i64>{
-    maybe:Option<i64>=None();
-    maybe+=Some(3);
-    return maybe;
-   }
+   main():Option<i64> ->
+    maybe:Option<i64>=None(),
+    maybe+=Some(3),
+    return maybe
+   .
   "#).unwrap();
   assert!(check(&invalid).iter().any(|d|
    d.code=="CompoundAssignmentType"));
@@ -2686,54 +2760,54 @@ mod tests{
  #[test]
  fn direct_sum_constructor_match_infers_only_declared_return_family(){
   let valid=parse(r#"
-   fn choose()->Option<i64>{
+   choose():Option<i64> ->
     case (Some(4)) of
-     Some(value) -> begin return Some(value+1); end;
-     None -> begin return None(); end
+     Some(value) -> begin return Some(value+1) end;
+     None -> begin return None() end
     end
-   }
-   fn fail()->Result<i64,bool>{
+   .
+   fail():Result<i64,bool> ->
     case Err(false) of
-     Ok(value) -> begin return Ok(value); end;
-     Err(reason) -> begin return Err(reason); end
+     Ok(value) -> begin return Ok(value) end;
+     Err(reason) -> begin return Err(reason) end
     end
-   }
+   .
   "#).unwrap();
   assert!(check(&valid).is_empty());
   let ambiguous=parse(r#"
-   fn main()->i64{
+   main():i64 ->
     case Some(7) of
-     Some(value) -> begin return value; end;
-     None -> begin return 0; end
+     Some(value) -> begin return value end;
+     None -> begin return 0 end
     end
-   }
+   .
   "#).unwrap();
   assert!(check(&ambiguous).iter().any(|d|d.code=="VariantContext"));
   let wrong=parse(r#"
-   fn f()->Result<i64,bool>{
+   f():Result<i64,bool> ->
     case Some(5) of
-     Ok(value) -> begin return Ok(value); end;
-     Err(value) -> begin return Err(value); end
+     Ok(value) -> begin return Ok(value) end;
+     Err(value) -> begin return Err(value) end
     end
-   }
+   .
   "#).unwrap();
   assert!(check(&wrong).iter().any(|d|d.code=="VariantContext"));
  }
  #[test]
  fn match_exhaustiveness_type_and_unreachable_diagnostics(){
-  let good=parse("fn choose(v:bool)->i64 { case v of true -> begin return 1; end; false -> begin return 2; end end }").unwrap();
+  let good=parse("choose(v:bool):i64 -> case v of true -> begin return 1 end; false -> begin return 2 end end .").unwrap();
   assert!(check(&good).is_empty());
-  let incomplete=parse("fn choose(v:i64) { case v of 1 -> begin return; end end }").unwrap();
+  let incomplete=parse("choose(v:i64) -> case v of 1 -> begin return end end .").unwrap();
   assert!(check(&incomplete).iter().any(|d|d.code=="NonExhaustiveMatch"));
-  let duplicate=parse("fn choose(v:bool) { case v of true -> begin return; end; true -> begin return; end; _ -> begin return; end end }").unwrap();
+  let duplicate=parse("choose(v:bool) -> case v of true -> begin return end; true -> begin return end; _ -> begin return end end .").unwrap();
   assert!(check(&duplicate).iter().any(|d|d.code=="UnreachablePattern"));
-  let mismatch=parse("fn choose(v:u64) { case v of -1 -> begin return; end; _ -> begin return; end end }").unwrap();
+  let mismatch=parse("choose(v:u64) -> case v of -1 -> begin return end; _ -> begin return end end .").unwrap();
   assert!(check(&mismatch).iter().any(|d|d.code=="PatternTypeMismatch"));
  }
  #[test]
  fn option_result_constructors_and_try_have_distinct_hir_types(){
   let valid=celc_parser::parse(
-   "fn maybe(flag:bool)->Option<i64>{if flag -> begin return Some(7); end; _ -> begin return None(); end end }     fn calc(flag:bool)->Result<i64,bool>{return Ok(9);}     fn use_maybe()->Option<i64>{n:i64=maybe(true)?;return Some(n);}     fn use_result()->Result<i64,bool>{n:i64=calc(true)?;return Ok(n);}"
+   "maybe(flag:bool):Option<i64> -> if flag -> begin return Some(7) end; _ -> begin return None() end end .     calc(flag:bool):Result<i64,bool> -> return Ok(9).     use_maybe():Option<i64> -> n:i64=maybe(true)?,return Some(n).     use_result():Result<i64,bool> -> n:i64=calc(true)?,return Ok(n)."
   ).unwrap();
   let errors=check(&valid);
   assert!(errors.is_empty(),"unexpected sum diagnostics: {errors:?}");
@@ -2741,9 +2815,9 @@ mod tests{
  #[test]
  fn asynchronous_actor_sum_effects_fail_explicitly_before_native_lowering(){
   for source in [
-   "async fn task()->Result<i64,bool>{return Ok(4);}",
-   "actor A { state {} on Get()->Option<i64>{return None();} }",
-   "actor A { state {} async on Get()->Result<i64,bool>{return Ok(3);} }",
+   "async task():Result<i64,bool> -> return Ok(4).",
+   "actor A { state {} Get():Option<i64> -> return None(). }",
+   "actor A { state {} async Get():Result<i64,bool> -> return Ok(3). }",
   ]{
    let ast=parse(source).unwrap();
    assert!(check(&ast).iter().any(|d|d.code=="SumBackendUnsupported"),
@@ -2753,22 +2827,20 @@ mod tests{
  #[test]
  fn sum_constructors_are_not_shadowable_functions(){
   let ast=parse(
-   "fn Some(n:i64)->i64{return n;} fn main()->i64{return Some(7);}"
+   "Some(n:i64):i64 -> return n. main():i64 -> return Some(7)."
   ).unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="ReservedConstructor"));
  }
  #[test]
  fn sum_constructor_arguments_use_known_function_parameter_types(){
   let ast=parse(
-   "fn forward(value:Option<i64>)->Option<i64>{return value;} \
-    fn main()->Option<i64>{return forward(Some(7));}"
+   "forward(value:Option<i64>):Option<i64> -> return value. main():Option<i64> -> return forward(Some(7))."
   ).unwrap();
   let diagnostics=check(&ast);
   assert!(diagnostics.is_empty(),
    "tagged actual should inherit formal type: {diagnostics:?}");
   let bad=parse(
-   "fn forward(value:Result<i64,bool>)->Result<i64,bool>{return value;} \
-    fn main()->Result<i64,bool>{return forward(Some(7));}"
+   "forward(value:Result<i64,bool>):Result<i64,bool> -> return value. main():Result<i64,bool> -> return forward(Some(7))."
   ).unwrap();
   assert!(!check(&bad).is_empty(),
    "wrong tagged constructor family must be rejected");
@@ -2776,7 +2848,7 @@ mod tests{
  #[test]
  fn nested_variant_propagation_infers_enclosing_sum_family(){
   let ast=parse(
-   "fn value()->Option<i64>{x:i64=Some(9)?;return Some(x);}     fn error()->Result<i64,bool>{x:i64=Ok(7)?;return Ok(x);}"
+   "value():Option<i64> -> x:i64=Some(9)?,return Some(x).     error():Result<i64,bool> -> x:i64=Ok(7)?,return Ok(x)."
   ).unwrap();
   let d=check(&ast);
   assert!(d.is_empty(),"variant propagation: {d:?}");
@@ -2784,7 +2856,7 @@ mod tests{
  #[test]
  fn contextual_constructors_work_inside_groups_and_nested_sum_values(){
   let ast=celc_parser::parse(
-   "fn outer()->Option<Result<i64,bool>>{return (Some(Ok(7)));}     fn no_value()->Option<i64>{return (None());}     fn error()->Result<i64,bool>{return (Err(true));}"
+   "outer():Option<Result<i64,bool>> -> return (Some(Ok(7))).     no_value():Option<i64> -> return (None()).     error():Result<i64,bool> -> return (Err(true))."
   ).unwrap();
   let errors=check(&ast);
   assert!(errors.is_empty(),"nested tagged types: {errors:?}");
@@ -2792,17 +2864,17 @@ mod tests{
  #[test]
  fn try_rejects_mismatched_error_types_and_unwrapped_scalar(){
   let cases=[
-   ("fn a()->Result<i64,bool>{return Ok(1);} fn b()->Result<i64,i64>{n:i64=a()?;return Ok(n);}",
+   ("a():Result<i64,bool> -> return Ok(1). b():Result<i64,i64> -> n:i64=a()?,return Ok(n).",
      "TryErrorType"),
-   ("fn a()->i64{return 1;} fn b()->Result<i64,bool>{return Ok(a()?);}",
+   ("a():i64 -> return 1. b():Result<i64,bool> -> return Ok(a()?).",
      "TryOperand"),
-   ("fn a()->Result<i64,bool>{return Ok(1);} fn b()->i64{return a()?;}",
+   ("a():Result<i64,bool> -> return Ok(1). b():i64 -> return a()?.",
      "TryReturn"),
-   ("fn a()->Option<i64>{return Some(true);}",
+   ("a():Option<i64> -> return Some(true).",
      "TypeMismatch"),
-   ("fn a()->Result<i64,bool>{return None();}",
+   ("a():Result<i64,bool> -> return None().",
      "VariantContext"),
-   ("fn a()->Option{return None();}",
+   ("a():Option -> return None().",
      "TypeArity"),
   ];
   for (source,expected) in cases{
@@ -2815,22 +2887,22 @@ mod tests{
  #[test]
  fn hir_rejects_unlinked_imports(){
   let ast=parse(
-   "module app.main; import app.math; fn main()->i64{return 1;}"
+   "module app.main. import app.math. main():i64 -> return 1."
   ).unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="UnlinkedImports"));
  }
  #[test]
  fn hir_rejects_unspecialized_generic_templates(){
-  let raw=parse("fn id<T>(x:T)->T{return x;} fn main()->i64{return id(5);}")
+  let raw=parse("id<T>(x:T):T -> return x. main():i64 -> return id(5).")
    .unwrap();
   assert!(check(&raw).iter().any(|d|d.code=="GenericNotSpecialized"));
  }
  #[test]
  fn nonunit_return_is_required_on_every_control_flow_path(){
   let accepted=[
-   "fn f(b:bool)->i64 { if b  -> begin  return 1;  end;   _ -> begin  return 2;  end end  }",
-   "fn f(b:bool)->i64 { case b of true -> begin return 1; end; false -> begin return 2; end end }",
-   "fn f(v:i64)->i64 { case v of 1 -> begin return 1; end; _ -> begin return 2; end end }",
+   "f(b:bool):i64 -> if b  -> begin  return 1  end;   _ -> begin  return 2  end end  .",
+   "f(b:bool):i64 -> case b of true -> begin return 1 end; false -> begin return 2 end end .",
+   "f(v:i64):i64 -> case v of 1 -> begin return 1 end; _ -> begin return 2 end end .",
   ];
   for source in accepted{
    let program=parse(source).unwrap();
@@ -2838,10 +2910,10 @@ mod tests{
     "all-path return was rejected: {source}");
   }
   let rejected=[
-   "fn f(b:bool)->i64 { if b  -> begin  return 1;  end end  }",
-   "fn f(v:i64)->i64 { case v of 1 -> begin return 1; end; _ -> begin x=2; end end }",
-   "fn f(b:bool)->i64 { while b { return 1 } }",
-   "fn f()->i64 { n:i64=3; }",
+   "f(b:bool):i64 -> if b  -> begin  return 1  end end  .",
+   "f(v:i64):i64 -> case v of 1 -> begin return 1 end; _ -> begin x=2 end end .",
+   "f(b:bool):i64 -> while b { return 1 } .",
+   "f():i64 -> n:i64=3 .",
   ];
   for source in rejected{
    let program=parse(source).unwrap();
@@ -2851,13 +2923,13 @@ mod tests{
  }
  #[test]
  fn hir_validates_sum_match_exhaustiveness_and_binding_scope(){
-  let source="fn f(input:Result<i64,bool>)->Result<i64,bool>{case input of Ok(n) -> begin return Ok(n+1); end; Err(e) -> begin return Err(e); end end}";
+  let source="f(input:Result<i64,bool>):Result<i64,bool> -> case input of Ok(n) -> begin return Ok(n+1) end; Err(e) -> begin return Err(e) end end.";
   let diagnostics=check(&parse(source).unwrap());
   assert!(diagnostics.is_empty(),"valid variant match: {diagnostics:?}");
   let bad=[
-   ("fn f(x:Option<i64>)->Option<i64>{case x of Some(n) -> begin return Some(n); end end}","NonExhaustiveMatch"),
-   ("fn f(x:Option<i64>)->Option<i64>{case x of Err(n) -> begin return None(); end; _ -> begin return None(); end end}","PatternTypeMismatch"),
-   ("fn f(x:Option<i64>)->Option<i64>{case x of Some(n) -> begin return Some(n); end; None() -> begin return None(); end end return Some(n);}","UnknownVariable"),
+   ("f(x:Option<i64>):Option<i64> -> case x of Some(n) -> begin return Some(n) end end.","NonExhaustiveMatch"),
+   ("f(x:Option<i64>):Option<i64> -> case x of Err(n) -> begin return None() end; _ -> begin return None() end end.","PatternTypeMismatch"),
+   ("f(x:Option<i64>):Option<i64> -> case x of Some(n) -> begin return Some(n) end; None() -> begin return None() end end, return Some(n).","UnknownVariable"),
   ];
   for (src,_expected) in bad{
    assert!(!check(&parse(src).unwrap()).is_empty(),"bad pattern accepted: {src}");
@@ -2866,20 +2938,18 @@ mod tests{
  #[test]
  fn variant_payload_wildcard_is_not_an_accessible_binding(){
   let source=
-   "fn f(v:Result<i64,bool>)->Result<i64,bool>{ \
-    case v of Ok(_) -> begin return Ok(1); end; Err(_) -> begin return Err(false); end end}";
+   "f(v:Result<i64,bool>):Result<i64,bool> -> case v of Ok(_) -> begin return Ok(1) end; Err(_) -> begin return Err(false) end end.";
   assert!(check(&parse(source).unwrap()).is_empty());
   let wrong=
-   "fn f(v:Option<i64>)->Option<i64>{ \
-    case v of Some(_) -> begin return Some(_); end; None -> begin return None(); end end}";
+   "f(v:Option<i64>):Option<i64> -> case v of Some(_) -> begin return Some(_) end; None -> begin return None() end end.";
   assert!(!check(&parse(wrong).unwrap()).is_empty());
  }
  #[test]
  fn match_rejects_redundant_boolean_and_sum_wildcards(){
   for source in [
-   "fn f(x:bool)->i64{case x of true -> begin return 1; end; false -> begin return 2; end; _ -> begin return 3; end end}",
-   "fn f(x:Option<i64>)->i64{case x of Some(n) -> begin return n; end; None() -> begin return 0; end; _ -> begin return 9; end end}",
-   "fn f(x:Result<i64,bool>)->i64{case x of Err(e) -> begin return 0; end; Ok(n) -> begin return n; end; _ -> begin return 9; end end}",
+   "f(x:bool):i64 -> case x of true -> begin return 1 end; false -> begin return 2 end; _ -> begin return 3 end end.",
+   "f(x:Option<i64>):i64 -> case x of Some(n) -> begin return n end; None() -> begin return 0 end; _ -> begin return 9 end end.",
+   "f(x:Result<i64,bool>):i64 -> case x of Err(e) -> begin return 0 end; Ok(n) -> begin return n end; _ -> begin return 9 end end.",
   ]{
    let d=check(&parse(source).unwrap());
    assert!(d.iter().any(|d|d.code=="UnreachablePattern"),"{d:?}");
@@ -2887,31 +2957,31 @@ mod tests{
  }
  #[test]
  fn invalid_variant_arm_does_not_inherit_previous_binding(){
-  let src="fn f(x:Option<i64>)->i64{case x of Some(n) -> begin return n; end; Err(e) -> begin return n; end; _ -> begin return 0; end end}";
+  let src="f(x:Option<i64>):i64 -> case x of Some(n) -> begin return n end; Err(e) -> begin return n end; _ -> begin return 0 end end.";
   let d=check(&parse(src).unwrap());
   assert!(!d.is_empty(),"invalid branch unexpectedly passed HIR");
  }
  #[test]
  fn break_continue_require_enclosing_loop_scope(){
   for source in [
-   "fn main()->i64{break;return 0;}",
-   "fn main()->i64{continue;return 0;}",
-   "fn main()->i64{if true -> begin break; end end return 0;}"
+   "main():i64 -> break,return 0.",
+   "main():i64 -> continue,return 0.",
+   "main():i64 -> if true -> begin break end end, return 0."
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|diagnostic|
     diagnostic.code=="LoopControlOutsideLoop"),"{diagnostics:?}");
   }
   let valid=parse(r#"
-   fn main()->i64{
-    x:i64=0;
+   main():i64 ->
+    x:i64=0,
     while x<5{
-     if x==1 -> begin continue; end end,
+     if x==1 -> begin continue end end,
      while x<3{break},
      break
-    }
-    return 1;
-   }
+    },
+    return 1
+   .
   "#).unwrap();
   assert!(!check(&valid).iter().any(|diagnostic|
    diagnostic.code=="LoopControlOutsideLoop"));
@@ -2919,9 +2989,9 @@ mod tests{
  #[test]
  fn print_accepts_one_string_literal_or_typed_value(){
   let ast=parse(r#"
-   fn emit(value:String){print(value);}
-   fn text()->String{return "returned";}
-   fn main(){print("literal");emit("forwarded");print(text());}
+   emit(value:String) -> print(value).
+   text():String -> return "returned".
+   main() -> print("literal"),emit("forwarded"),print(text()).
   "#).unwrap();
   let diagnostics=check(&ast);
   assert!(diagnostics.is_empty(),"valid print calls: {diagnostics:?}");
@@ -2929,8 +2999,8 @@ mod tests{
  #[test]
  fn print_rejects_missing_or_extra_arguments(){
   for source in [
-   "fn main(){print();}",
-   "fn main(){print(\"first\",\"second\");}",
+   "main() -> print().",
+   "main() -> print(\"first\",\"second\").",
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="ArgumentCount"),
@@ -2940,10 +3010,10 @@ mod tests{
  #[test]
  fn print_rejects_non_string_literals_and_parameters(){
   for source in [
-   "fn main(){print(1);}",
-   "fn main(){print(true);}",
-   "fn emit(value:u64){print(value);}",
-   "fn emit(value:Option<i64>){print(value);}",
+   "main() -> print(1).",
+   "main() -> print(true).",
+   "emit(value:u64) -> print(value).",
+   "emit(value:Option<i64>) -> print(value).",
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="TypeMismatch"),
@@ -2953,7 +3023,7 @@ mod tests{
  #[test]
  fn invalid_print_arity_still_checks_every_argument(){
   let diagnostics=check(&parse(
-   "fn main(){print(\"first\",missing);}"
+   "main() -> print(\"first\",missing)."
   ).unwrap());
   assert!(diagnostics.iter().any(|d|d.code=="ArgumentCount"),
    "missing print arity diagnostic: {diagnostics:?}");
@@ -2962,7 +3032,7 @@ mod tests{
  }
  #[test]
  fn async_shell_inference_keeps_parameters_and_root_await_bindings() {
-  let ast=parse("async fn advance(value:i64)->i64{return value+1;} async fn entry(saved:i64){next=await advance(saved); {hidden:i64=9;} next}").unwrap();
+  let ast=parse("async advance(value:i64):i64 -> return value+1. async entry(saved:i64) -> next=await advance(saved), {hidden:i64=9}, next.").unwrap();
   assert!(infer_shell(&ast,"entry").is_err());
   let (result,bindings)=infer_async_shell(&ast,"entry").unwrap();
   assert_eq!(result.unwrap().name,"i64");
@@ -2971,27 +3041,27 @@ mod tests{
  }
  #[test]
  fn async_shell_inference_handles_unit_await_and_rejects_generic_entry() {
-  let ast=parse("async fn pause(){} async fn entry(saved:String){await pause();}").unwrap();
+  let ast=parse("async pause() -> {}. async entry(saved:String) -> await pause().").unwrap();
   let (result,bindings)=infer_async_shell(&ast,"entry").unwrap();
   assert!(result.is_none());
   assert_eq!(bindings.len(),1);
   assert_eq!(bindings[0].name,"saved");
   assert_eq!(bindings[0].ty.name,"String");
-  let generic=parse("async fn entry<T>(saved:T){saved}").unwrap();
+  let generic=parse("async entry<T>(saved:T) -> saved.").unwrap();
   assert!(infer_async_shell(&generic,"entry").is_err());
  }
  #[test]
  fn async_local_inference_preserves_types_scopes_and_original_source() {
   let ast=parse(r#"
    struct Message { text:String }
-   async fn get()->Result<Message,String>{return Err("unavailable");}
-   async fn entry(value:u64)->Result<Message,String>{
-    count=value+1;
-    explicit:Option<u64>=Some(count);
-    {hidden=true;}
-    answer=await get();
-    return answer;
-   }
+   async get():Result<Message,String> -> return Err("unavailable").
+   async entry(value:u64):Result<Message,String> ->
+    count=value+1,
+    explicit:Option<u64>=Some(count),
+    {hidden=true},
+    answer=await get(),
+    return answer
+   .
   "#).unwrap();
   let inferred=infer_async_locals(&ast,"entry").unwrap();
   let Statement::Let{ty:Some(count),..}=&inferred.body[0] else{panic!()};
@@ -3009,12 +3079,12 @@ mod tests{
  }
  #[test]
  fn structured_async_inference_keeps_sibling_scopes_independent(){
-  let ast=parse(r#"async fn entry(flag:bool)->i64{
-   answer=0;
-   if flag -> begin local=1;answer=local; end; _ -> begin local="text";print(local); end end
-   for item in [1,2]{nested=item+1,answer+=nested}
-   return answer;
-  }"#).unwrap();
+  let ast=parse(r#"async entry(flag:bool):i64 ->
+   answer=0,
+   if flag -> begin local=1,answer=local end; _ -> begin local="text",print(local) end end,
+   for item in [1,2]{nested=item+1,answer+=nested},
+   return answer
+  ."#).unwrap();
   let inferred=infer_async_body(&ast,"entry").unwrap();
   let Statement::If{then_body,else_body,..}=&inferred.body[1] else{panic!()};
   let Statement::Let{ty:Some(yes),..}=&then_body[0] else{panic!()};
@@ -3026,22 +3096,22 @@ mod tests{
  #[test]
  fn async_local_inference_keeps_prefix_return_and_scope_errors() {
   for source in [
-   "async fn entry()->i64{broken=missing;return 1;}",
-   "async fn entry()->i64{broken:bool=1;return 1;}",
-   "async fn entry(value:i64)->i64{value:bool=false;return value;}",
-   "async fn entry()->i64{if true -> begin return false; end end return 1;}",
-   "async fn entry()->i64{{hidden=1;}return hidden;}",
-   "async fn entry()->i64{contextual=None();return 1;}",
-   "async fn entry()->i64{value=1;}",
-   "fn entry()->i64{1}",
-   "async fn entry<T>(value:T)->T{value}",
+   "async entry():i64 -> broken=missing,return 1.",
+   "async entry():i64 -> broken:bool=1,return 1.",
+   "async entry(value:i64):i64 -> value:bool=false,return value.",
+   "async entry():i64 -> if true -> begin return false end end, return 1.",
+   "async entry():i64 -> {hidden=1},return hidden.",
+   "async entry():i64 -> contextual=None(),return 1.",
+   "async entry():i64 -> value=1.",
+   "entry():i64 -> 1.",
+   "async entry<T>(value:T):T -> value.",
   ]{
    assert!(infer_async_locals(&parse(source).unwrap(),"entry").is_err(),"{source}");
   }
  }
  #[test]
  fn rejects_type_error(){
-  let ast=parse("fn main() -> i64 { n: bool = 5; return 3; }").unwrap();
+  let ast=parse("main(): i64 -> n: bool = 5, return 3 .").unwrap();
   assert!(check(&ast).iter().any(|e|e.code=="TypeMismatch"));
  }
 }
@@ -3052,14 +3122,14 @@ mod large_dynamic_element_tests {
  use celc_parser::parse;
  #[test]
  fn vec_and_map_accept_values_beyond_256_bytes(){
-  let source="struct Large{data:[i64;64]} struct Containers{items:Vec<Large>,table:Map<u64,Large>} fn use_large(items:Vec<Large>,table:Map<u64,Large>){}";
+  let source="struct Large{data:[i64;64]} struct Containers{items:Vec<Large>,table:Map<u64,Large>} use_large(items:Vec<Large>,table:Map<u64,Large>) -> {}.";
   let errors=check(&parse(source).unwrap());
   assert!(errors.is_empty(),"{errors:?}");
  }
 
  #[test]
  fn type_diagnostics_include_line_column_and_surface_type_names(){
-  let source="fn main() -> i64 {\n    x: i64 = true;\n    return x;\n}\n";
+  let source="main(): i64 ->\n    x: i64 = true,\n    return x\n.\n";
   let ast=parse(source).unwrap();
   let errors=check(&ast);
   assert!(!errors.is_empty());

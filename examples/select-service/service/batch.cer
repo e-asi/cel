@@ -1,5 +1,5 @@
-module service.batch;
-import protocol.transform;
+module service.batch.
+import protocol.transform.
 
 struct Route{decode:Fn<String,Result<Json,String>>}
 // The parameter deliberately shares an imported function's name. It is a
@@ -7,7 +7,7 @@ struct Route{decode:Fn<String,Result<Json,String>>}
 parse_all<T>(parse:Fn<String,Result<T,String>>,texts:Vec<String>): Result<Vec<T>,String> ->
     Ok([parse(text)?||text<-texts]).
 actor BatchStore{
-    state{documents:Vec<Json>=vec_new() render:Fn<Json,Binary>=fn_ref(encode)}
+    state{documents:Vec<Json>=vec_new(), render:Fn<Json,Binary>=fn_ref(encode)}
     Add(texts:Vec<String>): Result<Json,String> ->
         route:Route=Route{decode:parser()},
         // Collect successfully before publishing the batch to Actor state.

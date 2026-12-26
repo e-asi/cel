@@ -1,6 +1,6 @@
 //! 单元测试断言与属性测试辅助模块。
 module test.
-import io_lib;
+import io_lib.
 export_all.
 
 format_failure(msg: String, detail: String): String ->
@@ -95,14 +95,14 @@ assert_err<T, E>(res: Result<T, E>, msg: String): Result<bool, String> ->
 
 /// 确定性属性测试辅助：基于线性同余生成器在 `[min_val, max_val]` 内生成 `trials` 个 `i64` 样本验证谓词。
 /// 失败时返回包含种子与反例值的结构化 `Err`（种子预先取模防止乘法溢出，大跨度区间防减法溢出）。
-fn for_all_i64(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64, bool>, msg: String) -> Result<bool, String> {
+for_all_i64(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64, bool>, msg: String): Result<bool, String> ->
     span: i64 = if max_val < min_val -> 1;
         min_val < 0 andalso max_val > 9223372036854775806 + min_val -> 2147483647;
         _ -> (max_val - min_val) + 1
-    end;
-    rng0: i64 = seed % 2147483647;
-    rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end;
-    i: i64 = 0;
+    end,
+    rng0: i64 = seed % 2147483647,
+    rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end,
+    i: i64 = 0,
     while i < trials {
         rng = ((rng * 1103515245) + 12345) % 2147483647,
         pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end,
@@ -114,17 +114,17 @@ fn for_all_i64(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64,
             ))
         end,
         i = i + 1
-    }
-    return Ok(true);
-}
+    },
+    return Ok(true)
+.
 
 /// 二分收缩器：将失败的 `i64` 反例向 `target`（默认 0 或 `min_val`）收缩到最小失败样本。
-fn shrink_i64(failing: i64, min_val: i64, prop: Fn<i64, bool>) -> i64 {
-    target: i64 = if min_val <= 0 andalso failing >= 0 -> 0; _ -> min_val end;
-    best: i64 = failing;
-    lo: i64 = target;
-    hi: i64 = failing;
-    steps: i64 = 0;
+shrink_i64(failing: i64, min_val: i64, prop: Fn<i64, bool>): i64 ->
+    target: i64 = if min_val <= 0 andalso failing >= 0 -> 0; _ -> min_val end,
+    best: i64 = failing,
+    lo: i64 = target,
+    hi: i64 = failing,
+    steps: i64 = 0,
     while steps < 64 andalso lo != hi {
         mid: i64 = lo + ((hi - lo) / 2),
         if mid == lo orelse mid == hi ->
@@ -137,22 +137,22 @@ fn shrink_i64(failing: i64, min_val: i64, prop: Fn<i64, bool>) -> i64 {
             lo = mid
         end,
         steps = steps + 1
-    }
+    },
     if not prop(lo) ->
         best = lo
-    end;
-    return best;
-}
+    end,
+    return best
+.
 
 /// 带自动收缩的属性测试：发现反例后先调用 `shrink_i64` 收缩到最小反例再报告。
-fn for_all_i64_shrink(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64, bool>, msg: String) -> Result<bool, String> {
+for_all_i64_shrink(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: Fn<i64, bool>, msg: String): Result<bool, String> ->
     span: i64 = if max_val < min_val -> 1;
         min_val < 0 andalso max_val > 9223372036854775806 + min_val -> 2147483647;
         _ -> (max_val - min_val) + 1
-    end;
-    rng0: i64 = seed % 2147483647;
-    rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end;
-    i: i64 = 0;
+    end,
+    rng0: i64 = seed % 2147483647,
+    rng: i64 = if rng0 < 0 -> rng0 + 2147483647; _ -> rng0 end,
+    i: i64 = 0,
     while i < trials {
         rng = ((rng * 1103515245) + 12345) % 2147483647,
         pos: i64 = if rng < 0 -> rng + 2147483647; _ -> rng end,
@@ -181,19 +181,19 @@ fn for_all_i64_shrink(seed: i64, trials: i64, min_val: i64, max_val: i64, prop: 
             ))
         end,
         i = i + 1
-    }
-    return Ok(true);
-}
+    },
+    return Ok(true)
+.
 
 /// 快照比对断言：逐行对比文本并在首个差异行给出结构化 diff。
-fn assert_snapshot(actual: String, expected: String, name: String) -> Result<bool, String> {
+assert_snapshot(actual: String, expected: String, name: String): Result<bool, String> ->
     if actual == expected ->
         return Ok(true)
-    end;
-    a_lines: Vec<String> = std::text::split(actual, "\n", 'all');
-    e_lines: Vec<String> = std::text::split(expected, "\n", 'all');
-    max_len: u64 = if len(a_lines) > len(e_lines) -> len(a_lines); _ -> len(e_lines) end;
-    idx: u64 = 0;
+    end,
+    a_lines: Vec<String> = std::text::split(actual, "\n", 'all'),
+    e_lines: Vec<String> = std::text::split(expected, "\n", 'all'),
+    max_len: u64 = if len(a_lines) > len(e_lines) -> len(a_lines); _ -> len(e_lines) end,
+    idx: u64 = 0,
     while idx < max_len {
         a_line: String = if idx < len(a_lines) -> clone(a_lines[idx]); _ -> "<EOF>" end,
         e_line: String = if idx < len(e_lines) -> clone(e_lines[idx]); _ -> "<EOF>" end,
@@ -204,6 +204,6 @@ fn assert_snapshot(actual: String, expected: String, name: String) -> Result<boo
             ))
         end,
         idx += 1
-    }
-    return Err(format_failure("snapshot mismatch: ${name}", "content differs"));
-}
+    },
+    return Err(format_failure("snapshot mismatch: ${name}", "content differs"))
+.

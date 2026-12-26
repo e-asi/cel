@@ -1,4 +1,4 @@
-module service.shared_counter;
+module service.shared_counter.
 export [new_counter/1, increment/2, counter_value/1, close_counter/1].
 
 new_counter(initial: u64): Result<u64, String> ->

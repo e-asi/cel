@@ -1080,46 +1080,46 @@ mod tests {
     fn catalog_upgrade_prebuild_validates_compatibility_and_refreshes_routes() {
         let v1_src = r#"
 actor Counter {
-    state { count: u64 = 0; }
-    on Bump(delta: u64) -> u64 {
-        state.count += delta;
-        return state.count;
-    }
+    state { count: u64 = 0 }
+    Bump(delta: u64): u64 ->
+        state.count += delta,
+        return state.count
+    .
 }
 actor Client {
     state {}
-    on Run(c: ActorRef<Counter>) -> u64 {
-        send(c, Counter::Bump(1));
-        return call(c, Counter::Bump(2));
-    }
+    Run(c: ActorRef<Counter>): u64 ->
+        send(c, Counter::Bump(1)),
+        return call(c, Counter::Bump(2))
+    .
 }
 "#;
         let v2_additive_src = r#"
 actor Counter {
-    state { count: u64 = 0; tag: u64 = 1; }
-    on Bump(delta: u64) -> u64 {
-        state.count += delta;
-        return state.count;
-    }
-    on Reset() -> u64 {
-        state.count = 0;
-        return 0;
-    }
+    state { count: u64 = 0, tag: u64 = 1 }
+    Bump(delta: u64): u64 ->
+        state.count += delta,
+        return state.count
+    .
+    Reset(): u64 ->
+        state.count = 0,
+        return 0
+    .
 }
 actor Client {
     state {}
-    on Run(c: ActorRef<Counter>) -> u64 {
-        send(c, Counter::Bump(1));
-        send(c, Counter::Reset());
-        _ = call(c, Counter::Bump(2));
-        return call(c, Counter::Reset());
-    }
+    Run(c: ActorRef<Counter>): u64 ->
+        send(c, Counter::Bump(1)),
+        send(c, Counter::Reset()),
+        _ = call(c, Counter::Bump(2)),
+        return call(c, Counter::Reset())
+    .
 }
 "#;
         let v2_removed_actor_src = r#"
 actor Other {
-    state { x: u64 = 0; }
-    on Ping() -> u64 { return 1; }
+    state { x: u64 = 0 }
+    Ping(): u64 -> return 1 .
 }
 "#;
 

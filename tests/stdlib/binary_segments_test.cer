@@ -74,9 +74,9 @@ test_binary_varlen_sticky_packet_stream(): bool ->
     while not done {
         case cur of
             <<0xBEEF:16/big, cmd, n:16/big, body:n/binary, rest/binary>> -> {
-                vec:push(cmds, cmd);
-                vec:push(lens, len(body));
-                cur = rest;
+                vec:push(cmds, cmd),
+                vec:push(lens, len(body)),
+                cur = rest
             };
             <<>> -> done = true;
             _ -> return false

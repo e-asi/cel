@@ -166,13 +166,13 @@ fn parse(source: &str, original: &str, declarations: bool, existing: (&[Function
     let (wrapped, offset) = if declarations {
         (source.to_owned(), 0)
     } else if ends_with_period(source) {
-        let prefix = format!("fn {ENTRY}() ->\n");
+        let prefix = format!("{ENTRY}() ->\n");
         let len = prefix.len();
         (format!("{prefix}{source}"), len)
     } else {
-        let prefix = format!("fn {ENTRY}(){{\n");
+        let prefix = format!("{ENTRY}() ->\n");
         let len = prefix.len();
-        (format!("{prefix}{source}\n}}"), len)
+        (format!("{prefix}{source}\n."), len)
     };
     let context = || SourceContext { file: "<shell>", synthetic_prefix_bytes: offset, snippet: !declarations };
     let entry = (!declarations).then_some((ENTRY, parameters));

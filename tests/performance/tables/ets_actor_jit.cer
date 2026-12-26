@@ -5,89 +5,89 @@ struct Player {
     tag: u64,
 }
 
-fn fill_rows(t: u64, n: u64) -> Result<u64, String> {
-    i: u64 = 0;
+fill_rows(t: u64, n: u64): Result<u64, String> ->
+    i: u64 = 0,
     while i < n {
         assert(ets:insert_u64_4(t, i, i, i % 8, 1)?),
         i += 1
-    }
-    return Ok(i);
-}
+    },
+    return Ok(i)
+.
 
-fn lookup_elem_loop(t: u64, n: u64) -> Result<u64, String> {
-    i: u64 = 0;
-    acc: u64 = 0;
+lookup_elem_loop(t: u64, n: u64): Result<u64, String> ->
+    i: u64 = 0,
+    acc: u64 = 0,
     while i < n {
         case ets:lookup_element_u64(t, i, #Player.score)? of
-            Some(v) -> begin acc += v; end;
-            None -> begin return Err("missing"); end
+            Some(v) -> begin acc += v end;
+            None -> begin return Err("missing") end
         end,
         i += 1
-    }
-    return Ok(acc);
-}
+    },
+    return Ok(acc)
+.
 
-fn update_counter_loop(t: u64, n: u64, modulo: u64) -> Result<i64, String> {
-    i: u64 = 0;
-    last: i64 = 0;
+update_counter_loop(t: u64, n: u64, modulo: u64): Result<i64, String> ->
+    i: u64 = 0,
+    last: i64 = 0,
     while i < n {
         last = ets:update_counter_u64(t, i % modulo, #Player.score, 1)?,
         i += 1
-    }
-    return Ok(last);
-}
+    },
+    return Ok(last)
+.
 
-fn update_elem_loop(t: u64, n: u64) -> Result<u64, String> {
-    i: u64 = 0;
+update_elem_loop(t: u64, n: u64): Result<u64, String> ->
+    i: u64 = 0,
     while i < n {
         assert(ets:update_element_u64(t, i, #Player.kills, i + 1)?),
         i += 1
-    }
-    return Ok(i);
-}
+    },
+    return Ok(i)
+.
 
-fn member_loop(t: u64, n: u64) -> Result<u64, String> {
-    i: u64 = 0;
-    hits: u64 = 0;
+member_loop(t: u64, n: u64): Result<u64, String> ->
+    i: u64 = 0,
+    hits: u64 = 0,
     while i < n {
         case ets:member_u64(t, i)? of
-            true -> begin hits += 1; end;
+            true -> begin hits += 1 end;
             false -> begin end
         end,
         i += 1
-    }
-    return Ok(hits);
-}
+    },
+    return Ok(hits)
+.
 
 actor EtsBench {
-    on Open() -> u64 {
+    Open(): u64 ->
         return case ets:new_set("u64,i64,u64,u64", #Player.id) of
             Ok(t) -> begin
-                _ = ets:set_access(t, "public");
+                _ = ets:set_access(t, "public"),
                 t
             end;
             Err(_) -> 0
-        end;
-    }
-    on Fill(t: u64, n: u64) -> u64 {
-        return case fill_rows(t, n) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on LookupElem(t: u64, n: u64) -> u64 {
-        return case lookup_elem_loop(t, n) of Ok(acc) -> acc; Err(_) -> 0 end;
-    }
-    on UpdateCounter(t: u64, n: u64, modulo: u64) -> i64 {
-        return case update_counter_loop(t, n, modulo) of Ok(v) -> v; Err(_) -> -1 end;
-    }
-    on UpdateElem(t: u64, n: u64) -> u64 {
-        return case update_elem_loop(t, n) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on Member(t: u64, n: u64) -> u64 {
-        return case member_loop(t, n) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on SelectCount(t: u64) -> u64 {
-        return case ets:select_count_filter(t, "1 >= 50000") of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on Size(t: u64) -> u64 {
-        return case ets:len(t) of Ok(c) -> c; Err(_) -> 0 end;
-    }
+        end
+    .
+    Fill(t: u64, n: u64): u64 ->
+        return case fill_rows(t, n) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    LookupElem(t: u64, n: u64): u64 ->
+        return case lookup_elem_loop(t, n) of Ok(acc) -> acc; Err(_) -> 0 end
+    .
+    UpdateCounter(t: u64, n: u64, modulo: u64): i64 ->
+        return case update_counter_loop(t, n, modulo) of Ok(v) -> v; Err(_) -> -1 end
+    .
+    UpdateElem(t: u64, n: u64): u64 ->
+        return case update_elem_loop(t, n) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    Member(t: u64, n: u64): u64 ->
+        return case member_loop(t, n) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    SelectCount(t: u64): u64 ->
+        return case ets:select_count_filter(t, "1 >= 50000") of Ok(c) -> c; Err(_) -> 0 end
+    .
+    Size(t: u64): u64 ->
+        return case ets:len(t) of Ok(c) -> c; Err(_) -> 0 end
+    .
 }

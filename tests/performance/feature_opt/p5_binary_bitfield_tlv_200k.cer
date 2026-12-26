@@ -1,18 +1,18 @@
-fn decode_bitfield(pkt: Binary) -> u64 {
+decode_bitfield(pkt: Binary): u64 ->
     return case pkt of
         <<1:1, 5:3, blen:12/big, seq:16/big, body:blen/binary, rest/binary>> ->
             seq + body[0] + len(rest);
         _ -> 0
-    end;
-}
+    end
+.
 
-fn main() -> i64 {
-    frame = <<1:1, 5:3, 4:12/big, 1000:16/big, 10, 20, 30, 40, 99, 88>>;
-    i = 0;
-    acc: u64 = 0;
+main(): i64 ->
+    frame = <<1:1, 5:3, 4:12/big, 1000:16/big, 10, 20, 30, 40, 99, 88>>,
+    i = 0,
+    acc: u64 = 0,
     while i < 200000 {
         acc += decode_bitfield(frame),
         i += 1
-    }
-    return (acc as? i64) ?? 0;
-}
+    },
+    return (acc as? i64) ?? 0
+.

@@ -1,4 +1,4 @@
-module examples.generic_scalar;
+module examples.generic_scalar.
 
 // Native scalar generic compilation: each distinct T is specialized
 // into a real typed LLVM function, with no interpreter dispatch.

@@ -1,55 +1,55 @@
 //! Multi-protocol benchmark workload (tls_1mb.cer) written against `stdlib/std`.
 
 actor TlsSink {
-    async on Serve(listener: u64, rounds: u64, chunk_size: u64) -> Result<u64, String> {
-        sock = tcp:accept(listener)?;
-        _ = tcp:set_nodelay(sock, true);
-        total: u64 = 0;
-        target: u64 = rounds * chunk_size;
+    async Serve(listener: u64, rounds: u64, chunk_size: u64): Result<u64, String> ->
+        sock = tcp:accept(listener)?,
+        _ = tcp:set_nodelay(sock, true),
+        total: u64 = 0,
+        target: u64 = rounds * chunk_size,
         while total < target {
             data = tcp:recv(sock, 65536)?,
             n = len(data),
-            if n == 0 -> begin break; end end,
+            if n == 0 -> begin break end end,
             total += n
-        }
-        _ = tcp:write(sock, <<"OK">>);
-        _ = tcp:close(sock);
-        return Ok(total);
-    }
+        },
+        _ = tcp:write(sock, <<"OK">>),
+        _ = tcp:close(sock),
+        return Ok(total)
+    .
 }
-async fn main() -> Result<u64, String> {
-    cert = fs:read_text_limited("cert.pem", 65536)?;
-    key = fs:read_text_limited("key.pem", 65536)?;
-    ca = fs:read_text_limited("ca.pem", 65536)?;
-    listener = tls:listen("127.0.0.1:0", cert, key)?;
-    addr = tcp:sockname(listener)?;
-    rounds: u64 = 32;
-    chunk_size: u64 = 1048576;
-    sink = await spawn(TlsSink);
-    _ = await controlling_process(sink, TlsSink, listener);
-    pending = await request(sink, TlsSink::Serve(listener, rounds, chunk_size));
-    client = tls:connect_with_ca(addr, "localhost", ca)?;
-    _ = tcp:set_nodelay(client, true);
-    payload = <<66>>;
+async main(): Result<u64, String> ->
+    cert = fs:read_text_limited("cert.pem", 65536)?,
+    key = fs:read_text_limited("key.pem", 65536)?,
+    ca = fs:read_text_limited("ca.pem", 65536)?,
+    listener = tls:listen("127.0.0.1:0", cert, key)?,
+    addr = tcp:sockname(listener)?,
+    rounds: u64 = 32,
+    chunk_size: u64 = 1048576,
+    sink = await spawn(TlsSink),
+    _ = await controlling_process(sink, TlsSink, listener),
+    pending = await request(sink, TlsSink::Serve(listener, rounds, chunk_size)),
+    client = tls:connect_with_ca(addr, "localhost", ca)?,
+    _ = tcp:set_nodelay(client, true),
+    payload = <<66>>,
     while len(payload) < chunk_size {
         payload = (binary:concat(clone(payload), payload))?
-    }
-    t0 = time:monotonic_ns();
-    i: u64 = 0;
+    },
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
     while i < rounds {
         _ = (tcp:write(client, clone(payload)))?,
         i += 1
-    }
-    ack = tcp:recv_exact(client, 2)?;
-    assert(len(ack) == 2);
-    elapsed_ns = time:monotonic_ns() - t0;
-    _ = tcp:close(client);
-    res = (await receive(pending, TlsSink::Serve, 10000))?;
+    },
+    ack = tcp:recv_exact(client, 2)?,
+    assert(len(ack) == 2),
+    elapsed_ns = time:monotonic_ns() - t0,
+    _ = tcp:close(client),
+    res = (await receive(pending, TlsSink::Serve, 10000))?,
     case res of
-        Some(Ok(got)) -> begin assert(got == rounds * chunk_size); end;
-        _ -> begin return Err("tls sink mismatch"); end
-    end
-    _ = tcp:close(listener);
-    await stop(sink, TlsSink);
-    return Ok(elapsed_ns);
-}
+        Some(Ok(got)) -> begin assert(got == rounds * chunk_size) end;
+        _ -> begin return Err("tls sink mismatch") end
+    end,
+    _ = tcp:close(listener),
+    await stop(sink, TlsSink),
+    return Ok(elapsed_ns)
+.

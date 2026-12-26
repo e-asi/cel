@@ -1,17 +1,17 @@
 module measure_args.
 export [number/2].
 
-fn number(text: String, maximum: u64) -> Result<u64, String> {
-    bytes = binary:from_utf8(text);
-    if len(bytes) == 0 orelse len(bytes) > 6 -> begin return Err("expected a positive integer"); end end
-    value: u64 = 0;
-    i: u64 = 0;
+number(text: String, maximum: u64): Result<u64, String> ->
+    bytes = binary:from_utf8(text),
+    if len(bytes) == 0 orelse len(bytes) > 6 -> begin return Err("expected a positive integer") end end,
+    value: u64 = 0,
+    i: u64 = 0,
     while i < len(bytes) {
         digit = bytes[i],
-        if digit < 48 orelse digit > 57 -> begin return Err("expected a positive integer"); end end,
+        if digit < 48 orelse digit > 57 -> begin return Err("expected a positive integer") end end,
         value = value * 10 + digit - 48,
         i += 1
-    }
-    if value == 0 orelse value > maximum -> begin return Err("benchmark setting out of range"); end end
-    return Ok(value);
-}
+    },
+    if value == 0 orelse value > maximum -> begin return Err("benchmark setting out of range") end end,
+    return Ok(value)
+.

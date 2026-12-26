@@ -1,4 +1,4 @@
-module examples.nested_dynamic;
+module examples.nested_dynamic.
 
 // Source-only integration fixture for the private recursive-sum native
 // SSA profile. All values are live SSA aggregates, not folded constants.

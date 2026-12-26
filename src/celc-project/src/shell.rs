@@ -1101,10 +1101,10 @@ mod tests {
     #[test]
     fn no_main_required_and_linking_does_not_read_changed_sources() {
         let source = Sources::new();
-        source.write("app.math", "module app.math; fn twice(value:i64)->i64{return value*2;}");
+        source.write("app.math", "module app.math. twice(value:i64):i64 -> return value*2.");
         let snapshot = source.load(&["app.math"]).unwrap();
         source.write("app.math", "invalid replacement source");
-        let linked = snapshot.link_shell(&parse("fn call()->i64{return twice(21);}")).unwrap();
+        let linked = snapshot.link_shell(&parse("call():i64 -> return twice(21).")).unwrap();
         assert!(function(&linked, "call").body.iter().any(|statement| matches!(statement,
             Statement::Return(Some(Expr::Call { callee, .. })) if
                 **callee == Expr::Variable("__cel_mod_3_app_4_math__twice".into()))));
@@ -1117,24 +1117,24 @@ mod tests {
     #[test]
     fn transitive_modules_are_linked_but_are_not_shell_imports() {
         let source = Sources::new();
-        source.write("app.hidden", "module app.hidden; fn secret()->i64{return 3;}");
-        source.write("app.api", "module app.api; import app.hidden; fn value()->i64{return secret();}");
+        source.write("app.hidden", "module app.hidden. secret():i64 -> return 3.");
+        source.write("app.api", "module app.api. import app.hidden. value():i64 -> return secret().");
         let snapshot = source.load(&["app.api"]).unwrap();
         assert_eq!(snapshot.modules(), vec!["app.api", "app.hidden"]);
-        assert!(snapshot.link_shell(&parse("fn call()->i64{return value();}")).is_ok());
-        assert!(snapshot.link_shell(&parse("fn call()->i64{return secret();}")).is_err());
+        assert!(snapshot.link_shell(&parse("call():i64 -> return value().")).is_ok());
+        assert!(snapshot.link_shell(&parse("call():i64 -> return secret().")).is_err());
         // D8: qualified calls do not require explicit import.
-        assert!(snapshot.link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_ok());
+        assert!(snapshot.link_shell(&parse("call():i64 -> return app::hidden::secret().")).is_ok());
         assert!(source.load(&["app.api", "app.hidden"]).unwrap()
-            .link_shell(&parse("fn call()->i64{return app::hidden::secret();}")).is_ok());
+            .link_shell(&parse("call():i64 -> return app::hidden::secret().")).is_ok());
     }
 
     #[test]
     fn shell_names_shadow_imports_and_generic_parameters_remain_local() {
         let source = Sources::new();
-        source.write("app.api", "module app.api; struct Point{x:i64} fn value()->i64{return 3;}");
+        source.write("app.api", "module app.api. struct Point{x:i64} value():i64 -> return 3.");
         let snapshot = source.load(&["app.api"]).unwrap();
-        let linked = snapshot.link_shell(&parse("struct Point{y:bool} fn value()->i64{return 7;} fn own(p:Point)->i64{return value();} fn id<T>(value:T)->T{return value;}" )).unwrap();
+        let linked = snapshot.link_shell(&parse("struct Point{y:bool} value():i64 -> return 7. own(p:Point):i64 -> return value(). id<T>(value:T):T -> return value." )).unwrap();
         assert_eq!(function(&linked, "own").params[0].ty.name, "Point");
         assert!(matches!(&function(&linked, "own").body[0],
             Statement::Return(Some(Expr::Call { callee, .. })) if **callee == Expr::Variable("value".into())));
@@ -1147,9 +1147,9 @@ mod tests {
     #[test]
     fn loading_modules_preserves_unicode_shell_identifiers() {
         let source = Sources::new();
-        source.write("app.api", "module app.api; fn value()->i64{return 3;}");
+        source.write("app.api", "module app.api. value():i64 -> return 3.");
         let snapshot = source.load(&["app.api"]).unwrap();
-        let linked = snapshot.link_shell(&parse("struct 点{x:i64} fn 值()->i64{return value();} fn read(p:点)->i64{return 值();}")).unwrap();
+        let linked = snapshot.link_shell(&parse("struct 点{x:i64} 值():i64 -> return value(). read(p:点):i64 -> return 值().")).unwrap();
         assert_eq!(function(&linked, "read").params[0].ty.name, "点");
         assert!(matches!(&function(&linked, "read").body[0],
             Statement::Return(Some(Expr::Call { callee, .. })) if **callee == Expr::Variable("值".into())));
@@ -1158,11 +1158,11 @@ mod tests {
     #[test]
     fn retained_nominal_types_require_an_exact_snapshot_symbol() {
         let source = Sources::new();
-        source.write("app.model", "module app.model; struct Thing{value:i64}");
+        source.write("app.model", "module app.model. struct Thing{value:i64}");
         let snapshot = source.load(&["app.model"]).unwrap();
         let symbol = mangle_type("app.model", "Thing").unwrap();
         assert_eq!(snapshot.display_type(&symbol).as_deref(), Some("app::model::Thing"));
-        let mut program = parse("fn input(value:Thing){}");
+        let mut program = parse("input(value:Thing) -> {}.");
         let Item::Function(entry) = &mut program.items[0] else { unreachable!() };
         entry.name = SHELL_ENTRY.into();
         entry.public = false;
@@ -1172,16 +1172,16 @@ mod tests {
         let Item::Function(entry) = &mut program.items[0] else { unreachable!() };
         entry.params[0].ty.name = "__cel_type_forged".into();
         assert!(failure(snapshot.link_shell(&program)).contains("reserved type reference"));
-        assert!(failure(snapshot.link_shell(&parse("fn __cel_shell_other(){}"))).contains("reserved compiler name"));
-        assert!(snapshot.link_shell(&parse("fn call(){__cel_mod_3_app_5_model__forged();}")).is_err());
+        assert!(failure(snapshot.link_shell(&parse("__cel_shell_other() -> {}."))).contains("reserved compiler name"));
+        assert!(snapshot.link_shell(&parse("call() -> __cel_mod_3_app_5_model__forged().")).is_err());
     }
 
     #[test]
     fn imported_nominal_types_and_variants_resolve_qualified_and_unqualified() {
         let source = Sources::new();
-        source.write("app.model", "module app.model; struct Point{x:i64} enum Choice{Empty,Value(i64)}");
+        source.write("app.model", "module app.model. struct Point{x:i64} enum Choice{Empty,Value(i64)}");
         let snapshot = source.load(&["app.model"]).unwrap();
-        let linked = snapshot.link_shell(&parse("fn point()->Point{return app::model::Point{x:1};} fn choice()->app::model::Choice{return Choice::Value(3);}")).unwrap();
+        let linked = snapshot.link_shell(&parse("point():Point -> return app::model::Point{x:1}. choice():app::model::Choice -> return Choice::Value(3).")).unwrap();
         assert_eq!(function(&linked, "point").output.as_ref().unwrap().name, mangle_type("app.model", "Point").unwrap());
         assert_eq!(function(&linked, "choice").output.as_ref().unwrap().name, mangle_type("app.model", "Choice").unwrap());
     }
@@ -1197,17 +1197,17 @@ mod tests {
         }));
         assert_eq!(calls.get(), 1);
         assert!(error.contains("source validator rejected input"));
-        source.write("app.bad", "module app.bad; import app.other;");
-        source.write("app.other", "module app.other; import app.bad;");
+        source.write("app.bad", "module app.bad. import app.other.");
+        source.write("app.other", "module app.other. import app.bad.");
         assert!(failure(source.load(&["app.bad"])).contains("cyclic"));
     }
 
     #[test]
     fn async_module_and_shell_functions_preserve_builtin_awaits() {
         let source = Sources::new();
-        source.write("app.waiter", "module app.waiter; async fn delayed(value:i64)->i64 { await std::time::sleep_ms(1); return value; }");
+        source.write("app.waiter", "module app.waiter. async delayed(value:i64):i64 -> await std::time::sleep_ms(1), return value .");
         let snapshot = source.load(&["app.waiter"]).unwrap();
-        let linked = snapshot.link_shell(&parse("async fn relay(value:i64)->i64 { return await app.waiter.delayed(value); }")).unwrap();
+        let linked = snapshot.link_shell(&parse("async relay(value:i64):i64 -> return await app.waiter.delayed(value) .")).unwrap();
         let delayed_name = mangle("app.waiter", "delayed", "").unwrap();
         let delayed = function(&linked, &delayed_name);
         assert!(delayed.is_async);
@@ -1224,13 +1224,13 @@ mod tests {
     #[test]
     fn large_shell_modules_and_graphs_load_without_artificial_caps() {
         let source = Sources::new();
-        let mut large = String::from("module app.large;\n");
+        let mut large = String::from("module app.large.\n");
         large.push_str(&" ".repeat(70 * 1024));
         source.write("app.large", &large);
         assert!(source.load(&["app.large"]).is_ok());
         for index in 0..70 {
-            source.write(&format!("app.m{index}"), &format!("module app.m{index}; {}",
-                if index < 69 { format!("import app.m{};", index + 1) } else { String::new() }));
+            source.write(&format!("app.m{index}"), &format!("module app.m{index}. {}",
+                if index < 69 { format!("import app.m{}.", index + 1) } else { String::new() }));
         }
         assert!(source.load(&["app.m0"]).is_ok());
     }

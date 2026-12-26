@@ -1,101 +1,101 @@
-module snapshot;
-import jobs;
+module snapshot.
+import jobs.
 export [field/2, uint/2, text/2, view/1, load/1, save/2, decode/1].
 
-field(record: Json, key: String) -> Result<Json, String> {
+field(record: Json, key: String): Result<Json, String> ->
     return case std_json:get(record, key) of
         Some(value) -> Ok(value);
         None -> Err("missing JSON field")
-    end;
-}
+    end
+.
 
-uint(record: Json, key: String) -> Result<u64, String> {
+uint(record: Json, key: String): Result<u64, String> ->
     return case std_json:as_u64(field(record, key)?) of
         Some(value) -> Ok(value);
         None -> Err("expected an unsigned integer")
-    end;
-}
+    end
+.
 
-text(record: Json, key: String) -> Result<String, String> {
+text(record: Json, key: String): Result<String, String> ->
     return case std_json:as_str(field(record, key)?) of
         Some(value) -> Ok(value);
         None -> Err("expected a string")
-    end;
-}
+    end
+.
 
-row(task: Task) -> Json {
-    fields: Map<String, Json> = #{};
-    map:put(fields, "id", std_json:uint(task.id));
-    map:put(fields, "due_ms", std_json:int(task.due_ms));
-    map:put(fields, "attempts", std_json:uint(task.attempts));
-    map:put(fields, "status", std_json:str(task.status));
-    return std_json:object(fields);
-}
+row(task: Task): Json ->
+    fields: Map<String, Json> = #{},
+    map:put(fields, "id", std_json:uint(task.id)),
+    map:put(fields, "due_ms", std_json:int(task.due_ms)),
+    map:put(fields, "attempts", std_json:uint(task.attempts)),
+    map:put(fields, "status", std_json:str(task.status)),
+    return std_json:object(fields)
+.
 
-view(tasks: Vec<Task>) -> Json {
-    rows: Vec<Json> = vec:new();
+view(tasks: Vec<Task>): Json ->
+    rows: Vec<Json> = vec:new(),
     for task in tasks {
-        vec:push(rows, row(task));
-    }
-    return std_json:array(rows);
-}
+        vec:push(rows, row(task))
+    },
+    return std_json:array(rows)
+.
 
-read_row(record: Json) -> Result<Task, String> {
-    id = uint(clone(record), "id")?;
-    attempts = uint(clone(record), "attempts")?;
-    status = text(clone(record), "status")?;
-    due = field(record, "due_ms")?;
+read_row(record: Json): Result<Task, String> ->
+    id = uint(clone(record), "id")?,
+    attempts = uint(clone(record), "attempts")?,
+    status = text(clone(record), "status")?,
+    due = field(record, "due_ms")?,
     valid_attempts = case clone(status) of
         "pending" -> attempts < 2;
         "cancelled" -> attempts < 2;
         "done" -> attempts == 1 orelse attempts == 2;
         "failed" -> attempts == 2;
         _ -> false
-    end;
-    if id == 0 orelse not valid_attempts -> return Err("invalid task row"); end
+    end,
+    if id == 0 orelse not valid_attempts -> return Err("invalid task row") end,
     return case std_json:as_i64(due) of
         Some(ms) -> Ok(Task { id: id, due_ms: ms, attempts: attempts, status: status });
         None -> Err("invalid due_ms")
-    end;
-}
+    end
+.
 
-decode(document: Json) -> Result<Vec<Task>, String> {
-    if uint(clone(document), "version")? != 1 -> return Err("unsupported snapshot version"); end
-    rows = field(document, "tasks")?;
+decode(document: Json): Result<Vec<Task>, String> ->
+    if uint(clone(document), "version")? != 1 -> return Err("unsupported snapshot version") end,
+    rows = field(document, "tasks")?,
     case std_json:keys(clone(rows)) of
         Some(_) -> return Err("tasks must be a JSON array");
         None -> begin end
-    end
+    end,
     count = case std_json:size(clone(rows)) of
         Some(value) -> value;
-        None -> begin return Err("tasks must be a JSON array"); end
-    end;
-    if count > 64 -> return Err("snapshot has more than 64 tasks"); end
-    tasks: Vec<Task> = vec:new();
-    index: u64 = 0;
+        None -> begin return Err("tasks must be a JSON array") end
+    end,
+    if count > 64 -> return Err("snapshot has more than 64 tasks") end,
+    tasks: Vec<Task> = vec:new(),
+    index: u64 = 0,
     while index < count {
         record = case std_json:at(clone(rows), index) of
             Some(value) -> value;
-            None -> begin return Err("missing task row"); end
-        end;
-        task = read_row(record)?;
+            None -> begin return Err("missing task row") end
+        end,
+        task = read_row(record)?,
         case index_of(clone(tasks), task.id) of
             Some(_) -> return Err("duplicate task id in snapshot");
             None -> vec:push(tasks, task)
-        end
-        index += 1;
-    }
-    return Ok(tasks);
-}
+        end,
+        index += 1
+    },
+    return Ok(tasks)
+.
 
-load(path: String) -> Result<Vec<Task>, String> {
-    input = std_fs:read_text_limited(path, 16384)?;
-    return decode(std_json:parse(input)?);
-}
+load(path: String): Result<Vec<Task>, String> ->
+    input = std_fs:read_text_limited(path, 16384)?,
+    return decode(std_json:parse(input)?)
+.
 
-save(path: String, tasks: Vec<Task>) -> Result<u64, String> {
-    fields: Map<String, Json> = #{};
-    map:put(fields, "version", std_json:uint(1));
-    map:put(fields, "tasks", view(tasks));
-    return std_fs:write_text(path, std_json:stringify(std_json:object(fields)));
-}
+save(path: String, tasks: Vec<Task>): Result<u64, String> ->
+    fields: Map<String, Json> = #{},
+    map:put(fields, "version", std_json:uint(1)),
+    map:put(fields, "tasks", view(tasks)),
+    return std_fs:write_text(path, std_json:stringify(std_json:object(fields)))
+.

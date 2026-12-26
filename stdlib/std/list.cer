@@ -46,10 +46,10 @@ scan_pattern_prefix<T>(list: List<T>, limit: u64): {List<T>, Vec<T>} ->
                 if len(heads) + 1 == limit ->
                     vec:push(heads, link.head),
                     return {list, heads}
-                 end
-                next = read_pattern_tail(link.tail);
-                vec:push(heads, link.head);
-                rest = next;
+                 end,
+                next = read_pattern_tail(link.tail),
+                vec:push(heads, link.head),
+                rest = next
             }
         end
     },

@@ -666,7 +666,7 @@ mod tests{
  #[test]
  fn full_width_unsigned_match_survives_typed_async_lowering(){
   let ast=parse(
-   "async fn Work(x:u64)->u64{n:u64=x;case n of 18446744073709551615 -> begin n-=1; end; _ -> begin n+=1; end end return n;}"
+   "async Work(x:u64):u64 -> n:u64=x,case n of 18446744073709551615 -> begin n-=1 end; _ -> begin n+=1 end end, return n."
   ).unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function")};
   let native=lower(f).unwrap();
@@ -674,14 +674,14 @@ mod tests{
   assert!(native.states.iter().flat_map(|s|s.actions.iter())
    .any(|a|matches!(a,Action::Conditional{..})));
   let bad=parse(
-   "async fn Work(x:i64)->i64{n:i64=x;case n of 18446744073709551615 -> begin n+=1; end; _ -> begin n+=2; end end return n;}"
+   "async Work(x:i64):i64 -> n:i64=x,case n of 18446744073709551615 -> begin n+=1 end; _ -> begin n+=2 end end, return n."
   ).unwrap();
   let Item::Function(f)=&bad.items[0] else{panic!("function")};
   assert!(lower(f).is_err());
  }
  #[test]
  fn async_match_before_and_after_await_lowers_into_bounded_conditional_actions(){
-  let source="async fn Work(flag:bool)->i64 { x:i64=0; case flag of true -> begin x+=2; end; false -> begin x+=3; end end y:i64=await fetch(x); case y of 1 -> begin x+=10; end; _ -> begin x+=y; end end return x; }";
+  let source="async Work(flag:bool):i64 -> x:i64=0, case flag of true -> begin x+=2 end; false -> begin x+=3 end end, y:i64=await fetch(x), case y of 1 -> begin x+=10 end; _ -> begin x+=y end end, return x .";
   let ast=celc_parser::parse(source).unwrap();
   let celc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
   let mir=lower(f).unwrap();
@@ -694,19 +694,18 @@ mod tests{
  #[test]
  fn async_scalar_backend_rejects_sum_pattern_without_frame_abi(){
   let ast=parse(
-   "async fn Work(flag:bool)->i64 { n:i64=1; \
-    case flag of Some(v) -> begin n+=1; end; _ -> begin n+=2; end end return n;}"
+   "async Work(flag:bool):i64 -> n:i64=1, case flag of Some(v) -> begin n+=1 end; _ -> begin n+=2 end end, return n."
   ).unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!("function")};
   assert!(lower(f).is_err());
  }
  #[test]
  fn async_match_rejects_unmatched_or_awaiting_branches(){
-  let missing="async fn Work(n:i64)->i64 { x:i64=1; case n of 1 -> begin x+=1; end end return x; }";
+  let missing="async Work(n:i64):i64 -> x:i64=1, case n of 1 -> begin x+=1 end end, return x .";
   let parsed=celc_parser::parse(missing).unwrap();
   let celc_parser::Item::Function(f)=&parsed.items[0] else{panic!();};
   assert!(lower(f).is_err());
-  let nested="async fn Work(n:i64)->i64 { x:i64=1; case n of 1 -> begin x+=await fetch(1); end; _ -> begin x+=0; end end return x; }";
+  let nested="async Work(n:i64):i64 -> x:i64=1, case n of 1 -> begin x+=await fetch(1) end; _ -> begin x+=0 end end, return x .";
   let parsed=celc_parser::parse(nested).unwrap();
   let celc_parser::Item::Function(f)=&parsed.items[0] else{panic!();};
   assert!(lower(f).is_err());
@@ -714,7 +713,7 @@ mod tests{
  #[test]
  fn lowers_finite_branches_before_and_after_await(){
   let ast=celc_parser::parse(
-   "async fn Work(n:i64)->i64 { x:i64=n; if n>0  -> begin  x+=1;  end;   _ -> begin  x-=1;  end end  y:i64=await fetch(x); if y>5  -> begin  x+=y;  end;   _ -> begin  x-=y;  end end  return x; }"
+   "async Work(n:i64):i64 -> x:i64=n, if n>0  -> begin  x+=1  end;   _ -> begin  x-=1  end end,  y:i64=await fetch(x), if y>5  -> begin  x+=y  end;   _ -> begin  x-=y  end end,  return x ."
   ).unwrap();
   let celc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
   let ir=lower(f).unwrap();
@@ -726,7 +725,7 @@ mod tests{
  #[test]
  fn verifier_accepts_large_finite_native_branch_work(){
   let ast=celc_parser::parse(
-   "async fn Work(n:i64)->i64 { x:i64=n; return x; }"
+   "async Work(n:i64):i64 -> x:i64=n, return x ."
   ).unwrap();
   let celc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
   let mut ir=lower(f).unwrap();
@@ -739,14 +738,14 @@ mod tests{
  #[test]
  fn rejects_new_local_inside_unmerged_async_branch(){
   let ast=celc_parser::parse(
-   "async fn Work(n:i64)->i64 { x:i64=n; if n>0  -> begin  y:i64=2;  end end  return x; }"
+   "async Work(n:i64):i64 -> x:i64=n, if n>0  -> begin  y:i64=2  end end,  return x ."
   ).unwrap();
   let celc_parser::Item::Function(f)=&ast.items[0] else{panic!();};
   assert!(lower(f).is_err());
  }
  #[test]
  fn builds_typed_framed_await_and_resumption(){
-  let ast=parse("async fn run(n:u64)->u64 { a:u64=n+1; b:u64=await add(a); return b; }").unwrap();
+  let ast=parse("async run(n:u64):u64 -> a:u64=n+1, b:u64=await add(a), return b .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   let mir=lower(function).unwrap();
   assert_eq!(mir.states.len(),2);
@@ -757,8 +756,8 @@ mod tests{
  }
  #[test]
  fn stable_plan_fingerprint_changes_on_semantic_mutation(){
-  let old=parse("async fn Work(n:i64)->i64 { x:i64=n+1; return x; }").unwrap();
-  let new=parse("async fn Work(n:i64)->i64 { x:i64=n+2; return x; }").unwrap();
+  let old=parse("async Work(n:i64):i64 -> x:i64=n+1, return x .").unwrap();
+  let new=parse("async Work(n:i64):i64 -> x:i64=n+2, return x .").unwrap();
   let Item::Function(a)=&old.items[0] else{panic!();};
   let Item::Function(b)=&new.items[0] else{panic!();};
   let a=lower(a).unwrap();let b=lower(b).unwrap();
@@ -767,7 +766,7 @@ mod tests{
  }
  #[test]
  fn verifier_rejects_manually_built_uninitialized_slot_reads(){
-  let ast=parse("async fn run(n:i64)->i64 { r:i64=n+1; return r; }").unwrap();
+  let ast=parse("async run(n:i64):i64 -> r:i64=n+1, return r .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let mut mir=lower(f).unwrap();
   let Action::Assign{value,..}=&mut mir.states[0].actions[0] else{panic!();};
@@ -776,7 +775,7 @@ mod tests{
  }
  #[test]
  fn verifier_rejects_forged_expression_types_and_bad_returns(){
-  let ast=parse("async fn run(n:i64)->i64 { r:i64=n+1; return r; }").unwrap();
+  let ast=parse("async run(n:i64):i64 -> r:i64=n+1, return r .").unwrap();
   let Item::Function(f)=&ast.items[0] else{panic!();};
   let mut ir=lower(f).unwrap();
   let Action::Assign{value,..}=&mut ir.states[0].actions[0] else{panic!();};
@@ -788,7 +787,7 @@ mod tests{
  }
  #[test]
  fn rejects_undeclared_local_and_nested_awaits(){
-  let ast=parse("async fn run()->i64 { a:i64=missing; return a; }").unwrap();
+  let ast=parse("async run():i64 -> a:i64=missing, return a .").unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!();};
   assert!(lower(function).is_err());
  }

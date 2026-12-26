@@ -3,12 +3,12 @@ hold(): i64 -> 0.
 
 actor Store {
     state {
-        label:String="changed default"
-        items:Vec<i64>=vec_from([9])
-        lookup:Map<i64,i64>=#{9=>9}
-        blob:Binary=<<9>>
-        total:i64=0
-        document:Document=Document{title:"changed default",bytes:<<9>>}
+        label:String="changed default",
+        items:Vec<i64>=vec_from([9]),
+        lookup:Map<i64,i64>=#{9=>9},
+        blob:Binary=<<9>>,
+        total:i64=0,
+        document:Document=Document{title:"changed default",bytes:<<9>>},
         added:String="new field"
     }
     Add(value:i64): i64 ->

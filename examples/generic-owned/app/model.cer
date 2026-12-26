@@ -1,4 +1,4 @@
-module app.model;
+module app.model.
 
 struct Document { title:String, bytes:Binary }
 enum Event { Empty, Loaded(Document) }

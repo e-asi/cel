@@ -1,5 +1,5 @@
-module service.shared_callbacks;
-import service.shared_counter;
+module service.shared_callbacks.
+import service.shared_counter.
 
 struct Actions{
     add:Fn<u64,Result<u64,String>>,

@@ -1,5 +1,5 @@
 module composite_patterns.
-import list;
+import list.
 
 struct Reading { value: i64, source: atom }
 

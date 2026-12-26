@@ -24,7 +24,7 @@ fn conditional_macros_use_definition_presence_and_skip_inactive_forms() {
     fn main() -> i64 { ?UNKNOWN }
 -endif.
 -ifdef(LINE).
-    fn main() -> i64 { ?RESULT }
+    main(): i64 -> ?RESULT .
 -endif.
 "#;
     let result = evaluate(source, Mode::Program, Options::default()).unwrap();
@@ -34,14 +34,14 @@ fn conditional_macros_use_definition_presence_and_skip_inactive_forms() {
 #[test]
 fn conditional_imports_and_source_lines_follow_the_selected_branch() {
     let program = celc_parser::parse(r#"
-module app.main;
+module app.main.
 -define(IMPORTS, true).
 -ifdef(IMPORTS).
-import app.math;
+import app.math.
 -else.
 import missing;
 -endif.
-fn main() -> i64 { 42 }
+main(): i64 -> 42 .
 "#).unwrap();
     assert_eq!(program.imports, ["app.math"]);
 
@@ -58,10 +58,10 @@ fn shell_conditional_definitions_commit_only_after_success() {
         session.submit(r#"
 -ifdef(DEBUG).
 -define(RESULT, 42).
-fn answer() -> i64 { ?RESULT }
+answer(): i64 -> ?RESULT .
 -else.
 -define(RESULT, 0).
-fn answer() -> i64 { ?UNKNOWN }
+answer(): i64 -> ?UNKNOWN .
 -endif.
 "#).unwrap();
         assert_eq!(session.definitions(), ["fn answer", "macro DEBUG", "macro RESULT"]);
@@ -70,7 +70,7 @@ fn answer() -> i64 { ?UNKNOWN }
         if !check_only {
             assert_eq!(result.outcome.reply, Some(Value::Record(vec![Value::I64(42), Value::I64(2)])));
         }
-        assert!(session.submit("-ifdef(DEBUG).\n-define(ROLLBACK, 1).\nfn bad() -> bool { 42 }\n-endif.").is_err());
+        assert!(session.submit("-ifdef(DEBUG).\n-define(ROLLBACK, 1).\nbad(): bool -> 42 .\n-endif.").is_err());
         assert!(session.submit("?ROLLBACK").is_err());
         session.reset();
         let result = session.submit("-ifdef(DEBUG).\n?UNKNOWN\n-endif.").unwrap();
@@ -98,13 +98,13 @@ fn malformed_conditionals_are_diagnosed_at_the_directive() {
         ("\n-ifndef(X).\nfn main(){}", 2, "missing -endif."),
         ("-ifdef(X)\nfn main(){}", 2, "expected ."),
         ("-ifdef(42).\n-endif.", 1, "expected macro name"),
-        ("fn main(){\n-ifdef(X).\n-endif.\n}", 2, "must be at the top level"),
+        ("main() -> {\n-ifdef(X).\n-endif.\n}.", 2, "must be at the top level"),
     ] {
         let Err(errors) = evaluate(source, Mode::Program, Options::default()) else { panic!("expected error: {source}") };
         assert!(errors[0].message.contains(message), "{source}: {errors:?}");
         assert_eq!(errors[0].location.as_ref().map(|location| location.line), Some(line));
     }
-    let source = "fn ifdef(value: i64) -> i64 { value } fn main() -> i64 { -ifdef(42) }";
+    let source = "ifdef(value: i64): i64 -> value . main(): i64 -> -ifdef(42) .";
     let result = evaluate(source, Mode::Program, Options::default()).unwrap();
     assert_eq!(result.outcome.reply, Some(Value::I64(-42)));
 }

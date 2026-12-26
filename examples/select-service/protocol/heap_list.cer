@@ -1,4 +1,4 @@
-module protocol.heap_list;
+module protocol.heap_list.
 export [Link, List, heap_list/1].
 
 struct Link<T>{head:T,tail:Heap<List<T>>}

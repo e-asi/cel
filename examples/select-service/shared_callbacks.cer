@@ -1,6 +1,6 @@
 module shared_callbacks.
-import service.shared_callbacks;
-import service.shared_counter;
+import service.shared_callbacks.
+import service.shared_counter.
 
 finish(pending:Ref): Result<u64,String> ->
     case receive(pending,Worker::Run,3000)? of
@@ -15,15 +15,15 @@ main(): Result<u64,String> ->
     stop(creator,Creator),
     case response? of
         Some(actions) -> begin
-            first:ActorRef<Worker>=spawn(Worker);second:ActorRef<Worker>=spawn(Worker);
-            a:Ref=request(first,Worker::Run(actions.add,3));
-            b:Ref=request(second,Worker::Run(actions.add,4));
-            count_a:u64=finish(a)?;count_b:u64=finish(b)?;
-            read:Fn<Result<u64,String>>=actions.read;
-            total:u64=read()?;
-            stop(first,Worker);stop(second,Worker);
-            assert(count_a+count_b==7);assert(total==7);
-            assert(close_counter(counter)?);
+            first:ActorRef<Worker>=spawn(Worker),second:ActorRef<Worker>=spawn(Worker),
+            a:Ref=request(first,Worker::Run(actions.add,3)),
+            b:Ref=request(second,Worker::Run(actions.add,4)),
+            count_a:u64=finish(a)?,count_b:u64=finish(b)?,
+            read:Fn<Result<u64,String>>=actions.read,
+            total:u64=read()?,
+            stop(first,Worker),stop(second,Worker),
+            assert(count_a+count_b==7),assert(total==7),
+            assert(close_counter(counter)?),
             case read() of Ok(value) -> return Err("closed counter unexpectedly readable"); Err(error) -> print("shared callbacks complete"),return Ok(total) end
         end;
         None -> cancel_request(pending),return Err("creator timeout")

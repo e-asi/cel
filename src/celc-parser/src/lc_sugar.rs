@@ -126,9 +126,32 @@ impl Parser<'_> {
                 let expr = self.expression(0)?;
                 steps.push(MaybeStep::Stmt(Statement::Expr(expr)));
             }
-            if !self.eat(",") && !self.eat(";") {
-                break;
+            if self.at(",") {
+                let comma_span = self.current().span.clone();
+                self.advance();
+                if self.at("else") || self.at("end") {
+                    if Self::is_migrating() {
+                        self.record_migration_edit(comma_span, "");
+                        break;
+                    }
+                    return self.fail("unexpected trailing ',' before 'else' or 'end' in maybe");
+                }
+                continue;
             }
+            if self.at(";") {
+                if Self::is_migrating() {
+                    let semi_span = self.current().span.clone();
+                    self.advance();
+                    if self.at("else") || self.at("end") {
+                        self.record_migration_edit(semi_span, "");
+                        break;
+                    }
+                    self.record_migration_edit(semi_span, ",");
+                    continue;
+                }
+                return self.fail("maybe sequential steps use ',' as separator, not ';'");
+            }
+            break;
         }
         if steps.is_empty() {
             return self.fail("maybe expression requires at least one body expression");

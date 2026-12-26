@@ -1,6 +1,6 @@
-module protocol;
-import scheduler;
-import snapshot;
+module protocol.
+import scheduler.
+import snapshot.
 export [listen/2].
 
 struct Reply {
@@ -8,74 +8,74 @@ struct Reply {
     stop_requested: bool
 }
 
-dispatch(document: Json, service: ActorRef<Scheduler>) -> Result<Json, String> {
-    op = text(clone(document), "op")?;
+dispatch(document: Json, service: ActorRef<Scheduler>): Result<Json, String> ->
+    op = text(clone(document), "op")?,
     return case op of
         "status" -> Ok(view(call(service, Scheduler::Tasks())));
         "schedule" -> begin
-            id = uint(clone(document), "id")?;
+            id = uint(clone(document), "id")?,
             delay = case std_json:as_i64(field(document, "delay_ms")?) of
                 Some(value) -> value;
-                None -> begin return Err("delay_ms must be an integer"); end
-            end;
-            if delay < 0 orelse delay > 60000 -> return Err("delay_ms must be in 0..60000"); end
-            now = std_time:unix_ms();
-            call(service, Scheduler::Submit(id, now + delay))?;
+                None -> begin return Err("delay_ms must be an integer") end
+            end,
+            if delay < 0 orelse delay > 60000 -> return Err("delay_ms must be in 0..60000") end,
+            now = std_time:unix_ms(),
+            call(service, Scheduler::Submit(id, now + delay))?,
             Ok(std_json:bool(true))
         end;
         "cancel" -> Ok(std_json:bool(call(service, Scheduler::Cancel(uint(document, "id")?))));
         _ -> Err("unknown operation")
-    end;
-}
+    end
+.
 
-handle(socket: u64, service: ActorRef<Scheduler>) -> Result<bool, String> {
+handle(socket: u64, service: ActorRef<Scheduler>): Result<bool, String> ->
     packet = case std::net::tcp_read_line_timeout(socket, 4096, 3000)? of
         Some(bytes) -> bytes;
-        None -> begin return Ok(false); end
-    end;
-    action = read_action(packet, service);
-    response: Map<String, Json> = #{};
+        None -> begin return Ok(false) end
+    end,
+    action = read_action(packet, service),
+    response: Map<String, Json> = #{},
     shutdown = case action of
         Ok(reply) -> begin
-            map:put(response, "result", reply.value);
+            map:put(response, "result", reply.value),
             reply.stop_requested
         end;
         Err(error) -> begin
-            map:put(response, "error", std_json:str(error));
+            map:put(response, "error", std_json:str(error)),
             false
         end
-    end;
-    line = std::text::encode_utf8(std_json:stringify(std_json:object(response)));
-    sent = std::net::tcp_write_line_timeout(socket, line, 3000);
-    if shutdown -> return Ok(true); end
-    sent?;
-    return Ok(false);
-}
+    end,
+    line = std::text::encode_utf8(std_json:stringify(std_json:object(response))),
+    sent = std::net::tcp_write_line_timeout(socket, line, 3000),
+    if shutdown -> return Ok(true) end,
+    sent?,
+    return Ok(false)
+.
 
-read_action(packet: Binary, service: ActorRef<Scheduler>) -> Result<Reply, String> {
-    document = std_json:parse(std::text::decode_utf8(packet)?)?;
+read_action(packet: Binary, service: ActorRef<Scheduler>): Result<Reply, String> ->
+    document = std_json:parse(std::text::decode_utf8(packet)?)?,
     if str_eq(text(clone(document), "op")?, "stop") ->
-        return Ok(Reply { value: std_json:bool(true), stop_requested: true });
-    end
-    return Ok(Reply { value: dispatch(document, service)?, stop_requested: false });
-}
+        return Ok(Reply { value: std_json:bool(true), stop_requested: true })
+    end,
+    return Ok(Reply { value: dispatch(document, service)?, stop_requested: false })
+.
 
-listen(port: String, service: ActorRef<Scheduler>) -> Result<bool, String> {
-    listener = std_tcp:listen(str_concat("127.0.0.1:", port))?;
-    outcome = accept_clients(listener, service);
-    std_tcp:close(listener);
-    return outcome;
-}
+listen(port: String, service: ActorRef<Scheduler>): Result<bool, String> ->
+    listener = std_tcp:listen(str_concat("127.0.0.1:", port))?,
+    outcome = accept_clients(listener, service),
+    std_tcp:close(listener),
+    return outcome
+.
 
-accept_clients(listener: u64, service: ActorRef<Scheduler>) -> Result<bool, String> {
+accept_clients(listener: u64, service: ActorRef<Scheduler>): Result<bool, String> ->
     while true {
-        socket = std_tcp:accept_timeout(listener, 60000)?;
-        outcome = handle(socket, service);
-        std_tcp:close(socket);
+        socket = std_tcp:accept_timeout(listener, 60000)?,
+        outcome = handle(socket, service),
+        std_tcp:close(socket),
         case outcome of
             Ok(true) -> return Ok(true);
             _ -> begin end
         end
-    }
-    return Ok(false);
-}
+    },
+    return Ok(false)
+.

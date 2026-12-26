@@ -1,5 +1,5 @@
 module closures.
-import service.batch;
+import service.batch.
 
 identity<T>(value:T): T -> time:sleep_ms(0), value.
 apply<T>(callback:Fn<T,T>,value:T): T -> callback(value).

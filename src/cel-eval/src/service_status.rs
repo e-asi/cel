@@ -79,7 +79,7 @@ mod tests{
  use super::*;
  #[test]
  fn frozen_service_status_validates_embedding_options_and_keeps_check_only_quiet(){
-  let source="fn main()->u64{return 0;}";
+  let source="main():u64 -> return 0.";
   for (service,milliseconds)in [(false,100),(true,99),(true,60001)]{
    let runtime=Runtime{check_only:true,service:service.then(Default::default),service_status_interval:Some(Duration::from_millis(milliseconds)),..Default::default()};
    let errors=crate::evaluate_with_runtime(source,crate::Mode::Program,crate::Options::default(),runtime).err().unwrap();assert!(errors.iter().any(|e|e.code=="E_SERVICE_STATUS"));

@@ -417,11 +417,11 @@ main(): String ->
       file: "stock_lookup.cer",
       title: tr("区分零库存与查无此货", "Distinguish zero stock from a missing item"),
       intro: tr("商店把有货、售罄和从未登记的商品显示为三种状态。一次 Map 查询就能区分它们。", "A shop displays three states for items in stock, sold out and never listed. Get all three from a single map lookup."),
-      body: tr("Map<atom, i64> 用原子作为商品标识、整数作为数量。maps:find 返回 Option：Some(0) 表示有这条记录但数量为零，None 表示键不存在。函数按值接收 Map，前两次调用显式 clone，让最后一次调用仍可使用 stock。", "Map<atom, i64> associates an atom item ID with an integer quantity. maps:find returns an Option. Some(0) means a record exists with zero units, while None means the key is absent. The first two calls pass an explicit clone so the final call can use stock."),
+      body: tr("Map<atom, i64> 用原子作为商品标识、整数作为数量。maps:get 返回 Option：Some(0) 表示有这条记录但数量为零，None 表示键不存在。函数按值接收 Map，前两次调用显式 clone，让最后一次调用仍可使用 stock。", "Map<atom, i64> associates an atom item ID with an integer quantity. maps:get returns an Option. Some(0) means a record exists with zero units, while None means the key is absent. The first two calls pass an explicit clone so the final call can use stock."),
       exercise: tr("把 coffee 的数量改成 0，观察第二行。然后在表中加入 'water' => 2，观察 main 的返回值。", "Set the quantity for coffee to 0 and inspect the second line. Then add 'water' => 2 to the map and inspect the return value."),
       expected: tr("原程序打印 sold out、in stock，返回 unknown item。coffee 清零后第二行变为 sold out。登记 water 后返回 in stock。", "The original prints sold out and in stock and returns unknown item. Setting coffee to zero changes the second line to sold out. Adding water changes the return value to in stock."),
       source: `describe(key: atom, stock: Map<atom, i64>): String ->
-    case maps:find(key, stock) of
+    case maps:get(stock, key) of
         Some(0) -> "sold out";
         Some(_) -> "in stock";
         None -> "unknown item"
@@ -457,7 +457,7 @@ main(): String ->
       source: `quantity(text: String): Result<i64, String> ->
     {amount, rest} = string:to_integer(text)?,
     if
-        not str:eq(rest, "") -> Err("unexpected suffix");
+        rest != "" -> Err("unexpected suffix");
         amount <= 0 -> Err("quantity must be positive");
         _ -> Ok(amount)
     end.
@@ -480,7 +480,7 @@ main(): Result<i64, String> ->
 struct Tile { side: i64 }
 
 trait Area {
-    area(value: Self): i64;
+    area(value: Self): i64.
 }
 
 impl Area for Plot {
@@ -510,7 +510,7 @@ main(): i64 ->
         n + bias
     end,
     raw = lists:seq(3, 5),
-    corrected = lists:map(calibrate, raw),
+    corrected = lists:map(raw, calibrate),
     lists:sum(corrected).`
     },
     {

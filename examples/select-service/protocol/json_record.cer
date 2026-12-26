@@ -1,6 +1,6 @@
-module protocol.json_record;
+module protocol.json_record.
 export [Record, JsonRecordCodec].
-import protocol.typed_codec;
+import protocol.typed_codec.
 
 struct Record{name:String,count:u64}
 struct JsonRecordCodec{limit:u64}
@@ -17,7 +17,7 @@ impl Encode for Record{
         json:stringify(json:object(fields)).
 }
 impl Decode for JsonRecordCodec{
-    type Item=Record;
+    type Item=Record.
     decode(codec:Self,text:String): Result<Self::Item,String> ->
         time:sleep_ms(0),
         document=json:parse(text)?,

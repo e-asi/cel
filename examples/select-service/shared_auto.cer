@@ -56,8 +56,8 @@ retire_scratch(value: u64): Result<bool, String> ->
 
 actor Root {
     state {
-        first: Option<ActorRef<Holder>> = None
-        second: Option<ActorRef<Holder>> = None
+        first: Option<ActorRef<Holder>> = None,
+        second: Option<ActorRef<Holder>> = None,
         table: Option<u64> = None
     }
 

@@ -1,7 +1,7 @@
 //! 标准输出（stdout）打印模块。
 module io.
-import io_lib;
-import file;
+import io_lib.
+import file.
 export_all.
 
 /// 向标准输出写入字符串（不换行）。

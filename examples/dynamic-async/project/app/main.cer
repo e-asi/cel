@@ -1,5 +1,5 @@
-module app.main;
-import app.helper;
+module app.main.
+import app.helper.
 main(): String ->
     text:String=prepare("project"),
     text.

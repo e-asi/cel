@@ -172,7 +172,7 @@ pub(crate) fn remote_handler_signature(contract:&celc_actor::nested_contract::Ac
 pub(crate) fn constant(source:&str,shape:&ValueShape)->Result<Value>{
  if celc_actor::local_actor::is_reference(shape){return Err(error("arguments","E_ARGUMENT_TYPE","Actor capabilities must originate inside the current runtime"));}
  crate::check_source(source)?;
- let parsed=celc_parser::parse(&format!("fn __cel_argument(){{ {source}; }}"))
+ let parsed=celc_parser::parse(&format!("__cel_argument() -> {source}."))
   .map_err(|errors|error("arguments","E_ARGUMENTS",errors.into_iter().map(|e|e.message).collect::<Vec<_>>().join("; ")))?;
  let [Item::Function(function)]=parsed.items.as_slice() else{return Err(error("arguments","E_ARGUMENTS","--arg must be one constant expression"));};
  let [Statement::Expr(expression)]=function.body.as_slice() else{return Err(error("arguments","E_ARGUMENTS","--arg must be one constant expression"));};
@@ -299,6 +299,8 @@ pub(super) fn execute(ast:Program,mode:Mode,entry:&str,mut options:Options,mut r
     else{None}
    }
   };
+  let shared_output=(options.max_output_bytes<usize::MAX)
+   .then(||Arc::new(owned_async::OutputBudget::new(options.max_output_bytes)));
   let frame_opts=owned_async::Options{
    deadline:options.deadline,
    cancel:options.cancel.clone(),
@@ -306,7 +308,7 @@ pub(super) fn execute(ast:Program,mode:Mode,entry:&str,mut options:Options,mut r
    max_memory_bytes:options.max_memory_bytes,
    max_output_bytes:options.max_output_bytes,
    shared:None,
-   shared_output:None,
+   shared_output,
   };
   let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared(
    &proc_prog,
@@ -464,6 +466,8 @@ pub(crate) fn execute_compiled_managed(compiled:&CompiledManaged,mut options:Opt
      else{None}
     }
    };
+   let shared_output=(options.max_output_bytes<usize::MAX)
+    .then(||Arc::new(owned_async::OutputBudget::new(options.max_output_bytes)));
    let frame_opts=owned_async::Options{
     deadline:options.deadline,
     cancel:options.cancel.clone(),
@@ -471,7 +475,7 @@ pub(crate) fn execute_compiled_managed(compiled:&CompiledManaged,mut options:Opt
     max_memory_bytes:options.max_memory_bytes,
     max_output_bytes:options.max_output_bytes,
     shared:None,
-    shared_output:None,
+    shared_output,
    };
    let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared(
     proc_prog,

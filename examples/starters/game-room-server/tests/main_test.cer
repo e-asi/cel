@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_isolated_game_rooms(): Result<bool, String> ->
     {score_a, score_b} = await room_server:run_isolated_rooms(),

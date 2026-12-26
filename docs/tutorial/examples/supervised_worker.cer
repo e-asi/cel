@@ -1,41 +1,41 @@
 actor Worker {
     state { completed: u64 = 0 }
 
-    Run(id: u64) -> u64 {
-        state.completed += 1;
-        return id;
-    }
+    Run(id: u64): u64 ->
+        state.completed += 1,
+        return id
+    .
 
     Count(): u64 -> state.completed.
 }
 
 actor Owner {
-    ReplaceWorker() -> Vec<u64> {
-        slot = supervise(Worker, "transient", 3, 1000);
-        first = child(slot, Worker);
-        call(first, Worker::Run(1));
-        before = call(first, Worker::Count());
-        watch = monitor(first, Worker);
-        exit(first, Worker, "demo worker failure");
-        down(watch, Worker);
+    ReplaceWorker(): Vec<u64> ->
+        slot = supervise(Worker, "transient", 3, 1000),
+        first = child(slot, Worker),
+        call(first, Worker::Run(1)),
+        before = call(first, Worker::Count()),
+        watch = monitor(first, Worker),
+        exit(first, Worker, "demo worker failure"),
+        down(watch, Worker),
 
-        next = child(slot, Worker);
-        after_restart = call(next, Worker::Count());
-        call(next, Worker::Run(2));
-        after_run = call(next, Worker::Count());
-        unsupervise(slot, Worker);
+        next = child(slot, Worker),
+        after_restart = call(next, Worker::Count()),
+        call(next, Worker::Run(2)),
+        after_run = call(next, Worker::Count()),
+        unsupervise(slot, Worker),
 
-        counts: Vec<u64> = vec:new();
-        vec:push(counts, before);
-        vec:push(counts, after_restart);
-        vec:push(counts, after_run);
-        return counts;
-    }
+        counts: Vec<u64> = vec:new(),
+        vec:push(counts, before),
+        vec:push(counts, after_restart),
+        vec:push(counts, after_run),
+        return counts
+    .
 }
 
-main() -> Vec<u64> {
-    owner = spawn(Owner);
-    counts = call(owner, Owner::ReplaceWorker());
-    stop(owner, Owner);
-    return counts;
-}
+main(): Vec<u64> ->
+    owner = spawn(Owner),
+    counts = call(owner, Owner::ReplaceWorker()),
+    stop(owner, Owner),
+    return counts
+.

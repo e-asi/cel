@@ -1,6 +1,6 @@
 //! 有当前位置的二进制文件流。句柄属于当前运行域，关闭后失效。
 module file.
-import fs;
+import fs.
 export [list_dir/1, read_file_info/1, make_dir/1, del_dir/1, rename/2, delete/1, File, open/2, read/2, read_line/1, write/2, position/2, sync/1, close/1].
 
 /// 打开文件的运行时标识。

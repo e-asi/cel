@@ -1,5 +1,5 @@
 module list_tail_patterns.
-import list;
+import list.
 
 input(): List<i64> ->
     print("once"),

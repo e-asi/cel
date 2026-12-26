@@ -1,7 +1,7 @@
 //! 防篡改审计日志模板：基于 `std/crypto` SHA-256 哈希链的只追加事件日志（可结合 `std/disk_log` 落盘）。
 module audit_log.
-import crypto;
-import binary;
+import crypto.
+import binary.
 export [main/0, chain_hash/2, verify_chain/3].
 
 /// 计算单条审计事件的链式哈希：`SHA256(prev_hash + "|" + event)`。

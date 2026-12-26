@@ -1,39 +1,39 @@
 //! Multi-protocol benchmark workload (udp_8k.cer) written against `stdlib/std`.
 
 actor UdpEcho8k {
-    async on Serve(sock: u64, count: u64) -> Result<u64, String> {
-        i: u64 = 0;
+    async Serve(sock: u64, count: u64): Result<u64, String> ->
+        i: u64 = 0,
         while i < count {
             {from_ip, from_port, data} = udp:recv(sock, 16384)?,
             _ = udp:send(sock, from_ip, from_port, data)?,
             i += 1
-        }
-        return Ok(i);
-    }
+        },
+        return Ok(i)
+    .
 }
-async fn main() -> Result<u64, String> {
-    srv_sock = udp:open(0, "127.0.0.1")?;
-    {srv_ip, srv_port} = udp:sockname(srv_sock)?;
-    cli_sock = udp:open(0, "127.0.0.1")?;
-    count: u64 = 2000;
-    srv = await spawn(UdpEcho8k);
-    pending = await request(srv, UdpEcho8k::Serve(srv_sock, count));
-    payload = <<72>>;
+async main(): Result<u64, String> ->
+    srv_sock = udp:open(0, "127.0.0.1")?,
+    {srv_ip, srv_port} = udp:sockname(srv_sock)?,
+    cli_sock = udp:open(0, "127.0.0.1")?,
+    count: u64 = 2000,
+    srv = await spawn(UdpEcho8k),
+    pending = await request(srv, UdpEcho8k::Serve(srv_sock, count)),
+    payload = <<72>>,
     while len(payload) < 8192 {
         payload = (binary:concat(clone(payload), payload))?
-    }
-    t0 = time:monotonic_ns();
-    i: u64 = 0;
+    },
+    t0 = time:monotonic_ns(),
+    i: u64 = 0,
     while i < count {
         _ = (udp:send(cli_sock, clone(srv_ip), srv_port, clone(payload)))?,
         {_, _, data} = udp:recv(cli_sock, 16384)?,
         assert(len(data) == 8192),
         i += 1
-    }
-    elapsed_ns = time:monotonic_ns() - t0;
-    _ = (await receive(pending, UdpEcho8k::Serve, 10000))?;
-    _ = udp:close(cli_sock);
-    _ = udp:close(srv_sock);
-    await stop(srv, UdpEcho8k);
-    return Ok(elapsed_ns);
-}
+    },
+    elapsed_ns = time:monotonic_ns() - t0,
+    _ = (await receive(pending, UdpEcho8k::Serve, 10000))?,
+    _ = udp:close(cli_sock),
+    _ = udp:close(srv_sock),
+    await stop(srv, UdpEcho8k),
+    return Ok(elapsed_ns)
+.

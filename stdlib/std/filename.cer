@@ -112,9 +112,9 @@ split(path: String): Vec<String> ->
     start = i,
     while i < n {
         if is_sep(bytes[i]) -> begin
-            if i > start -> vec:push(out, string:slice(path, start, i)) end
-            while i < n andalso is_sep(bytes[i]) { i += 1 }
-            start = i;
+            if i > start -> vec:push(out, string:slice(path, start, i)) end,
+            while i < n andalso is_sep(bytes[i]) { i += 1 },
+            start = i
         end; _ ->
             i += 1
          end

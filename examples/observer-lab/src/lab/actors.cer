@@ -1,6 +1,6 @@
-module lab.actors;
-import lab.format;
-import lab.network;
+module lab.actors.
+import lab.format.
+import lab.network.
 
 actor IdleActor {
     Ping(): u64 -> 1.
@@ -22,8 +22,8 @@ actor IdlePool {
 
 actor SampleWorker {
     state {
-        name: String = ""
-        total: u64 = 0
+        name: String = "",
+        total: u64 = 0,
         handled: u64 = 0
     }
 
@@ -69,8 +69,8 @@ actor DemoSupervisor {
         supervision(DemoSupervisor, "one_for_one", 24, 10000),
         supervision_backoff(DemoSupervisor, 400, 1600, 0, 3000),
         if nested -> begin
-            spec = supervise_start(DemoSupervisor::Init("${name}.nested", 3, false), "permanent", 12, 10000, 3000);
-            child_ready(spec, DemoSupervisor, 4000)?;
+            spec = supervise_start(DemoSupervisor::Init("${name}.nested", 3, false), "permanent", 12, 10000, 3000),
+            child_ready(spec, DemoSupervisor, 4000)?
         end end,
         i: u64 = 0,
         while i < count {
@@ -94,8 +94,8 @@ actor DemoSupervisor {
         down(exit_watch, SampleWorker),
         case child_ready(spec, SampleWorker, 5000)? of
             Some(fresh) -> begin
-                after_id = number(call(fresh, SampleWorker::Id())?);
-                return Ok("Actor ${before} -> ${after_id}");
+                after_id = number(call(fresh, SampleWorker::Id())?),
+                return Ok("Actor ${before} -> ${after_id}")
             end;
             None -> return Err("worker did not restart")
         end.

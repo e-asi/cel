@@ -1,5 +1,5 @@
-import node_message;
-import term;
+import node_message.
+import term.
 
 uint_message(message: Option<term::Term>): Result<u64, String> ->
     case message of
@@ -38,10 +38,10 @@ actor Echo {
         while true {
             case node_message:recv_batch(socket, 524288, batch)? of
                 Some(messages) -> begin
-                    count += len(messages);
-                    node_message:send_batch(socket, messages)?;
+                    count += len(messages),
+                    node_message:send_batch(socket, messages)?
                 end;
-                None -> begin break; end
+                None -> begin break end
             end
         },
         tcp:close(socket)?,

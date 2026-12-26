@@ -1,6 +1,6 @@
 //! 单次 HTTP/1.1 客户端。http 使用 TCP，https 验证公开 CA 和服务名。
 module http_client.
-import http1;
+import http1.
 export [request/1, request/4].
 
 /// 用 GET 获取完整响应，默认正文上限 512 KiB、端到端超时 5000 毫秒。
@@ -35,7 +35,7 @@ perform(method: String, url: String, headers: Json, data: Binary): Result<http1:
         packet = http1:recv_response(socket, clone(method), 524288, left(start)?)?,
         case packet of
             Some(msg) -> {
-                status = json:as_u64(json:get(msg.head, "status") ?? json:null()) ?? 0;
+                status = json:as_u64(json:get(msg.head, "status") ?? json:null()) ?? 0,
                 if status == 101 orelse status >= 200 -> return Ok(msg) end
             };
             None -> return Err("EOF before final response")

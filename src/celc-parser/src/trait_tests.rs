@@ -2,20 +2,23 @@ use super::*;
 #[test]
 fn modern_trait_signatures_and_defaults_match_legacy_methods() {
     let modern = parse(r#"trait View {
-        view(value: Self): Option<Vec<String>>;
+        view(value: Self): Option<Vec<String>>.
         label<T>(x:T): T where T:Scalar -> y = x, y.
         log() -> print("called").
     }"#).unwrap();
-    let legacy = parse(r#"trait View {
+    let legacy_raw = r#"trait View {
         fn view(value: Self) -> Option<Vec<String>>;
         fn label<T>(x:T) -> T where T:Scalar { y = x; return y; }
         fn log() { print("called"); }
-    }"#).unwrap();
+    }"#;
+    assert!(parse(legacy_raw).is_err());
+    let migrated = migrate_source_for_file(legacy_raw, "<test>").unwrap().unwrap();
+    let legacy = parse(&migrated).unwrap();
     assert_eq!(modern.traits, legacy.traits);
 }
 #[test]
 fn trait_level_where_and_supertrait_headers_keep_effective_self_requirements() {
-    let p=parse("trait Service:app::Source<Item=u64> where Self:Info,Self::Item:Integer{fn read(v:Self)->Self::Item{return Service::take(v);}}trait Alias:Service{}").unwrap();
+    let p=parse("trait Service:app::Source<Item=u64> where Self:Info,Self::Item:Integer{read(v:Self):Self::Item -> Service::take(v).}trait Alias:Service{}").unwrap();
     assert_eq!(
         p.traits[0].supertraits,
         Some("app::Source<Item=u64>+Info".into())
@@ -33,7 +36,7 @@ fn trait_level_where_and_supertrait_headers_keep_effective_self_requirements() {
 }
 #[test]
 fn where_and_associated_equalities_keep_nested_types_and_predicates() {
-    let p=parse("fn read<C:Source,U>(codec:C)->C::Item where C:Source<Item=Vec<U>>,U:Integer,C::Item:Show{ return Source::take(codec); }struct Packet<C> where C:Source<Item=String>{value:C::Item}enum Event<C> where C:Source<Item=String>{Value(C::Item)}actor Store<C> where C:Source<Item=String>{on Ping(){}}impl<C> Source for Box<C> where C:Source<Item=String>{type Item=String;fn take(codec:Self)->Self::Item{return \"x\";}}").unwrap();
+    let p=parse("read<C:Source,U>(codec:C):C::Item where C:Source<Item=Vec<U>>,U:Integer,C::Item:Show -> Source::take(codec). struct Packet<C> where C:Source<Item=String>{value:C::Item} enum Event<C> where C:Source<Item=String>{Value(C::Item)} actor Store<C> where C:Source<Item=String>{Ping() -> {}.} impl<C> Source for Box<C> where C:Source<Item=String>{type Item=String. take(codec:Self):Self::Item -> \"x\".}").unwrap();
     let Item::Function(f) = &p.items[0] else {
         panic!()
     };
@@ -61,7 +64,7 @@ fn where_parser_rejects_duplicate_equalities_and_unsupported_method_contracts() 
 }
 #[test]
 fn associated_types_and_multiple_constraints_keep_metadata() {
-    let p=parse("trait Source{type Item:Scalar+app::Check;fn take(source:Self)->Self::Item;}impl<T:Integer+app::Check> Source for Box<T>{type Item=T;fn take(source:Self)->Self::Item{return source.value;}}fn take<T:Source+app::Check>(source:T)->T::Item{return Source::take(source);}").unwrap();
+    let p=parse("trait Source{type Item:Scalar+app::Check.take(source:Self):Self::Item.}impl<T:Integer+app::Check> Source for Box<T>{type Item=T.take(source:Self):Self::Item -> return source.value.}take<T:Source+app::Check>(source:T):T::Item -> return Source::take(source).").unwrap();
     assert_eq!(
         p.traits[0].associated_types,
         [AssociatedType {
@@ -91,7 +94,7 @@ fn associated_types_and_multiple_constraints_keep_metadata() {
 }
 #[test]
 fn trait_and_generic_impl_metadata_keep_defaults_and_qualified_bounds() {
-    let p=parse("trait View{fn view(value:Self)->String;fn label(value:Self)->String{return View::view(value);}}impl<T:app::View> View for Box<T>{fn view(value:Self)->String{return \"x\";}}fn f<T:app::View>(value:T)->T{return value;}").unwrap();
+    let p=parse("trait View{view(value:Self):String.label(value:Self):String -> return View::view(value).}impl<T:app::View> View for Box<T>{view(value:Self):String -> return \"x\".}f<T:app::View>(value:T):T -> return value.").unwrap();
     assert_eq!(p.traits.len(), 1);
     assert!(!p.traits[0].methods[0].has_default);
     assert!(p.traits[0].methods[1].has_default);
@@ -111,6 +114,6 @@ fn trait_metadata_rejects_duplicates_method_generics_and_private_heap_access() {
     ] {
         assert!(parse(source).is_err(), "{source}");
     }
-    assert!(parse("trait A{fn f<T>(self:Self, value:T)->T;}").is_ok());
-    assert!(parse("impl A for String{fn f<T>(self:Self, value:T)->T{value}}").is_ok());
+    assert!(parse("trait A{f<T>(self:Self, value:T):T.}").is_ok());
+    assert!(parse("impl A for String{f<T>(self:Self, value:T):T -> value.}").is_ok());
 }

@@ -1,5 +1,5 @@
-trait Extract{type Item;extract(value:Self): Self::Item;}
-trait Check{check(value:Self): bool;}
+trait Extract{type Item.extract(value:Self): Self::Item.}
+trait Check{check(value:Self): bool.}
 trait Left:Extract<Item=u64>{}
 trait Right:Extract+Check{}
 trait Service:Left+Right where Self::Item:Integer{
@@ -8,7 +8,7 @@ trait Service:Left+Right where Self::Item:Integer{
         Service::extract(value).
 }
 struct Pair{left:u64,right:u64}
-impl Extract for Pair{type Item=u64;extract(value:Self): Self::Item -> value.left+value.right.}
+impl Extract for Pair{type Item=u64.extract(value:Self): Self::Item -> value.left+value.right.}
 impl Check for Pair{check(value:Self): bool -> value.left<100 andalso value.right<100.}
 impl Left for Pair{}
 impl Right for Pair{}

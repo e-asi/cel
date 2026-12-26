@@ -170,9 +170,9 @@ fn crud_program(name: &str) -> String {
         _ => panic!("unknown managed table"),
     };
     let mut program = format!(
-        "fn do_Open(n:u64)->Result<bool,String>{{ t=M::new({init})?; assert(M::register_name(t,\"bench\")?); return Ok(true); }} "
+        "do_Open(n:u64):Result<bool,String> -> t=M::new({init})?, assert(M::register_name(t,\"bench\")?), return Ok(true) . "
     );
-    program.push_str("fn do_Check(n:u64)->Result<bool,String>{ t=case M::lookup_name(\"bench\")? of Some(h)->h; None->0 end; assert(M::size(t)?==n); return Ok(true); } ");
+    program.push_str("do_Check(n:u64):Result<bool,String> -> t=case M::lookup_name(\"bench\")? of Some(h)->h; None->0 end, assert(M::size(t)?==n), return Ok(true) . ");
     let phases = [
         ("Insert", insert),
         ("Read", get),

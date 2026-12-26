@@ -1,8 +1,8 @@
-type Id = u64;
-type Items<T> = Vec<T>;
-type Pending<T> = Option<Items<T>>;
+type Id = u64.
+type Items<T> = Vec<T>.
+type Pending<T> = Option<Items<T>>.
 
-const ANSWER: Id = 42;
+const ANSWER: Id = 42.
 
 struct Batch { values: Items<Id> }
 

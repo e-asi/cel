@@ -1,4 +1,4 @@
-module examples.mixed_native;
+module examples.mixed_native.
 
 // Ordinary scalar functions and tagged functions now use distinct
 // NATIVE return types in one LLVM image, with exact typed calls.

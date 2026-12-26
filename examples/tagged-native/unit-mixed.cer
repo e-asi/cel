@@ -1,4 +1,4 @@
-module examples.tagged_unit_mixed;
+module examples.tagged_unit_mixed.
 
 // Source-only example of the private, synchronous mixed native ABI.
 // A single LLVM image may contain void, scalar and shallow tagged functions.

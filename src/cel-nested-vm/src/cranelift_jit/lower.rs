@@ -2605,7 +2605,9 @@ fn release_frame(builder: &mut FunctionBuilder, ctx: ClifVal, function: &Functio
     let ty = builder.func.dfg.value_type(ctx);
     let live = builder.ins().load(ty, MemFlags::trusted(), ctx, super::OFF_LIVE_BYTES);
     record_memory_peak(builder, ctx, live);
-    let parent = builder.ins().iadd_imm(live, -bytes);
+    let bytes_val = builder.ins().iconst(ty, bytes);
+    let clamped = builder.ins().umax(live, bytes_val);
+    let parent = builder.ins().isub(clamped, bytes_val);
     builder.ins().store(MemFlags::trusted(), parent, ctx, super::OFF_LIVE_BYTES);
 }
 
@@ -15082,15 +15084,15 @@ pub(super) fn compile_function(
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
                 }
+                if let Some(saved_text_var) = text_rewind_var {
+                    let saved_text = builder.use_var(saved_text_var);
+                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
+                }
                 if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
                     let saved_bin = builder.use_var(saved_bin_var);
                     let saved_vm = builder.use_var(saved_vm_var);
                     let saved_heap = builder.use_var(saved_heap_var);
                     helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
-                }
-                if let Some(saved_text_var) = text_rewind_var {
-                    let saved_text = builder.use_var(saved_text_var);
-                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
@@ -15132,15 +15134,15 @@ pub(super) fn compile_function(
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
                 }
+                if let Some(saved_text_var) = text_rewind_var {
+                    let saved_text = builder.use_var(saved_text_var);
+                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
+                }
                 if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
                     let saved_bin = builder.use_var(saved_bin_var);
                     let saved_vm = builder.use_var(saved_vm_var);
                     let saved_heap = builder.use_var(saved_heap_var);
                     helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
-                }
-                if let Some(saved_text_var) = text_rewind_var {
-                    let saved_text = builder.use_var(saved_text_var);
-                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
@@ -15519,21 +15521,21 @@ mod fusion_regression_tests {
     #[test]
     fn wrapped_get_decode_inlines_and_fuses_u64() {
         let src = r#"
-            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
-                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
-            }
-            fn __cel_mod_bench__row_value(row: Option<Binary>) -> Result<u64, String> {
-                return case row of Some(bytes) -> __cel_mod_bench__decode_value(bytes); None -> Err("missing") end;
-            }
-            async fn entry(t: u64, ot: u64, k: Binary) -> Result<u64, String> {
-                ra = await std::table::get(t, clone(k));
-                a = __cel_mod_bench__row_value(ra?)?;
-                rb = await std::ordered_set_table::get(ot, clone(k));
-                b = __cel_mod_bench__row_value(rb?)?;
-                rc = await std::process_dict::get(k);
-                c = __cel_mod_bench__row_value(rc?)?;
-                return Ok(a + b + c);
-            }
+            __cel_mod_bench__decode_value(bytes: Binary): Result<u64, String> ->
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end
+            .
+            __cel_mod_bench__row_value(row: Option<Binary>): Result<u64, String> ->
+                return case row of Some(bytes) -> __cel_mod_bench__decode_value(bytes); None -> Err("missing") end
+            .
+            async entry(t: u64, ot: u64, k: Binary): Result<u64, String> ->
+                ra = await std::table::get(t, clone(k)),
+                a = __cel_mod_bench__row_value(ra?)?,
+                rb = await std::ordered_set_table::get(ot, clone(k)),
+                b = __cel_mod_bench__row_value(rb?)?,
+                rc = await std::process_dict::get(k),
+                c = __cel_mod_bench__row_value(rc?)?,
+                return Ok(a + b + c)
+            .
         "#;
         let prog = lower_entry_plan(src, "entry");
         let entry_fn = &prog.entry().segments()[0].function;
@@ -15545,24 +15547,24 @@ mod fusion_regression_tests {
     #[test]
     fn ordered_walk_phi_fuses_first_and_next_u64() {
         let src = r#"
-            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
-                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
-            }
-            async fn entry(table: u64) -> Result<u64, String> {
-                row = (await std::ordered_set_table::first(table))?;
-                sum: u64 = 0;
+            __cel_mod_bench__decode_value(bytes: Binary): Result<u64, String> ->
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end
+            .
+            async entry(table: u64): Result<u64, String> ->
+                row = (await std::ordered_set_table::first(table))?,
+                sum: u64 = 0,
                 while true {
                     case row of
                         Some(entry) -> begin
-                            {key, bytes} = entry;
-                            sum += __cel_mod_bench__decode_value(bytes)?;
-                            row = (await std::ordered_set_table::next(table, key))?;
+                            {key, bytes} = entry,
+                            sum += __cel_mod_bench__decode_value(bytes)?,
+                            row = (await std::ordered_set_table::next(table, key))?
                         end;
-                        None -> begin return Ok(sum); end
+                        None -> begin return Ok(sum) end
                     end
-                }
-                return Ok(sum);
-            }
+                },
+                return Ok(sum)
+            .
         "#;
         let prog = lower_entry_plan(src, "entry");
         let entry_fn = &prog.entry().segments()[0].function;
@@ -15576,24 +15578,24 @@ mod fusion_regression_tests {
     #[test]
     fn ordered_walk_phi_fuses_last_and_prev_u64() {
         let src = r#"
-            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
-                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
-            }
-            async fn entry(table: u64) -> Result<u64, String> {
-                row = (await std::ordered_set_table::last(table))?;
-                sum: u64 = 0;
+            __cel_mod_bench__decode_value(bytes: Binary): Result<u64, String> ->
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end
+            .
+            async entry(table: u64): Result<u64, String> ->
+                row = (await std::ordered_set_table::last(table))?,
+                sum: u64 = 0,
                 while true {
                     case row of
                         Some(entry) -> begin
-                            {key, bytes} = entry;
-                            sum += __cel_mod_bench__decode_value(bytes)?;
-                            row = (await std::ordered_set_table::prev(table, key))?;
+                            {key, bytes} = entry,
+                            sum += __cel_mod_bench__decode_value(bytes)?,
+                            row = (await std::ordered_set_table::prev(table, key))?
                         end;
-                        None -> begin return Ok(sum); end
+                        None -> begin return Ok(sum) end
                     end
-                }
-                return Ok(sum);
-            }
+                },
+                return Ok(sum)
+            .
         "#;
         let prog = lower_entry_plan(src, "entry");
         let entry_fn = &prog.entry().segments()[0].function;
@@ -15607,17 +15609,17 @@ mod fusion_regression_tests {
     #[test]
     fn sum_rows_elides_index_and_binary_clones_for_readonly_unpack() {
         let src = r#"
-            fn __cel_mod_bench__decode_value(bytes: Binary) -> Result<u64, String> {
-                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end;
-            }
-            fn sum_rows(rows: Vec<{Binary, Binary}>) -> Result<u64, String> {
-                sum: u64 = 0;
+            __cel_mod_bench__decode_value(bytes: Binary): Result<u64, String> ->
+                return case bytes of <<value:64/big>> -> Ok(value); _ -> Err("bad") end
+            .
+            sum_rows(rows: Vec<{Binary, Binary}>): Result<u64, String> ->
+                sum: u64 = 0,
                 for row in rows {
                     {_, bytes} = row,
                     sum += __cel_mod_bench__decode_value(bytes)?
-                }
-                return Ok(sum);
-            }
+                },
+                return Ok(sum)
+            .
         "#;
         let ast = celc_parser::parse(src).expect("parse sum_rows");
         let lowered = celc_mir::nested::lower(&ast).expect("lower sum_rows");

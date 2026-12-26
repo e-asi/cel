@@ -1,4 +1,4 @@
-module examples.tagged_generic_sums;
+module examples.tagged_generic_sums.
 
 // Closed-world, source-only native specialization example.
 // T/E are independently instantiated as concrete i64/u64/bool;

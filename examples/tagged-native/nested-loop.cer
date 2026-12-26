@@ -1,4 +1,4 @@
-module examples.nested_loop;
+module examples.nested_loop.
 
 // Recursive Option/Result plus loop-carried SSA, checked unsigned math,
 // short-circuit conditions and explicit break/continue.
@@ -10,11 +10,11 @@ iterate(limit:u64): Option<Result<u64,bool>> ->
     while step<limit andalso step<10{
         step+=1,
         if step==2 -> begin
-            continue;
+            continue
          end end,
         latest=Some(Ok(step*2)),
         if step==6 -> begin
-            break;
+            break
          end end
     },
     latest.

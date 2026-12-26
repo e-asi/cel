@@ -13,7 +13,7 @@ main(): i64 ->
     total=0,
     while ready(count) {
         count+=1,
-        if count==2  -> begin  continue;  end end,
+        if count==2  -> begin  continue  end end,
         total+=count
     },
     if ready(0)  ->  total+=10  end,

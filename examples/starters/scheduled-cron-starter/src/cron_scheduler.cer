@@ -10,8 +10,8 @@ actor CronRunner {
         skipped_duplicates: i64 = 0
     }
 
-    on Tick(now_sec: i64) -> bool {
-        bucket = now_sec / state.interval_sec;
+    Tick(now_sec: i64): bool ->
+        bucket = now_sec / state.interval_sec,
         return if bucket == state.last_bucket ->
             state.skipped_duplicates = state.skipped_duplicates + 1,
             false;
@@ -19,21 +19,21 @@ actor CronRunner {
             state.last_bucket = bucket,
             state.runs = state.runs + 1,
             true
-        end;
-    }
+        end
+    .
 
-    on Stats() -> {i64, i64} {
-        return {state.runs, state.skipped_duplicates};
-    }
+    Stats(): {i64, i64} ->
+        return {state.runs, state.skipped_duplicates}
+    .
 }
 
-async fn run_schedule_demo() -> {i64, i64} {
-    cron: ActorRef<CronRunner> = await spawn(CronRunner);
-    _ = await call(cron, CronRunner::Tick(0));
-    _ = await call(cron, CronRunner::Tick(3));
-    _ = await call(cron, CronRunner::Tick(5));
-    _ = await call(cron, CronRunner::Tick(10));
-    return await call(cron, CronRunner::Stats());
-}
+async run_schedule_demo(): {i64, i64} ->
+    cron: ActorRef<CronRunner> = await spawn(CronRunner),
+    _ = await call(cron, CronRunner::Tick(0)),
+    _ = await call(cron, CronRunner::Tick(3)),
+    _ = await call(cron, CronRunner::Tick(5)),
+    _ = await call(cron, CronRunner::Tick(10)),
+    return await call(cron, CronRunner::Stats())
+.
 
-async fn main() -> {i64, i64} { return await run_schedule_demo(); }
+async main(): {i64, i64} -> return await run_schedule_demo() .

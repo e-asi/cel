@@ -5,7 +5,7 @@ use celc_mir::sum_layout::Value;
 use std::sync::atomic::AtomicBool;
 #[test]
 fn native_checkpoint_keeps_size_reporting_and_execution_after_registry_drop(){
- let ast=celc_parser::parse("async fn entry()->u64{return 7;}").unwrap();
+ let ast=celc_parser::parse("async entry():u64 -> return 7.").unwrap();
  let program=Arc::new(celc_async_mir::owned::lower_program(&ast,"entry").unwrap());
  let directory=Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/native-ir-release/{}",std::process::id()));
  let registry=Registry::prepare(vec![Arc::clone(&program)],&Config::new(directory.clone()),false).unwrap();
@@ -43,17 +43,17 @@ fn native_checkpoint_resume_late_actor_runs_while_another_actor_never_finishes()
 #[test]
 fn native_checkpoint_resume_preserves_helpers_owned_phis_output_and_cancel(){
  #[cfg(feature="native-memory-audit")]let audit=AuditCleanOnDrop(std::cell::Cell::new(None));
- let source=r#"fn work(n:u64,text:String)->String{
-  three:u64=3;five:u64=5;items:Vec<u64>=vec_from([three,five]);popped:Option<u64>=vec_pop(items);assert(len(items)==1);
-  case popped of Some(last) -> begin assert(last==5); end; None -> begin assert(false); end end
-  fields:Map<String,Json>=map_new();map_put(fields,"key",std::json::string("temporary"));removed:Option<Json>=map_remove(fields,"key");assert(len(fields)==0);
-  case removed of Some(value) -> begin assert(str_eq(std::json::stringify(value),"\"temporary\"")); end; None -> begin assert(false); end end
-  i:u64=0;total:u64=0;tag:String=text;
-  while i<n{if i%2==0 -> begin tag=clone(tag); end; _ -> begin tag=str_concat(str_slice(tag,0,len(tag)),""); end end, total+=i,i+=1}
-  return str_concat(tag,std::json::stringify(std::json::unsigned(total)));
- }
- fn recurse(depth:u64,n:u64,text:String)->String{if depth==0 -> begin return work(n,text); end end return str_concat(recurse(depth-1,n,text),"");}
- fn entry(n:u64)->String{print("start|");answer:String=recurse(3,n,"sum=");print("done");return answer;}"#;
+ let source=r#"work(n:u64,text:String):String ->
+  three:u64=3,five:u64=5,items:Vec<u64>=vec_from([three,five]),popped:Option<u64>=vec_pop(items),assert(len(items)==1),
+  case popped of Some(last) -> begin assert(last==5) end; None -> begin assert(false) end end,
+  fields:Map<String,Json>=map_new(),map_put(fields,"key",std::json::string("temporary")),removed:Option<Json>=map_remove(fields,"key"),assert(len(fields)==0),
+  case removed of Some(value) -> begin assert(str_eq(std::json::stringify(value),"\"temporary\"")) end; None -> begin assert(false) end end,
+  i:u64=0,total:u64=0,tag:String=text,
+  while i<n{if i%2==0 -> begin tag=clone(tag) end; _ -> begin tag=str_concat(str_slice(tag,0,len(tag)),"") end end, total+=i,i+=1},
+  return str_concat(tag,std::json::stringify(std::json::unsigned(total)))
+ .
+ recurse(depth:u64,n:u64,text:String):String -> if depth==0 -> begin return work(n,text) end end, return str_concat(recurse(depth-1,n,text),"").
+ entry(n:u64):String -> print("start|"),answer:String=recurse(3,n,"sum="),print("done"),return answer."#;
  let mut ast=celc_parser::parse(source).unwrap();for item in &mut ast.items{if let celc_parser::Item::Function(f)=item{if f.name=="entry"{f.is_async=true;}}}
  let program=Arc::new(celc_async_mir::owned::lower_program(&ast,"entry").unwrap());
  let directory=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/native-resume-20261115/frame-test");
@@ -83,7 +83,7 @@ fn native_checkpoint_hot_unload_on_a_live_worker_releases_dll_allocations(){
   drop(frame);done.send(result).unwrap();
  }});
  for iteration in 0..3{
-  let ast=celc_parser::parse("async fn entry()->String{return str_concat(\"hot\",\"-worker\");}").unwrap();
+  let ast=celc_parser::parse("async entry():String -> return str_concat(\"hot\",\"-worker\").").unwrap();
   let program=Arc::new(celc_async_mir::owned::lower_program(&ast,"entry").unwrap());
   let directory=Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/native-live-worker/{}/{iteration}",std::process::id()));
   let registry=Registry::prepare(vec![Arc::clone(&program)],&Config::new(directory),false).unwrap();

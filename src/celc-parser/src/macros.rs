@@ -94,6 +94,11 @@ impl MacroDefinitions {
                     Kind::Char(c) => { out.push(9); put_var_u32(out, *c as u32); }
                     Kind::Symbol(s) => { out.push(10); put_str(out, s); }
                     Kind::Eof => out.push(11),
+                    Kind::TypedInteger { value, suffix } => {
+                        out.push(12);
+                        out.extend_from_slice(&value.to_le_bytes());
+                        put_str(out, suffix);
+                    }
                 }
             }
         }
@@ -155,6 +160,16 @@ impl MacroDefinitions {
                         Kind::Symbol(celc_lexer::static_symbol(&sym).ok_or_else(|| format!("unknown macro symbol {sym}"))?)
                     }
                     11 => Kind::Eof,
+                    12 => {
+                        let end = pos.checked_add(16).ok_or("macro u128 overflow")?;
+                        let b = bytes.get(*pos..end).ok_or("EOF in macro u128")?;
+                        *pos = end;
+                        let value = u128::from_le_bytes(b.try_into().unwrap());
+                        let raw_suf = get_str(bytes, pos)?;
+                        let suffix = celc_lexer::static_integer_suffix(&raw_suf)
+                            .ok_or_else(|| format!("unknown macro integer suffix {raw_suf}"))?;
+                        Kind::TypedInteger { value, suffix }
+                    }
                     other => return Err(format!("invalid macro token tag {other}")),
                 };
                 body.push(Lexeme {
@@ -271,7 +286,7 @@ fn stringifies(body: &[Lexeme], index: usize, parameters: &[String]) -> bool {
                 _ => false,
             }
         }
-        Kind::Ident(_) | Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) |
+        Kind::Ident(_) | Kind::Integer(_) | Kind::UnsignedInteger(_) | Kind::WideInteger(_) | Kind::TypedInteger { .. } |
         Kind::Float(_) | Kind::String(_) | Kind::Atom(_) | Kind::Char(_) |
         Kind::Keyword("end") | Kind::Symbol(")" | "]" | "}" | ">>" | "?") => false,
         Kind::Symbol(">") => !previous.closes_type,

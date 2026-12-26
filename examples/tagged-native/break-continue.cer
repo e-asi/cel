@@ -8,10 +8,10 @@ last_before_break(limit:i64): Option<i64> ->
     while n<limit{
         n+=1,
         if n==2 -> begin
-            continue;
+            continue
          end end,
         if n>=7 -> begin
-            break;
+            break
          end end,
         last=Some(n)
     },
@@ -25,16 +25,16 @@ nested(): Result<i64,bool> ->
         while inner<6{
             inner+=1,
             if inner==2 -> begin
-                continue;
+                continue
              end end,
             if inner==5 -> begin
-                break;
+                break
              end end,
             total+=inner
         },
         outer+=1,
         if total>=30 -> begin
-            break;
+            break
          end end
     },
     Ok(total).

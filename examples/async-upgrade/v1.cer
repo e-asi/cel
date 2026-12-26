@@ -3,11 +3,11 @@ hold(): i64 -> 0.
 
 actor Store {
     state {
-        label:String="kept"
-        items:Vec<i64>=vec_from([1,2])
-        lookup:Map<i64,i64>=#{1=>10}
-        blob:Binary=<<0,255>>
-        total:i64=0
+        label:String="kept",
+        items:Vec<i64>=vec_from([1,2]),
+        lookup:Map<i64,i64>=#{1=>10},
+        blob:Binary=<<0,255>>,
+        total:i64=0,
         document:Document=Document{title:"document",bytes:<<4,5>>}
     }
     Add(value:i64): i64 ->

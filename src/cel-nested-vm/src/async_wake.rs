@@ -471,7 +471,7 @@ mod tests{
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let task=AsyncWakeTask::new(&waits,code(),plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   ),1,vec![],196,Duration::from_secs(30)).unwrap();
   task.start().unwrap();
   let effect=next(&task);
@@ -487,7 +487,7 @@ mod tests{
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let task=AsyncWakeTask::new(&waits,code(),plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   ),1,vec![],197,Duration::from_secs(30)).unwrap();
   task.start().unwrap();
   let effect=next(&task);
@@ -507,7 +507,7 @@ mod tests{
   let mut scheduler=Scheduler::new(2,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let task=AsyncWakeTask::new(&waits,code(),plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   ),1,vec![],95,Duration::from_secs(30)).unwrap();
   task.start().unwrap();
   let until=Instant::now()+Duration::from_secs(5);
@@ -538,8 +538,7 @@ mod tests{
   let mut scheduler=Scheduler::new(2,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),8).unwrap());
   let ast=plan(
-   "async fn query(id:i64)->i64{n:i64=await fetch(id); \
-    m:i64=await enrich(n);return m+1;}"
+   "async query(id:i64):i64 -> n:i64=await fetch(id), m:i64=await enrich(n),return m+1."
   );
   let task=AsyncWakeTask::new(&waits,code(),ast,1,
    vec![Value::I64(7)],15,Duration::from_secs(30)).unwrap();
@@ -573,7 +572,7 @@ mod tests{
   let mut scheduler=Scheduler::new(2,4);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),4).unwrap());
   let ast=plan(
-   "async fn query()->i64{n:i64=await fetch();return n;}"
+   "async query():i64 -> n:i64=await fetch(),return n."
   );
   let a=AsyncWakeTask::new(&waits,code(),Arc::clone(&ast),1,
    vec![],101,Duration::from_secs(10)).unwrap();
@@ -602,7 +601,7 @@ mod tests{
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let task=AsyncWakeTask::new(&waits,code(),plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   ),1,vec![],9,Duration::from_secs(1)).unwrap();
   task.start().unwrap();
   let end=Instant::now()+Duration::from_secs(5);
@@ -627,7 +626,7 @@ mod tests{
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let ast=plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   );
   let task=AsyncWakeTask::new(&waits,code(),ast,1,
    vec![],7,Duration::from_millis(10)).unwrap();
@@ -651,7 +650,7 @@ mod tests{
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let image=code();
   let ast=plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   );
   let task=AsyncWakeTask::new(&waits,Arc::clone(&image),ast,1,
    vec![],2,Duration::from_secs(10)).unwrap();
@@ -676,7 +675,7 @@ mod tests{
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let ast=plan(
-   "async fn q()->i64{n:i64=await fetch();return n;}"
+   "async q():i64 -> n:i64=await fetch(),return n."
   );
   let task=AsyncWakeTask::new(&waits,code(),ast,1,
    vec![],3,Duration::from_secs(10)).unwrap();
@@ -698,7 +697,7 @@ mod tests{
   let resumed=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let image=code();
   let source=plan(
-   "async fn q(n:i64)->i64{v:i64=await fetch(n);return v+1;}"
+   "async q(n:i64):i64 -> v:i64=await fetch(n),return v+1."
   );
   let original=AsyncWakeTask::new(&previous,Arc::clone(&image),
    Arc::clone(&source),11,vec![Value::I64(4)],88,
@@ -735,7 +734,7 @@ mod tests{
   let mut scheduler=Scheduler::new(1,1);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   let src=plan(
-   "async fn q()->i64{v:i64=await fetch();return v;}"
+   "async q():i64 -> v:i64=await fetch(),return v."
   );
   let image=code();
   let original=AsyncWakeTask::new(&waits,Arc::clone(&image),
@@ -759,7 +758,7 @@ mod tests{
    image.version,image.release_id,4,Duration::from_secs(5)
   ),Err(AsyncWakeError::WrongCodeImage)));
   let modified=plan(
-   "async fn q()->i64{v:i64=await fetch();return v+2;}"
+   "async q():i64 -> v:i64=await fetch(),return v+2."
   );
   let other_registry=Arc::new(WaitRegistry::new(scheduler.handle(),2).unwrap());
   assert!(matches!(AsyncWakeTask::restore_waiting(
@@ -779,7 +778,7 @@ mod tests{
  fn startup_is_single_admission_and_invalid_namespace_is_rejected(){
   let mut scheduler=Scheduler::new(1,2);
   let waits=Arc::new(WaitRegistry::new(scheduler.handle(),1).unwrap());
-  let ast=plan("async fn answer()->i64{return 12;}");
+  let ast=plan("async answer():i64 -> return 12.");
   assert!(matches!(AsyncWakeTask::new(&waits,code(),Arc::clone(&ast),
    1,vec![],0,Duration::from_secs(5)),
    Err(AsyncWakeError::InvalidNamespace)));

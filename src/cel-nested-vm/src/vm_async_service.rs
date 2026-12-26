@@ -339,7 +339,7 @@ mod tests{
     use cel_schema::{encode,decode};
     fn plan()->Arc<ContinuationPlan>{
         let program=parse(
-            "async fn query()->i64{n:i64=await fetch();return n+1;}"
+            "async query():i64 -> n:i64=await fetch(),return n+1."
         ).unwrap();
         let Item::Function(function)=&program.items[0] else{panic!();};
         Arc::new(lower(function).unwrap())
@@ -432,17 +432,17 @@ mod tests{
         use celc_mir::sum_layout::Value as MirValue;
         let old=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let upgraded=parse(r#"actor Counter{
-            state{count:u64=0 previous:u64=99}
-            on Put(next:u64)->u64{
-                state.previous=state.count;
-                state.count=next;
-                return state.previous;
-            }
+            state{count:u64=0, previous:u64=99}
+            Put(next:u64):u64 ->
+                state.previous=state.count,
+                state.count=next,
+                return state.previous
+            .
         }"#).unwrap();
         let old_plan=Arc::new(ActorPlan::compile(
             &old,"Counter",1
@@ -488,9 +488,9 @@ mod tests{
         use crate::vm_actor_cooperative::CooperativeVmActor;
         let ast=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let typed=Arc::new(ActorPlan::compile(
             &ast,"Counter",1
@@ -535,9 +535,9 @@ mod tests{
         use crate::vm_actor_cooperative::CooperativeVmActor;
         let source=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let plan_actor=Arc::new(ActorPlan::compile(
             &source,"Counter",1
@@ -592,9 +592,9 @@ mod tests{
         use crate::vm_actor_cooperative::CooperativeVmActor;
         let source=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let actor_plan=Arc::new(ActorPlan::compile(
             &source,"Counter",1
@@ -634,9 +634,9 @@ mod tests{
         use crate::vm_actor_cooperative::CooperativeVmActor;
         let ast=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let plan_actor=Arc::new(ActorPlan::compile(
             &ast,"Counter",1
@@ -667,9 +667,9 @@ mod tests{
         use crate::vm_actor_cooperative::CooperativeVmActor;
         let ast=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let plan_actor=Arc::new(ActorPlan::compile(
             &ast,"Counter",1
@@ -697,9 +697,9 @@ mod tests{
         use crate::vm_actor_cooperative::CooperativeVmActor;
         let source=parse(r#"actor Counter{
             state{count:u64=0}
-            on Put(next:u64)->u64{
-                state.count=next;return state.count;
-            }
+            Put(next:u64):u64 ->
+                state.count=next,return state.count
+            .
         }"#).unwrap();
         let plan_actor=Arc::new(ActorPlan::compile(
             &source,"Counter",1

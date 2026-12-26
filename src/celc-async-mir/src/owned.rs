@@ -470,7 +470,7 @@ mod tests {
 
  #[test]
  fn async_match_packets_reject_forged_targets_and_payload_signatures(){
-  let source=ast::parse("async fn entry(value:Option<i64>)->i64{case value of Some(item) -> begin await std::time::sleep_ms(0);return item; end; None -> begin return 0; end end}").unwrap();
+  let source=ast::parse("async entry(value:Option<i64>):i64 -> case value of Some(item) -> begin await std::time::sleep_ms(0),return item end; None -> begin return 0 end end.").unwrap();
   let plan=lower_program(&source,"entry").unwrap().entry().clone();let mut bad=plan.clone();
   let segment=bad.segments.iter_mut().find(|segment|matches!(segment.exit,SegmentExit::Match{..})).unwrap();
   let SegmentExit::Match{targets}=&mut segment.exit else{unreachable!()};targets[0]=usize::MAX;assert!(bad.verify().is_err());
@@ -481,14 +481,14 @@ mod tests {
  fn inferred_locals_preserve_owned_frame_layout_and_call_graph() {
   let source=r#"
    struct Item { text:String }
-   async fn next(value:u64)->u64 { value+1 }
-   async fn entry(value:u64)->String {
-    item=Item{text:"kept"};
-    result=await next(value);
-    message=str_concat(item.text,"!");
-    await std::time::sleep_ms(result);
-    return message;
-   }
+   async next(value:u64):u64 -> value+1 .
+   async entry(value:u64):String ->
+    item=Item{text:"kept"},
+    result=await next(value),
+    message=str_concat(item.text,"!"),
+    await std::time::sleep_ms(result),
+    return message
+   .
   "#;
   let explicit=source.replace("item=","item:Item=")
    .replace("result=","result:u64=").replace("message=","message:String=");
@@ -499,7 +499,7 @@ mod tests {
 
  #[test]
  fn control_verifier_rejects_corrupted_targets_and_projections(){
-  let ast=ast::parse("async fn entry(flag:bool,value:i64)->i64{if flag -> begin await std::time::sleep_ms(0); end end while value<4{await std::time::sleep_ms(0),value+=1}return value;}").unwrap();
+  let ast=ast::parse("async entry(flag:bool,value:i64):i64 -> if flag -> begin await std::time::sleep_ms(0) end end, while value<4{await std::time::sleep_ms(0),value+=1},return value.").unwrap();
   let valid=lower(&ast,"entry").unwrap();
   let mut bad=valid.clone();
   let branch=bad.segments.iter_mut().find(|segment|matches!(segment.exit,SegmentExit::Branch{..})).unwrap();
@@ -517,10 +517,10 @@ mod tests {
  #[test]
  fn inference_does_not_bypass_annotation_ownership_or_await_guards() {
   for source in [
-   "async fn get()->i64{1} async fn entry()->i64{value:bool=await get();return 1;}",
-   "async fn get()->String{\"x\"} async fn entry()->String{value=await get();moved=value;return value;}",
-   "async fn get()->bool{true} async fn entry()->i64{value=1+await get();return value;}",
-   "async fn entry(){value=None();await std::time::sleep_ms(0);}",
+   "async get():i64 -> 1. async entry():i64 -> value:bool=await get(),return 1.",
+   "async get():String -> \"x\". async entry():String -> value=await get(),moved=value,return value.",
+   "async get():bool -> true. async entry():i64 -> value=1+await get(),return value.",
+   "async entry() -> value=None(),await std::time::sleep_ms(0).",
   ]{
    assert!(lower_program(&ast::parse(source).unwrap(),"entry").is_err(),"{source}");
   }
@@ -603,15 +603,15 @@ mod shadow_tests {
  #[test]
  fn shadow_checker_accepts_valid_async_program_with_owned_carry() {
   let source = r#"
-async step(msg: String) -> u64 {
- return len(msg);
-}
-async main() -> u64 {
- kept: String = "carried";
- first: u64 = await step(clone(kept));
- second: u64 = len(kept);
- return first + second;
-}
+async step(msg: String): u64 ->
+ return len(msg)
+.
+async main(): u64 ->
+ kept: String = "carried",
+ first: u64 = await step(clone(kept)),
+ second: u64 = len(kept),
+ return first + second
+.
 "#;
   let ast = celc_parser::parse(source).expect("parse async");
   let program = lower_program(&ast, "main").expect("lower async");

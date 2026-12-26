@@ -1,13 +1,13 @@
-module service.server;
-import service.acceptor;
-import service.worker;
-import domain.counter;
+module service.server.
+import service.acceptor.
+import service.worker.
+import domain.counter.
 
 actor Server {
     state {
-        listener:Option<u64>=None
-        acceptor:Option<ActorRef<Acceptor>>=None
-        counter:Option<ActorRef<Counter>>=None
+        listener:Option<u64>=None,
+        acceptor:Option<ActorRef<Acceptor>>=None,
+        counter:Option<ActorRef<Counter>>=None,
         workers:Vec<ActorRef<Worker>>=vec_new()
     }
     Start(address:String,lines:bool): Result<bool,String> ->

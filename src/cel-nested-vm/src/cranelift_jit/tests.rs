@@ -32,12 +32,12 @@ fn assert_matches_mir(program: &Program, entry: &str, args: &[Value]) {
 #[test]
 fn logical_memory_tracks_heterogeneous_and_recursive_active_frames() {
     let parsed = celc_parser::parse(r#"
-        fn leaf(x:u64)->u64 { return (x+1)*2+3; }
-        fn middle(x:u64)->u64 { if x<1 -> begin return 0; end end return leaf(x); }
-        fn entry()->u64 { first:u64=middle(2);second:u64=middle(first); print_bool(true); return second; }
-        fn recurse(n:u64)->u64 { if n<1 -> begin return n; end end return recurse(n-1)+1; }
-        fn writer() { print("must not run"); }
-        fn unit() { writer(); }
+        leaf(x:u64):u64 -> return (x+1)*2+3 .
+        middle(x:u64):u64 -> if x<1 -> begin return 0 end end, return leaf(x) .
+        entry():u64 -> first:u64=middle(2),second:u64=middle(first), print_bool(true), return second .
+        recurse(n:u64):u64 -> if n<1 -> begin return n end end, return recurse(n-1)+1 .
+        writer() -> print("must not run") .
+        unit() -> writer() .
     "#).unwrap();
     let functions=nested::lower(&parsed).unwrap();
     let size=|name:&str| super::logical_frame_bytes(functions.iter().find(|f|f.name==name).unwrap());
@@ -70,8 +70,8 @@ fn logical_memory_tracks_heterogeneous_and_recursive_active_frames() {
 #[test]
 fn allocations_inside_a_callee_share_its_active_frame_budget() {
     let program=build_program(r#"
-        fn stash()->u64 { values:Vec<u64>=vec_with_capacity(256);vec_push(values,7);return len(values); }
-        fn entry()->u64 { n:u64=stash();print_bool(true);return n; }
+        stash():u64 -> values:Vec<u64>=vec_with_capacity(256),vec_push(values,7),return len(values) .
+        entry():u64 -> n:u64=stash(),print_bool(true),return n .
     "#);
     let run=|limit|program.run("entry",&[],Options{max_memory_bytes:limit,max_depth:16,..Options::default()});
     let ok=run(1<<20);
@@ -86,13 +86,13 @@ fn allocations_inside_a_callee_share_its_active_frame_budget() {
 #[test]
 fn scalar_recursion_after_allocation_accounts_for_the_live_caller() {
     let program = build_program(r#"
-        fn fib(n:u64)->u64 {
-            if n<2 -> begin return n; end end return fib(n-1)+fib(n-2);
-        }
-        fn entry(n:u64)->u64 {
-            first:u64=fib(n); values:Vec<u64>=vec_with_capacity(128);
-            vec_push(values,first); return values[0]+fib(n);
-        }
+        fib(n:u64):u64 ->
+            if n<2 -> begin return n end end, return fib(n-1)+fib(n-2)
+        .
+        entry(n:u64):u64 ->
+            first:u64=fib(n), values:Vec<u64>=vec_with_capacity(128),
+            vec_push(values,first), return values[0]+fib(n)
+        .
     "#);
     let run = |limit| program.run_with_engine("entry", &[Value::U64(7)], Options {
         max_memory_bytes: limit, ..Options::default()
@@ -107,9 +107,9 @@ fn scalar_recursion_after_allocation_accounts_for_the_live_caller() {
 #[test]
 fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
     let program = build_program(r#"
-        fn ints(v:Vec<i64>)->Vec<i64> { return v; }
-        fn bools(v:Vec<bool>)->Vec<bool> { return v; }
-        fn uints(v:Vec<u64>)->Vec<u64> { return v; }
+        ints(v:Vec<i64>):Vec<i64> -> return v .
+        bools(v:Vec<bool>):Vec<bool> -> return v .
+        uints(v:Vec<u64>):Vec<u64> -> return v .
     "#);
     for (name, elements) in [
         ("ints", vec![Value::I64(-1),Value::I64(i64::MIN)]),
@@ -133,20 +133,20 @@ fn host_word_vectors_preserve_capacity_tags_and_export_limits() {
 #[test]
 fn ordered_map_traversal_preserves_sparse_order_and_detaches_mutable_values() {
     let program = build_program(r#"
-        fn append_tail(v: Vec<i64>) -> u64 { vec_push(v,99); return len(v); }
-        fn read() -> u64 {
-            first = vec_from([10,11]);
-            second = vec_from([20,21]);
-            third = vec_from([30,31]);
-            table: Map<String,Vec<i64>> = map_new();
-            map_put(table,"a",first); map_put(table,"b",second); map_put(table,"c",third);
-            map_remove(table,"b");
-            keys: Vec<String> = [key || key := value <- table];
-            lengths: Vec<u64> = [append_tail(value) || key := value <- table];
-            assert(str_eq(keys[0],"a")); assert(str_eq(keys[1],"c"));
-            assert(lengths[0] == 3); assert(lengths[1] == 3);
-            return case map_get(table,"c") of Some(original) -> len(original); None -> 0 end;
-        }
+        append_tail(v: Vec<i64>): u64 -> vec_push(v,99), return len(v) .
+        read(): u64 ->
+            first = vec_from([10,11]),
+            second = vec_from([20,21]),
+            third = vec_from([30,31]),
+            table: Map<String,Vec<i64>> = map_new(),
+            map_put(table,"a",first), map_put(table,"b",second), map_put(table,"c",third),
+            map_remove(table,"b"),
+            keys: Vec<String> = [key || key := value <- table],
+            lengths: Vec<u64> = [append_tail(value) || key := value <- table],
+            assert(str_eq(keys[0],"a")), assert(str_eq(keys[1],"c")),
+            assert(lengths[0] == 3), assert(lengths[1] == 3),
+            return case map_get(table,"c") of Some(original) -> len(original); None -> 0 end
+        .
     "#);
     assert_matches_mir(&program,"read",&[]);
     assert_eq!(program.run_with_engine("read",&[],Options::default(),Engine::CraneliftJit).reply,
@@ -194,35 +194,35 @@ fn final_map_index_checks_the_fuel_used_by_ordinal_lookup() {
 fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
     let program = build_program(r#"
         struct Pair { x:u64, y:u64 }
-        fn batch(n:u64)->u64 {
-            v:Vec<Pair> = vec_new(); count:u64 = 0; i:u64 = 0;
+        batch(n:u64):u64 ->
+            v:Vec<Pair> = vec_new(), count:u64 = 0, i:u64 = 0,
             while i<n {
                 vec_push(v,Pair{x:i,y:1}),
                 if len(v)==16 -> begin
-                    for p in v { count += p.y }
-                    v=vec_new(); count += vec_capacity(v);
+                    for p in v { count += p.y },
+                    v=vec_new(), count += vec_capacity(v)
                 end end,
                 i+=1
-            }
-            return count+len(v);
-        }
-        fn alias()->u64 {
-            v:Vec<u64> = vec_new(); vec_push(v,41); saved=v;
-            v=vec_new(); vec_push(v,1); return saved[0]+v[0];
-        }
-        fn snapshot()->u64 {
-            v:Vec<u64> = vec_new(); vec_push(v,2); vec_push(v,3); total:u64=0;
-            for x in v { v[1]=7, total+=x }
-            return total+v[1];
-        }
-        fn bytes(b:Binary,i:i64)->u64 {
-            binary_push(b,255); return len(b)+b[i];
-        }
-        fn empty_binaries(n:u64)->u64 {
-            i:u64=0; b:Binary=<<>>;
-            while i<n { b=<<>>, i+=1 }
-            return len(b);
-        }
+            },
+            return count+len(v)
+        .
+        alias():u64 ->
+            v:Vec<u64> = vec_new(), vec_push(v,41), saved=v,
+            v=vec_new(), vec_push(v,1), return saved[0]+v[0]
+        .
+        snapshot():u64 ->
+            v:Vec<u64> = vec_new(), vec_push(v,2), vec_push(v,3), total:u64=0,
+            for x in v { v[1]=7, total+=x },
+            return total+v[1]
+        .
+        bytes(b:Binary,i:i64):u64 ->
+            binary_push(b,255), return len(b)+b[i]
+        .
+        empty_binaries(n:u64):u64 ->
+            i:u64=0, b:Binary=<<>>,
+            while i<n { b=<<>>, i+=1 },
+            return len(b)
+        .
     "#);
     for (name,expected) in [("alias",42),("snapshot",12)] {
         let out=program.run_with_engine(name,&[],Options::default(),Engine::CraneliftJit);
@@ -251,18 +251,18 @@ fn private_batch_reuse_preserves_capacity_snapshots_and_aliases() {
 fn mixed_width_heap_cells_keep_stable_payloads_as_the_arena_grows() {
     let p = build_program(r#"
         struct Wide { a:u64, b:u64, c:u64, d:u64, e:u64, f:u64 }
-        fn boxes(n:u64)->Result<u64,String> {
-            first:Heap<Wide>=heap_new(Wide{a:11,b:12,c:13,d:14,e:15,f:16})?;
-            small:Heap<u64>=heap_new(7)?;
-            i:u64=0; total:u64=0;
+        boxes(n:u64):Result<u64,String> ->
+            first:Heap<Wide>=heap_new(Wide{a:11,b:12,c:13,d:14,e:15,f:16})?,
+            small:Heap<u64>=heap_new(7)?,
+            i:u64=0, total:u64=0,
             while i<n {
                 other:Owned<Wide>=own_new(Wide{a:i,b:2,c:3,d:4,e:5,f:i})?,
                 value:Wide=own_unbox(other)?,
                 total+=value.f, i+=1
-            }
-            x:Wide=heap_unbox(first)?; y:Wide=heap_unbox(first)?;
-            return Ok(total+x.a+y.f+heap_unbox(small)?);
-        }
+            },
+            x:Wide=heap_unbox(first)?, y:Wide=heap_unbox(first)?,
+            return Ok(total+x.a+y.f+heap_unbox(small)?)
+        .
     "#);
     // The first two shared cells stay live across successive arena reallocations.
     for n in [0, 1, 128, 254, 255, 511] {
@@ -277,14 +277,13 @@ fn mixed_width_heap_cells_keep_stable_payloads_as_the_arena_grows() {
 fn wide_records_cross_host_and_internal_calls_and_collection_scratch() {
     let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
     let source = format!("struct Row {{ {fields} }}
-        fn combine(a:Row,b:Row)->Row {{
-            table:Map<u64,Row>=map_new(); map_put(table,7,b);
-            items:Vec<Row>=vec_new(); vec_push(items,a);
-            hit=map_get(table,7);
-            row=case hit of Some(found)->found; None->a end;
-            row.f19=row.f19+items[0].f18; return row;
-        }}
-        fn outer(a:Row,b:Row)->Row {{ return combine(a,b); }}");
+        combine(a:Row,b:Row):Row ->
+            table:Map<u64,Row>=map_new(), map_put(table,7,b),
+            items:Vec<Row>=vec_new(), vec_push(items,a),
+            hit=map_get(table,7),
+            row=case hit of Some(found)->found; None->a end,
+            row.f19=row.f19+items[0].f18, return row.
+        outer(a:Row,b:Row):Row -> return combine(a,b).");
     let funcs = nested::lower(&celc_parser::parse(&source).unwrap()).unwrap();
     let entry = funcs.iter().find(|f| f.name == "outer").unwrap();
     let image = super::CompiledProgram::compile(entry, |name| funcs.iter().find(|f| f.name == name)).unwrap();
@@ -305,11 +304,11 @@ fn wide_records_cross_host_and_internal_calls_and_collection_scratch() {
 
 #[test]
 fn exporting_a_vec_checks_the_host_result_memory_budget() {
-    let program = build_program("fn build()->Vec<u64> {
-        v:Vec<u64>=vec_new(); i:u64=0;
-        while i<512 {vec_push(v,i), i+=1}
-        print_bool(true); return v;
-    }");
+    let program = build_program("build():Vec<u64> ->
+        v:Vec<u64>=vec_new(), i:u64=0,
+        while i<512 {vec_push(v,i), i+=1},
+        print_bool(true), return v
+    .");
     let run = |opts| program.run_with_engine("build", &[], opts, Engine::CraneliftJit);
     let ok = run(Options::default());
     assert_eq!(ok.error, None);
@@ -324,9 +323,8 @@ fn heap_snapshots_preserve_more_than_255_flattened_slots() {
     let fields = (0..32).map(|i| format!("b{i}:bool")).collect::<Vec<_>>().join(",");
     let groups = (0..9).map(|i| format!("g{i}:Flags")).collect::<Vec<_>>().join(",");
     let source = format!("struct Flags {{ {fields} }} struct Wide {{ {groups} }}
-        fn inner(w:Wide)->Result<bool,String> {{
-            h:Heap<Wide>=heap_new(w)?; value:Wide=heap_unbox(h)?; return Ok(value.g8.b31);
-        }}");
+        inner(w:Wide):Result<bool,String> ->
+            h:Heap<Wide>=heap_new(w)?, value:Wide=heap_unbox(h)?, return Ok(value.g8.b31).");
     let program = build_program(&source);
     let group = |last| Value::Record((0..32).map(|i| Value::Bool(last && i==31)).collect());
     let args = [Value::Record((0..9).map(|i| group(i == 8)).collect())];
@@ -339,15 +337,13 @@ fn heap_snapshots_preserve_more_than_255_flattened_slots() {
 fn wide_mutual_recursion_with_a_large_depth_budget_preserves_the_native_abi() {
     let fields = (0..20).map(|i| format!("f{i}:u64")).collect::<Vec<_>>().join(",");
     let source = format!("struct Row {{ {fields} }}
-        fn first(row:Row,n:u64)->u64 {{
-            print_u64(n);
-            if n==0 -> begin return row.f19; end end
-            return second(row,n-1)+row.f18;
-        }}
-        fn second(row:Row,n:u64)->u64 {{
-            if n==0 -> begin return row.f1; end end
-            return first(row,n-1)+row.f2;
-        }}");
+        first(row:Row,n:u64):u64 ->
+            print_u64(n),
+            if n==0 -> begin return row.f19 end end,
+            return second(row,n-1)+row.f18.
+        second(row:Row,n:u64):u64 ->
+            if n==0 -> begin return row.f1 end end,
+            return first(row,n-1)+row.f2.");
     let funcs = nested::lower(&celc_parser::parse(&source).unwrap()).unwrap();
     let program = Program::new(funcs).unwrap();
     program.prepare_jit("first").unwrap();
@@ -365,11 +361,11 @@ fn wide_mutual_recursion_with_a_large_depth_budget_preserves_the_native_abi() {
 #[test]
 fn real_stack_growth_preserves_outputs_budgets_and_tagged_returns() {
     let program = build_program(r#"
-        fn walk(n:u64)->Result<u64,u64> {
-            if n==0 -> begin print_u64(7); return Err(9); end end
-            r:Result<u64,u64>=walk(n-1);
-            return case r of Ok(x)->Ok(x); Err(x)->Err(x+1) end;
-        }"#);
+        walk(n:u64):Result<u64,u64> ->
+            if n==0 -> begin print_u64(7), return Err(9) end end,
+            r:Result<u64,u64>=walk(n-1),
+            return case r of Ok(x)->Ok(x); Err(x)->Err(x+1) end
+        ."#);
     program.prepare_jit("walk").unwrap();
     let args = [Value::U64(12_000)];
     let options = Options { max_depth: usize::MAX, ..Options::default() };
@@ -392,25 +388,25 @@ fn real_stack_growth_preserves_outputs_budgets_and_tagged_returns() {
 #[test]
 fn recursive_result_returns_keep_guest_tags_separate_from_vm_faults() {
     let program = build_program(r#"
-        fn descend(n:u64, value:u64, reject:bool)->Result<u64,u64> {
+        descend(n:u64, value:u64, reject:bool):Result<u64,u64> ->
             if n == 0 -> begin
-                if reject -> begin return Err(value); end end
-                return Ok(value + 1);
-            end end
-            previous:u64 = descend(n - 1, value, reject)?;
-            return Ok(previous + 1);
-        }
-        fn inspect(n:u64, value:u64, reject:bool)->u64 {
-            return case descend(n,value,reject) of Ok(x)->x; Err(_)->37 end;
-        }
+                if reject -> begin return Err(value) end end,
+                return Ok(value + 1)
+            end end,
+            previous:u64 = descend(n - 1, value, reject)?,
+            return Ok(previous + 1)
+        .
+        inspect(n:u64, value:u64, reject:bool):u64 ->
+            return case descend(n,value,reject) of Ok(x)->x; Err(_)->37 end
+        .
         enum Mode { Empty, Small(u64), Large(u64) }
-        fn choose(x:u64)->Mode {
-            print_bool(true);
-            return Mode::Large(x);
-        }
-        fn untag(x:u64)->u64 {
-            return case choose(x) of Mode::Empty->0; Mode::Small(_)->1; Mode::Large(v)->v end;
-        }
+        choose(x:u64):Mode ->
+            print_bool(true),
+            return Mode::Large(x)
+        .
+        untag(x:u64):u64 ->
+            return case choose(x) of Mode::Empty->0; Mode::Small(_)->1; Mode::Large(v)->v end
+        .
     "#);
     for (value, reject) in [(40, false), (u64::MAX, true), (u64::MAX, false)] {
         let args = [Value::U64(4), Value::U64(value), Value::Bool(reject)];
@@ -429,23 +425,23 @@ fn recursive_result_returns_keep_guest_tags_separate_from_vm_faults() {
 fn packed_push_length_survives_growth_clear_and_a_live_alias() {
     let program = build_program(r#"
         struct Pair { a:u64, b:u64 }
-        fn collect(n:u64)->u64 {
-            v:Vec<Pair>=vec_new(); i:u64=0; total:u64=0;
+        collect(n:u64):u64 ->
+            v:Vec<Pair>=vec_new(), i:u64=0, total:u64=0,
             while i<n {
                 vec_push(v,Pair{a:i,b:7}),
                 total+=len(v),
-                if len(v)==9 -> begin v=vec_new(); end end,
+                if len(v)==9 -> begin v=vec_new() end end,
                 i+=1
-            }
-            snapshot=v;
-            vec_push(v,Pair{a:1,b:2});
-            return total + len(v)*1000 + len(snapshot);
-        }
-        fn grow(n:u64)->u64 {
-            v:Vec<Pair>=vec_new(); i:u64=0;
-            while i<n { vec_push(v,Pair{a:i,b:1}), i=len(v) }
-            return i;
-        }
+            },
+            snapshot=v,
+            vec_push(v,Pair{a:1,b:2}),
+            return total + len(v)*1000 + len(snapshot)
+        .
+        grow(n:u64):u64 ->
+            v:Vec<Pair>=vec_new(), i:u64=0,
+            while i<n { vec_push(v,Pair{a:i,b:1}), i=len(v) },
+            return i
+        .
     "#);
     for n in [0, 1, 8, 9, 10, 31] {
         let args = [Value::U64(n)];
@@ -465,7 +461,7 @@ fn packed_push_length_survives_growth_clear_and_a_live_alias() {
 
 #[test]
 fn scalar_leaf_calls_preserve_depth_fuel_and_arithmetic_faults() {
-    let program=build_program("fn inc(x:u64)->u64{return x+1;} fn twice(x:u64)->u64{return inc(inc(x));}");
+    let program=build_program("inc(x:u64):u64 -> return x+1. twice(x:u64):u64 -> return inc(inc(x)).");
     let run=|x,opts|program.run_with_engine("twice",&[Value::U64(x)],opts,Engine::CraneliftJit);
     let ok=run(40,Options::default());
     assert_eq!(ok.reply,Some(Value::U64(42)));
@@ -478,14 +474,14 @@ fn scalar_leaf_calls_preserve_depth_fuel_and_arithmetic_faults() {
 fn inlined_record_branches_preserve_errors_depth_and_fuel() {
     let program = build_program(r#"
         struct Row { value:u64, enabled:bool }
-        fn score(row:Row)->Result<u64,u64> {
-            if row.enabled -> begin return Ok(row.value+1); end end
-            return Err(row.value);
-        }
-        fn entry(x:u64, enabled:bool)->u64 {
-            row:Row=Row{value:x,enabled:enabled};
-            return case score(row) of Ok(v)->v; Err(_)->0 end;
-        }
+        score(row:Row):Result<u64,u64> ->
+            if row.enabled -> begin return Ok(row.value+1) end end,
+            return Err(row.value)
+        .
+        entry(x:u64, enabled:bool):u64 ->
+            row:Row=Row{value:x,enabled:enabled},
+            return case score(row) of Ok(v)->v; Err(_)->0 end
+        .
     "#);
     for (x, enabled) in [(40, true), (40, false), (u64::MAX, true), (u64::MAX, false)] {
         assert_matches_mir(&program, "entry", &[Value::U64(x), Value::Bool(enabled)]);
@@ -505,24 +501,24 @@ fn inlined_record_branches_preserve_errors_depth_and_fuel() {
 fn inlined_result_loop_admits_frames_only_when_called() {
     let ast = celc_parser::parse(r#"
         struct Row { value:u64, enabled:bool }
-        fn bump(x:u64)->u64 { return x+1; }
-        fn score(row:Row)->Result<u64,u64> {
-            if row.enabled -> begin return Ok(row.value*3+1); end end
-            return Err(row.value);
-        }
-        fn entry(n:u64, value:u64, enabled:bool)->u64 {
-            total=value;
-            i:u64=0;
+        bump(x:u64):u64 -> return x+1 .
+        score(row:Row):Result<u64,u64> ->
+            if row.enabled -> begin return Ok(row.value*3+1) end end,
+            return Err(row.value)
+        .
+        entry(n:u64, value:u64, enabled:bool):u64 ->
+            total=value,
+            i:u64=0,
             while i<n {
-                if i<2 -> begin total=bump(total); end;
+                if i<2 -> begin total=bump(total) end;
                 _ -> begin
-                    row=Row{value:total,enabled:enabled};
-                    total=case score(row) of Ok(v)->v; Err(v)->v+2 end;
+                    row=Row{value:total,enabled:enabled},
+                    total=case score(row) of Ok(v)->v; Err(v)->v+2 end
                 end end,
                 i+=1
-            }
-            return total;
-        }
+            },
+            return total
+        .
     "#).unwrap();
     let functions = nested::lower(&ast).unwrap();
     let bytes = |name| super::logical_frame_bytes(functions.iter().find(|f| f.name == name).unwrap());
@@ -572,15 +568,15 @@ fn inlined_result_loop_admits_frames_only_when_called() {
 #[test]
 fn conditional_increment_and_recursive_base_preserve_faults() {
     let p=build_program(r#"
-        fn choose(x:u64,flag:bool)->u64 {
-            lo:u64=0; hi=x;
-            if flag -> begin lo=x+1; hi=lo; end; _ -> begin lo=x; end end
-            return hi-lo;
-        }
-        fn fib(n:u64)->u64 {
-            if n<2 -> begin return n; end end
-            return fib(n-1)+fib(n-2);
-        }
+        choose(x:u64,flag:bool):u64 ->
+            lo:u64=0, hi=x,
+            if flag -> begin lo=x+1, hi=lo end; _ -> begin lo=x end end,
+            return hi-lo
+        .
+        fib(n:u64):u64 ->
+            if n<2 -> begin return n end end,
+            return fib(n-1)+fib(n-2)
+        .
     "#);
     for flag in [false,true] {
         assert_matches_mir(&p,"choose",&[Value::U64(u64::MAX),Value::Bool(flag)]);
@@ -595,9 +591,9 @@ fn conditional_increment_and_recursive_base_preserve_faults() {
 #[test]
 fn consecutive_inline_calls_check_the_largest_active_leaf_and_charge_each_call() {
     let ast = celc_parser::parse(r#"
-        fn small(x:u64)->u64 { return x+1; }
-        fn large(x:u64)->u64 { return (x+2)*3+4; }
-        fn entry(x:u64)->u64 { return small(large(small(x))); }
+        small(x:u64):u64 -> return x+1 .
+        large(x:u64):u64 -> return (x+2)*3+4 .
+        entry(x:u64):u64 -> return small(large(small(x))) .
     "#).unwrap();
     let functions = nested::lower(&ast).unwrap();
     let bytes = |name| super::logical_frame_bytes(functions.iter().find(|f| f.name == name).unwrap());
@@ -615,11 +611,11 @@ fn consecutive_inline_calls_check_the_largest_active_leaf_and_charge_each_call()
 #[test]
 fn codecs_match_mir_for_valid_inputs_errors_and_limits() {
     let program = build_program(r#"
-        fn encode(s: String) -> Binary { return std::text::encode_utf8(s); }
-        fn decode(b: Binary) -> Result<String,String> { return std::text::decode_utf8(b); }
-        fn hex(b: Binary) -> String { return std::binary::hex_encode(b); }
-        fn unhex(s: String) -> Result<Binary,String> { return std::binary::hex_decode(s); }
-        fn parse(s: String) -> Result<Json,String> { return std::json::parse(s); }
+        encode(s: String): Binary -> return std::text::encode_utf8(s) .
+        decode(b: Binary): Result<String,String> -> return std::text::decode_utf8(b) .
+        hex(b: Binary): String -> return std::binary::hex_encode(b) .
+        unhex(s: String): Result<Binary,String> -> return std::binary::hex_decode(s) .
+        parse(s: String): Result<Json,String> -> return std::json::parse(s) .
     "#);
     for (name, arg) in [
         ("encode", Value::Text("中文🌍".into())),
@@ -754,7 +750,7 @@ fn every_standard_value_primitive_runs_on_cranelift() {
         let params: Vec<_> = vars.iter().zip(&inputs)
             .map(|(var, ty)| format!("{var}: {}", type_name(ty))).collect();
         let source = format!(
-            "fn entry({})->{} {{ return {name}({}); }}",
+            "entry({}): {} -> return {name}({}).",
             params.join(", "), type_name(&output), vars.join(", "),
         );
         let program = build_program(&source);
@@ -772,12 +768,12 @@ fn every_standard_value_primitive_runs_on_cranelift() {
 #[test]
 fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
     let program = build_program(r#"
-        fn concat(a: Binary, b: Binary) -> Result<Binary,String> {
-            return std::binary::concat(a, b);
-        }
-        fn aliases(value: Binary) -> Result<Binary,String> {
-            return std::binary::concat(value, value);
-        }
+        concat(a: Binary, b: Binary): Result<Binary,String> ->
+            return std::binary::concat(a, b)
+        .
+        aliases(value: Binary): Result<Binary,String> ->
+            return std::binary::concat(value, value)
+        .
     "#);
     assert_matches_mir(&program, "aliases", &[Value::Bytes(vec![0, 255].into())]);
     let half = celc_mir::codecs::MAX_BYTES / 2;
@@ -799,12 +795,12 @@ fn binary_concat_codec_preserves_arguments_and_limits_on_cranelift() {
 #[test]
 fn aggregate_codec_preflights_repeated_buffer_handles() {
     let program = build_program(r#"
-        fn join(bytes: Binary) -> Result<Binary,String> {
-            parts: Vec<Binary> = vec_new();
-            vec_push(parts, bytes);
-            vec_push(parts, bytes);
-            return std::binary::concat_parts(parts);
-        }
+        join(bytes: Binary): Result<Binary,String> ->
+            parts: Vec<Binary> = vec_new(),
+            vec_push(parts, bytes),
+            vec_push(parts, bytes),
+            return std::binary::concat_parts(parts)
+        .
     "#);
     let inputs = [Value::Bytes(vec![9; 1024].into())];
     assert_matches_mir(&program, "join", &inputs);
@@ -820,10 +816,10 @@ fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
     use cel_code_lifetime::CodeImage;
 
     let ast = celc_parser::parse(r#"
-        async fn join(socket: u64, left: Binary) -> Result<Binary,String> {
-            right = (await std::net::tcp_read(socket, 32))?;
-            return std::binary::concat(left, right);
-        }
+        async join(socket: u64, left: Binary): Result<Binary,String> ->
+            right = (await std::net::tcp_read(socket, 32))?,
+            return std::binary::concat(left, right)
+        .
     "#).unwrap();
     let plan = Arc::new(celc_async_mir::owned::lower_program(&ast, "join").unwrap());
     let executable = Executable::prepare(plan).unwrap();
@@ -852,27 +848,27 @@ fn tcp_wait_resumes_into_a_cranelift_codec_segment() {
 fn loops_recursion_and_mutual_recursion_match_mir() {
     let program = build_program(
         r#"
-        fn loop_sum(n: u64, seed: u64) -> u64 {
-            i: u64 = 0;
-            total: u64 = seed;
+        loop_sum(n: u64, seed: u64): u64 ->
+            i: u64 = 0,
+            total: u64 = seed,
             while i < n {
                 total += i,
                 i += 1
-            }
-            return total;
-        }
-        fn fib(n: u64) -> u64 {
-            if n <= 1 -> begin return n; end end
-            return fib(n - 1) + fib(n - 2);
-        }
-        fn is_even(n: u64) -> bool {
-            if n == 0 -> begin return true; end end
-            return is_odd(n - 1);
-        }
-        fn is_odd(n: u64) -> bool {
-            if n == 0 -> begin return false; end end
-            return is_even(n - 1);
-        }
+            },
+            return total
+        .
+        fib(n: u64): u64 ->
+            if n <= 1 -> begin return n end end,
+            return fib(n - 1) + fib(n - 2)
+        .
+        is_even(n: u64): bool ->
+            if n == 0 -> begin return true end end,
+            return is_odd(n - 1)
+        .
+        is_odd(n: u64): bool ->
+            if n == 0 -> begin return false end end,
+            return is_even(n - 1)
+        .
         "#,
     );
     assert_matches_mir(&program, "loop_sum", &[Value::U64(1000), Value::U64(7)]);
@@ -885,15 +881,15 @@ fn loops_recursion_and_mutual_recursion_match_mir() {
 fn checked_integer_arithmetic_and_bitwise_match_mir() {
     let program = build_program(
         r#"
-        fn add_i(a: i64, b: i64) -> i64 { return a + b; }
-        fn sub_u(a: u64, b: u64) -> u64 { return a - b; }
-        fn mul_i(a: i64, b: i64) -> i64 { return a * b; }
-        fn div_i(a: i64, b: i64) -> i64 { return a / b; }
-        fn rem_i(a: i64, b: i64) -> i64 { return a % b; }
-        fn neg_i(a: i64) -> i64 { return -a; }
-        fn shl_i(a: i64, b: i64) -> i64 { return a bsl b; }
-        fn shr_i(a: i64, b: i64) -> i64 { return a bsr b; }
-        fn bits_u(a: u64, b: u64) -> u64 { return ((a band b) bor (a bxor b)) bxor (bnot a); }
+        add_i(a: i64, b: i64): i64 -> return a + b .
+        sub_u(a: u64, b: u64): u64 -> return a - b .
+        mul_i(a: i64, b: i64): i64 -> return a * b .
+        div_i(a: i64, b: i64): i64 -> return a / b .
+        rem_i(a: i64, b: i64): i64 -> return a % b .
+        neg_i(a: i64): i64 -> return -a .
+        shl_i(a: i64, b: i64): i64 -> return a bsl b .
+        shr_i(a: i64, b: i64): i64 -> return a bsr b .
+        bits_u(a: u64, b: u64): u64 -> return ((a band b) bor (a bxor b)) bxor (bnot a) .
         "#,
     );
     assert_matches_mir(&program, "add_i", &[Value::I64(10), Value::I64(-3)]);
@@ -921,27 +917,27 @@ fn floats_structs_and_sums_match_mir() {
         struct Point { x: i64, y: i64 }
         enum Choice { Empty, Pair(Point), Flag(bool) }
 
-        fn float_ops(a: f64, b: f64) -> f64 {
-            c: f64 = (a + b) * (a - b) / b;
-            return c % 3.5;
-        }
-        fn float_eq(a: f64, b: f64) -> bool { return a == b; }
-        fn move_point(p: Point, dx: i64) -> Point {
-            q: Point = p;
-            q.x = q.x + dx;
-            return q;
-        }
-        fn eval_choice(c: Choice) -> Option<i64> {
+        float_ops(a: f64, b: f64): f64 ->
+            c: f64 = (a + b) * (a - b) / b,
+            return c % 3.5
+        .
+        float_eq(a: f64, b: f64): bool -> return a == b .
+        move_point(p: Point, dx: i64): Point ->
+            q: Point = p,
+            q.x = q.x + dx,
+            return q
+        .
+        eval_choice(c: Choice): Option<i64> ->
             return case c of
                 Choice::Empty -> None;
                 Choice::Pair(p) -> Some(p.x + p.y);
                 Choice::Flag(b) -> case b of true -> Some(1); false -> Some(0) end
-            end;
-        }
-        fn trap_if_zero(x: u64) -> u64 {
-            assert(x != 0);
-            return x;
-        }
+            end
+        .
+        trap_if_zero(x: u64): u64 ->
+            assert(x != 0),
+            return x
+        .
         "#,
     );
     assert_matches_mir(
@@ -986,19 +982,19 @@ fn floats_structs_and_sums_match_mir() {
 fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
     let program = build_program(
         r#"
-        fn spin(n: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        spin(n: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 acc += i,
                 i += 1
-            }
-            return acc;
-        }
-        fn recurse(n: u64) -> u64 {
-            if n == 0 -> begin return 0; end end
-            return 1 + recurse(n - 1);
-        }
+            },
+            return acc
+        .
+        recurse(n: u64): u64 ->
+            if n == 0 -> begin return 0 end end,
+            return 1 + recurse(n - 1)
+        .
         "#,
     );
 
@@ -1048,10 +1044,10 @@ fn managed_controls_fuel_depth_cancel_and_deadline_enforced() {
 fn print_calls_run_on_the_requested_jit() {
     let program = build_program(
         r#"
-        fn emit(x: u64) -> u64 {
-            print_u64(x);
-            return x;
-        }
+        emit(x: u64): u64 ->
+            print_u64(x),
+            return x
+        .
         "#,
     );
     let out = program.run_with_engine(
@@ -1070,17 +1066,17 @@ fn print_calls_run_on_the_requested_jit() {
 fn narrow_integers_match_mir() {
     let program = build_program(
         r#"
-        fn add_i8(a: i8, b: i8) -> i8 { return a + b; }
-        fn sub_u8(a: u8, b: u8) -> u8 { return a - b; }
-        fn mul_i16(a: i16, b: i16) -> i16 { return a * b; }
-        fn div_i8(a: i8, b: i8) -> i8 { return a / b; }
-        fn rem_i8(a: i8, b: i8) -> i8 { return a % b; }
-        fn neg_i8(a: i8) -> i8 { return -a; }
-        fn bnot_u8(a: u8) -> u8 { return bnot a; }
-        fn shl_i8(a: i8, b: i8) -> i8 { return a bsl b; }
-        fn shr_i8(a: i8, b: i8) -> i8 { return a bsr b; }
-        fn shl_u16(a: u16, b: u16) -> u16 { return a bsl b; }
-        fn add_u32(a: u32, b: u32) -> u32 { return a + b; }
+        add_i8(a: i8, b: i8): i8 -> return a + b .
+        sub_u8(a: u8, b: u8): u8 -> return a - b .
+        mul_i16(a: i16, b: i16): i16 -> return a * b .
+        div_i8(a: i8, b: i8): i8 -> return a / b .
+        rem_i8(a: i8, b: i8): i8 -> return a % b .
+        neg_i8(a: i8): i8 -> return -a .
+        bnot_u8(a: u8): u8 -> return bnot a .
+        shl_i8(a: i8, b: i8): i8 -> return a bsl b .
+        shr_i8(a: i8, b: i8): i8 -> return a bsr b .
+        shl_u16(a: u16, b: u16): u16 -> return a bsl b .
+        add_u32(a: u32, b: u32): u32 -> return a + b .
         "#,
     );
     assert_matches_mir(&program, "add_i8", &[Value::I64(100), Value::I64(27)]);
@@ -1106,14 +1102,14 @@ fn narrow_integers_match_mir() {
 fn wide_integers_match_mir() {
     let program = build_program(
         r#"
-        fn add_i128(a: i128, b: i128) -> i128 { return a + b; }
-        fn mul_u128(a: u128, b: u128) -> u128 { return a * b; }
-        fn div_i128(a: i128, b: i128) -> i128 { return a / b; }
-        fn neg_i128(a: i128) -> i128 { return -a; }
-        fn bits_u128(a: u128, b: u128) -> u128 { return ((a band b) bor (a bxor b)) bxor (bnot a); }
-        fn shl_u128(a: u128, b: u128) -> u128 { return a bsl b; }
-        fn lt_i128(a: i128, b: i128) -> bool { return a < b; }
-        fn eq_u128(a: u128, b: u128) -> bool { return a == b; }
+        add_i128(a: i128, b: i128): i128 -> return a + b .
+        mul_u128(a: u128, b: u128): u128 -> return a * b .
+        div_i128(a: i128, b: i128): i128 -> return a / b .
+        neg_i128(a: i128): i128 -> return -a .
+        bits_u128(a: u128, b: u128): u128 -> return ((a band b) bor (a bxor b)) bxor (bnot a) .
+        shl_u128(a: u128, b: u128): u128 -> return a bsl b .
+        lt_i128(a: i128, b: i128): bool -> return a < b .
+        eq_u128(a: u128, b: u128): bool -> return a == b .
         "#,
     );
     let big_a: u128 = 1u128 << 80;
@@ -1177,7 +1173,7 @@ fn wide_integers_match_mir() {
 
 #[test]
 fn cold_default_entry_uses_metered_machine_code_even_when_promotion_is_disabled() {
-    let program = build_program("fn inc(x:u64)->u64 { return x+1; }");
+    let program = build_program("inc(x:u64):u64 -> return x+1 .");
     program.set_jit_promotion_threshold(0);
     assert!(!program.is_jit_compiled());
     let first = program.run("inc", &[Value::U64(5)], Options::default());
@@ -1196,16 +1192,16 @@ fn cold_default_entry_uses_metered_machine_code_even_when_promotion_is_disabled(
 fn tiered_hot_call_and_fuel_promotion_works() {
     let program = build_program(
         r#"
-        fn add_one(x: u64) -> u64 { return x + 1; }
-        fn heavy_loop(n: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        add_one(x: u64): u64 -> return x + 1 .
+        heavy_loop(n: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 acc += i,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
         "#,
     );
     program.set_jit_promotion_threshold(4);
@@ -1231,15 +1227,15 @@ fn tiered_hot_call_and_fuel_promotion_works() {
     // Heavy loop promotes on call 2 via accumulated fuel even with high call threshold.
     let program2 = build_program(
         r#"
-        fn heavy_loop(n: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        heavy_loop(n: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 acc += i,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
         "#,
     );
     program2.set_jit_promotion_threshold(64);
@@ -1253,7 +1249,7 @@ fn tiered_hot_call_and_fuel_promotion_works() {
     assert!(program2.is_jit_compiled());
 
     // Threshold 0 disables promotion entirely.
-    let program3 = build_program("fn inc(x: u64) -> u64 { return x + 1; }");
+    let program3 = build_program("inc(x: u64): u64 -> return x + 1 .");
     program3.set_jit_promotion_threshold(0);
     for _ in 0..10 {
         let out = program3.run_tiered("inc", &[Value::U64(1)], Options::default());
@@ -1266,13 +1262,13 @@ fn tiered_hot_call_and_fuel_promotion_works() {
 fn binary_operations_and_bitmix_match_mir() {
     let program = build_program(
         r#"
-        fn mix(total: u64, value: u64) -> u64 {
-            return (total * 33 + value) % 1000000007;
-        }
-        fn bitmix_sample(n: u64, seed: u64) -> u64 {
-            h: u64 = 2166136261;
-            data: Binary = <<>>;
-            i: u64 = 0;
+        mix(total: u64, value: u64): u64 ->
+            return (total * 33 + value) % 1000000007
+        .
+        bitmix_sample(n: u64, seed: u64): u64 ->
+            h: u64 = 2166136261,
+            data: Binary = <<>>,
+            i: u64 = 0,
             while i < n {
                 v = (i * 2654435761 + seed * 40503) % 65536,
                 binary_push(data, v bsr 8),
@@ -1282,25 +1278,25 @@ fn binary_operations_and_bitmix_match_mir() {
                 h = (h bsl 7) bor (h bsr 25),
                 h = h band 4294967295,
                 i += 1
-            }
-            total: u64 = mix(len(data), h);
-            i = 0;
+            },
+            total: u64 = mix(len(data), h),
+            i = 0,
             while i < len(data) {
                 total = mix(total, data[i] * 31 + (total bsr 3)),
                 i += 1
-            }
-            return total;
-        }
-        fn oob_read() -> u64 {
-            data: Binary = <<>>;
-            binary_push(data, 7);
-            return data[1];
-        }
-        fn bad_byte() -> u64 {
-            data: Binary = <<>>;
-            binary_push(data, 256);
-            return len(data);
-        }
+            },
+            return total
+        .
+        oob_read(): u64 ->
+            data: Binary = <<>>,
+            binary_push(data, 7),
+            return data[1]
+        .
+        bad_byte(): u64 ->
+            data: Binary = <<>>,
+            binary_push(data, 256),
+            return len(data)
+        .
         "#,
     );
     assert_matches_mir(&program, "bitmix_sample", &[Value::U64(256), Value::U64(37)]);
@@ -1313,26 +1309,26 @@ fn binary_operations_and_bitmix_match_mir() {
 #[test]
 fn midpoint_arithmetic_requires_the_range_guard_and_keeps_index_faults() {
     let ast = celc_parser::parse(r#"
-        fn search(n:u64, bound:u64, needle:u64)->u64 {
-            values:Vec<u64>=vec_new();
-            i:u64=0;
-            while i<n { vec_push(values,i*2), i+=1 }
-            rounds:u64=0;
-            result:u64=0;
+        search(n:u64, bound:u64, needle:u64):u64 ->
+            values:Vec<u64>=vec_new(),
+            i:u64=0,
+            while i<n { vec_push(values,i*2), i+=1 },
+            rounds:u64=0,
+            result:u64=0,
             while rounds<n {
                 lo:u64=0,
                 hi=bound,
                 while lo<hi {
                     mid=lo+(hi-lo)/2,
-                    if values[mid]<needle -> begin lo=mid+1; end;
-                    _ -> begin hi=mid; end end
+                    if values[mid]<needle -> begin lo=mid+1 end;
+                    _ -> begin hi=mid end end
                 },
                 result+=lo,
                 rounds+=1
-            }
-            return result;
-        }
-        fn unguarded(lo:u64,hi:u64)->u64 { return lo+(hi-lo)/2; }
+            },
+            return result
+        .
+        unguarded(lo:u64,hi:u64):u64 -> return lo+(hi-lo)/2 .
     "#).unwrap();
     let functions = nested::lower(&ast).unwrap();
     let search = functions.iter().find(|f| f.name == "search").unwrap();
@@ -1363,42 +1359,42 @@ fn midpoint_arithmetic_requires_the_range_guard_and_keeps_index_faults() {
 #[test]
 fn sequence_views_and_paired_appends_preserve_snapshots_and_first_fault() {
     let program = build_program(r#"
-        fn grow(n:u64)->u64 {
-            a:Vec<u64>=vec_new(); vec_push(a,3);
-            old=clone(a); bound=len(a); i:u64=0;
-            while i<n { vec_push(a,i), i+=1 }
-            return a[bound]+old[0]+a[n];
-        }
-        fn bytes(a:u64,b:u64)->Binary {
-            data:Binary=<<>>; binary_push(data,a); binary_push(data,b); return data;
-        }
-        fn snapshot()->u64 {
-            data:Binary=<<>>; binary_push(data,1); old=clone(data);
-            binary_push(data,2); binary_push(data,3); return len(old)*10+data[2];
-        }
-        fn fault_order(a:u64,z:u64)->u64 {
-            data:Binary=<<>>; binary_push(data,a); x=1/z; binary_push(data,x); return len(data);
-        }
-        fn words(n:u64)->String {
-            text:String=""; i:u64=0;
+        grow(n:u64):u64 ->
+            a:Vec<u64>=vec_new(), vec_push(a,3),
+            old=clone(a), bound=len(a), i:u64=0,
+            while i<n { vec_push(a,i), i+=1 },
+            return a[bound]+old[0]+a[n]
+        .
+        bytes(a:u64,b:u64):Binary ->
+            data:Binary=<<>>, binary_push(data,a), binary_push(data,b), return data
+        .
+        snapshot():u64 ->
+            data:Binary=<<>>, binary_push(data,1), old=clone(data),
+            binary_push(data,2), binary_push(data,3), return len(old)*10+data[2]
+        .
+        fault_order(a:u64,z:u64):u64 ->
+            data:Binary=<<>>, binary_push(data,a), x=1/z, binary_push(data,x), return len(data)
+        .
+        words(n:u64):String ->
+            text:String="", i:u64=0,
             while i<n {
                 text=str_concat(text,"中"), text=str_concat(text,""),
                 text=str_concat(text,"abcdefgh"), text=str_concat(text,"é"), i+=1
-            }
-            copy=clone(text); text=str_concat(text,"!");
-            return str_concat(text,copy);
-        }
-        fn stale_bound(i:u64)->u64 {
-            a:Vec<u64>=vec_new(); vec_push(a,7); n=len(a);
-            a=vec_new();
-            if i<n -> begin return a[i]; end end
-            return 1;
-        }
-        fn other_buffer(i:u64)->u64 {
-            a:Binary=<<>>; b:Binary=<<>>; binary_push(a,1);
-            if i<len(a) -> begin return b[i]; end end
-            return 1;
-        }
+            },
+            copy=clone(text), text=str_concat(text,"!"),
+            return str_concat(text,copy)
+        .
+        stale_bound(i:u64):u64 ->
+            a:Vec<u64>=vec_new(), vec_push(a,7), n=len(a),
+            a=vec_new(),
+            if i<n -> begin return a[i] end end,
+            return 1
+        .
+        other_buffer(i:u64):u64 ->
+            a:Binary=<<>>, b:Binary=<<>>, binary_push(a,1),
+            if i<len(a) -> begin return b[i] end end,
+            return 1
+        .
     "#);
     assert_matches_mir(&program, "grow", &[Value::U64(300)]);
     assert_matches_mir(&program, "bytes", &[Value::U64(0),Value::U64(255)]);
@@ -1419,39 +1415,39 @@ fn vec_scalar_and_struct_operations_match_mir() {
     let program = build_program(
         r#"
         struct Row { x: u64, y: u64, enabled: bool }
-        fn sort_and_update(n: u64, seed: u64) -> u64 {
-            v: Vec<u64> = vec_new();
-            i: u64 = 0;
+        sort_and_update(n: u64, seed: u64): u64 ->
+            v: Vec<u64> = vec_new(),
+            i: u64 = 0,
             while i < n {
                 val = (i * 73 + seed) % 97,
                 pos = len(v),
                 while pos > 0 andalso v[pos - 1] > val { pos -= 1 },
                 vec_insert(v, pos, val),
                 i += 1
-            }
-            v[0] = v[0] + 10;
-            total: u64 = 0;
-            for x in v { total = total * 33 + x }
-            return total;
-        }
-        fn vec_of_records(n: u64) -> u64 {
-            rows: Vec<Row> = vec_new();
-            i: u64 = 0;
+            },
+            v[0] = v[0] + 10,
+            total: u64 = 0,
+            for x in v { total = total * 33 + x },
+            return total
+        .
+        vec_of_records(n: u64): u64 ->
+            rows: Vec<Row> = vec_new(),
+            i: u64 = 0,
             while i < n {
                 vec_push(rows, Row { x: i * 3, y: i + 1, enabled: i % 2 == 0 }),
                 i += 1
-            }
-            total: u64 = 0;
+            },
+            total: u64 = 0,
             for r in rows {
-                if r.enabled -> begin total += r.x + r.y; end; _ -> begin total += r.y; end end
-            }
-            return total;
-        }
-        fn vec_oob() -> u64 {
-            v: Vec<u64> = vec_new();
-            vec_push(v, 1);
-            return v[2];
-        }
+                if r.enabled -> begin total += r.x + r.y end; _ -> begin total += r.y end end
+            },
+            return total
+        .
+        vec_oob(): u64 ->
+            v: Vec<u64> = vec_new(),
+            vec_push(v, 1),
+            return v[2]
+        .
         "#,
     );
     assert_matches_mir(&program, "sort_and_update", &[Value::U64(32), Value::U64(11)]);
@@ -1464,28 +1460,28 @@ fn vec_scalar_and_struct_operations_match_mir() {
 fn atom_array_slice_and_full_vec_methods_match_mir() {
     let program = build_program(
         r#"
-        fn check_atom(a: atom) -> u64 {
-            if a == 'ok' -> begin return 1; end;
-               a != 'err' -> begin return 2; end;
-               _ -> begin return 3; end end
-        }
-        fn vec_methods_demo() -> u64 {
-            arr: [u64; 4] = [10, 20, 30, 40];
-            v: Vec<u64> = vec_from(arr);
-            vec_reserve(v, 8);
-            vec_swap(v, 0, 3);
-            vec_reverse(v);
-            removed = vec_remove(v, 1);
-            last = case vec_pop(v) of Some(x) -> x; None -> 0 end;
-            arr2: [u64; 2] = [100, 200];
-            extra: Vec<u64> = vec_from(arr2);
-            vec_extend(v, extra);
-            vec_truncate(v, 3);
-            sub = v[1..3];
-            total: u64 = removed + last + len(sub) + sub[0] + sub[1];
-            vec_clear(v);
-            return total + len(v);
-        }
+        check_atom(a: atom): u64 ->
+            if a == 'ok' -> begin return 1 end;
+               a != 'err' -> begin return 2 end;
+               _ -> begin return 3 end end
+        .
+        vec_methods_demo(): u64 ->
+            arr: [u64; 4] = [10, 20, 30, 40],
+            v: Vec<u64> = vec_from(arr),
+            vec_reserve(v, 8),
+            vec_swap(v, 0, 3),
+            vec_reverse(v),
+            removed = vec_remove(v, 1),
+            last = case vec_pop(v) of Some(x) -> x; None -> 0 end,
+            arr2: [u64; 2] = [100, 200],
+            extra: Vec<u64> = vec_from(arr2),
+            vec_extend(v, extra),
+            vec_truncate(v, 3),
+            sub = v[1..3],
+            total: u64 = removed + last + len(sub) + sub[0] + sub[1],
+            vec_clear(v),
+            return total + len(v)
+        .
         "#,
     );
     assert_matches_mir(&program, "check_atom", &[Value::Atom("ok".into())]);
@@ -1498,25 +1494,25 @@ fn atom_array_slice_and_full_vec_methods_match_mir() {
 fn vec_remove_front_and_back_on_shared_view_matches_mir() {
     let program = build_program(
         r#"
-        fn shared_scalar_remove() -> u64 {
-            arr: [u64; 5] = [10, 20, 30, 40, 50];
-            v: Vec<u64> = vec_from(arr);
-            s = v[0..5];
-            first = vec_remove(s, 0);
-            last = vec_remove(s, len(s) - 1);
-            return first + last + len(s) + s[0] + s[len(s) - 1] + v[0] + v[4];
-        }
-        fn shared_string_remove() -> u64 {
-            v: Vec<String> = vec_new();
-            vec_push(v, "alpha");
-            vec_push(v, "beta");
-            vec_push(v, "gamma");
-            vec_push(v, "delta");
-            s = v[0..4];
-            first = vec_remove(s, 0);
-            last = vec_remove(s, len(s) - 1);
-            return len(first) + len(last) + len(s) + len(s[0]) + len(v[0]) + len(v[3]);
-        }
+        shared_scalar_remove(): u64 ->
+            arr: [u64; 5] = [10, 20, 30, 40, 50],
+            v: Vec<u64> = vec_from(arr),
+            s = v[0..5],
+            first = vec_remove(s, 0),
+            last = vec_remove(s, len(s) - 1),
+            return first + last + len(s) + s[0] + s[len(s) - 1] + v[0] + v[4]
+        .
+        shared_string_remove(): u64 ->
+            v: Vec<String> = vec_new(),
+            vec_push(v, "alpha"),
+            vec_push(v, "beta"),
+            vec_push(v, "gamma"),
+            vec_push(v, "delta"),
+            s = v[0..4],
+            first = vec_remove(s, 0),
+            last = vec_remove(s, len(s) - 1),
+            return len(first) + len(last) + len(s) + len(s[0]) + len(v[0]) + len(v[3])
+        .
         "#,
     );
     assert_matches_mir(&program, "shared_scalar_remove", &[]);
@@ -1528,26 +1524,26 @@ fn map_scalar_and_struct_operations_match_mir() {
     let program = build_program(
         r#"
         struct Pair { a: u64, b: u64 }
-        fn map_demo(n: u64, seed: u64) -> u64 {
-            m: Map<u64, u64> = #{};
-            i: u64 = 0;
+        map_demo(n: u64, seed: u64): u64 ->
+            m: Map<u64, u64> = #{},
+            i: u64 = 0,
             while i < n {
                 map_put(m, i, i * 3 + seed),
                 i += 1
-            }
-            removed = case map_remove(m, 2) of Some(v) -> v; None -> 0 end;
-            got = case map_get(m, 3) of Some(v) -> v; None -> 0 end;
-            miss = case map_get(m, 2) of Some(v) -> v; None -> 99 end;
-            return len(m) + removed + got + miss;
-        }
-        fn map_struct_demo() -> u64 {
-            m: Map<atom, Pair> = #{};
-            map_put(m, 'k1', Pair { a: 10, b: 20 });
+            },
+            removed = case map_remove(m, 2) of Some(v) -> v; None -> 0 end,
+            got = case map_get(m, 3) of Some(v) -> v; None -> 0 end,
+            miss = case map_get(m, 2) of Some(v) -> v; None -> 99 end,
+            return len(m) + removed + got + miss
+        .
+        map_struct_demo(): u64 ->
+            m: Map<atom, Pair> = #{},
+            map_put(m, 'k1', Pair { a: 10, b: 20 }),
             return case map_get(m, 'k1') of
                 Some(p) -> p.a + p.b;
                 None -> 0
-            end;
-        }
+            end
+        .
         "#,
     );
     assert_matches_mir(&program, "map_demo", &[Value::U64(16), Value::U64(7)]);
@@ -1558,25 +1554,25 @@ fn map_scalar_and_struct_operations_match_mir() {
 fn string_operations_match_mir() {
     let program = build_program(
         r#"
-        fn text_demo(n: u64) -> u64 {
-            text: String = "";
-            i: u64 = 0;
+        text_demo(n: u64): u64 ->
+            text: String = "",
+            i: u64 = 0,
             while i < n {
-                if i % 3 == 0 -> begin text = str_concat(text, "xyz:tag!"); end;
-                   _ -> begin text = str_concat(text, "abc|def,"); end end,
+                if i % 3 == 0 -> begin text = str_concat(text, "xyz:tag!") end;
+                   _ -> begin text = str_concat(text, "abc|def,") end end,
                 i += 1
-            }
-            at: u64 = case str_find(text, "tag!") of Some(idx) -> idx + 1; None -> 0 end;
-            has: bool = str_contains(text, "xyz");
-            sw: bool = str_starts_with(text, "xyz");
-            ew: bool = str_ends_with(text, ",");
-            sub: String = str_slice(text, 0, 7);
-            str_replace_range(sub, 3, 4, "-");
-            str_truncate(sub, 5);
-            bonus: u64 = if has andalso sw -> 10; _ -> 0 end;
-            bonus2: u64 = if ew andalso sub == "xyz-t" andalso sub != "nope" -> 5; _ -> 0 end;
-            return len(text) + at + bonus + bonus2;
-        }
+            },
+            at: u64 = case str_find(text, "tag!") of Some(idx) -> idx + 1; None -> 0 end,
+            has: bool = str_contains(text, "xyz"),
+            sw: bool = str_starts_with(text, "xyz"),
+            ew: bool = str_ends_with(text, ","),
+            sub: String = str_slice(text, 0, 7),
+            str_replace_range(sub, 3, 4, "-"),
+            str_truncate(sub, 5),
+            bonus: u64 = if has andalso sw -> 10; _ -> 0 end,
+            bonus2: u64 = if ew andalso sub == "xyz-t" andalso sub != "nope" -> 5; _ -> 0 end,
+            return len(text) + at + bonus + bonus2
+        .
         "#,
     );
     assert_matches_mir(&program, "text_demo", &[Value::U64(8)]);
@@ -1586,21 +1582,21 @@ fn string_operations_match_mir() {
 fn print_builtins_and_entry_collection_codecs_match_mir() {
     let program = build_program(
         r#"
-        fn greet(name: String) -> String {
-            print("hi:");
-            print(name);
-            return str_concat("hello ", name);
-        }
-        fn double_vec(v: Vec<u64>) -> Vec<u64> {
-            out: Vec<u64> = vec_new();
-            for x in v { vec_push(out, x * 2) }
-            return out;
-        }
-        fn print_and_trap(x: u64) -> u64 {
-            print_u64(x);
-            assert(false);
-            return x;
-        }
+        greet(name: String): String ->
+            print("hi:"),
+            print(name),
+            return str_concat("hello ", name)
+        .
+        double_vec(v: Vec<u64>): Vec<u64> ->
+            out: Vec<u64> = vec_new(),
+            for x in v { vec_push(out, x * 2) },
+            return out
+        .
+        print_and_trap(x: u64): u64 ->
+            print_u64(x),
+            assert(false),
+            return x
+        .
         "#,
     );
     assert!(program.supports_cranelift_jit("greet"));
@@ -1644,49 +1640,49 @@ fn heap_and_owned_recursion_cross_host_entries_without_exposing_arena_ids() {
         r#"
         struct Node { value: u64, next: Heap<Chain> }
         enum Chain { End, Link(Node) }
-        fn chain_build(n: u64) -> Result<Chain, String> {
-            if n == 0 -> begin return Ok(Chain::End); end end
-            tail: Chain = chain_build(n - 1)?;
-            saved: Heap<Chain> = heap_new(tail)?;
-            return Ok(Chain::Link(Node { value: n * 3, next: saved }));
-        }
-        fn chain_sum(c: Chain) -> Result<u64, String> {
+        chain_build(n: u64): Result<Chain, String> ->
+            if n == 0 -> begin return Ok(Chain::End) end end,
+            tail: Chain = chain_build(n - 1)?,
+            saved: Heap<Chain> = heap_new(tail)?,
+            return Ok(Chain::Link(Node { value: n * 3, next: saved }))
+        .
+        chain_sum(c: Chain): Result<u64, String> ->
             case c of
                 Chain::End -> Ok(0);
                 Chain::Link(node) -> begin
-                    tail: Chain = heap_unbox(node.next)?;
-                    rest: u64 = chain_sum(tail)?;
-                    return Ok(node.value + rest);
+                    tail: Chain = heap_unbox(node.next)?,
+                    rest: u64 = chain_sum(tail)?,
+                    return Ok(node.value + rest)
                 end
             end
-        }
-        fn run_heap(n: u64) -> u64 {
-            c = case chain_build(n) of Ok(v) -> v; Err(_) -> Chain::End end;
-            return case chain_sum(c) of Ok(s) -> s; Err(_) -> 0 end;
-        }
+        .
+        run_heap(n: u64): u64 ->
+            c = case chain_build(n) of Ok(v) -> v; Err(_) -> Chain::End end,
+            return case chain_sum(c) of Ok(s) -> s; Err(_) -> 0 end
+        .
 
         struct ONode { value: u64, next: Owned<OChain> }
         enum OChain { End, Link(ONode) }
-        fn ochain_build(n: u64) -> Result<OChain, String> {
-            if n == 0 -> begin return Ok(OChain::End); end end
-            tail: OChain = ochain_build(n - 1)?;
-            saved: Owned<OChain> = own_new(tail)?;
-            return Ok(OChain::Link(ONode { value: n * 5, next: saved }));
-        }
-        fn ochain_sum(c: OChain) -> Result<u64, String> {
+        ochain_build(n: u64): Result<OChain, String> ->
+            if n == 0 -> begin return Ok(OChain::End) end end,
+            tail: OChain = ochain_build(n - 1)?,
+            saved: Owned<OChain> = own_new(tail)?,
+            return Ok(OChain::Link(ONode { value: n * 5, next: saved }))
+        .
+        ochain_sum(c: OChain): Result<u64, String> ->
             case c of
                 OChain::End -> Ok(0);
                 OChain::Link(node) -> begin
-                    tail: OChain = own_unbox(node.next)?;
-                    rest: u64 = ochain_sum(tail)?;
-                    return Ok(node.value + rest);
+                    tail: OChain = own_unbox(node.next)?,
+                    rest: u64 = ochain_sum(tail)?,
+                    return Ok(node.value + rest)
                 end
             end
-        }
-        fn run_owned(n: u64) -> u64 {
-            c = case ochain_build(n) of Ok(v) -> v; Err(_) -> OChain::End end;
-            return case ochain_sum(c) of Ok(s) -> s; Err(_) -> 0 end;
-        }
+        .
+        run_owned(n: u64): u64 ->
+            c = case ochain_build(n) of Ok(v) -> v; Err(_) -> OChain::End end,
+            return case ochain_sum(c) of Ok(s) -> s; Err(_) -> 0 end
+        .
         "#,
     );
     assert_matches_mir(&program, "run_heap", &[Value::U64(32)]);
@@ -1710,20 +1706,20 @@ fn host_heap_validates_portable_nodes_and_meters_resident_payloads() {
     use celc_mir::{heap_codec, sum_layout::ValueShape};
 
     let program = build_program(r#"
-        fn boxed(data: Binary) -> Result<Heap<Binary>, String> { return heap_new(data); }
-        fn size(boxed: Heap<Binary>) -> Result<u64, String> {
-            data: Binary = heap_unbox(boxed)?;
-            return Ok(len(data));
-        }
-        fn mixed(data: u64) -> Result<Heap<Owned<u64>>, String> {
-            inner: Owned<u64> = own_new(data)?;
-            return heap_new(inner);
-        }
-        fn from_mixed(boxed: Heap<Owned<u64>>) -> Result<u64, String> {
-            inner: Owned<u64> = heap_unbox(boxed)?;
-            return own_unbox(inner);
-        }
-        fn keep(node: Owned<u64>) -> Owned<u64> { return node; }
+        boxed(data: Binary): Result<Heap<Binary>, String> -> return heap_new(data) .
+        size(boxed: Heap<Binary>): Result<u64, String> ->
+            data: Binary = heap_unbox(boxed)?,
+            return Ok(len(data))
+        .
+        mixed(data: u64): Result<Heap<Owned<u64>>, String> ->
+            inner: Owned<u64> = own_new(data)?,
+            return heap_new(inner)
+        .
+        from_mixed(boxed: Heap<Owned<u64>>): Result<u64, String> ->
+            inner: Owned<u64> = heap_unbox(boxed)?,
+            return own_unbox(inner)
+        .
+        keep(node: Owned<u64>): Owned<u64> -> return node .
     "#);
     let jit = |entry, args: &[Value], options| {
         let out = program.run_with_engine(entry, args, options, Engine::CraneliftJit);
@@ -1772,19 +1768,19 @@ fn owned_async_first_quantum_resumes_without_replay_and_preserves_fault_output()
 
     let ast = celc_parser::parse(
         r#"
-        async fn compute(n: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        async compute(n: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 acc += i,
                 i += 1
-            }
+            },
             if n == 0 -> begin
-                print("zero");
-                assert(false);
-            end end
-            return acc;
-        }
+                print("zero"),
+                assert(false)
+            end end,
+            return acc
+        .
         "#,
     )
     .expect("parse async");
@@ -1836,15 +1832,15 @@ fn bench_owned_async_compiled_quantum_throughput() {
 
     let ast = celc_parser::parse(
         r#"
-        async fn handler(n: u64, seed: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = seed;
+        async handler(n: u64, seed: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = seed,
             while i < n {
                 acc = (acc * 33 + (i % 19)) % 1000000007,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
         "#,
     )
     .expect("parse");
@@ -1915,12 +1911,12 @@ fn m1_m2_erlang_syntax_matches_mir_and_cranelift_jit() {
             arr: [i64; 4] = [7; 4],
             sum = 0,
             for i in 0..n begin
-                if i == 2 -> continue end
-                sum += i;
+                if i == 2 -> continue end,
+                sum += i
             end,
             inc = 0,
             for j in 1..=3 begin
-                inc += j;
+                inc += j
             end,
             x = arr[0] + sum,
             y = inc,
@@ -2234,8 +2230,8 @@ fn enum_clone_handles_low_high_managed_and_absent_tags() {
     let variants = (0..64).map(|i| if i == 33 { format!("V{i}(String)") }
         else { format!("V{i}(u64)") }).collect::<Vec<_>>().join(",");
     let p = build_program(&format!("enum Item {{ {variants} }}
-        fn copy(x:Item)->Item {{ return clone(x); }}
-        fn read(m:Map<u64,Item>,k:u64)->Option<Item> {{ return map_get(m,k); }}"));
+        copy(x:Item):Item -> return clone(x) .
+        read(m:Map<u64,Item>,k:u64):Option<Item> -> return map_get(m,k) ."));
     for tag in [0, 1, 33, 63] {
         let payload = if tag == 33 { Value::Text("active".into()) } else { Value::U64(7) };
         let item = Value::Variant { tag, payload: Some(Box::new(payload)) };
@@ -2355,8 +2351,8 @@ fn bench_std_term_vs_typed_map() {
             maps:put(m, 'b', 2),
             sum = 0,
             for i in 0..n begin
-                maps:put(m, 'x', i);
-                sum += maps:get(m, 'x') ?? 0;
+                maps:put(m, 'x', i),
+                sum += maps:get(m, 'x') ?? 0
             end,
             sum.
 
@@ -2366,11 +2362,11 @@ fn bench_std_term_vs_typed_map() {
             maps:put(m, 'b', Val::Str("hi")),
             sum = 0,
             for i in 0..n begin
-                maps:put(m, 'x', Val::Int(i));
+                maps:put(m, 'x', Val::Int(i)),
                 sum += case maps:get(m, 'x') of
                     Some(Val::Int(v)) -> v;
                     _ -> 0
-                end;
+                end
             end,
             sum.
 
@@ -2382,8 +2378,8 @@ fn bench_std_term_vs_typed_map() {
             maps:put(m, 'b', b2),
             sum = 0,
             for i in 0..n begin
-                bx: Heap<Term> = heap_new(Term::Int(i))?;
-                maps:put(m, 'x', bx);
+                bx: Heap<Term> = heap_new(Term::Int(i))?,
+                maps:put(m, 'x', bx),
                 sum += case maps:get(m, 'x') of
                     Some(h) ->
                         t: Term = heap_unbox(clone(h))?,
@@ -2392,7 +2388,7 @@ fn bench_std_term_vs_typed_map() {
                             _ -> 0
                         end;
                     None -> 0
-                end;
+                end
             end,
             Ok(sum).
         "#,
@@ -2518,28 +2514,28 @@ fn phi_copy_keeps_a_read_only_vec_snapshot_when_the_source_changes() {
     // build_program feeds lowered MIR directly to Program::new. MIR can keep
     // both registers live even when the source ownership checker requires clone.
     let program = build_program(r#"
-        fn grow(v: Vec<u64>) -> u64 { vec_push(v, 2); return len(v); }
-        fn snapshot(flag: bool) -> u64 {
-            original: Vec<u64> = vec_with_capacity(4);
-            vec_push(original, 1);
-            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end;
-            vec_push(original, 2);
-            return len(original) + len(chosen);
-        }
-        fn through_call(flag: bool) -> u64 {
-            original: Vec<u64> = vec_with_capacity(4);
-            vec_push(original, 1);
-            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end;
-            size = grow(original);
-            return size + len(chosen);
-        }
-        fn later(flag: bool, write: bool) -> u64 {
-            original: Vec<u64> = vec_with_capacity(4);
-            vec_push(original, 1);
-            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end;
-            if write -> begin vec_push(original, 2); end end
-            return len(original) + len(chosen);
-        }
+        grow(v: Vec<u64>): u64 -> vec_push(v, 2), return len(v) .
+        snapshot(flag: bool): u64 ->
+            original: Vec<u64> = vec_with_capacity(4),
+            vec_push(original, 1),
+            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end,
+            vec_push(original, 2),
+            return len(original) + len(chosen)
+        .
+        through_call(flag: bool): u64 ->
+            original: Vec<u64> = vec_with_capacity(4),
+            vec_push(original, 1),
+            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end,
+            size = grow(original),
+            return size + len(chosen)
+        .
+        later(flag: bool, write: bool): u64 ->
+            original: Vec<u64> = vec_with_capacity(4),
+            vec_push(original, 1),
+            chosen: Vec<u64> = if flag -> original; _ -> vec_new() end,
+            if write -> begin vec_push(original, 2) end end,
+            return len(original) + len(chosen)
+        .
     "#);
     for name in ["snapshot", "through_call"] {
         for flag in [true, false] {
@@ -2556,18 +2552,18 @@ fn phi_copy_keeps_a_read_only_vec_snapshot_when_the_source_changes() {
 #[test]
 fn phi_copy_read_only_vec_loop_uses_bounded_memory() {
     let program = build_program(r#"
-        fn count(flag: bool) -> u64 {
-            a: Vec<u64> = vec_new(); vec_push(a, 1);
-            b: Vec<u64> = vec_new();
-            total: u64 = 0;
-            i: u64 = 0;
+        count(flag: bool): u64 ->
+            a: Vec<u64> = vec_new(), vec_push(a, 1),
+            b: Vec<u64> = vec_new(),
+            total: u64 = 0,
+            i: u64 = 0,
             while i < 16384 {
                 choice: Vec<u64> = if flag -> a; _ -> b end,
                 total += len(choice) + len(a) + len(b),
                 i += 1
-            }
-            return total;
-        }
+            },
+            return total
+        .
     "#);
     for (flag, expected) in [(true, 32768), (false, 16384)] {
         let out = program.run_with_engine(
@@ -2585,27 +2581,27 @@ fn phi_copy_read_only_vec_loop_uses_bounded_memory() {
 #[test]
 fn phi_copy_arrays_share_reads_and_detach_on_element_updates() {
     let program = build_program(r#"
-        fn first(a: [u64; 4]) -> u64 { return a[0]; }
-        fn change(a: [u64; 4]) -> u64 { a[0] = 99; return a[0]; }
-        fn loop_read(flag: bool, n: u64) -> u64 {
-            a: [u64; 4] = [1, 2, 3, 4];
-            b: [u64; 4] = [5, 6, 7, 8];
-            total: u64 = 0;
-            i: u64 = 0;
+        first(a: [u64; 4]): u64 -> return a[0] .
+        change(a: [u64; 4]): u64 -> a[0] = 99, return a[0] .
+        loop_read(flag: bool, n: u64): u64 ->
+            a: [u64; 4] = [1, 2, 3, 4],
+            b: [u64; 4] = [5, 6, 7, 8],
+            total: u64 = 0,
+            i: u64 = 0,
             while i < n {
                 choice: [u64; 4] = if flag -> a; _ -> b end,
                 total += first(choice),
                 i += 1
-            }
-            return total;
-        }
-        fn write(flag: bool) -> u64 {
-            a: [u64; 4] = [1, 2, 3, 4];
-            b: [u64; 4] = [5, 6, 7, 8];
-            choice: [u64; 4] = if flag -> a; _ -> b end;
-            updated = change(choice);
-            return updated + choice[0] + a[0] + b[0];
-        }
+            },
+            return total
+        .
+        write(flag: bool): u64 ->
+            a: [u64; 4] = [1, 2, 3, 4],
+            b: [u64; 4] = [5, 6, 7, 8],
+            choice: [u64; 4] = if flag -> a; _ -> b end,
+            updated = change(choice),
+            return updated + choice[0] + a[0] + b[0]
+        .
     "#);
     for (flag, first) in [(true, 1), (false, 5)] {
         assert_matches_mir(&program, "write", &[Value::Bool(flag)]);
@@ -2625,38 +2621,38 @@ fn phi_copy_arrays_share_reads_and_detach_on_element_updates() {
 #[test]
 fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory() {
     let program = build_program(r#"
-        fn zlib_roundtrip(data: Binary) -> Result<bool, String> {
-            c = std::zlib::compress(clone(data))?;
-            u = std::zlib::uncompress(c)?;
-            g = std::zlib::gzip(clone(data))?;
-            ug = std::zlib::gunzip(g)?;
-            r = std::zlib::zip(clone(data))?;
-            ur = std::zlib::unzip(r)?;
-            ok_crc = std::zlib::crc32(clone(data)) == std::zlib::crc32(u);
-            ok_adler = std::zlib::adler32(clone(data)) == std::zlib::adler32(ug);
-            ok_len = len(ur) == len(data);
-            return Ok(ok_crc andalso ok_adler andalso ok_len);
-        }
-        fn zip_roundtrip(data: Binary) -> Result<u64, String> {
-            files: Vec<{String, Binary}> = vec_new();
-            vec_push(files, {"hello.txt", data});
-            archive = std::zip::create(files)?;
-            listing = std::zip::list_dir(clone(archive))?;
-            extracted = std::zip::extract(archive)?;
-            return Ok(len(listing) + len(extracted));
-        }
-        fn crypto_and_re(data: Binary, text: String) -> Result<bool, String> {
-            h = std::crypto::hash("sha256", clone(data))?;
-            m = std::crypto::mac("sha256", std::text::encode_utf8("secret"), data)?;
-            eq_same = std::crypto::hash_equals(clone(h), h);
-            eq_diff = std::crypto::hash_equals(m, std::text::encode_utf8("wrong"));
-            found = std::re::run(clone(text), "[0-9]+")?;
-            all = std::re::find_all(clone(text), "[0-9]+")?;
-            replaced = std::re::replace(clone(text), "[0-9]+", "X", true)?;
-            parts = std::re::split(text, ",")?;
-            has_match = case found of Some(_) -> true; None -> false end;
-            return Ok(eq_same andalso (not eq_diff) andalso has_match andalso len(all) == 2 andalso str_eq(replaced, "aX,bX") andalso len(parts) == 2);
-        }
+        zlib_roundtrip(data: Binary): Result<bool, String> ->
+            c = std::zlib::compress(clone(data))?,
+            u = std::zlib::uncompress(c)?,
+            g = std::zlib::gzip(clone(data))?,
+            ug = std::zlib::gunzip(g)?,
+            r = std::zlib::zip(clone(data))?,
+            ur = std::zlib::unzip(r)?,
+            ok_crc = std::zlib::crc32(clone(data)) == std::zlib::crc32(u),
+            ok_adler = std::zlib::adler32(clone(data)) == std::zlib::adler32(ug),
+            ok_len = len(ur) == len(data),
+            return Ok(ok_crc andalso ok_adler andalso ok_len)
+        .
+        zip_roundtrip(data: Binary): Result<u64, String> ->
+            files: Vec<{String, Binary}> = vec_new(),
+            vec_push(files, {"hello.txt", data}),
+            archive = std::zip::create(files)?,
+            listing = std::zip::list_dir(clone(archive))?,
+            extracted = std::zip::extract(archive)?,
+            return Ok(len(listing) + len(extracted))
+        .
+        crypto_and_re(data: Binary, text: String): Result<bool, String> ->
+            h = std::crypto::hash("sha256", clone(data))?,
+            m = std::crypto::mac("sha256", std::text::encode_utf8("secret"), data)?,
+            eq_same = std::crypto::hash_equals(clone(h), h),
+            eq_diff = std::crypto::hash_equals(m, std::text::encode_utf8("wrong")),
+            found = std::re::run(clone(text), "[0-9]+")?,
+            all = std::re::find_all(clone(text), "[0-9]+")?,
+            replaced = std::re::replace(clone(text), "[0-9]+", "X", true)?,
+            parts = std::re::split(text, ",")?,
+            has_match = case found of Some(_) -> true; None -> false end,
+            return Ok(eq_same andalso (not eq_diff) andalso has_match andalso len(all) == 2 andalso str_eq(replaced, "aX,bX") andalso len(parts) == 2)
+        .
     "#);
 
     let payload = Value::Bytes(b"erlang-jit-codec-payload-".repeat(16).into());
@@ -2685,18 +2681,18 @@ fn erlang_tier2_value_builtins_run_on_cranelift_jit_and_enforce_fuel_and_memory(
 
     // Also gate AEAD, PBKDF2, and high-frequency binary builtins on Cranelift JIT
     let ext = build_program(r#"
-        fn aead_and_binary(data: Binary) -> Result<bool, String> {
-            key = std::crypto::pbkdf2("sha256", std::text::encode_utf8("pw"), std::text::encode_utf8("salt"), 10, 32)?;
-            iv = std::text::encode_utf8("0123456789ab");
-            aad = std::text::encode_utf8("aad");
-            {ct, tag} = std::crypto::aead_encrypt("aes_256_gcm", clone(key), clone(iv), clone(data), clone(aad))?;
-            plain = std::crypto::aead_decrypt("aes_256_gcm", key, iv, ct, aad, tag)?;
-            ms = std::binary::matches(clone(plain), std::text::encode_utf8("-"));
-            parts = std::binary::split(clone(plain), std::text::encode_utf8("-"), true);
-            rep = std::binary::replace(clone(plain), std::text::encode_utf8("-"), std::text::encode_utf8("_"), true)?;
-            dup = std::binary::copy(std::text::encode_utf8("ab"), 3)?;
-            return Ok(len(plain) == len(data) andalso len(ms) > 0 andalso len(parts) == len(ms) + 1 andalso len(rep) == len(data) andalso len(dup) == 6);
-        }
+        aead_and_binary(data: Binary): Result<bool, String> ->
+            key = std::crypto::pbkdf2("sha256", std::text::encode_utf8("pw"), std::text::encode_utf8("salt"), 10, 32)?,
+            iv = std::text::encode_utf8("0123456789ab"),
+            aad = std::text::encode_utf8("aad"),
+            {ct, tag} = std::crypto::aead_encrypt("aes_256_gcm", clone(key), clone(iv), clone(data), clone(aad))?,
+            plain = std::crypto::aead_decrypt("aes_256_gcm", key, iv, ct, aad, tag)?,
+            ms = std::binary::matches(clone(plain), std::text::encode_utf8("-")),
+            parts = std::binary::split(clone(plain), std::text::encode_utf8("-"), true),
+            rep = std::binary::replace(clone(plain), std::text::encode_utf8("-"), std::text::encode_utf8("_"), true)?,
+            dup = std::binary::copy(std::text::encode_utf8("ab"), 3)?,
+            return Ok(len(plain) == len(data) andalso len(ms) > 0 andalso len(parts) == len(ms) + 1 andalso len(rep) == len(data) andalso len(dup) == 6)
+        .
     "#);
     assert_matches_mir(&ext, "aead_and_binary", &[payload]);
 }
@@ -2848,7 +2844,7 @@ fn benchmark_static_const_table_and_dynamic_bst_latency_ns() {
     }
     src.push_str("get(_) -> None.\n");
     src.push_str(
-        "bench(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    v = case get(key) of Some(it) -> it.atk; None -> 0 end;\n    acc += v; i += 1;\n  end,\n  acc.\n",
+        "bench(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    v = case get(key) of Some(it) -> it.atk; None -> 0 end,\n    acc += v, i += 1\n  end,\n  acc.\n",
     );
     let program = build_program(&src);
     let opts = Options::default();
@@ -2879,7 +2875,7 @@ fn benchmark_static_const_table_and_dynamic_bst_latency_ns() {
     }
     dsrc.push_str("    _ -> 0\n  end.\n");
     dsrc.push_str(
-        "bench_dyn(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    acc += dyn_get(key, i);\n    i += 1;\n  end,\n  acc.\n",
+        "bench_dyn(key: i64, n: i64): i64 ->\n  acc: i64 = 0, i: i64 = 0,\n  while i < n begin\n    acc += dyn_get(key, i),\n    i += 1\n  end,\n  acc.\n",
     );
     let td0 = Instant::now();
     let dast = celc_parser::parse(&dsrc).expect("parse 1k dynamic");
@@ -2979,7 +2975,7 @@ fn review_regressions_single_binary_budget_and_byte_range() {
 #[test]
 fn print_bool_numeric_abi_matches_mir_and_jit_with_exact_output_budget() {
     let program = build_program(
-        "fn emit(flag:bool)->bool { print_bool(flag); print_bool(not flag); return flag; }",
+        "emit(flag:bool):bool -> print_bool(flag), print_bool(not flag), return flag .",
     );
     assert!(program.supports_cranelift_jit("emit"));
     for (flag, expected) in [(true, b"10"), (false, b"01")] {
@@ -3020,74 +3016,74 @@ fn atom_ids_are_shared_between_mir_jit_and_atom_table_keys(){
 #[ignore = "F-7 real Cranelift IR microbenchmark; run in --release with --ignored --nocapture"]
 fn f7_cranelift_ir_vec_and_map_crud_bench() {
     let source = r#"
-        fn vec_crud_once(size: u64) -> u64 {
-            v: Vec<u64> = vec_new();
-            i: u64 = 0;
-            while i < size { vec_push(v, i + 1), i += 1 }
+        vec_crud_once(size: u64): u64 ->
+            v: Vec<u64> = vec_new(),
+            i: u64 = 0,
+            while i < size { vec_push(v, i + 1), i += 1 },
 
-            reading = clone(v);
-            i = 0;
-            read_sum: u64 = 0;
-            while i < size { read_sum += reading[i], i += 1 }
+            reading = clone(v),
+            i = 0,
+            read_sum: u64 = 0,
+            while i < size { read_sum += reading[i], i += 1 },
 
-            i = 0;
-            while i < size { v[i] = i + 2, i += 1 }
+            i = 0,
+            while i < size { v[i] = i + 2, i += 1 },
 
-            walking = clone(v);
-            walk_sum: u64 = 0;
-            for x in walking { walk_sum += x }
+            walking = clone(v),
+            walk_sum: u64 = 0,
+            for x in walking { walk_sum += x },
 
-            while len(v) > 0 { _ = vec_pop(v) }
-            return read_sum + walk_sum;
-        }
+            while len(v) > 0 { _ = vec_pop(v) },
+            return read_sum + walk_sum
+        .
 
-        fn map_crud_once(size: u64) -> u64 {
-            m: Map<u64, u64> = map_new();
-            i: u64 = 1;
-            while i <= size { map_put(m, i, i), i += 1 }
+        map_crud_once(size: u64): u64 ->
+            m: Map<u64, u64> = map_new(),
+            i: u64 = 1,
+            while i <= size { map_put(m, i, i), i += 1 },
 
-            reading = clone(m);
-            i = 1;
-            read_sum: u64 = 0;
+            reading = clone(m),
+            i = 1,
+            read_sum: u64 = 0,
             while i <= size {
                 case map_get(reading, i) of
                     Some(v) -> read_sum += v;
                     None -> begin end
                 end,
                 i += 1
-            }
+            },
 
-            i = 1;
-            while i <= size { map_put(m, i, i + 1), i += 1 }
+            i = 1,
+            while i <= size { map_put(m, i, i + 1), i += 1 },
 
-            walking = clone(m);
-            walk_sum: u64 = 0;
-            for v in [val || _ := val <- walking] { walk_sum += v }
+            walking = clone(m),
+            walk_sum: u64 = 0,
+            for v in [val || _ := val <- walking] { walk_sum += v },
 
-            i = 1;
-            while i <= size { map_remove(m, i), i += 1 }
-            return read_sum + walk_sum + len(m);
-        }
+            i = 1,
+            while i <= size { map_remove(m, i), i += 1 },
+            return read_sum + walk_sum + len(m)
+        .
 
-        fn vec_bench(size: u64, reps: u64) -> u64 {
-            acc: u64 = 0;
-            r: u64 = 0;
+        vec_bench(size: u64, reps: u64): u64 ->
+            acc: u64 = 0,
+            r: u64 = 0,
             while r < reps {
                 acc += vec_crud_once(size),
                 r += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn map_bench(size: u64, reps: u64) -> u64 {
-            acc: u64 = 0;
-            r: u64 = 0;
+        map_bench(size: u64, reps: u64): u64 ->
+            acc: u64 = 0,
+            r: u64 = 0,
             while r < reps {
                 acc += map_crud_once(size),
                 r += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
     "#;
     let program = build_program(source);
     let size = 256u64;
@@ -3137,9 +3133,9 @@ fn f7_cranelift_ir_vec_and_map_crud_bench() {
 #[test]
 fn json_fast_paths_preflight_budget_before_work() {
     let program = build_program(r#"
-        fn j_stringify(j: Json) -> String { return std::json::stringify(j); }
-        fn j_get(j: Json, k: String) -> Option<Json> { return std::json::get(j, k); }
-        fn j_as_str(j: Json) -> Option<String> { return std::json::as_string(j); }
+        j_stringify(j: Json): String -> return std::json::stringify(j) .
+        j_get(j: Json, k: String): Option<Json> -> return std::json::get(j, k) .
+        j_as_str(j: Json): Option<String> -> return std::json::as_string(j) .
     "#);
     let payload = format!(r#"{{"k":"{}"}}"#, "a".repeat(2048));
     let j = Value::Record(vec![Value::Text(payload)]);
@@ -3968,34 +3964,34 @@ fn mir_vs_cranelift_jit_differential_wide_ints_binary_text_and_fuel() {
 #[test]
 fn text_fast_armed_clone_and_same_source_concat_match_mir() {
     let program = build_program(r#"
-        fn armed_clone_both_mutate() -> String {
-            s: String = "";
-            i: u64 = 0;
+        armed_clone_both_mutate(): String ->
+            s: String = "",
+            i: u64 = 0,
             while i < 8 {
                 s = str_concat(s, "abcd"),
                 i += 1
-            }
-            c = clone(s);
-            s = str_concat(s, "_ORIG");
-            c = str_concat(c, "_COPY");
-            return str_concat(s, str_concat("|", c));
-        }
+            },
+            c = clone(s),
+            s = str_concat(s, "_ORIG"),
+            c = str_concat(c, "_COPY"),
+            return str_concat(s, str_concat("|", c))
+        .
 
-        fn same_source_cow_concat() -> String {
-            t1: String = str_concat("a", "bc");
-            t2 = clone(t1);
-            t1 = str_concat(t1, t2);
-            return str_concat(t1, str_concat(":", t2));
-        }
+        same_source_cow_concat(): String ->
+            t1: String = str_concat("a", "bc"),
+            t2 = clone(t1),
+            t1 = str_concat(t1, t2),
+            return str_concat(t1, str_concat(":", t2))
+        .
 
-        fn four_way_fanout_mutate_last() -> String {
-            base: String = str_concat("payload_", "0123456789");
-            a = clone(base);
-            b = clone(base);
-            c = clone(base);
-            c = str_concat(c, "_v4");
-            return str_concat(str_concat(base, "|"), str_concat(str_concat(a, "|"), str_concat(b, str_concat("|", c))));
-        }
+        four_way_fanout_mutate_last(): String ->
+            base: String = str_concat("payload_", "0123456789"),
+            a = clone(base),
+            b = clone(base),
+            c = clone(base),
+            c = str_concat(c, "_v4"),
+            return str_concat(str_concat(base, "|"), str_concat(str_concat(a, "|"), str_concat(b, str_concat("|", c))))
+        .
     "#);
     assert_matches_mir(&program, "armed_clone_both_mutate", &[]);
     assert_matches_mir(&program, "same_source_cow_concat", &[]);
@@ -4005,127 +4001,127 @@ fn text_fast_armed_clone_and_same_source_concat_match_mir() {
 #[test]
 fn vec_slice_head_tail_and_cow_isolation_match_mir() {
     let program = build_program(r#"
-        fn sum_list_match(xs: Vec<u64>) -> u64 {
-            cur = xs;
-            acc: u64 = 0;
+        sum_list_match(xs: Vec<u64>): u64 ->
+            cur = xs,
+            acc: u64 = 0,
             while len(cur) > 0 {
                 case cur of
                     [h | t] -> begin
-                        acc += h;
-                        cur = t;
+                        acc += h,
+                        cur = t
                     end;
                     _ -> begin
-                        break;
+                        break
                     end
                 end
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn sum_10k_head_tail() -> u64 {
-            xs: Vec<u64> = vec_new();
-            i: u64 = 1;
+        sum_10k_head_tail(): u64 ->
+            xs: Vec<u64> = vec_new(),
+            i: u64 = 1,
             while i <= 10000 {
                 vec_push(xs, i),
                 i += 1
-            }
-            return sum_list_match(xs);
-        }
+            },
+            return sum_list_match(xs)
+        .
 
-        fn slice_cow_bidirectional_scalars() -> Vec<u64> {
-            arr: [u64; 6] = [10, 20, 30, 40, 50, 60];
-            orig: Vec<u64> = vec_from(arr);
-            sub = orig[1..5];
+        slice_cow_bidirectional_scalars(): Vec<u64> ->
+            arr: [u64; 6] = [10, 20, 30, 40, 50, 60],
+            orig: Vec<u64> = vec_from(arr),
+            sub = orig[1..5],
             // Mutate slice via WithIndex and push
-            sub[0] = 999;
-            vec_push(sub, 777);
+            sub[0] = 999,
+            vec_push(sub, 777),
             // Mutate original via WithIndex and pop
-            orig[2] = 888;
-            popped = case vec_pop(orig) of Some(v) -> v; None -> 0 end;
+            orig[2] = 888,
+            popped = case vec_pop(orig) of Some(v) -> v; None -> 0 end,
             // Pop, reverse, swap, remove, truncate on fresh Shared slice views
-            sub2 = orig[0..4];
-            sub2_popped = case vec_pop(sub2) of Some(v) -> v; None -> 0 end;
-            sub3 = orig[0..4];
-            vec_reverse(sub3);
-            vec_swap(sub3, 0, 2);
-            removed = vec_remove(sub3, 1);
-            sub4 = orig[1..4];
-            vec_truncate(sub4, 2);
-            out: Vec<u64> = vec_new();
-            vec_push(out, orig[0]);
-            vec_push(out, orig[1]);
-            vec_push(out, orig[2]);
-            vec_push(out, len(orig));
-            vec_push(out, sub[0]);
-            vec_push(out, sub[1]);
-            vec_push(out, sub[4]);
-            vec_push(out, len(sub));
-            vec_push(out, popped);
-            vec_push(out, sub2_popped);
-            vec_push(out, len(sub2));
-            vec_push(out, removed);
-            vec_push(out, sub3[0]);
-            vec_push(out, len(sub4));
-            vec_push(out, sub4[1]);
-            return out;
-        }
+            sub2 = orig[0..4],
+            sub2_popped = case vec_pop(sub2) of Some(v) -> v; None -> 0 end,
+            sub3 = orig[0..4],
+            vec_reverse(sub3),
+            vec_swap(sub3, 0, 2),
+            removed = vec_remove(sub3, 1),
+            sub4 = orig[1..4],
+            vec_truncate(sub4, 2),
+            out: Vec<u64> = vec_new(),
+            vec_push(out, orig[0]),
+            vec_push(out, orig[1]),
+            vec_push(out, orig[2]),
+            vec_push(out, len(orig)),
+            vec_push(out, sub[0]),
+            vec_push(out, sub[1]),
+            vec_push(out, sub[4]),
+            vec_push(out, len(sub)),
+            vec_push(out, popped),
+            vec_push(out, sub2_popped),
+            vec_push(out, len(sub2)),
+            vec_push(out, removed),
+            vec_push(out, sub3[0]),
+            vec_push(out, len(sub4)),
+            vec_push(out, sub4[1]),
+            return out
+        .
 
-        fn slice_cow_nested_strings() -> String {
-            orig: Vec<String> = vec_new();
-            vec_push(orig, "alpha");
-            vec_push(orig, "beta");
-            vec_push(orig, "gamma");
-            vec_push(orig, "delta");
-            sub = orig[1..3];
-            sub[0] = str_concat(sub[0], "_sub");
-            orig[1] = str_concat(orig[1], "_orig");
-            return str_concat(orig[1], str_concat("|", sub[0]));
-        }
+        slice_cow_nested_strings(): String ->
+            orig: Vec<String> = vec_new(),
+            vec_push(orig, "alpha"),
+            vec_push(orig, "beta"),
+            vec_push(orig, "gamma"),
+            vec_push(orig, "delta"),
+            sub = orig[1..3],
+            sub[0] = str_concat(sub[0], "_sub"),
+            orig[1] = str_concat(orig[1], "_orig"),
+            return str_concat(orig[1], str_concat("|", sub[0]))
+        .
 
-        fn slice_cow_nested_vecs() -> Vec<u64> {
-            a: Vec<u64> = vec_new();
-            vec_push(a, 1);
-            vec_push(a, 2);
-            b: Vec<u64> = vec_new();
-            vec_push(b, 10);
-            vec_push(b, 20);
-            c: Vec<u64> = vec_new();
-            vec_push(c, 100);
-            vec_push(c, 200);
-            outer: Vec<Vec<u64>> = vec_new();
-            vec_push(outer, a);
-            vec_push(outer, b);
-            vec_push(outer, c);
-            sub = outer[1..3];
+        slice_cow_nested_vecs(): Vec<u64> ->
+            a: Vec<u64> = vec_new(),
+            vec_push(a, 1),
+            vec_push(a, 2),
+            b: Vec<u64> = vec_new(),
+            vec_push(b, 10),
+            vec_push(b, 20),
+            c: Vec<u64> = vec_new(),
+            vec_push(c, 100),
+            vec_push(c, 200),
+            outer: Vec<Vec<u64>> = vec_new(),
+            vec_push(outer, a),
+            vec_push(outer, b),
+            vec_push(outer, c),
+            sub = outer[1..3],
             // Mutate sub[0] (replaces element 0 of sub with a fresh vec)
-            replacement: Vec<u64> = vec_new();
-            vec_push(replacement, 999);
-            sub[0] = replacement;
+            replacement: Vec<u64> = vec_new(),
+            vec_push(replacement, 999),
+            sub[0] = replacement,
             // Pop from sub2 (Shared Vec<Vec<u64>>) to test deep-clone on Shared pop
-            sub2 = outer[0..2];
-            popped_vec = case vec_pop(sub2) of Some(v) -> v; None -> vec_new() end;
-            vec_push(popped_vec, 777);
-            out: Vec<u64> = vec_new();
-            vec_push(out, len(outer[1]));
-            vec_push(out, outer[1][0]);
-            vec_push(out, sub[0][0]);
-            vec_push(out, len(popped_vec));
-            vec_push(out, popped_vec[2]);
-            return out;
-        }
+            sub2 = outer[0..2],
+            popped_vec = case vec_pop(sub2) of Some(v) -> v; None -> vec_new() end,
+            vec_push(popped_vec, 777),
+            out: Vec<u64> = vec_new(),
+            vec_push(out, len(outer[1])),
+            vec_push(out, outer[1][0]),
+            vec_push(out, sub[0][0]),
+            vec_push(out, len(popped_vec)),
+            vec_push(out, popped_vec[2]),
+            return out
+        .
 
-        fn slice_cow_tight_memory() -> u64 {
-            xs: Vec<u64> = vec_new();
-            i: u64 = 0;
+        slice_cow_tight_memory(): u64 ->
+            xs: Vec<u64> = vec_new(),
+            i: u64 = 0,
             while i < 256 {
                 vec_push(xs, i),
                 i += 1
-            }
-            sub = xs[0..256];
+            },
+            sub = xs[0..256],
             // Detaching sub requires 256 * 8 = 2048 B
-            sub[0] = 42;
-            return sub[0] + xs[0];
-        }
+            sub[0] = 42,
+            return sub[0] + xs[0]
+        .
     "#);
     assert_matches_mir(&program, "slice_cow_bidirectional_scalars", &[]);
     assert_matches_mir(&program, "slice_cow_nested_strings", &[]);
@@ -4149,25 +4145,25 @@ fn vec_slice_head_tail_and_cow_isolation_match_mir() {
 #[test]
 fn unrolled_loop_cloned_invariant_overflow_and_vec_capacity_validation() {
     let program = build_program(r#"
-        fn cloned_inv_overflow(n: u64, inv: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        cloned_inv_overflow(n: u64, inv: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 x = clone(inv),
                 z = x + x,
                 acc = (acc + (z band 255)) band 65535,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn sum_vec(xs: Vec<u64>) -> u64 {
-            total: u64 = 0;
+        sum_vec(xs: Vec<u64>): u64 ->
+            total: u64 = 0,
             for x in xs {
                 total = (total + (x band 255)) band 65535
-            }
-            return total;
-        }
+            },
+            return total
+        .
     "#);
 
     // #1: Small invariant runs fast and matches MIR; large invariant (>= 2^24, 2^63) MUST trap overflow!
@@ -4192,42 +4188,42 @@ fn unrolled_loop_cloned_invariant_overflow_and_vec_capacity_validation() {
 #[test]
 fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
     let program = build_program(r#"
-        fn guarded_div_loop(n: u64, d: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        guarded_div_loop(n: u64, d: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 q: u64 = if d != 0 -> (i + 10) / d; _ -> 0 end,
                 acc = (acc + (q band 255)) band 65535,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn double_u64(x: u64) -> u64 {
-            return x + x;
-        }
+        double_u64(x: u64): u64 ->
+            return x + x
+        .
 
-        fn inline_call_inv_overflow(n: u64, inv: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 0;
+        inline_call_inv_overflow(n: u64, inv: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 z = double_u64(inv),
                 acc = (acc + (z band 255)) band 65535,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn push_div_inv(n: u64, inv: u64) -> Binary {
-            buf: Binary = <<>>;
-            i: u64 = 0;
+        push_div_inv(n: u64, inv: u64): Binary ->
+            buf: Binary = <<>>,
+            i: u64 = 0,
             while i < n {
                 b = inv / 100000,
                 binary_push(buf, b),
                 i += 1
-            }
-            return buf;
-        }
+            },
+            return buf
+        .
     "#);
 
     // #1: Select2 must not speculatively execute guarded division when d == 0.
@@ -4254,13 +4250,13 @@ fn unrolled_loop_self_review_guards_div_inline_call_and_binary_push() {
 #[test]
 fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
     let program = build_program(r#"
-        fn mix_leaf(a: u64, b: u64) -> u64 {
-            return ((a * 3 + b) band 65535) bxor (a bsr 1);
-        }
+        mix_leaf(a: u64, b: u64): u64 ->
+            return ((a * 3 + b) band 65535) bxor (a bsr 1)
+        .
 
-        fn unroll_select2_and_call(n: u64, inv: u64, d: u64, mask: u64) -> u64 {
-            i: u64 = 0;
-            acc: u64 = 17;
+        unroll_select2_and_call(n: u64, inv: u64, d: u64, mask: u64): u64 ->
+            i: u64 = 0,
+            acc: u64 = 17,
             while i < n {
                 c = clone(inv),
                 t = mix_leaf(c, i),
@@ -4268,44 +4264,44 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
                 w: u64 = if (i band 1) == 0 orelse (v band 3) == 0 -> v + 5; _ -> v band 1023 end,
                 acc = ((acc * 5 + w) band 1048575),
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn unroll_binary_push_and_read(n: u64, seed: u64) -> u64 {
-            buf: Binary = <<>>;
-            i: u64 = 0;
+        unroll_binary_push_and_read(n: u64, seed: u64): u64 ->
+            buf: Binary = <<>>,
+            i: u64 = 0,
             while i < n {
                 b = ((i * 7 + seed) band 255),
                 binary_push(buf, b),
                 i += 1
-            }
-            j: u64 = 0;
-            total: u64 = 0;
+            },
+            j: u64 = 0,
+            total: u64 = 0,
             while j < len(buf) {
                 total = (total + buf[j] * (j + 1)) band 1048575,
                 j += 1
-            }
-            return total;
-        }
+            },
+            return total
+        .
 
-        fn backward_scan_vec(xs: Vec<u64>, key: u64) -> u64 {
-            pos: u64 = len(xs);
+        backward_scan_vec(xs: Vec<u64>, key: u64): u64 ->
+            pos: u64 = len(xs),
             while pos > 0 andalso xs[pos - 1] > key {
                 pos -= 1
-            }
-            return pos;
-        }
+            },
+            return pos
+        .
 
-        fn branchless_text_concat(n: u64, mask: u64) -> String {
-            out: String = "";
-            i: u64 = 0;
+        branchless_text_concat(n: u64, mask: u64): String ->
+            out: String = "",
+            i: u64 = 0,
             while i < n {
                 out = if (i band mask) == 0 -> str_concat(out, "abcd"); _ -> str_concat(out, "WXYZ") end,
                 i += 1
-            }
-            return out;
-        }
+            },
+            return out
+        .
     "#);
 
     let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -4361,15 +4357,15 @@ fn diff_random_unrolled_loops_select2_inline_push_scan_text_matches_mir() {
 #[test]
 fn unrolled_f64_affine_vec_loop_matches_mir_and_traps() {
     let program = build_program(r#"
-        fn dot_affine(a: Vec<f64>, b: Vec<f64>, n: u64, row: u64, col: u64) -> f64 {
-            sum: f64 = 0.0;
-            k: u64 = 0;
+        dot_affine(a: Vec<f64>, b: Vec<f64>, n: u64, row: u64, col: u64): f64 ->
+            sum: f64 = 0.0,
+            k: u64 = 0,
             while k < n {
                 sum = sum + a[row * n + k] * b[k * n + col],
                 k += 1
-            }
-            return sum;
-        }
+            },
+            return sum
+        .
     "#);
 
     let vals_a: Vec<Value> = (0..64)
@@ -4405,19 +4401,19 @@ fn unrolled_f64_affine_vec_loop_matches_mir_and_traps() {
 #[test]
 fn loop_arena_rewind_bounds_memory_for_temporary_binaries_and_texts() {
     let program = build_program(r#"
-        fn churn_loop(n: u64) -> u64 {
-            prefix: Binary = <<"0123456789abcdef0123456789abcdef">>;
-            base: String = "abcdefghijklmnopqrstuvwxyz0123456789";
-            i: u64 = 0;
-            acc: u64 = 0;
+        churn_loop(n: u64): u64 ->
+            prefix: Binary = <<"0123456789abcdef0123456789abcdef">>,
+            base: String = "abcdefghijklmnopqrstuvwxyz0123456789",
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 b = <<prefix/binary, prefix/binary, prefix/binary>>,
                 s = str_concat(clone(base), clone(base)),
                 acc += len(b) + len(s),
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
     "#);
     let tight_opts = Options {
         max_memory_bytes: 64 * 1024,
@@ -4433,10 +4429,10 @@ fn batch4_fused_concat_map_get_matches_mir_across_const_dyn_and_large_keys() {
     let program = build_program(r#"
         struct PairVal { a: u64, b: u64 }
 
-        fn lookup_loop(p1: String, p2: String, n: u64) -> i64 {
-            m: Map<String, i64> = #{"alpha" => 10, "beta" => 20, "gamma" => 30, "delta" => 40};
-            acc: i64 = 0;
-            i: u64 = 0;
+        lookup_loop(p1: String, p2: String, n: u64): i64 ->
+            m: Map<String, i64> = #{"alpha" => 10, "beta" => 20, "gamma" => 30, "delta" => 40},
+            acc: i64 = 0,
+            i: u64 = 0,
             while i < n {
                 c1 = str_concat("gam", "ma"),
                 d1 = str_concat(clone(p1), clone(p2)),
@@ -4444,24 +4440,24 @@ fn batch4_fused_concat_map_get_matches_mir_across_const_dyn_and_large_keys() {
                 v2 = case map_get(m, d1) of Some(v) -> v; None -> -1 end,
                 acc = acc + v1 + v2,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
 
-        fn lookup_multi_slot_and_long(prefix: String, suffix: String) -> u64 {
-            long_k = str_concat(clone(prefix), clone(suffix));
+        lookup_multi_slot_and_long(prefix: String, suffix: String): u64 ->
+            long_k = str_concat(clone(prefix), clone(suffix)),
             m: Map<String, PairVal> = #{
                 long_k => PairVal { a: 7, b: 11 },
                 "short_key" => PairVal { a: 3, b: 5 }
-            };
-            k1 = str_concat(clone(prefix), clone(suffix));
-            k2 = str_concat("short_", "key");
-            k3 = str_concat("missing_", "key");
-            s1 = case map_get(m, k1) of Some(p) -> p.a + p.b; None -> 0 end;
-            s2 = case map_get(m, k2) of Some(p) -> p.a * p.b; None -> 0 end;
-            s3 = case map_get(m, k3) of Some(p) -> p.a; None -> 100 end;
-            return s1 + s2 + s3;
-        }
+            },
+            k1 = str_concat(clone(prefix), clone(suffix)),
+            k2 = str_concat("short_", "key"),
+            k3 = str_concat("missing_", "key"),
+            s1 = case map_get(m, k1) of Some(p) -> p.a + p.b; None -> 0 end,
+            s2 = case map_get(m, k2) of Some(p) -> p.a * p.b; None -> 0 end,
+            s3 = case map_get(m, k3) of Some(p) -> p.a; None -> 100 end,
+            return s1 + s2 + s3
+        .
     "#);
 
     assert_matches_mir(
@@ -4488,59 +4484,59 @@ fn batch4_unrolled_speculative_overflow_struct_sroa_float_select_and_vec_update_
     let program = build_program(r#"
         struct Row3 { id: u64, val: u64, gen: u64 }
 
-        fn row_digest(r: Row3) -> u64 {
-            return r.id + 3 * r.val + 11 * r.gen;
-        }
+        row_digest(r: Row3): u64 ->
+            return r.id + 3 * r.val + 11 * r.gen
+        .
 
-        fn build_and_process_rows(n: u64, bump: u64) -> u64 {
-            rows: Vec<Row3> = vec_with_capacity(n);
-            k: u64 = 1;
+        build_and_process_rows(n: u64, bump: u64): u64 ->
+            rows: Vec<Row3> = vec_with_capacity(n),
+            k: u64 = 1,
             while k <= n {
                 vec_push(rows, Row3 { id: k, val: 2 * k, gen: 0 }),
                 k += 1
-            }
+            },
             // VectorUpdateLoop with WithField (leaves `id` untouched!)
-            i: u64 = 0;
+            i: u64 = 0,
             while i < len(rows) {
                 r = rows[i],
                 r.val = r.val + bump,
                 r.gen = r.gen + 1,
                 rows[i] = r,
                 i += 1
-            }
+            },
             // UnrolledScalarLoop with header Op::Len, flat Struct SROA, InlineScalarCall, and TreeReduction!
-            total: u64 = 0;
-            j: u64 = 0;
+            total: u64 = 0,
+            j: u64 = 0,
             while j < len(rows) {
                 total += row_digest(rows[j]),
                 j += 1
-            }
-            return total;
-        }
+            },
+            return total
+        .
 
-        fn float_one_sided_select_kernel(n: u64, seed: u64) -> u64 {
-            x: f64 = 0.0;
-            total: u64 = 0;
-            i: u64 = 0;
+        float_one_sided_select_kernel(n: u64, seed: u64): u64 ->
+            x: f64 = 0.0,
+            total: u64 = 0,
+            i: u64 = 0,
             while i < n {
                 x += 0.25,
-                if x == 8.0 -> begin x = 0.0; end end,
+                if x == 8.0 -> begin x = 0.0 end end,
                 y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
                 total += case (x + y) > 2.5 of true -> 1; false -> 0 end,
                 i += 1
-            }
-            return total;
-        }
+            },
+            return total
+        .
 
-        fn sum_with_step(n: u64, step: u64) -> u64 {
-            total: u64 = 0;
-            i: u64 = 0;
+        sum_with_step(n: u64, step: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
             while i < n {
                 total += step,
                 i += 1
-            }
-            return total;
-        }
+            },
+            return total
+        .
     "#);
 
     for &n in &[0u64, 1, 3, 4, 7, 16, 53] {
@@ -4585,27 +4581,27 @@ fn batch4_unrolled_speculative_overflow_struct_sroa_float_select_and_vec_update_
 #[test]
 fn batch4_binary_match_call_select_diamond_and_large_packet_match_mir() {
     let program = build_program(r#"
-        fn make_pkt7(word: u64) -> Binary {
-            tag = word band 255;
-            body: Binary = <<tag, 201, 17>>;
-            return <<202, 3, word:16/little, body/binary>>;
-        }
+        make_pkt7(word: u64): Binary ->
+            tag = word band 255,
+            body: Binary = <<tag, 201, 17>>,
+            return <<202, 3, word:16/little, body/binary>>
+        .
 
-        fn decode_pkt(data: Binary) -> u64 {
+        decode_pkt(data: Binary): u64 ->
             return case data of
                 <<202, length, word:16/little, body:length/binary>> when length == 3 ->
                     word + body[0] * 3 + body[1] * 5 + body[2] * 7;
                 _ -> 0
-            end;
-        }
+            end
+        .
 
-        fn run_packed_select(n: u64, seed: u64) -> u64 {
-            first = make_pkt7(seed);
-            second = make_pkt7(seed + 1);
-            bad_tag: Binary = <<203, 3, 0, 0, 1, 201, 17>>;
-            bad_len: Binary = <<202, 4, 0, 0, 1, 201, 17>>;
-            i: u64 = 0;
-            total: u64 = 0;
+        run_packed_select(n: u64, seed: u64): u64 ->
+            first = make_pkt7(seed),
+            second = make_pkt7(seed + 1),
+            bad_tag: Binary = <<203, 3, 0, 0, 1, 201, 17>>,
+            bad_len: Binary = <<202, 4, 0, 0, 1, 201, 17>>,
+            i: u64 = 0,
+            total: u64 = 0,
             while i < n {
                 v = case (i + seed) band 3 of
                     0 -> decode_pkt(first);
@@ -4615,32 +4611,32 @@ fn batch4_binary_match_call_select_diamond_and_large_packet_match_mir() {
                 end,
                 total += v,
                 i += 1
-            }
-            return total;
-        }
+            },
+            return total
+        .
 
-        fn decode_large_pkt(data: Binary) -> u64 {
+        decode_large_pkt(data: Binary): u64 ->
             return case data of
                 <<170, length, seq:16/little, body:length/binary, _rest/binary>> when length == 4 ->
                     seq + body[0] + body[1] * 2 + body[2] * 3 + body[3] * 4;
                 _ -> 999
-            end;
-        }
+            end
+        .
 
-        fn run_heap_select(n: u64) -> u64 {
-            p_ok: Binary = <<170, 4, 500:16/little, 10, 20, 30, 40, 1, 2, 3, 4, 5, 6>>;
-            p_bad: Binary = <<170, 5, 500:16/little, 10, 20, 30, 40, 50, 1, 2, 3>>;
-            i: u64 = 0;
-            acc: u64 = 0;
+        run_heap_select(n: u64): u64 ->
+            p_ok: Binary = <<170, 4, 500:16/little, 10, 20, 30, 40, 1, 2, 3, 4, 5, 6>>,
+            p_bad: Binary = <<170, 5, 500:16/little, 10, 20, 30, 40, 50, 1, 2, 3>>,
+            i: u64 = 0,
+            acc: u64 = 0,
             while i < n {
                 acc += case i band 1 of
                     0 -> decode_large_pkt(p_ok);
                     _ -> decode_large_pkt(p_bad)
                 end,
                 i += 1
-            }
-            return acc;
-        }
+            },
+            return acc
+        .
     "#);
 
     assert_matches_mir(&program, "run_packed_select", &[Value::U64(67), Value::U64(12345)]);

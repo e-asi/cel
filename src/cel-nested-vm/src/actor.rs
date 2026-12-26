@@ -852,26 +852,26 @@ mod tests{
  use celc_parser::parse;
  fn plan()->ActorPlan{
   let source=r#"
-   module game.resumable;
+   module game.resumable.
    actor Counter{
     state{
-     count:u64=0
+     count:u64=0,
      latest:Option<Result<u64,bool>>=None()
     }
-    on Advance(limit:u64)->Option<Result<u64,bool>>{
+    Advance(limit:u64):Option<Result<u64,bool>> ->
      while state.count<limit{
       state.count+=1,
-      if state.count==2 -> begin continue; end end,
+      if state.count==2 -> begin continue end end,
       state.latest=Some(Ok(state.count)),
-      if state.count==6 -> begin break; end end
-     }
-     return state.latest;
-    }
-    on Reset(){
-     state.count=0;
-     state.latest=None();
-     return;
-    }
+      if state.count==6 -> begin break end end
+     },
+     return state.latest
+    .
+    Reset() ->
+     state.count=0,
+     state.latest=None(),
+     return
+    .
    }
   "#;
   ActorPlan::compile(&parse(source).unwrap(),"Counter",1).unwrap()
@@ -882,8 +882,8 @@ mod tests{
  #[test]
  fn state_commit_staging_preserves_small_and_large_transactions(){
   for count in [0,1,4,5]{
-   let fields=(1..=count).map(|id|format!("f{id}:u64=0")).collect::<Vec<_>>().join(" ");
-   let source=format!("actor Sample {{ state {{ {fields} }} on Read()->u64{{return 1;}} }}");
+   let fields=(1..=count).map(|id|format!("f{id}:u64=0")).collect::<Vec<_>>().join(", ");
+   let source=format!("actor Sample {{ state {{ {fields} }} Read():u64 -> return 1. }}");
    let plan=ActorPlan::compile(&parse(&source).unwrap(),"Sample",1).unwrap();let contract=plan.contract();
    let completed=Completed{reply:Some(Value::U64(7)),state:(1..=count).map(|id|Value::U64(id as u64)).collect()};
    let(next,reply)=finalize_value(contract,1,&contract.state_initial,completed).unwrap();assert_eq!(reply,WireValue::U64(7));
@@ -1051,19 +1051,19 @@ mod tests{
  #[test]
  fn additive_hot_upgrade_is_atomic_and_invalidates_old_code_image_tasks(){
   let previous=r#"
-   module app.upgrade;
+   module app.upgrade.
    actor Counter{
     state{
      count:u64=0
     }
-    on Put(next:u64)->u64{
-     state.count=next;return state.count;
-    }
+    Put(next:u64):u64 ->
+     state.count=next,return state.count
+    .
    }
   "#;
   let newer=previous.replace(
    "count:u64=0",
-   "count:u64=0 last:Option<Result<u64,bool>>=None()"
+   "count:u64=0, last:Option<Result<u64,bool>>=None()"
   );
   let old=ActorPlan::compile(&parse(previous).unwrap(),"Counter",1).unwrap();
   let next=ActorPlan::compile(&parse(&newer).unwrap(),"Counter",2).unwrap();
@@ -1099,14 +1099,14 @@ mod tests{
   let previous=r#"
    actor Counter{
     state{count:u64=0}
-    on Put(next:u64)->u64{
-     state.count=next;return state.count;
-    }
+    Put(next:u64):u64 ->
+     state.count=next,return state.count
+    .
    }
   "#;
   let next_source=previous.replace(
    "count:u64=0",
-   "count:u64=0 total:u64=0"
+   "count:u64=0, total:u64=0"
   );
   let old=ActorPlan::compile(&parse(previous).unwrap(),"Counter",1).unwrap();
   let next=ActorPlan::compile(&parse(&next_source).unwrap(),"Counter",2).unwrap();
@@ -1140,14 +1140,14 @@ mod tests{
   let previous=r#"
    actor Counter{
     state{count:u64=0}
-    on Put(next:u64)->u64{
-     state.count=next;return state.count;
-    }
+    Put(next:u64):u64 ->
+     state.count=next,return state.count
+    .
    }
   "#;
   let updated=previous.replace(
    "count:u64=0",
-   "count:u64=0 total:u64=0"
+   "count:u64=0, total:u64=0"
   );
   let old=ActorPlan::compile(&parse(previous).unwrap(),"Counter",1).unwrap();
   let next=ActorPlan::compile(&parse(&updated).unwrap(),"Counter",2).unwrap();
@@ -1182,14 +1182,14 @@ mod tests{
   let base=r#"
    actor Counter{
     state{count:u64=0}
-    on Put(next:u64)->u64{
-     state.count=next;return state.count;
-    }
+    Put(next:u64):u64 ->
+     state.count=next,return state.count
+    .
    }
   "#;
   let expanded=base.replace(
    "count:u64=0",
-   "count:u64=0 extra:u64=0"
+   "count:u64=0, extra:u64=0"
   );
   let old=Arc::new(ActorPlan::compile(&parse(base).unwrap(),"Counter",1).unwrap());
   let new=Arc::new(ActorPlan::compile(
@@ -1234,7 +1234,7 @@ mod tests{
   let source=r#"
    actor Store{
     state{current:u64=0}
-    on Echo(v:u64)->u64{return v;}
+    Echo(v:u64):u64 -> return v.
    }
   "#;
   let incompatible=source.replace(

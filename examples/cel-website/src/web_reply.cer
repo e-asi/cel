@@ -1,10 +1,10 @@
 module web_reply.
-import std.http1;
-import std.binary;
-import std.json;
-import std.lists;
-import std.string;
-import std.zlib;
+import std.http1.
+import std.binary.
+import std.json.
+import std.lists.
+import std.string.
+import std.zlib.
 export [
     headers/1,
     send_response/4,

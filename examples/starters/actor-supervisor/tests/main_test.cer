@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_counter_actor(): Result<bool, String> ->
     val = await counter_app:run_counter(),

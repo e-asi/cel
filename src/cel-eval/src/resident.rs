@@ -129,8 +129,8 @@ impl Plan{
  pub(crate) fn encode_request(&self,source:&str,serial:u128)->Result<(u32,Vec<u8>)>{let request=self.request(source)?;let payload=self.contract().encode_message(request.handler,serial,&request.arguments).map_err(|detail|error("request","E_SCHEMA",detail.0))?;Ok((request.handler,payload))}
  fn request(&self,source:&str)->Result<Request>{
   crate::check_source(source)?;
-  let prefix="fn __cel_resident_request(){\n";
-  let ast=celc_parser::parse(&format!("{prefix}{source}\n}}"))
+  let prefix="__cel_resident_request() ->\n";
+  let ast=celc_parser::parse(&format!("{prefix}{source}\n."))
    .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,
     e.span.start.saturating_sub(prefix.len())..e.span.end.saturating_sub(prefix.len()))).collect::<Vec<_>>())?;
   let [Item::Function(function)]=ast.items.as_slice() else{return Err(error("request","E_REQUEST","expected Handler(constants)"));};
@@ -359,25 +359,25 @@ mod inline_tests{
   let source=r#"
 actor Counter {
  state { total:u64=0 }
- on Bump() { state.total+=5; }
- on Add() -> u64 { state.total+=1; return state.total; }
- on Work(count:u64) -> u64 {
-  i:u64=0;
-  while i<count { state.total+=1, i+=1 }
-  return state.total;
- }
- on Later() -> u64 { std::time::sleep_ms(1); state.total+=1; return state.total; }
+ Bump() -> state.total+=5 .
+ Add(): u64 -> state.total+=1, return state.total .
+ Work(count:u64): u64 ->
+  i:u64=0,
+  while i<count { state.total+=1, i+=1 },
+  return state.total
+ .
+ Later(): u64 -> std::time::sleep_ms(1), state.total+=1, return state.total .
 }
 actor Caller {
- on Run() -> u64 {
-  c:ActorRef<Counter>=spawn(Counter);
-  send c.Bump();
-  a:u64=call c.Add();
-  b:u64=call c.Work(1000);
-  d:u64=call c.Later();
-  if a!=6 orelse b!=1006 -> return 0 end
-  return d;
- }
+ Run(): u64 ->
+  c:ActorRef<Counter>=spawn(Counter),
+  send c.Bump(),
+  a:u64=call c.Add(),
+  b:u64=call c.Work(1000),
+  d:u64=call c.Later(),
+  if a!=6 orelse b!=1006 -> return 0 end,
+  return d
+ .
 }"#;
   let mut session=Plan::compile(source,"Caller",Config::default()).unwrap().start().unwrap();
   let result=session.request_values(1,vec![],Instant::now()+Duration::from_secs(5)).unwrap();
@@ -386,7 +386,7 @@ actor Caller {
  }
  #[test]
  fn first_slice_commits_once_and_long_or_waiting_turns_resume_normally(){
-  let source="actor Counter { state { total:u64=0 } on Add(value:u64)->u64 { state.total+=value;return state.total; } on Work(value:u64)->u64 { i:u64=0;while i<value { state.total+=1,i+=1 } return state.total; } on Later()->u64 { await std::time::sleep_ms(1);state.total+=1;return state.total; } }";
+  let source="actor Counter { state { total:u64=0 } Add(value:u64):u64 -> state.total+=value,return state.total . Work(value:u64):u64 -> i:u64=0,while i<value { state.total+=1,i+=1 }, return state.total . Later():u64 -> await std::time::sleep_ms(1),state.total+=1,return state.total . }";
   let mut session=Plan::compile(source,"Counter",Config::default()).unwrap().start().unwrap();
   for (handler,args,expected) in [(1,vec![Value::U64(1)],1),(2,vec![Value::U64(100)],101),(3,vec![],102),(1,vec![Value::U64(1)],103)]{
    let result=session.request_values(handler,args,Instant::now()+Duration::from_secs(5)).unwrap();
@@ -399,7 +399,7 @@ actor Caller {
 #[cfg(test)]
 mod pure_scalar_tests{
  use super::*;
- const SOURCE:&str="actor Counter{state{total:u64=0;}on Add(v:u64)->u64{state.total+=v;return state.total;}}";
+ const SOURCE:&str="actor Counter{state{total:u64=0}Add(v:u64):u64 -> state.total+=v,return state.total.}";
  #[test]
  fn scalar_reply_matches_generic_result_fuel_and_overflow(){
   let plan=Plan::compile(SOURCE,"Counter",Config::default()).unwrap();
@@ -426,10 +426,10 @@ mod pure_scalar_tests{
  fn scalar_reply_supports_signed_bits_branching_and_wider_state(){
   let source=r#"actor Flags {
    state { total:i64=0, active:bool=false, a:u64=1, b:u64=2, c:u64=3 }
-   on Change(delta:i64, flag:bool)->bool {
-    if flag -> begin state.total += delta; state.active = (state.total band 1) != 0; return state.active; end end
-    state.active = false; return state.total < 0;
-   }
+   Change(delta:i64, flag:bool):bool ->
+    if flag -> begin state.total += delta, state.active = (state.total band 1) != 0, return state.active end end,
+    state.active = false, return state.total < 0
+   .
   }"#;
   let plan=Plan::compile(source,"Flags",Config::default()).unwrap();
   let mut fast=plan.clone().start().unwrap();
@@ -451,7 +451,7 @@ mod pure_scalar_tests{
  }
  #[test]
  fn stateless_signed_scalar_reply_preserves_arithmetic_faults(){
-  let source="actor Math { on Negate(value:i64)->i64 { return -value; } }";
+  let source="actor Math { Negate(value:i64):i64 -> return -value . }";
   let plan=Plan::compile(source,"Math",Config::default()).unwrap();
   let mut fast=plan.clone().start().unwrap();
   let mut slow=plan.start().unwrap();

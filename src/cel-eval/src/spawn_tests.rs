@@ -6,9 +6,9 @@ use cel_distributed::{NodeId,node::{NodeIdentity,NodeName},manager::PeerLease,
 use cel_mailbox::Reference;
 use celc_mir::sum_layout::Value;
 const TIME:Duration=Duration::from_secs(4);
-const PUBLISH_OLD:&str=r#"actor Counter{state{total:i64=0 label:String="kept"}
- on Add(value:i64)->i64{state.total+=value;return state.total;}
- on Total()->i64{return state.total;}}"#;
+const PUBLISH_OLD:&str=r#"actor Counter{state{total:i64=0, label:String="kept"}
+ Add(value:i64):i64 -> state.total+=value,return state.total.
+ Total():i64 -> return state.total.}"#;
 fn publication_package(source:&str,counter:u64)->(Vec<u8>,HashMap<String,VerifyingKey>){
  signed_publication_package(source,counter,b"CEL-SOURCE-SPAWN-1\ncounter|src/counter.cer|Counter|1|Add,Total|no-io|-\n")
 }
@@ -18,7 +18,7 @@ fn signed_publication_package(source:&str,counter:u64,descriptor:&[u8])->(Vec<u8
  let bundle=cel_arb::Bundle{manifest:b"publication fixture".to_vec(),target:TARGET.into(),abi_major:ABI_MAJOR,entries};
  (cel_arb::sign(&bundle,&key,"publisher",counter).unwrap(),HashMap::from([("publisher".into(),key.verifying_key())]))
 }
-fn publication_source()->String{PUBLISH_OLD.replace("state.total+=value;","state.total+=value+100;").replace("label:String=\"kept\"","label:String=\"changed\" added:String=\"new field\"")}
+fn publication_source()->String{PUBLISH_OLD.replace("state.total+=value,","state.total+=value+100,").replace("label:String=\"kept\"","label:String=\"changed\", added:String=\"new field\"")}
 #[test]
 fn coordinated_release_signed_agent_drains_then_prepares_and_retries_without_replay(){
  use crate::{release_agent::ReleaseAgent,resident::{CohortMember,PublicationGroup}};
@@ -54,10 +54,10 @@ fn coordinated_release_signed_agent_drains_then_prepares_and_retries_without_rep
 #[test]
 fn signed_group_publication_updates_nested_actors_and_pool_spawn_catalog(){
  let manager=r#"actor Manager{state{target:Option<ActorRef<Counter>>=None}
- async on Add(value:i64)->i64{case clone(state.target) of
-  Some(target) -> begin return await call(target,Counter::Add(value)); end;
-  None -> begin target:ActorRef<Counter>=await spawn(Counter);state.target=Some(target);return await call(target,Counter::Add(value)); end end}
- async on Total()->i64{case clone(state.target) of Some(target) -> begin return await call(target,Counter::Total()); end; None -> begin return 0; end end}}
+ async Add(value:i64):i64 -> case clone(state.target) of
+  Some(target) -> begin return await call(target,Counter::Add(value)) end;
+  None -> begin target:ActorRef<Counter>=await spawn(Counter),state.target=Some(target),return await call(target,Counter::Add(value)) end end.
+ async Total():i64 -> case clone(state.target) of Some(target) -> begin return await call(target,Counter::Total()) end; None -> begin return 0 end end.}
  "#;
  let old=format!("{PUBLISH_OLD}{manager}");let next=format!("{}{manager}",publication_source());
  let mut pool=resident::Plan::compile(&old,"Manager",resident::Config::default()).unwrap().start_pool().unwrap();
@@ -83,7 +83,7 @@ fn signed_group_publication_switches_every_factory_instance_and_future_spawns(){
  let payload=host.contract(first.address).unwrap().encode_message(2,serial,&[Value::U64(999)]).unwrap();
  let queued=a.handle().request(&first,reference,2,payload,TIME).unwrap();let incoming=b.receive_timeout(TIME).unwrap().unwrap();
  let(key,trusted,options)=package();let verified=cel_arb::verify(&key,&trusted,1).unwrap();let mut bundle=verified.bundle().clone();
- bundle.entries.get_mut("modules/worker.ccm").unwrap().bytes=encode_source_ccm2("src/worker.cer",&WORKER.replace("state.total+=value;","state.total+=value+100;")).unwrap().1;
+ bundle.entries.get_mut("modules/worker.ccm").unwrap().bytes=encode_source_ccm2("src/worker.cer",&WORKER.replace("state.total+=value,","state.total+=value+100,")).unwrap().1;
  let bytes=cel_arb::sign(&bundle,&SigningKey::from_bytes(&[81;32]),"fixture",8).unwrap();
  let candidate=host.prepare_entry_publication(&bytes,&trusted,"worker",options.minimum_counter).unwrap();
  let report=host.publish_entry(candidate,&node).unwrap();assert_eq!(report.actors,2);assert_eq!(report.bindings.len(),2);
@@ -186,15 +186,15 @@ fn signed_publication_switches_remote_directory_and_fences_queued_old_schema(){
 const WORKER:&str=r#"
 actor Worker {
  state { total:u64=0 }
- on Init(start:u64)->Result<bool,String> {
-  warmup=remote_group_members(Worker,"a@localhost","warmup");
-  state.total=start;return Ok(start!=999);
- }
- on Add(value:u64)->u64 { state.total+=value;return state.total; }
- on Total()->u64 {
-  warmup=remote_group_members(Worker,"a@localhost","warmup");
-  return state.total;
- }
+ Init(start:u64):Result<bool,String> ->
+  warmup=remote_group_members(Worker,"a@localhost","warmup"),
+  state.total=start,return Ok(start!=999)
+ .
+ Add(value:u64):u64 -> state.total+=value,return state.total .
+ Total():u64 ->
+  warmup=remote_group_members(Worker,"a@localhost","warmup"),
+  return state.total
+ .
 }
 "#;
 fn package()->(Vec<u8>,HashMap<String,VerifyingKey>,Options){
@@ -318,42 +318,38 @@ fn source_spawn_stop_and_group_operations_run_through_the_factory(){
  use cel_distributed::rpc::IncomingKind;
  let(a,b)=endpoints();let catalog=catalog();let release=release_hex(&catalog.entries["worker"].release);
  let source=format!(r#"{WORKER}
-fn targets(result:Result<RemoteRef<Worker>,String>)->Vec<RemoteRef<Worker>> {{
- out:Vec<RemoteRef<Worker>>=vec_new();
- case result of Ok(target) -> begin vec_push(out,target); end; Err(reason) -> begin print(reason); end end
- return out;
-}}
-fn group(result:Result<Vec<RemoteRef<Worker>>,String>)->Vec<RemoteRef<Worker>> {{
- case result of Ok(members) -> begin return members; end; Err(reason) -> begin print(reason);return vec_new(); end end
-}}
-fn number(result:Result<Option<u64>,String>)->u64 {{
+targets(result:Result<RemoteRef<Worker>,String>):Vec<RemoteRef<Worker>> ->
+ out:Vec<RemoteRef<Worker>>=vec_new(),
+ case result of Ok(target) -> begin vec_push(out,target) end; Err(reason) -> begin print(reason) end end,
+ return out.
+group(result:Result<Vec<RemoteRef<Worker>>,String>):Vec<RemoteRef<Worker>> ->
+ case result of Ok(members) -> begin return members end; Err(reason) -> begin print(reason),return vec_new() end end.
+number(result:Result<Option<u64>,String>):u64 ->
  case result of
-  Ok(value) -> begin case value of Some(total) -> begin return total; end; None -> begin return 999; end end end;
-  Err(reason) -> begin print(reason);return 999; end
- end
-}}
+  Ok(value) -> begin case value of Some(total) -> begin return total end; None -> begin return 999 end end end;
+  Err(reason) -> begin print(reason),return 999 end
+ end.
 actor Controller {{
  state {{ calls:u64=0 }}
- on Launch()->u64 {{
-  created=remote_spawn_start(Worker::Init(17),"b@localhost","worker","{release}");
-  found=targets(created);
-  if len(found)==0  -> begin  return 999;  end end
-  worker:RemoteRef<Worker>=found[0];
-  joined=remote_group_join(worker,Worker,"source-workers");
-  result=remote_group_members(Worker,"b@localhost","source-workers");
-  listed=group(result);
-  if len(listed)!=1  -> begin  return 998;  end end
-  request=remote_request(listed[0],Worker::Add(5));
-  received=receive(request,Worker::Add,1000);
-  total=number(received);
-  left=remote_group_leave(worker,Worker,"source-workers");
-  stopped=remote_stop(worker,Worker);
-  plain=remote_spawn(Worker,"b@localhost","plain","{release}");
-  defaults=targets(plain);
-  if len(defaults)!=1  -> begin  return 997;  end end
-  plainStop=remote_stop(defaults[0],Worker);
-  return total;
- }}
+ Launch():u64 ->
+  created=remote_spawn_start(Worker::Init(17),"b@localhost","worker","{release}"),
+  found=targets(created),
+  if len(found)==0 -> begin return 999 end end,
+  worker:RemoteRef<Worker>=found[0],
+  joined=remote_group_join(worker,Worker,"source-workers"),
+  result=remote_group_members(Worker,"b@localhost","source-workers"),
+  listed=group(result),
+  if len(listed)!=1 -> begin return 998 end end,
+  request=remote_request(listed[0],Worker::Add(5)),
+  received=receive(request,Worker::Add,1000),
+  total=number(received),
+  left=remote_group_leave(worker,Worker,"source-workers"),
+  stopped=remote_stop(worker,Worker),
+  plain=remote_spawn(Worker,"b@localhost","plain","{release}"),
+  defaults=targets(plain),
+  if len(defaults)!=1 -> begin return 997 end end,
+  plainStop=remote_stop(defaults[0],Worker),
+  return total.
 }}
 "#);
  let config=resident::Config{attached_node:true,..Default::default()};

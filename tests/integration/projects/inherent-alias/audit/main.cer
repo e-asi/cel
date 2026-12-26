@@ -1,5 +1,5 @@
-module audit.main;
-import audit.model;
+module audit.main.
+import audit.model.
 
 main(): u64 ->
     point: audit::model::Alias = audit.model.make(42),

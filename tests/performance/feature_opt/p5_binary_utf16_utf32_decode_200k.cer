@@ -1,17 +1,17 @@
-fn decode_u16_u32(pkt: Binary) -> u64 {
+decode_u16_u32(pkt: Binary): u64 ->
     return case pkt of
         <<"OK"/utf16-little, c1/utf16-little, c2/utf32-big>> -> c1 + c2;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn main() -> i64 {
-    frame = <<"OK中"/utf16-little, 128640/utf32-big>>;
-    i = 0;
-    acc: u64 = 0;
+main(): i64 ->
+    frame = <<"OK中"/utf16-little, 128640/utf32-big>>,
+    i = 0,
+    acc: u64 = 0,
     while i < 200000 {
         acc += decode_u16_u32(frame),
         i += 1
-    }
-    return (acc as? i64) ?? 0;
-}
+    },
+    return (acc as? i64) ?? 0
+.

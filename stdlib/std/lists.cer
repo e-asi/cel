@@ -264,8 +264,8 @@ uniq<T>(xs: Vec<T>): Vec<T> ->
         j: u64 = 0,
         while j < m {
             if out[j] == xs[i] -> begin
-                found = true;
-                break;
+                found = true,
+                break
             end end,
             j += 1
         },

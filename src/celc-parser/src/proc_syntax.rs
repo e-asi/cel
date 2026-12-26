@@ -289,9 +289,7 @@ impl Parser<'_> {
             _ => return self.fail("expected behaviour name inside behaviour(...)"),
         };
         self.expect(")")?;
-        if !self.eat(".") && !self.eat(";") {
-            return self.fail("expected '.' after behaviour(...) declaration");
-        }
+        self.expect_decl_period("behaviour(...) declaration")?;
         if name != "gen_server" {
             return Err(Diagnostic {
                 span,

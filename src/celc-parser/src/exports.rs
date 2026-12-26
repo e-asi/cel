@@ -15,20 +15,23 @@ pub(super) struct ExportSpec {
 }
 
 impl Parser<'_> {
-    /// True when the tokens starting at `self.pos` form a legacy dotted module
-    /// path terminated by `;`, e.g. `.sub.mod;`.
-    pub(super) fn is_dotted_module_with_semicolon(&self) -> bool {
-        let mut cursor = self.pos;
-        if !matches!(self.tokens.get(cursor).map(|t| &t.kind), Some(Kind::Symbol("."))) {
+    /// True when `.` at `self.pos` is an internal segment separator inside a
+    /// dotted module path (`module app.math.` / `import std.ets.`) rather than
+    /// the terminating `.` of the declaration.
+    pub(super) fn continues_dotted_module_path(&self) -> bool {
+        let Some(dot) = self.tokens.get(self.pos) else { return false; };
+        if !matches!(dot.kind, Kind::Symbol(".")) {
             return false;
         }
-        while matches!(
-            (self.tokens.get(cursor).map(|t| &t.kind), self.tokens.get(cursor + 1).map(|t| &t.kind)),
-            (Some(Kind::Symbol(".")), Some(Kind::Ident(_)))
-        ) {
-            cursor += 2;
+        let Some(next) = self.tokens.get(self.pos + 1) else { return false; };
+        if dot.span.end != next.span.start {
+            return false;
         }
-        matches!(self.tokens.get(cursor).map(|t| &t.kind), Some(Kind::Symbol(";")))
+        let Kind::Ident(seg) = &next.kind else { return false; };
+        if matches!(seg.as_str(), "export_all" | "break" | "continue" | "for" | "in") {
+            return false;
+        }
+        matches!(self.tokens.get(self.pos + 2).map(|t| &t.kind), Some(Kind::Symbol("." | ";")))
     }
 
     pub(super) fn starts_export_directive(&self) -> bool {
@@ -43,9 +46,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_export_directive(&mut self, spec: &mut ExportSpec) -> Result<(), Diagnostic> {
         if self.eat("export_all") {
-            if !self.eat(".") && !self.eat(";") {
-                return self.fail("expected '.' after export_all");
-            }
+            self.expect_decl_period("export_all")?;
             spec.export_all = true;
             return Ok(());
         }
@@ -80,9 +81,7 @@ impl Parser<'_> {
             }
         }
         self.expect("]")?;
-        if !self.eat(".") && !self.eat(";") {
-            return self.fail("expected '.' after export list");
-        }
+        self.expect_decl_period("export list")?;
         Ok(())
     }
 

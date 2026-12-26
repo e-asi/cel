@@ -1,79 +1,79 @@
-module main;
-import jobs;
-import protocol;
-import scheduler;
-import snapshot;
+module main.
+import jobs.
+import protocol.
+import scheduler.
+import snapshot.
 
-seed(path: String) -> Result<Json, String> {
-    service = spawn(Scheduler);
-    now = std_time:unix_ms();
-    call(service, Scheduler::Submit(1, now))?;
-    call(service, Scheduler::Submit(2, now + 100))?;
-    call(service, Scheduler::Submit(3, now))?;
-    call(service, Scheduler::Submit(4, now))?;
-    call(service, Scheduler::Cancel(4));
-    tasks = call(service, Scheduler::Tasks());
-    stop(service, Scheduler);
-    save(path, clone(tasks))?;
-    return Ok(view(tasks));
-}
+seed(path: String): Result<Json, String> ->
+    service = spawn(Scheduler),
+    now = std_time:unix_ms(),
+    call(service, Scheduler::Submit(1, now))?,
+    call(service, Scheduler::Submit(2, now + 100))?,
+    call(service, Scheduler::Submit(3, now))?,
+    call(service, Scheduler::Submit(4, now))?,
+    call(service, Scheduler::Cancel(4)),
+    tasks = call(service, Scheduler::Tasks()),
+    stop(service, Scheduler),
+    save(path, clone(tasks))?,
+    return Ok(view(tasks))
+.
 
-finished(tasks: Vec<Task>) -> bool {
+finished(tasks: Vec<Task>): bool ->
     for task in tasks {
-        if active(task) -> return false; end
-    }
-    return true;
-}
+        if active(task) -> return false end
+    },
+    return true
+.
 
-wait_for_tasks(service: ActorRef<Scheduler>) -> Result<Vec<Task>, String> {
-    deadline = std_timer:deadline_ms(4000);
+wait_for_tasks(service: ActorRef<Scheduler>): Result<Vec<Task>, String> ->
+    deadline = std_timer:deadline_ms(4000),
     while not std_timer:is_expired(deadline) {
-        tasks = call(service, Scheduler::Tasks());
-        if finished(clone(tasks)) -> return Ok(tasks); end
-        std_timer:sleep(20);
-    }
-    return Err("tasks still pending after the demo timeout");
-}
+        tasks = call(service, Scheduler::Tasks()),
+        if finished(clone(tasks)) -> return Ok(tasks) end,
+        std_timer:sleep(20)
+    },
+    return Err("tasks still pending after the demo timeout")
+.
 
-resume(path: String) -> Result<Json, String> {
-    tasks = load(clone(path))?;
-    service = spawn(Scheduler);
-    call(service, Scheduler::Restore(tasks));
-    clock = spawn(Clock);
-    send(clock, Clock::Pulse(service));
-    completed = wait_for_tasks(service);
-    call(clock, Clock::Halt());
-    stop(service, Scheduler);
-    rows = completed?;
-    save(path, clone(rows))?;
-    return Ok(view(rows));
-}
+resume(path: String): Result<Json, String> ->
+    tasks = load(clone(path))?,
+    service = spawn(Scheduler),
+    call(service, Scheduler::Restore(tasks)),
+    clock = spawn(Clock),
+    send(clock, Clock::Pulse(service)),
+    completed = wait_for_tasks(service),
+    call(clock, Clock::Halt()),
+    stop(service, Scheduler),
+    rows = completed?,
+    save(path, clone(rows))?,
+    return Ok(view(rows))
+.
 
-serve(path: String, port: String) -> Result<Json, String> {
-    tasks = load(clone(path))?;
-    service = spawn(Scheduler);
-    call(service, Scheduler::Restore(tasks));
-    clock = spawn(Clock);
-    send(clock, Clock::Pulse(service));
-    result = listen(port, service);
-    call(clock, Clock::Halt());
-    rows = call(service, Scheduler::Tasks());
-    stop(service, Scheduler);
-    result?;
-    save(path, clone(rows))?;
-    return Ok(view(rows));
-}
+serve(path: String, port: String): Result<Json, String> ->
+    tasks = load(clone(path))?,
+    service = spawn(Scheduler),
+    call(service, Scheduler::Restore(tasks)),
+    clock = spawn(Clock),
+    send(clock, Clock::Pulse(service)),
+    result = listen(port, service),
+    call(clock, Clock::Halt()),
+    rows = call(service, Scheduler::Tasks()),
+    stop(service, Scheduler),
+    result?,
+    save(path, clone(rows))?,
+    return Ok(view(rows))
+.
 
-main() -> Result<Json, String> {
-    args = std_application:args();
+main(): Result<Json, String> ->
+    args = std_application:args(),
     if len(args) == 2 -> begin
-        mode = clone(args[0]);
-        path = clone(args[1]);
-        if str_eq(clone(mode), "seed") -> return seed(path); end
-        if str_eq(mode, "resume") -> return resume(path); end
-    end end
+        mode = clone(args[0]),
+        path = clone(args[1]),
+        if str_eq(clone(mode), "seed") -> return seed(path) end,
+        if str_eq(mode, "resume") -> return resume(path) end
+    end end,
     if len(args) == 3 andalso str_eq(clone(args[0]), "serve") ->
-        return serve(clone(args[1]), clone(args[2]));
-    end
-    return Err("usage: seed|resume SNAPSHOT or serve SNAPSHOT PORT");
-}
+        return serve(clone(args[1]), clone(args[2]))
+    end,
+    return Err("usage: seed|resume SNAPSHOT or serve SNAPSHOT PORT")
+.

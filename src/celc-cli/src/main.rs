@@ -9,7 +9,7 @@ fn usage()->String{
  "Usage:
   celc --version
   celc tokens FILE.cer
-  celc check FILE.cer
+  celc check [--warn-unused] FILE.cer
   celc emit-mir FILE.cer
   celc emit-async-mir FILE.cer
   celc emit-async FILE.cer
@@ -97,6 +97,18 @@ fn go()->Result<(),String>{
  )){
   return Err("LLVM AOT commands have been retired; use `cel compile`, `cel pack`, `cel escriptize`, or `cel run`".into());
  }
+ let warn_unused_flag = args.iter().skip(1).any(|a| a == "--warn-unused");
+ let filtered_args: Vec<String> = args
+  .iter()
+  .enumerate()
+  .filter(|&(i, a)| i == 0 || a != "--warn-unused")
+  .map(|(_, a)| a.clone())
+  .collect();
+ let args = if args.get(1).is_some_and(|c| matches!(c.as_str(), "check" | "check-project")) {
+  filtered_args
+ } else {
+  args
+ };
  let is_native_file_check = args.len() == 3
   && args.get(1).is_some_and(|command| command == "check")
   && args.get(2).is_some_and(|input| Path::new(input).extension().is_some_and(|ext| ext == "cer"));
@@ -204,7 +216,16 @@ fn go()->Result<(),String>{
    for token in tokens{println!("{:?} @ {:?}",token.kind,token.span);}
   }
   "check"=>{
+   let user_ast=parsed_program(input)?;
    let ast=program(input)?;
+   if warn_unused_flag{
+    for w in celc_hir::check_unused_vars(&user_ast){
+     match w.location{
+      Some(loc)=>eprintln!("{}:{}:{}: warning[{}]: {}",input.display(),loc.line,loc.column,w.code,w.message),
+      None=>eprintln!("{}: warning[{}]: {}",input.display(),w.code,w.message),
+     }
+    }
+   }
    println!("OK: {} items",ast.items.len());
   }
   "emit-async-mir"=>{

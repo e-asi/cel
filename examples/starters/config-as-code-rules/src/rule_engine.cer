@@ -27,32 +27,32 @@ actor RuleSwitcher {
         previous: i64 = 1
     }
 
-    on Switch(next_ver: i64) -> i64 {
-        state.previous = state.active;
-        state.active = next_ver;
-        return state.active;
-    }
+    Switch(next_ver: i64): i64 ->
+        state.previous = state.active,
+        state.active = next_ver,
+        return state.active
+    .
 
-    on Rollback() -> i64 {
-        prev = state.previous;
-        state.previous = state.active;
-        state.active = prev;
-        return state.active;
-    }
+    Rollback(): i64 ->
+        prev = state.previous,
+        state.previous = state.active,
+        state.active = prev,
+        return state.active
+    .
 
-    on Discount(tier: String) -> i64 {
-        return eval_rule(state.active, tier);
-    }
+    Discount(tier: String): i64 ->
+        return eval_rule(state.active, tier)
+    .
 }
 
-async fn run_hot_swap_demo() -> {i64, i64, i64} {
-    eng: ActorRef<RuleSwitcher> = await spawn(RuleSwitcher);
-    d1 = await call(eng, RuleSwitcher::Discount("vip"));
-    _ = await call(eng, RuleSwitcher::Switch(2));
-    d2 = await call(eng, RuleSwitcher::Discount("vip"));
-    _ = await call(eng, RuleSwitcher::Rollback());
-    d3 = await call(eng, RuleSwitcher::Discount("vip"));
-    return {d1, d2, d3};
-}
+async run_hot_swap_demo(): {i64, i64, i64} ->
+    eng: ActorRef<RuleSwitcher> = await spawn(RuleSwitcher),
+    d1 = await call(eng, RuleSwitcher::Discount("vip")),
+    _ = await call(eng, RuleSwitcher::Switch(2)),
+    d2 = await call(eng, RuleSwitcher::Discount("vip")),
+    _ = await call(eng, RuleSwitcher::Rollback()),
+    d3 = await call(eng, RuleSwitcher::Discount("vip")),
+    return {d1, d2, d3}
+.
 
-async fn main() -> {i64, i64, i64} { return await run_hot_swap_demo(); }
+async main(): {i64, i64, i64} -> return await run_hot_swap_demo() .

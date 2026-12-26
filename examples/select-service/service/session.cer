@@ -1,5 +1,5 @@
-module service.session;
-import protocol.event;
+module service.session.
+import protocol.event.
 
 process(socket:u64,input:Result<Option<Binary>,String>,count:u64): Result<Option<Json>,String> ->
     case input? of
@@ -13,16 +13,16 @@ process(socket:u64,input:Result<Option<Binary>,String>,count:u64): Result<Option
         None -> return Ok(None)
     end.
 actor Session {
-    state{total:u64=0 last:Option<Json>=None}
+    state{total:u64=0, last:Option<Json>=None}
     Serve(listener:u64): Result<u64,String> ->
         socket:u64=tcp:accept_timeout(listener,3000)?,
         event:Event=select(packet(socket),deadline(200)),
         case event of
             Event::Timeout(ms) -> tcp:close(socket),return Ok(0);
             Event::Packet(input) -> begin
-                result:Result<Option<Json>,String>=process(socket,input,state.total+1);
+                result:Result<Option<Json>,String>=process(socket,input,state.total+1),
                 // Close before propagating a business error from process.
-                tcp:close(socket);
+                tcp:close(socket),
                 case result? of
                     Some(document) -> state.total+=1,state.last=Some(document),return Ok(1);
                     None -> return Ok(0)

@@ -1,23 +1,23 @@
 actor LoadTarget {
-        state { acc: u64 = 0; }
-        on Work(iters: u64, v: u64) -> u64 {
-            x: u64 = v;
-            i: u64 = 0;
+        state { acc: u64 = 0 }
+        Work(iters: u64, v: u64): u64 ->
+            x: u64 = v,
+            i: u64 = 0,
             while i < iters {
                 x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7),
                 i += 1
-            }
-            state.acc = state.acc bxor x;
-            return x;
-        }
-        on Drain() -> u64 {
-            return state.acc;
-        }
+            },
+            state.acc = state.acc bxor x,
+            return x
+        .
+        Drain(): u64 ->
+            return state.acc
+        .
     }
     actor LightRpc {
-        state { hits: u64 = 0; }
-        on Ping(v: u64) -> u64 {
-            state.hits += 1;
-            return state.hits + v;
-        }
+        state { hits: u64 = 0 }
+        Ping(v: u64): u64 ->
+            state.hits += 1,
+            return state.hits + v
+        .
     }

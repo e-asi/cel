@@ -1700,16 +1700,16 @@ mod vector_tests{
  fn controlled_bundles_and_prepared_calls_preserve_accounting_and_output(){
   use std::time::Duration;
   let program=compile(r#"
-   fn next(value: u64) -> u64 { return value + 1; }
-   fn report(value: u64) { print("value="); print_u64(value); }
-   fn entry(n: u64, value: u64) -> u64 {
-    report(value);
-    i: u64 = 0;
-    while i < n { i += 1 }
-    j = std::json::null();
-    if std::json::is_null(j) -> begin return next(value + i); end end
-    return 0;
-   }
+   next(value: u64): u64 -> return value + 1 .
+   report(value: u64) -> print("value="), print_u64(value) .
+   entry(n: u64, value: u64): u64 ->
+    report(value),
+    i: u64 = 0,
+    while i < n { i += 1 },
+    j = std::json::null(),
+    if std::json::is_null(j) -> begin return next(value + i) end end,
+    return 0
+   .
   "#);
   let args=[Value::U64(4),Value::U64(37)];
   // Compare the Tier 0 accounting paths with identical control options.
@@ -1750,16 +1750,16 @@ mod vector_tests{
  #[test]
  fn comprehension_and_for_scale_in_default_fuel(){
   let program=compile(r#"
-   fn comprehension(input: Vec<u64>) -> Vec<u64> {
-    return [x * 3 + 1 || x <- input, x % 2 == 0];
-   }
-   fn manual(input: Vec<u64>) -> Vec<u64> {
-    out: Vec<u64> = vec_new();
+   comprehension(input: Vec<u64>): Vec<u64> ->
+    return [x * 3 + 1 || x <- input, x % 2 == 0]
+   .
+   manual(input: Vec<u64>): Vec<u64> ->
+    out: Vec<u64> = vec_new(),
     for x in input begin
-     if x % 2 == 0 -> begin vec_push(out, x * 3 + 1); end end
-    end
-    return out;
-   }
+     if x % 2 == 0 -> begin vec_push(out, x * 3 + 1) end end
+    end,
+    return out
+   .
   "#);
   for name in ["comprehension","manual"]{
    let mut fuel=0;
@@ -1778,23 +1778,23 @@ mod vector_tests{
  #[test]
  fn retained_vector_versions_and_parallel_loop_swaps_remain_independent(){
   let program=compile(r#"
-   fn versions(input: Vec<u64>) -> u64 {
-    original = input;
-    vec_push(input, 9);
-    return len(original) * 100 + len(input) * 10 + input[2];
-   }
-   fn swap() -> u64 {
-    a: Vec<u64> = vec_new();
-    b: Vec<u64> = vec_new();
-    vec_push(a, 1);
-    vec_push(b, 2);
+   versions(input: Vec<u64>): u64 ->
+    original = input,
+    vec_push(input, 9),
+    return len(original) * 100 + len(input) * 10 + input[2]
+   .
+   swap(): u64 ->
+    a: Vec<u64> = vec_new(),
+    b: Vec<u64> = vec_new(),
+    vec_push(a, 1),
+    vec_push(b, 2),
     for x in [1, 2, 3] begin
-     previous = a;
-     a = b;
-     b = previous;
-    end
-    return a[0] * 10 + b[0];
-   }
+     previous = a,
+     a = b,
+     b = previous
+    end,
+    return a[0] * 10 + b[0]
+   .
   "#);
   assert_eq!(program.run("versions",&[sequence(2)],Options::default()).reply,Some(Value::U64(239)));
   assert_eq!(program.run("swap",&[],Options::default()).reply,Some(Value::U64(21)));
@@ -1803,9 +1803,9 @@ mod vector_tests{
  #[test]
  fn disjoint_phi_transfers_match_parallel_staging(){
   let program=compile(r#"
-   fn slots(incoming: Vec<u64>, old: Vec<u64>, keep: Vec<u64>, n: u64, counter: u64) -> u64 {
-    return n + len(incoming) + len(old) + len(keep) + counter;
-   }
+   slots(incoming: Vec<u64>, old: Vec<u64>, keep: Vec<u64>, n: u64, counter: u64): u64 ->
+    return n + len(incoming) + len(old) + len(keep) + counter
+   .
   "#);
   let prepared=program.function("slots").unwrap();
   let [incoming,old,keep,n,counter]=prepared.function.parameters.as_slice() else{panic!("expected five registers")};
@@ -1829,16 +1829,16 @@ mod vector_tests{
  #[test]
  fn vector_growth_accounts_for_owned_elements_and_keeps_reported_capacity(){
   let program=compile(r#"
-   fn capacity(item: String) -> u64 {
-    out: Vec<String> = vec_with_capacity(16);
+   capacity(item: String): u64 ->
+    out: Vec<String> = vec_with_capacity(16),
     for ignored in [1, 2, 3] begin
-     vec_push(out, clone(item));
-    end
-    return vec_capacity(out);
-   }
-   fn grow(input: Vec<u64>, item: String) -> Vec<String> {
-    return [clone(item) || ignored <- input];
-   }
+     vec_push(out, clone(item))
+    end,
+    return vec_capacity(out)
+   .
+   grow(input: Vec<u64>, item: String): Vec<String> ->
+    return [clone(item) || ignored <- input]
+   .
   "#);
   let item=Value::Text("x".repeat(200));
   assert_eq!(program.run("capacity",std::slice::from_ref(&item),Options::default()).reply,Some(Value::U64(16)));
@@ -1850,16 +1850,16 @@ mod vector_tests{
  #[test]
  fn bundled_loops_match_individual_execution_and_limits(){
   let mut program=compile(r#"
-   fn fold(input: Vec<u64>) -> u64 {
-    sum: u64 = 0;
+   fold(input: Vec<u64>): u64 ->
+    sum: u64 = 0,
     for x in input begin
-     if x % 2 == 0 -> begin sum += x * 3 + 1; end end
-    end
-    return sum;
-   }
-   fn index(input: Vec<u64>, i: u64) -> u64 {
-    return input[i] + 1;
-   }
+     if x % 2 == 0 -> begin sum += x * 3 + 1 end end
+    end,
+    return sum
+   .
+   index(input: Vec<u64>, i: u64): u64 ->
+    return input[i] + 1
+   .
   "#);
   let values=[sequence(32)];
   let overflow=[Value::Vector{elements:vec![Value::U64(u64::MAX-1)].into(),capacity:1}];
@@ -1888,11 +1888,11 @@ mod vector_tests{
  #[test]
  fn indexed_scalar_loop_keeps_mixed_phi_costs_and_bounds_failures(){
   let mut program=compile(r#"
-   fn find(values: Vec<u64>, start: u64, x: u64) -> u64 {
-    pos = start;
-    while pos > 0 andalso values[pos - 1] > x { pos -= 1 }
-    return pos;
-   }
+   find(values: Vec<u64>, start: u64, x: u64): u64 ->
+    pos = start,
+    while pos > 0 andalso values[pos - 1] > x { pos -= 1 },
+    return pos
+   .
   "#);
   let function=program.function("find").unwrap();
   assert!(function.vectors.is_some());
@@ -1924,25 +1924,25 @@ mod vector_tests{
  #[test]
  fn typed_scalar_registers_match_generic_operations_and_fault_prefixes(){
   let mut program=compile(r#"
-   fn shift(n: i64, choose: bool) -> i64 {
-    return if choose -> n + 1; _ -> n - 1 end;
-   }
-   fn mixed(values: Vec<i64>, flags: Vec<bool>, index: u64) -> i64 {
-    n = values[index];
-    offset: i64 = -n * 2;
-    choose = flags[0] != not flags[1];
-    out: Vec<i64> = vec_new();
-    vec_push(out, offset);
-    result = shift(out[0], choose);
-    print_i64(result);
-    return result;
-   }
-   fn signed_div(a: i64, b: i64) -> i64 { return a / b + 1; }
-   fn signed_rem(a: i64, b: i64) -> i64 { return a % b + 1; }
-   fn signed_neg(a: i64) -> i64 { return -a + 1; }
-   fn unsigned_add(a: u64) -> u64 { return a + 1; }
-   fn unsigned_sub(a: u64, b: u64) -> u64 { return a - b + 1; }
-   fn signed_index(values: Vec<i64>, index: i64) -> i64 { return values[index] + 1; }
+   shift(n: i64, choose: bool): i64 ->
+    return if choose -> n + 1; _ -> n - 1 end
+   .
+   mixed(values: Vec<i64>, flags: Vec<bool>, index: u64): i64 ->
+    n = values[index],
+    offset: i64 = -n * 2,
+    choose = flags[0] != not flags[1],
+    out: Vec<i64> = vec_new(),
+    vec_push(out, offset),
+    result = shift(out[0], choose),
+    print_i64(result),
+    return result
+   .
+   signed_div(a: i64, b: i64): i64 -> return a / b + 1 .
+   signed_rem(a: i64, b: i64): i64 -> return a % b + 1 .
+   signed_neg(a: i64): i64 -> return -a + 1 .
+   unsigned_add(a: u64): u64 -> return a + 1 .
+   unsigned_sub(a: u64, b: u64): u64 -> return a - b + 1 .
+   signed_index(values: Vec<i64>, index: i64): i64 -> return values[index] + 1 .
   "#);
   let values=Value::Vector{elements:vec![Value::I64(4),Value::I64(-8)].into(),capacity:2};
   let flags=Value::Vector{elements:vec![Value::Bool(false),Value::Bool(true)].into(),capacity:2};
@@ -1981,10 +1981,10 @@ mod vector_tests{
  #[test]
  fn binary_reads_charge_constant_fuel_after_loading_the_buffer(){
   let program=compile(r#"
-   fn read(data: Binary, index: i64) -> u64 {
-    print("before");
-    return len(data) + data[index];
-   }
+   read(data: Binary, index: i64): u64 ->
+    print("before"),
+    return len(data) + data[index]
+   .
   "#);
   let mut operation_fuel=None;
   for len in [4096,8192,16384,32768]{
@@ -2016,11 +2016,11 @@ mod vector_tests{
  #[test]
  fn binary_append_preserves_budget_and_validation_boundaries(){
   let program=compile(r#"
-   fn append(data: Binary, byte: i64) -> Binary {
-    print("before");
-    binary_push(data, byte);
-    return data;
-   }
+   append(data: Binary, byte: i64): Binary ->
+    print("before"),
+    binary_push(data, byte),
+    return data
+   .
   "#);
   let function=program.function("append").unwrap();
   let plan=function.vectors.as_ref().unwrap();
@@ -2054,15 +2054,15 @@ mod vector_tests{
  #[test]
  fn binary_concat_preserves_aliases_and_budget_boundaries(){
   let program=compile(r#"
-   fn join(left: Binary, right: Binary) -> Binary {
-    print("before");
-    return binary_concat(left, right);
-   }
-   fn alias(data: Binary) -> Binary { return binary_concat(data, data); }
-   fn reuse(left: Binary, right: Binary) -> u64 {
-    result: Binary = binary_concat(left, right);
-    return result[0] + result[3] + left[0] + right[0];
-   }
+   join(left: Binary, right: Binary): Binary ->
+    print("before"),
+    return binary_concat(left, right)
+   .
+   alias(data: Binary): Binary -> return binary_concat(data, data) .
+   reuse(left: Binary, right: Binary): u64 ->
+    result: Binary = binary_concat(left, right),
+    return result[0] + result[3] + left[0] + right[0]
+   .
   "#);
   let run=|entry,args:&[Value],options|program.run_with_engine(entry,args,options,Engine::Mir);
   for (name,alias,moved) in [("join",false,true),("alias",true,false),("reuse",false,false)]{
@@ -2105,32 +2105,32 @@ mod vector_tests{
  fn scalar_flow_and_float_bundles_preserve_parallel_values_and_budget_boundaries(){
   use celc_mir::sum_layout::FloatValue;
   let mut program=compile(r#"
-   fn swap(a: f64, b: f64, rounds: u64) -> f64 {
-    x = a;
-    y = b;
-    i: u64 = 0;
+   swap(a: f64, b: f64, rounds: u64): f64 ->
+    x = a,
+    y = b,
+    i: u64 = 0,
     while i < rounds {
      old = x,
      x = y,
      y = old,
      i += 1
-    }
-    return x * 10.0 + y;
-   }
-   fn branch(a: f64, b: f64, n: u64) -> bool {
-    i: u64 = 0;
-    hits: u64 = 0;
+    },
+    return x * 10.0 + y
+   .
+   branch(a: f64, b: f64, n: u64): bool ->
+    i: u64 = 0,
+    hits: u64 = 0,
     while i < n {
-     if i % 2 == 0 -> begin hits += 1; end end,
+     if i % 2 == 0 -> begin hits += 1 end end,
      i += 1
-    }
-    return hits == (n + 1) / 2 andalso a == b;
-   }
-   fn classify(a: f32, b: f32) -> bool {
-    x = -(a / b);
-    return x != x;
-   }
-   fn negate(a: f64) -> f64 { return a * 1.0 * -1.0; }
+    },
+    return hits == (n + 1) / 2 andalso a == b
+   .
+   classify(a: f32, b: f32): bool ->
+    x = -(a / b),
+    return x != x
+   .
+   negate(a: f64): f64 -> return a * 1.0 * -1.0 .
   "#);
   let f64_value=|n:f64|Value::Float(FloatValue::F64(n.to_bits()));
   let f32_value=|n:f32|Value::Float(FloatValue::F32(n.to_bits()));
@@ -2181,9 +2181,9 @@ mod session_tests{
  #[test]
  fn retained_bindings_and_reply_do_not_share_an_aggregate_layout(){
   let names=(0..64).map(|index|format!("value{index}")).collect::<Vec<_>>();
-  let body=names.iter().enumerate().map(|(index,name)|format!("{name}:i64={index};"))
+  let body=names.iter().enumerate().map(|(index,name)|format!("{name}:i64={index},"))
    .collect::<String>();
-  let source=format!("fn entry()->i64{{{body}value0+value63}}");
+  let source=format!("entry():i64 -> {body}value0+value63.");
   let bindings=names.iter().map(|name|(name.as_str(),"i64")).collect::<Vec<_>>();
   let program=SessionProgram::new(plan(&source,&bindings)).unwrap();
   let result=program.run(&[],Options::default());
@@ -2196,7 +2196,7 @@ mod session_tests{
 
  #[test]
  fn duplicate_captures_and_reply_aliases_are_independent_snapshots(){
-  let mut plan=plan("fn entry(value:String)->String{other:String=clone(value);value}",
+  let mut plan=plan("entry(value:String):String -> other:String=clone(value),value.",
    &[("value","String"),("other","String")]);
   // A valid MIR side table may intentionally capture the same SSA value
   // twice. It must also remain intact when Return takes that register.
@@ -2212,7 +2212,7 @@ mod session_tests{
 
  #[test]
  fn a_retained_old_vector_version_survives_append_in_a_session(){
-  let mut plan=plan("fn entry(items:Vec<u64>)->Vec<u64>{vec_push(items,42);items}",&[("items","Vec<u64>")]);
+  let mut plan=plan("entry(items:Vec<u64>):Vec<u64> -> vec_push(items,42),items.",&[("items","Vec<u64>")]);
   plan.returns[0].values[0]=plan.functions[0].parameters[0];
   let program=SessionProgram::new(plan).unwrap();
   let original=Value::Vector{elements:vec![Value::U64(1)].into(),capacity:1};
@@ -2225,16 +2225,16 @@ mod session_tests{
  #[test]
  fn compiled_session_calls_a_helper_without_committing_its_snapshots(){
   let program=SessionProgram::new(plan(r#"
-   fn grow(xs:Vec<u64>,n:u64)->Vec<u64>{
-    i:u64=0;
-    while i<n{ vec_push(xs,i),i+=1 }
-    return xs;
-   }
-   fn entry(xs:Vec<u64>,n:u64)->u64{
-    next:Vec<u64> = grow(xs,n);
-    print_u64(len(next));
-    return len(xs);
-   }
+   grow(xs:Vec<u64>,n:u64):Vec<u64> ->
+    i:u64=0,
+    while i<n{ vec_push(xs,i),i+=1 },
+    return xs
+   .
+   entry(xs:Vec<u64>,n:u64):u64 ->
+    next:Vec<u64> = grow(xs,n),
+    print_u64(len(next)),
+    return len(xs)
+   .
   "#,&[("xs","Vec<u64>"),("next","Vec<u64>")])).unwrap();
   let xs=Value::Vector{elements:vec![Value::U64(9)].into(),capacity:1};
   let parameters=[xs.clone(),Value::U64(3)];
@@ -2253,7 +2253,7 @@ mod session_tests{
 
  #[test]
  fn capture_work_and_memory_are_charged_before_publication(){
-  let plan=plan("fn entry(value:String)->String{print(value);value}",&[("value","String")]);
+  let plan=plan("entry(value:String):String -> print(value),value.",&[("value","String")]);
   let ordinary=Program::new(plan.functions.clone()).unwrap();
   let parameters=[Value::Text("x".repeat(1024))];
   let baseline=ordinary.run_resumable("entry",&parameters,Options::default());
@@ -2268,7 +2268,7 @@ mod session_tests{
 
  #[test]
  fn cancelled_and_failed_calls_never_return_candidate_bindings(){
-  let program=SessionProgram::new(plan("fn entry()->i64{value:i64=7;print_i64(value);assert(false);value}",
+  let program=SessionProgram::new(plan("entry():i64 -> value:i64=7,print_i64(value),assert(false),value.",
    &[("value","i64")])).unwrap();
   let cancelled=program.run(&[],Options{cancel:Some(Arc::new(AtomicBool::new(true))),..Options::default()});
   assert_eq!(cancelled.outcome.error,Some(Error::Cancelled));
@@ -2282,7 +2282,7 @@ mod session_tests{
 
  #[test]
  fn constructor_rejects_missing_return_side_table(){
-  let mut plan=plan("fn entry()->i64{value:i64=7;value}",&[("value","i64")]);
+  let mut plan=plan("entry():i64 -> value:i64=7,value.",&[("value","i64")]);
   plan.returns.clear();
   assert!(matches!(SessionProgram::new(plan),Err(Error::InvalidPlan(_))));
  }
@@ -2293,10 +2293,10 @@ mod jit_control_tests{
  use super::*;
  #[test]
  fn cranelift_compiles_only_reachable_functions_and_reuses_their_module(){
-  let ast=celc_parser::parse("fn leaf(x:u64)->u64{return x+1;}
-   fn helper(x:u64)->u64{return leaf(x);}
-   fn entry(x:u64)->u64{return helper(x);}
-   fn other(x:u64)->u64{return x+2;}").unwrap();
+  let ast=celc_parser::parse("leaf(x:u64):u64 -> return x+1.
+   helper(x:u64):u64 -> return leaf(x).
+   entry(x:u64):u64 -> return helper(x).
+   other(x:u64):u64 -> return x+2.").unwrap();
   let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
   let first=program.cranelift_program("entry").unwrap();
   assert!(first.supports("helper"));
@@ -2313,15 +2313,15 @@ mod jit_control_tests{
 
  #[test]
  fn jit_binary_phi_selects_correct_length_for_different_length_branches(){
-  let source="fn pick_len(flag: bool, a: Binary, b: Binary) -> u64 {
-   chosen: Binary = case flag of true -> b; false -> a end;
-   return len(chosen);
-  }
-  fn entry(flag: bool) -> u64 {
-   a: Binary = <<1>>;
-   b: Binary = <<2, 3>>;
-   return pick_len(flag, a, b);
-  }";
+  let source="pick_len(flag: bool, a: Binary, b: Binary): u64 ->
+   chosen: Binary = case flag of true -> b; false -> a end,
+   return len(chosen)
+  .
+  entry(flag: bool): u64 ->
+   a: Binary = <<1>>,
+   b: Binary = <<2, 3>>,
+   return pick_len(flag, a, b)
+  .";
   let ast=celc_parser::parse(source).unwrap();
   let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
   let r_false=program.run("entry",&[Value::Bool(false)],Options::default());
@@ -2333,16 +2333,16 @@ mod jit_control_tests{
  }
  #[test]
  fn jit_packed_short_binary_u16_le_coalescing_compiles_and_evaluates(){
-  let source="fn read_u16_le(b: Binary) -> u64 {
+  let source="read_u16_le(b: Binary): u64 ->
    return case len(b) < 2 of
     true -> 0;
     false -> b[0] bor (b[1] bsl 8)
-   end;
-  }
-  fn entry() -> u64 {
-   b: Binary = <<1, 2>>;
-   return read_u16_le(b);
-  }";
+   end
+  .
+  entry(): u64 ->
+   b: Binary = <<1, 2>>,
+   return read_u16_le(b)
+  .";
   let ast=celc_parser::parse(source).unwrap();
   let program=Program::new(nested::lower(&ast).unwrap()).unwrap();
   let res=program.run("entry",&[],Options::default());

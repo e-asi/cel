@@ -1,12 +1,12 @@
 //! 游戏实时排行榜模板：`std/zset_table`（O(log N) 实时榜）+ `std/cache_table`（Top-N 热点缓存）+ `std/dets`（磁盘快照落盘）。
 module leaderboard.
-import zset_table;
-import cache_table;
-import dets;
-import term;
-import binary;
-import time;
-import os;
+import zset_table.
+import cache_table.
+import dets.
+import term.
+import binary.
+import time.
+import os.
 export [main/0, run_leaderboard_demo/0, run_snapshot_and_bench/1].
 
 /// 写入玩家分数、增量更新并查询冠军排名与 Top-3 数量，返回 `{alice_rank, top_count}`。

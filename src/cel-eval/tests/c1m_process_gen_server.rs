@@ -123,7 +123,7 @@ terminate(_reason: ExitReason, state: State): void ->
         proj.0.join("main.cer"),
         r#"
 module main.
-import room_hub;
+import room_hub.
 export_all.
 
 main(): Result<bool, String> ->
@@ -391,7 +391,7 @@ handle_cast(_msg: Cast, state: State): gen_server::CastResult<State> ->
         proj.0.join("mid_srv.cer"),
         r#"
 module mid_srv.
-import leaf_srv;
+import leaf_srv.
 behaviour(gen_server).
 export_all.
 
@@ -429,8 +429,8 @@ handle_cast(_msg: Cast, state: State): gen_server::CastResult<State> ->
         proj.0.join("main.cer"),
         r#"
 module main.
-import leaf_srv;
-import mid_srv;
+import leaf_srv.
+import mid_srv.
 export_all.
 
 main(): bool ->
@@ -538,7 +538,7 @@ handle_cast(_msg: Cast, state: State): gen_server::CastResult<State> ->
         proj.0.join("main.cer"),
         r#"
 module main.
-import fragile_srv;
+import fragile_srv.
 
 main(): bool ->
     me: Pid<{atom}> = process:self(),
@@ -1183,7 +1183,7 @@ handle_cast(_msg: Cast, state: State): gen_server::CastResult<State> ->
         proj.0.join("main.cer"),
         r#"
 module main.
-import inv_srv;
+import inv_srv.
 export_all.
 
 recursive_suspend_depth(srv: Pid, depth: u64, tag: String): u64 ->
@@ -1263,7 +1263,7 @@ fn phase1_pure_helper_infinite_loop_preemption_and_sub_100us_kill_signal() {
         proj.0.join("main.cer"),
         r#"
 module main.
-import time;
+import time.
 export_all.
 
 // Large non-inlined (>20 blocks) pure-CPU infinite loop helper with zero suspend primitives!
@@ -1366,7 +1366,7 @@ fn phase1_dynamic_map_strings_200k_churn_zero_leak() {
         proj.0.join("main.cer"),
         r#"
 module main.
-import maps;
+import maps.
 export_all.
 
 churn_batch(i: u64, n: u64, base: u64, m: Map<String, u64>): Map<String, u64> ->
@@ -1541,8 +1541,8 @@ handle_cast(msg: Cast, st: State): gen_server::CastResult<State> ->
         proj.0.join("main.cer"),
         r#"
 module main.
-import slow_srv;
-import time;
+import slow_srv.
+import time.
 export_all.
 
 noise_spammer(target: Pid, left: u64): bool ->
@@ -1646,7 +1646,7 @@ fn phase1_100k_single_binary_actors_stay_under_25_mib_pool_memory() {
         proj.0.join("main.cer"),
         r#"
 module main.
-import binary;
+import binary.
 export_all.
 
 bin_session_loop(id: u64, frame: Binary): bool ->
@@ -1997,8 +1997,8 @@ fn phase4_proc_io_bridge_passive_active_and_controlling_process() {
 
     let main_cer = r#"
 module main.
-import tcp;
-import process;
+import tcp.
+import process.
 export_all.
 
 str_to_bin(s: String): Binary ->
@@ -2214,8 +2214,8 @@ fn phase4_proc_io_bridge_100k_real_tcp_sessions_and_10k_kill_zero_fd_leak() {
     let main_cer = format!(
         r#"
 module main.
-import tcp;
-import process;
+import tcp.
+import process.
 export_all.
 
 session_loop(sock: u64): bool ->
@@ -2552,81 +2552,81 @@ fn phase4_legacy_actor_lowers_to_cel_proc_zero_fallback() {
     let src = r#"
 actor Counter(base: u64) {
     state {
-        val: u64 = base * 10;
-        bumps: u64 = 0;
+        val: u64 = base * 10,
+        bumps: u64 = 0
     }
 
-    on Add(delta: u64) -> u64 {
-        state.val = state.val + delta;
-        state.bumps = state.bumps + 1;
-        return state.val;
-    }
+    Add(delta: u64): u64 ->
+        state.val = state.val + delta,
+        state.bumps = state.bumps + 1,
+        return state.val
+    .
 
-    on CastAdd(delta: u64) {
-        state.val = state.val + delta;
-        state.bumps = state.bumps + 1;
-    }
+    CastAdd(delta: u64) ->
+        state.val = state.val + delta,
+        state.bumps = state.bumps + 1
+    .
 
-    on Reset() {
-        state.val = 0;
-    }
+    Reset() ->
+        state.val = 0
+    .
 
-    on Snapshot() -> {u64, u64} {
-        return {state.val, state.bumps};
-    }
+    Snapshot(): {u64, u64} ->
+        return {state.val, state.bumps}
+    .
 }
 
 actor Coordinator {
     state {
-        worker: Option<ActorRef<Counter>> = None;
-        table_id: u64 = 0;
+        worker: Option<ActorRef<Counter>> = None,
+        table_id: u64 = 0
     }
 
-    on Init(seed: u64) -> Result<u64, String> {
-        w = spawn(Counter(seed));
-        link(w, Counter);
-        unlink(w, Counter);
-        t = std::table::new(2, 64)?;
-        _ = std::table::put(t, <<1>>, <<99>>)?;
-        state.worker = Some(w);
-        state.table_id = t;
-        return Ok(t);
-    }
+    Init(seed: u64): Result<u64, String> ->
+        w = spawn(Counter(seed)),
+        link(w, Counter),
+        unlink(w, Counter),
+        t = std::table::new(2, 64)?,
+        _ = std::table::put(t, <<1>>, <<99>>)?,
+        state.worker = Some(w),
+        state.table_id = t,
+        return Ok(t)
+    .
 
-    on Drive() -> u64 {
+    Drive(): u64 ->
         case state.worker of
             Some(w) -> begin
-                v1 = call(w, Counter::Add(5));
-                send(w, Counter::CastAdd(7));
-                tid_cancel = send_after(60000, w, Counter::CastAdd(999));
-                cancelled = cancel_timer(tid_cancel);
-                {v2, b2} = call(w, Counter::Snapshot());
-                call(w, Counter::Reset());
-                {v3, _} = call(w, Counter::Snapshot());
-                stop(w, Counter);
-                state.worker = None;
-                c_bit: u64 = case cancelled of true -> 1000; false -> 0 end;
-                return c_bit + v1 + v2 * 10 + b2 + v3;
+                v1 = call(w, Counter::Add(5)),
+                send(w, Counter::CastAdd(7)),
+                tid_cancel = send_after(60000, w, Counter::CastAdd(999)),
+                cancelled = cancel_timer(tid_cancel),
+                {v2, b2} = call(w, Counter::Snapshot()),
+                call(w, Counter::Reset()),
+                {v3, _} = call(w, Counter::Snapshot()),
+                stop(w, Counter),
+                state.worker = None,
+                c_bit: u64 = case cancelled of true -> 1000; false -> 0 end,
+                return c_bit + v1 + v2 * 10 + b2 + v3
             end;
             None -> begin
-                return 0;
+                return 0
             end
         end
-    }
+    .
 }
 
-async fn main() -> Result<u64, String> {
-    coord = spawn(Coordinator);
-    tab = call(coord, Coordinator::Init(3))?;
-    score = call(coord, Coordinator::Drive());
+async main(): Result<u64, String> ->
+    coord = spawn(Coordinator),
+    tab = call(coord, Coordinator::Init(3))?,
+    score = call(coord, Coordinator::Drive()),
     // Stopping Coordinator on cel-proc must synchronously drop its owned TableSlot!
-    stop(coord, Coordinator);
+    stop(coord, Coordinator),
     closed_ok: u64 = case std::table::get(tab, <<1>>) of
         Err(_) -> 1;
         Ok(_) -> 0
-    end;
-    return Ok(score * 10 + closed_ok);
-}
+    end,
+    return Ok(score * 10 + closed_ok)
+.
 "#;
 
     let rt = cel_eval::Runtime {

@@ -1,9 +1,9 @@
-module service.heap_report;
+module service.heap_report.
 export [Report].
-import protocol.metric;
+import protocol.metric.
 
 actor Report<T:Metric>{
-    state{value:Option<T>=None;}
+    state{value:Option<T>=None}
     Put(value:T): bool -> state.value=Some(value), true.
     Score(): Result<u64,String> ->
         case state.value of Some(value) -> return Metric::checked(value); None -> return Err("empty report") end.

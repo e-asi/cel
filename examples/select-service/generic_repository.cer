@@ -1,6 +1,6 @@
 module generic_repository.
-import service.repository;
-import protocol.versioned;
+import service.repository.
+import protocol.versioned.
 
 main(): Result<String,String> ->
     document:Json=json:parse("{\"title\":\"kept\",\"tags\":[\"cer\",\"actor\"]}")?,

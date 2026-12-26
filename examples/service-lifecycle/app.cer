@@ -1,5 +1,5 @@
 module app.
-import service.server;
+import service.server.
 
 actor ShutdownTimer {
     After(milliseconds:u64) -> time:sleep_ms(milliseconds), application:request_shutdown().
@@ -19,7 +19,7 @@ main(): Result<u64,String> ->
         case json:parse(arguments[2]) of
             Ok(value) -> begin case json:as_u64(value) of Some(ms) -> stop_after=ms; None -> return Err("stop-after-ms must be an unsigned integer") end end;
             Err(error) -> return Err(error)
-        end
+        end,
         if stop_after>600000 -> return Err("stop-after-ms exceeds 10 minutes") end
      end end,
     server:ActorRef<Server>=spawn(Server),

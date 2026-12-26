@@ -1072,18 +1072,23 @@ impl Scanner {
             Expr::Atom(_) | Expr::Char(_) | Expr::WideInteger(_) | Expr::Float(_) => Kind::Copy,
             Expr::Array(values) => {
                 let mut copy = true;
+                let mut elem_kind = Kind::Copy;
                 for (i, value) in values.iter().enumerate() {
                     let rest = &values[i + 1..];
                     let p = self.push_view_continuation(self.scope_depth, |v| {
                         rest.iter().any(|e| expr_mentions_ident(e, v))
                     });
-                    copy &= self.expr(value, true) == Kind::Copy;
+                    let k = self.expr(value, true);
+                    if i == 0 || elem_kind == Kind::Copy {
+                        elem_kind = k.clone();
+                    }
+                    copy &= k == Kind::Copy;
                     self.pop_view_continuation(p);
                 }
                 if copy {
                     Kind::Copy
                 } else {
-                    Kind::Owned
+                    Kind::Vector(Box::new(elem_kind))
                 }
             }
             Expr::MapLiteral(entries) => {
@@ -2712,13 +2717,19 @@ fn infer_expr_kind(
             _ => Kind::Owned,
         },
         Expr::Array(values) => {
-            if values
-                .iter()
-                .all(|value| infer_expr_kind(value, locals, returns, types) == Kind::Copy)
-            {
+            let mut elem_kind = Kind::Copy;
+            let mut all_copy = true;
+            for (i, value) in values.iter().enumerate() {
+                let k = infer_expr_kind(value, locals, returns, types);
+                if i == 0 || elem_kind == Kind::Copy {
+                    elem_kind = k.clone();
+                }
+                all_copy &= k == Kind::Copy;
+            }
+            if all_copy {
                 Kind::Copy
             } else {
-                Kind::Owned
+                Kind::Vector(Box::new(elem_kind))
             }
         }
         Expr::MapLiteral(entries) => entries
@@ -4426,6 +4437,8 @@ fn scan_actor(
 }
 
 pub fn check(program: &Program) -> Vec<Diagnostic> {
+    let normalized = celc_parser::local_infer::normalize_program(program);
+    let program = normalized.as_ref().unwrap_or(program);
     let (types, type_errors) = AggregateTypes::build(program);
     let types = Arc::new(types);
     let (returns, readonly_params, suspending_fns) = infer_program_facts(program, &types);
@@ -4467,19 +4480,19 @@ mod tests{
  #[test]
  fn string_intrinsics_and_comparisons_read_without_moving_the_source(){
   let source=r#"
-   fn f()->String{
-    text:String="你好";
-    print(text);print(text);
-    n=len(text);a=n;b=n;
-    n2=str_len(text);c=n2;d=n2;
-    equal=str_eq(text,text);e=equal;f=equal;
-    compare=text==text;compare2=text!=text;
-    joined=str_concat(text,text);
-    sliced=str_slice(text,0,3);
-    ranged=text[..3];
-    print(text);print(joined);print(joined);print(sliced);print(ranged);
-    return ranged;
-   }
+   f():String ->
+    text:String="你好",
+    print(text),print(text),
+    n=len(text),a=n,b=n,
+    n2=str_len(text),c=n2,d=n2,
+    equal=str_eq(text,text),e=equal,f=equal,
+    compare=text==text,compare2=text!=text,
+    joined=str_concat(text,text),
+    sliced=str_slice(text,0,3),
+    ranged=text[..3],
+    print(text),print(joined),print(joined),print(sliced),print(ranged),
+    return ranged
+   .
   "#;
   let program=parse(source).unwrap();
   assert!(celc_hir::check(&program).is_empty());
@@ -4488,9 +4501,9 @@ mod tests{
  }
  #[test]
  fn readonly_string_uses_still_reject_previously_moved_values(){
-  for use_site in ["print(text);","len(text);","str_len(text);","str_eq(text,\"x\");",
-   "str_concat(text,\"x\");","str_slice(text,0,1);","text[..];","text==\"x\";","text!=\"x\";"]{
-   let source=format!("fn f(){{text:String=\"x\";moved=text;{use_site}}}");
+  for use_site in ["print(text)","len(text)","str_len(text)","str_eq(text,\"x\")",
+   "str_concat(text,\"x\")","str_slice(text,0,1)","text[..]","text==\"x\"","text!=\"x\""]{
+   let source=format!("f() -> text:String=\"x\",moved=text,{use_site}.");
    let errors=check(&parse(&source).unwrap());
    assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{source}: {errors:?}");
   }
@@ -4498,45 +4511,45 @@ mod tests{
  #[test]
  fn string_concat_and_slice_results_are_owned_and_normal_calls_consume_them(){
   for expression in ["str_concat(text,\"x\")","str_slice(text,0,1)","text[..1]"]{
-   let source=format!("fn f(){{text:String=\"x\";value={expression};first=value;second=value;}}");
+   let source=format!("f() -> text:String=\"x\",value={expression},first=value,second=value.");
    assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="UseAfterMove"),"{source}");
   }
-  let program=parse(r#"fn consume(value:String){} fn f(){text:String="x";consume(text);print(text);}"#).unwrap();
+  let program=parse(r#"consume(value:String) -> {}. f() -> text:String="x",consume(text),print(text)."#).unwrap();
   assert!(check(&program).iter().any(|e|e.code=="UseAfterMove"));
  }
  #[test]
  fn arrays_and_snapshot_slices_are_copy_and_indexed_updates_scan_all_children(){
   let source=r#"
    struct P{x:i64}
-   fn f(){
-    values=[P{x:1},P{x:2}];
-    first=values;second=values;
-    snapshot=values[..];
-    a=snapshot;b=snapshot;
-    snapshot[0].x+=1;values[1].x=3;
-    item=snapshot[0];c=item;d=item;
-    count=len(snapshot);e=count;f=count;
-   }
+   f() ->
+    values=[P{x:1},P{x:2}],
+    first=values,second=values,
+    snapshot=values[..],
+    a=snapshot,b=snapshot,
+    snapshot[0].x+=1,values[1].x=3,
+    item=snapshot[0],c=item,d=item,
+    count=len(snapshot),e=count,f=count
+   .
   "#;
   let program=parse(source).unwrap();
   assert!(celc_hir::check(&program).is_empty());
   let errors=check(&program);
   assert!(errors.is_empty(),"{errors:?}");
-  for use_site in ["invalid=[text];","invalid=values[consume(text)];",
-   "invalid=values[consume(text)..];","values[consume(text)]=1;"]{
-   let source=format!("fn consume(value:String)->i64{{return 0;}}fn f(){{values=[1,2];text:String=\"x\";{use_site}print(text);}}");
+  for use_site in ["invalid=[text]","invalid=values[consume(text)]",
+   "invalid=values[consume(text)..]","values[consume(text)]=1"]{
+   let source=format!("consume(value:String):i64 -> return 0. f() -> values=[1,2],text:String=\"x\",{use_site},print(text).");
    assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="UseAfterMove"),"{source}");
   }
  }
  #[test]
  fn new_expression_children_keep_borrow_and_actor_state_provenance(){
   for operand in ["write([&text])","write(values[read(&text)])", "write(values[read(&text)..])"]{
-   let source=format!("async fn f(){{values=[1,2];text:String=\"x\";await {operand};}}");
+   let source=format!("async f() -> values=[1,2],text:String=\"x\",await {operand}.");
    assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="BorrowIntoAwait"),"{source}");
   }
-  let actor=parse("async fn f(){await write([state.count]);}").unwrap();
+  let actor=parse("async f() -> await write([state.count]).").unwrap();
   assert!(check(&actor).iter().any(|e|e.code=="ActorStateAcrossSuspend"));
-  let borrowed=parse("fn f(){values=[1,2];reference=&values[0];values[0]=3;}").unwrap();
+  let borrowed=parse("f() -> values=[1,2],reference=&values[0],values[0]=3.").unwrap();
   assert!(check(&borrowed).iter().any(|e|e.code=="AssignWhileBorrowed"));
  }
  #[test]
@@ -4545,29 +4558,29 @@ mod tests{
    struct Point{x:i64,enabled:bool}
    struct Packet{point:Point,value:Option<Result<u64,bool>>}
    enum Choice{Empty,Value(Packet)}
-   fn identity(value:Choice)->Choice{return value;}
-   fn run(){
-    point=Point{x:1,enabled:true};
-    other=point;
-    again=point;
-    n=point.x;
-    n2=n;
-    n3=n;
-    packet=Packet{point:point,value:Some(Ok(7))};
-    copy=packet;
-    again_packet=packet;
-    selected=identity(Choice::Value(packet));
-    selected_copy=selected;
-    selected_again=selected;
+   identity(value:Choice):Choice -> return value.
+   run() ->
+    point=Point{x:1,enabled:true},
+    other=point,
+    again=point,
+    n=point.x,
+    n2=n,
+    n3=n,
+    packet=Packet{point:point,value:Some(Ok(7))},
+    copy=packet,
+    again_packet=packet,
+    selected=identity(Choice::Value(packet)),
+    selected_copy=selected,
+    selected_again=selected,
     case selected of
      Choice::Empty -> begin end;
      Choice::Value(value) -> begin
-      local=value;
-      first=local;
-      second=local;
+      local=value,
+      first=local,
+      second=local
      end
     end
-   }
+   .
   "#;
   let program=parse(source).unwrap();
   assert!(celc_hir::check(&program).is_empty());
@@ -4578,23 +4591,23 @@ mod tests{
  fn owned_aggregate_definitions_never_grant_copy_to_owned_values(){
   let program=parse(r#"
    struct Bad{text:String}
-   fn f(value:Bad){first=value;second=value;}
+   f(value:Bad) -> first=value,second=value.
   "#).unwrap();
   let errors=check(&program);
   assert!(celc_hir::check(&program).is_empty());
   assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{errors:?}");
   for declaration in ["struct Bad{x:Missing}","struct Bad{x:Bad}",
     "enum Bad{Owned(Option<String>)}"]{
-   let source=format!("{declaration} fn f(value:Bad){{first=value;second=value;}}");
+   let source=format!("{declaration} f(value:Bad) -> first=value,second=value.");
    assert!(check(&parse(&source).unwrap()).iter().any(|e|e.code=="UseAfterMove"));
   }
  }
  #[test]
  fn record_scanning_consumes_all_owned_initializers_and_keeps_string_move_rules(){
   for source in [
-   r#"struct Bad{first:String,second:String} fn f(){text:String="x";bad=Bad{first:text,second:text};}"#,
-   r#"struct Good{value:i64} fn f(){text:String="x";bad=Good{unknown:text};again=text;}"#,
-   r#"struct Good{value:i64} fn f(){good=Good{value:1};text:String="x";first=text;second=text;}"#,
+   r#"struct Bad{first:String,second:String} f() -> text:String="x",bad=Bad{first:text,second:text}."#,
+   r#"struct Good{value:i64} f() -> text:String="x",bad=Good{unknown:text},again=text."#,
+   r#"struct Good{value:i64} f() -> good=Good{value:1},text:String="x",first=text,second=text."#,
   ]{
    let errors=check(&parse(source).unwrap());
    assert!(errors.iter().any(|e|e.code=="UseAfterMove"),"{source}: {errors:?}");
@@ -4604,13 +4617,13 @@ mod tests{
  fn enum_pattern_copy_bindings_do_not_escape_their_arm(){
   let program=parse(r#"
    enum Choice{Empty,Value(i64)}
-   fn f(c:Choice){
-    case c of Choice::Value(n) -> begin a=n;b=a;d=a; end; Choice::Empty -> begin end end
-    text:String="x";
-    n=text;
-    moved=n;
-    again=n;
-   }
+   f(c:Choice) ->
+    case c of Choice::Value(n) -> begin a=n,b=a,d=a end; Choice::Empty -> begin end end,
+    text:String="x",
+    n=text,
+    moved=n,
+    again=n
+   .
   "#).unwrap();
   let errors=check(&program);
   assert!(!errors.iter().any(|e|e.code=="DuplicateBinding"),"{errors:?}");
@@ -4619,9 +4632,9 @@ mod tests{
  #[test]
  fn nested_ownership_analysis_budget_fails_closed(){
   let ast=parse(r#"
-   fn main(){
-    value:String="hello";
-    n:i64=0;
+   main() ->
+    value:String="hello",
+    n:i64=0,
     while n<2{
      while n<3{
       consume(value),
@@ -4629,7 +4642,7 @@ mod tests{
      },
      n+=1
     }
-   }
+   .
   "#).unwrap();
   let Item::Function(function)=&ast.items[0] else{panic!("fn")};
   let mut scanner=Scanner::new();
@@ -4641,20 +4654,20 @@ mod tests{
  #[test]
  fn borrowing_temporaries_and_unmanaged_state_is_rejected(){
   for source in [
-   r#"fn main(){r=&("temporary");}"#,
-   r#"fn main(){r=&(1+2);}"#,
-   r#"fn main(){r=&create();}"#,
+   r#"main() -> r=&("temporary")."#,
+   r#"main() -> r=&(1+2)."#,
+   r#"main() -> r=&create()."#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="BorrowTemporary"),
     "borrow of temporary needs a stable owned root: {diagnostics:?}");
   }
-  let ast=parse(r#"fn main(){r=&state.value;}"#).unwrap();
+  let ast=parse(r#"main() -> r=&state.value."#).unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="BorrowActorState"));
  }
  #[test]
  fn borrowing_a_live_local_is_allowed_before_it_expires(){
-  let ast=parse(r#"fn main(){s:String="abc";r=&s;consume(r);}"#)
+  let ast=parse(r#"main() -> s:String="abc",r=&s,consume(r)."#)
    .unwrap();
   assert!(!check(&ast).iter().any(|d|
    matches!(d.code,"BorrowTemporary"|"BorrowUnknownRoot"|"BorrowActorState")));
@@ -4662,72 +4675,72 @@ mod tests{
  #[test]
  fn known_scalar_and_copy_sum_function_results_remain_copy(){
   let ast=parse(r#"
-   fn scalar()->i64{return 7;}
-   fn flag()->bool{return true;}
-   fn opt()->Option<i64>{return Some(7);}
-   fn main(){
-    n=scalar();
-    a=n;
-    b=n;
-    ok=flag();
-    first=ok;
-    second=ok;
-    result=opt();
-    copy=result;
-    again=result;
-   }
+   scalar():i64 -> return 7.
+   flag():bool -> return true.
+   opt():Option<i64> -> return Some(7).
+   main() ->
+    n=scalar(),
+    a=n,
+    b=n,
+    ok=flag(),
+    first=ok,
+    second=ok,
+    result=opt(),
+    copy=result,
+    again=result
+   .
   "#).unwrap();
   assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"));
  }
  #[test]
  fn known_owned_function_results_remain_move_only(){
   let ast=parse(r#"
-   fn text()->String{return "owned";}
-   fn possible()->Option<String>{return Some("owned");}
-   fn main(){
-    a=text();
-    taken=a;
-    again=a;
-    b=possible();
-    first=b;
-    second=b;
-   }
+   text():String -> return "owned".
+   possible():Option<String> -> return Some("owned").
+   main() ->
+    a=text(),
+    taken=a,
+    again=a,
+    b=possible(),
+    first=b,
+    second=b
+   .
   "#).unwrap();
   assert!(check(&ast).iter().filter(|d|d.code=="UseAfterMove").count()>=2);
  }
  #[test]
  fn shallow_option_and_result_are_copy_only_for_copy_payloads(){
   let copy=parse(r#"
-   fn main(a:Option<i64>,b:Result<bool,i64>){
-    one=a;
-    two=a;
-    yes=b;
-    no=b;
-   }
+   main(a:Option<i64>,b:Result<bool,i64>) ->
+    one=a,
+    two=a,
+    yes=b,
+    no=b
+   .
   "#).unwrap();
   assert!(!check(&copy).iter().any(|d|d.code=="UseAfterMove"));
   let owned=parse(r#"
-   fn main(a:Option<String>,b:Result<i64,String>){
-    one=a;
-    two=a;
-    yes=b;
-    no=b;
-   }
+   main(a:Option<String>,b:Result<i64,String>) ->
+    one=a,
+    two=a,
+    yes=b,
+    no=b
+   .
   "#).unwrap();
   assert!(check(&owned).iter().filter(|d|d.code=="UseAfterMove").count()>=2);
  }
  #[test]
  fn borrower_cannot_escape_a_shorter_lexical_owner_scope(){
   for source in [
-   r#"fn main(){source:String="outer";r=&source;
-      {temporary:String="short";r=&temporary;}
-      consume(r);}"#,
-   r#"fn main(){source:String="outer";r=&source;
-      while true{temporary:String="short",r=&temporary,break}
-      consume(r);}"#,
-   r#"fn main(){source:String="outer";r=&source;i:i64=0;
-      while i<3{temporary:String="short",r=&temporary,i+=1,continue}
-      consume(r);}"#,
+   r#"main() -> source:String="outer",r=&source,
+      {temporary:String="short",r=&temporary},
+      consume(r)."#,
+   r#"main() -> source:String="outer",r=&source,
+      while true{temporary:String="short",r=&temporary,break},
+      consume(r)."#,
+   r#"main() -> source:String="outer",r=&source,i:i64=0,
+      while i<3{temporary:String="short",r=&temporary,i+=1,continue},
+      consume(r)."#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="EscapingLocalBorrow"),
@@ -4737,15 +4750,15 @@ mod tests{
  #[test]
  fn reference_to_a_long_lived_owner_can_cross_an_inner_scope(){
   let src=r#"
-   fn main(){
-    source:String="stable";
-    r=&source;
+   main() ->
+    source:String="stable",
+    r=&source,
     {
-     temporary:String="short";
-     r=&source;
-    }
-    consume(r);
-   }
+     temporary:String="short",
+     r=&source
+    },
+    consume(r)
+   .
   "#;
   assert!(!check(&parse(src).unwrap()).iter().any(|d|
    d.code=="EscapingLocalBorrow"));
@@ -4753,10 +4766,10 @@ mod tests{
  #[test]
  fn a_value_consumed_in_one_iteration_is_unavailable_in_the_next(){
   for source in [
-   r#"fn main(){value:String="hello";i:i64=0;
-      while i<4{consume(value),i+=1}}"#,
-   r#"fn main(){value:String="hello";i:i64=0;
-      while i<4{consume(value),i+=1,continue}}"#,
+   r#"main() -> value:String="hello",i:i64=0,
+      while i<4{consume(value),i+=1}."#,
+   r#"main() -> value:String="hello",i:i64=0,
+      while i<4{consume(value),i+=1,continue}."#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="UseAfterMove"),
@@ -4766,15 +4779,15 @@ mod tests{
  #[test]
  fn reinitialization_before_each_iteration_use_is_not_a_move_error(){
   let source=r#"
-   fn main(){
-    value:String="start";
-    i:i64=0;
+   main() ->
+    value:String="start",
+    i:i64=0,
     while i<4{
      value="new",
      consume(value),
      i+=1
     }
-   }
+   .
   "#;
   assert!(!check(&parse(source).unwrap()).iter().any(|d|
    d.code=="UseAfterMove"));
@@ -4782,14 +4795,14 @@ mod tests{
  #[test]
  fn branches_that_all_reinitialize_allow_a_new_owned_value(){
   for source in [
-   r#"fn main(flag:bool){value:String="old";consume(value);
-      if flag -> begin value="yes"; end; _ -> begin value="no"; end end
-      consume(value);}"#,
-   r#"fn main(flag:bool){value:String="old";consume(value);
-      case flag of true -> begin value="yes"; end; false -> begin value="no"; end end
-      consume(value);}"#,
-   r#"fn main(){value:String="old";consume(value);
-      {value="new";}consume(value);}"#,
+   r#"main(flag:bool) -> value:String="old",consume(value),
+      if flag -> begin value="yes" end; _ -> begin value="no" end end,
+      consume(value)."#,
+   r#"main(flag:bool) -> value:String="old",consume(value),
+      case flag of true -> begin value="yes" end; false -> begin value="no" end end,
+      consume(value)."#,
+   r#"main() -> value:String="old",consume(value),
+      {value="new"},consume(value)."#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(!diagnostics.iter().any(|d|d.code=="UseAfterMove"),
@@ -4799,16 +4812,16 @@ mod tests{
  #[test]
  fn loop_borrow_sources_remain_visible_after_break(){
   let source=r#"
-   fn main(flag:bool){
-    one:String="first";
-    two:String="second";
-    r=&one;
+   main(flag:bool) ->
+    one:String="first",
+    two:String="second",
+    r=&one,
     while flag{
      r=&two,
      break
-    }
-    moved=two;
-   }
+    },
+    moved=two
+   .
   "#;
   assert!(check(&parse(source).unwrap()).iter().any(|d|
    d.code=="MoveWhileBorrowed"));
@@ -4817,14 +4830,14 @@ mod tests{
  fn constant_short_circuit_does_not_move_unreachable_rhs_inputs(){
   for literal in ["false andalso consume(value)","true orelse consume(value)"]{
    let src=format!(
-    "fn main(){{value:String=\"hello\";ready:bool={literal};consume(value);}}");
+    "main() -> value:String=\"hello\",ready:bool={literal},consume(value).");
    let ast=parse(&src).unwrap();
    assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"),
     "RHS is unreachable: {literal}");
   }
   for literal in ["true andalso consume(value)","false orelse consume(value)"]{
    let src=format!(
-    "fn main(){{value:String=\"hello\";ready:bool={literal};consume(value);}}");
+    "main() -> value:String=\"hello\",ready:bool={literal},consume(value).");
    let ast=parse(&src).unwrap();
    assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"),
     "RHS is reachable: {literal}");
@@ -4837,8 +4850,8 @@ mod tests{
    "flag orelse ((value=\"new\")==\"new\")",
    "flag andalso (true andalso ((value=\"new\")==\"new\"))",
   ]{
-   let source=format!("fn main(flag:bool){{value:String=\"old\";
-    consume(value);ready={expression};consume(value);}}");
+   let source=format!("main(flag:bool) -> value:String=\"old\",
+    consume(value),ready={expression},consume(value).");
    let diagnostics=check(&parse(&source).unwrap());
    assert!(diagnostics.iter().any(|d|d.code=="UseAfterMove"),
     "skipped RHS cannot reinitialize value: {expression}: {diagnostics:?}");
@@ -4848,9 +4861,7 @@ mod tests{
  fn optional_short_circuit_borrow_rebinding_preserves_both_roots(){
   for operator in ["andalso","orelse"]{
    for root in ["left","right"]{
-    let source=format!("fn main(flag:bool){{
-     left:String=\"left\";right:String=\"right\";r=&left;
-     ready=flag {operator} ((r=&right)==r);consume({root});}}");
+    let source=format!("main(flag:bool) -> left:String=\"left\",right:String=\"right\",r=&left,ready=flag {operator} ((r=&right)==r),consume({root}).");
     let diagnostics=check(&parse(&source).unwrap());
     assert!(diagnostics.iter().any(|d|d.code=="MoveWhileBorrowed"),
      "either RHS path may retain {root}: {diagnostics:?}");
@@ -4863,48 +4874,47 @@ mod tests{
    "true andalso ((value=\"new\")==\"new\")",
    "false orelse ((value=\"new\")==\"new\")",
   ]{
-   let source=format!("fn main(){{value:String=\"old\";
-    consume(value);ready={expression};consume(value);}}");
+   let source=format!("main() -> value:String=\"old\",
+    consume(value),ready={expression},consume(value).");
    let diagnostics=check(&parse(&source).unwrap());
    assert!(diagnostics.is_empty(),"{expression}: {diagnostics:?}");
   }
  }
  #[test]
  fn short_circuit_join_starts_after_unconditional_lhs_effects(){
-  let source=r#"fn main(flag:bool){value:String="old";consume(value);
-   ready=((value="new")=="new") andalso flag;consume(value);}"#;
+  let source=r#"main(flag:bool) -> value:String="old",consume(value),
+   ready=((value="new")=="new") andalso flag,consume(value)."#;
   let diagnostics=check(&parse(source).unwrap());
   assert!(diagnostics.is_empty(),"{diagnostics:?}");
  }
  #[test]
  fn optional_short_circuit_rhs_moves_still_reach_following_statements(){
   for operator in ["andalso","orelse"]{
-   let source=format!("fn main(flag:bool){{value:String=\"old\";
-    ready=flag {operator} consume(value);consume(value);}}");
+   let source=format!("main(flag:bool) -> value:String=\"old\",ready=flag {operator} consume(value),consume(value).");
    assert!(check(&parse(&source).unwrap()).iter().any(|d|d.code=="UseAfterMove"));
   }
  }
  #[test]
  fn mandatory_short_circuit_borrow_rebinding_releases_previous_root(){
   for expression in ["true andalso ((r=&right)==r)","false orelse ((r=&right)==r)"]{
-   let source=format!("fn main(){{left:String=\"left\";
-    right:String=\"right\";r=&left;ready={expression};consume(left);}}");
+   let source=format!("main() -> left:String=\"left\",
+    right:String=\"right\",r=&left,ready={expression},consume(left).");
    let diagnostics=check(&parse(&source).unwrap());
    assert!(diagnostics.is_empty(),"{expression}: {diagnostics:?}");
   }
  }
  #[test]
  fn scalar_binary_expressions_remain_copy_values(){
-  let ast=parse(r#"fn main(){total=1+2;consume(total);consume(total);}"#)
+  let ast=parse(r#"main() -> total=1+2,consume(total),consume(total)."#)
    .unwrap();
   assert!(!check(&ast).iter().any(|d|d.code=="UseAfterMove"));
  }
  #[test]
  fn cannot_move_or_replace_local_while_a_live_reference_borrows_it(){
   for source in [
-   r#"fn main(){value:String="hello";r=&value;taken=value;}"#,
-   r#"fn main(){value:String="hello";r=&value;value="other";}"#,
-   r#"fn main(){value:String="hello";r=&value;value+="other";}"#,
+   r#"main() -> value:String="hello",r=&value,taken=value."#,
+   r#"main() -> value:String="hello",r=&value,value="other"."#,
+   r#"main() -> value:String="hello",r=&value,value+="other"."#,
   ]{
    let diagnostics=check(&parse(source).unwrap());
    assert!(diagnostics.iter().any(|d|matches!(d.code,
@@ -4915,12 +4925,12 @@ mod tests{
  #[test]
  fn transitive_borrow_aliases_keep_the_original_root_live(){
   let source=r#"
-   fn main(){
-    value:String="hello";
-    first=&value;
-    second=first;
-    taken=value;
-   }
+   main() ->
+    value:String="hello",
+    first=&value,
+    second=first,
+    taken=value
+   .
   "#;
   assert!(check(&parse(source).unwrap()).iter().any(|d|
    d.code=="MoveWhileBorrowed"));
@@ -4928,11 +4938,11 @@ mod tests{
  #[test]
  fn finished_inner_borrow_scope_no_longer_blocks_owner_move(){
   let source=r#"
-   fn main(){
-    value:String="hello";
-    {r=&value;}
-    taken=value;
-   }
+   main() ->
+    value:String="hello",
+    {r=&value},
+    taken=value
+   .
   "#;
   assert!(!check(&parse(source).unwrap()).iter().any(|d|
    d.code=="MoveWhileBorrowed"));
@@ -4940,13 +4950,13 @@ mod tests{
  #[test]
  fn conditional_borrow_sources_are_conservatively_unioned(){
   let source=r#"
-   fn main(flag:bool){
-    left:String="left";
-    right:String="right";
-    borrowed=&left;
-    if flag -> begin borrowed=&right; end end
-    taken=right;
-   }
+   main(flag:bool) ->
+    left:String="left",
+    right:String="right",
+    borrowed=&left,
+    if flag -> begin borrowed=&right end end,
+    taken=right
+   .
   "#;
   assert!(check(&parse(source).unwrap()).iter().any(|d|
    d.code=="MoveWhileBorrowed"),
@@ -4955,14 +4965,14 @@ mod tests{
  #[test]
  fn returning_arm_cannot_poison_live_branch_ownership(){
   let source=r#"
-   fn main(flag:bool){
-    value:String="hello";
+   main(flag:bool) ->
+    value:String="hello",
     if flag -> begin
-     print(value);
-     return;
-     end end
-    print(value);
-   }
+     print(value),
+     return
+     end end,
+    print(value)
+   .
   "#;
   assert!(!check(&parse(source).unwrap()).iter().any(|d|
    d.code=="UseAfterMove"),
@@ -4971,9 +4981,9 @@ mod tests{
  #[test]
  fn unreachable_statements_after_return_break_continue_are_not_scanned(){
   for source in [
-   r#"fn main(){value:String="hello";return;print(value);print(value);}"#,
-   r#"fn main(){value:String="hello";while true{break,print(value),print(value)}}"#,
-   r#"fn main(){value:String="hello";while true{continue,print(value),print(value)}}"#,
+   r#"main() -> value:String="hello",return,print(value),print(value)."#,
+   r#"main() -> value:String="hello",while true{break,print(value),print(value)}."#,
+   r#"main() -> value:String="hello",while true{continue,print(value),print(value)}."#,
   ]{
    assert!(!check(&parse(source).unwrap()).iter().any(|d|
     d.code=="UseAfterMove"),"{source}");
@@ -4983,16 +4993,16 @@ mod tests{
  fn break_and_continue_moves_propagate_to_loop_successor(){
   // print is read-only; an ordinary call still consumes a String.
   for source in [
-   r#"fn main(){value:String="hello";while true{consume(value),break}print(value);}"#,
-   r#"fn main(){value:String="hello";while true{consume(value),continue}print(value);}"#,
-   r#"fn main(flag:bool){value:String="hello";while true{
-       if flag -> begin consume(value);break; end; _ -> begin continue; end end
-      }print(value);}"#,
-   r#"fn main(){value:String="hello";while true{
+   r#"main() -> value:String="hello",while true{consume(value),break},print(value)."#,
+   r#"main() -> value:String="hello",while true{consume(value),continue},print(value)."#,
+   r#"main(flag:bool) -> value:String="hello",while true{
+       if flag -> begin consume(value),break end; _ -> begin continue end end
+      },print(value)."#,
+   r#"main() -> value:String="hello",while true{
        while true{consume(value),break},break
-      }print(value);}"#,
+      },print(value)."#,
   ]{
-   let source=format!("fn consume(value:String){{}}{source}");
+   let source=format!("consume(value:String) -> {{}}. {source}");
    assert!(check(&parse(&source).unwrap()).iter().any(|d|
     d.code=="UseAfterMove"),"{source}");
   }
@@ -5000,60 +5010,60 @@ mod tests{
  #[test]
  fn returning_exhaustive_match_arm_does_not_poison_following_path(){
   let source=r#"
-   fn main(flag:bool){
-    value:String="hello";
+   main(flag:bool) ->
+    value:String="hello",
     case flag of
-     true -> begin print(value);return; end;
+     true -> begin print(value),return end;
      false -> begin end
-    end
-    print(value);
-   }
+    end,
+    print(value)
+   .
   "#;
   assert!(!check(&parse(source).unwrap()).iter().any(|d|
    d.code=="UseAfterMove"));
  }
  #[test]
  fn match_branches_propagate_ownership_moves(){
-  let ast=parse("fn main(flag:bool) { value:String = \"hello\"; case flag of true -> begin print(value); end; false -> begin taken = value; end end print(value); }").unwrap();
+  let ast=parse("main(flag:bool) -> value:String = \"hello\", case flag of true -> begin print(value) end; false -> begin taken = value end end, print(value) .").unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="UseAfterMove"));
  }
  #[test]
  fn use_after_move(){
-  let ast=parse("fn main() { a:String = \"abc\"; b = a; print(a); }").unwrap();
+  let ast=parse("main() -> a:String = \"abc\", b = a, print(a) .").unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
  }
  #[test]
  fn rejects_temporaries_and_actor_state_captured_during_await(){
-  let borrowed=parse("async fn main() { a:String=\"abc\"; await write(&a); }").unwrap();
+  let borrowed=parse("async main() -> a:String=\"abc\", await write(&a) .").unwrap();
   assert!(check(&borrowed).iter().any(|e|e.code=="BorrowIntoAwait"));
-  let state=parse("async fn main() { await update(state.count); }").unwrap();
+  let state=parse("async main() -> await update(state.count) .").unwrap();
   assert!(check(&state).iter().any(|e|e.code=="ActorStateAcrossSuspend"));
  }
  #[test]
  fn borrow_across_await(){
-  let ast=parse("async fn main() { a:String = \"abc\"; r = &a; await other(); }").unwrap();
+  let ast=parse("async main() -> a:String = \"abc\", r = &a, await other() .").unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="BorrowAcrossSuspend"));
  }
  #[test]
  fn awaited_copy_results_can_be_reused_without_annotations(){
   let ast=parse(r#"
    struct Point { value:u64 }
-   async fn get()->Point{return Point{value:1};}
-   async fn option()->Option<u64>{return Some(1);}
-   async fn main(){
-    point=await get();copy=point;print_u64(point.value);
-    result=await option();second=result;third=result;
-   }
+   async get():Point -> return Point{value:1}.
+   async option():Option<u64> -> return Some(1).
+   async main() ->
+    point=await get(),copy=point,print_u64(point.value),
+    result=await option(),second=result,third=result
+   .
   "#).unwrap();
   assert!(check(&ast).is_empty());
  }
  #[test]
  fn awaited_owned_results_and_arguments_still_move(){
   for source in [
-   "async fn get()->String{\"x\"} async fn main(){text=await get();moved=text;print(text);}",
-   "async fn get()->Result<u64,String>{Ok(1)} async fn main(){result=await get();moved=result;again=result;}",
-   "async fn take(text:String)->u64{1} async fn main(){text=\"x\";result=await take(text);print(text);}",
-   "async fn main(){value=await unknown();moved=value;again=value;}",
+   "async get():String -> \"x\". async main() -> text=await get(),moved=text,print(text).",
+   "async get():Result<u64,String> -> Ok(1). async main() -> result=await get(),moved=result,again=result.",
+   "async take(text:String):u64 -> 1. async main() -> text=\"x\",result=await take(text),print(text).",
+   "async main() -> value=await unknown(),moved=value,again=value.",
   ]{
    assert!(check(&parse(source).unwrap()).iter().any(|error|error.code=="UseAfterMove"),"{source}");
   }
@@ -5061,42 +5071,42 @@ mod tests{
  #[test]
  fn awaited_containers_keep_owned_element_kinds_in_loop_analysis(){
   let ast=parse(r#"
-   async fn get()->Vec<String>{return vec_new();}
-   async fn main(flag:bool){
-    values=await get();
+   async get():Vec<String> -> return vec_new().
+   async main(flag:bool) ->
+    values=await get(),
     while flag{item=vec_remove(values,0),moved=item,print(item)}
-   }
+   .
   "#).unwrap();
   assert!(check(&ast).iter().any(|error|error.code=="UseAfterMove"));
  }
  #[test]
  fn auto_readonly_borrows_for_std_and_user_helpers(){
   let ast=parse(r#"
-   fn inspect(s:String)->u64{return len(s);}
-   fn check_prefix(s:String,p:String)->bool{return str_starts_with(s,p) andalso len(s)>0;}
-   fn main()->u64{
-    doc:String="hello";
-    a=std::json::get(doc,"a");
-    b=std::json::get(doc,"b");
-    p:String="he";
-    ok=check_prefix(doc,p);
-    n=inspect(doc)+inspect(doc)+inspect(p);
-    if ok -> begin return n; end end
-    return 0;
-   }
+   inspect(s:String):u64 -> return len(s).
+   check_prefix(s:String,p:String):bool -> return str_starts_with(s,p) andalso len(s)>0.
+   main():u64 ->
+    doc:String="hello",
+    a=std::json::get(doc,"a"),
+    b=std::json::get(doc,"b"),
+    p:String="he",
+    ok=check_prefix(doc,p),
+    n=inspect(doc)+inspect(doc)+inspect(p),
+    if ok -> begin return n end end,
+    return 0
+   .
   "#).unwrap();
   let errors=check(&ast);
   assert!(errors.is_empty(),"{errors:?}");
 
   // Consuming helpers that return or store an owned parameter still move it.
   let consuming=parse(r#"
-   fn take(s:String)->String{return s;}
-   fn main()->String{
-    s:String="hi";
-    a=take(s);
-    b=take(s);
-    return a;
-   }
+   take(s:String):String -> return s.
+   main():String ->
+    s:String="hi",
+    a=take(s),
+    b=take(s),
+    return a
+   .
   "#).unwrap();
   assert!(check(&consuming).iter().any(|e|e.code=="UseAfterMove"));
  }
@@ -5104,66 +5114,66 @@ mod tests{
  fn field_level_partial_moves_allow_disjoint_fields_and_reinit(){
   let disjoint=parse(r#"
    struct Pair{left:String,right:String}
-   fn take(s:String)->String{return s;}
-   fn main()->String{
-    p=Pair{left:"a",right:"b"};
-    a=take(p.left);
-    b=take(p.right);
-    return str_concat(a,b);
-   }
+   take(s:String):String -> return s.
+   main():String ->
+    p=Pair{left:"a",right:"b"},
+    a=take(p.left),
+    b=take(p.right),
+    return str_concat(a,b)
+   .
   "#).unwrap();
   assert!(check(&disjoint).is_empty(),"{:?}",check(&disjoint));
 
   let reinit=parse(r#"
    struct Pair{left:String,right:String}
-   fn take(s:String)->String{return s;}
-   fn take_pair(p:Pair)->String{return p.left;}
-   fn main()->String{
-    p=Pair{left:"a",right:"b"};
-    _a=take(p.left);
-    p.left="fresh";
-    return take_pair(p);
-   }
+   take(s:String):String -> return s.
+   take_pair(p:Pair):String -> return p.left.
+   main():String ->
+    p=Pair{left:"a",right:"b"},
+    _a=take(p.left),
+    p.left="fresh",
+    return take_pair(p)
+   .
   "#).unwrap();
   assert!(check(&reinit).is_empty(),"{:?}",check(&reinit));
 
   let same_field=parse(r#"
    struct Pair{left:String,right:String}
-   fn take(s:String)->String{return s;}
-   fn main()->String{
-    p=Pair{left:"a",right:"b"};
-    _a=take(p.left);
-    return take(p.left);
-   }
+   take(s:String):String -> return s.
+   main():String ->
+    p=Pair{left:"a",right:"b"},
+    _a=take(p.left),
+    return take(p.left)
+   .
   "#).unwrap();
   assert!(check(&same_field).iter().any(|e|e.code=="UseAfterMove"));
 
   let whole_after_partial=parse(r#"
    struct Pair{left:String,right:String}
-   fn take(s:String)->String{return s;}
-   fn take_pair(p:Pair)->String{return p.right;}
-   fn main()->String{
-    p=Pair{left:"a",right:"b"};
-    _a=take(p.left);
-    return take_pair(p);
-   }
+   take(s:String):String -> return s.
+   take_pair(p:Pair):String -> return p.right.
+   main():String ->
+    p=Pair{left:"a",right:"b"},
+    _a=take(p.left),
+    return take_pair(p)
+   .
   "#).unwrap();
   assert!(check(&whole_after_partial).iter().any(|e|e.code=="UseAfterMove"));
  }
  #[test]
  fn map_pattern_in_loop_does_not_move_map(){
   let ast=parse(r#"
-   fn main()->i64{
-    m:Map<String,i64>=#{"k1"=>10,"k2"=>20};
-    k="k2";
-    acc=0;
-    i=0;
+   main():i64 ->
+    m:Map<String,i64>=#{"k1"=>10,"k2"=>20},
+    k="k2",
+    acc=0,
+    i=0,
     while i<10{
      acc=acc+case m of #{k:=v}->v;_->0 end,
      i=i+1
-    }
-    return acc;
-   }
+    },
+    return acc
+   .
   "#).unwrap();
   let errors=check(&ast);
   assert!(errors.is_empty(),"{errors:?}");
@@ -5202,13 +5212,13 @@ mod tests{
   // Structural Vec<i64> -> Vec<String> collision across sibling scopes
   let vec_collision = parse(r#"
    enum VecOpt { Val(Vec<String>), Empty }
-   fn leak_elem(p: VecOpt, flag: bool) -> String {
-       if flag -> begin x: Vec<i64> = vec_new(); _ = len(x); end; _ -> begin end end
+   leak_elem(p: VecOpt, flag: bool): String ->
+       if flag -> begin x: Vec<i64> = vec_new(), _ = len(x) end; _ -> begin end end,
        return case p of
            VecOpt::Val(x) -> x[0];
            VecOpt::Empty -> ""
-       end;
-   }
+       end
+   .
   "#).unwrap();
   let ro_vec = infer_readonly_params(&vec_collision);
   assert_eq!(ro_vec.get("leak_elem"), Some(&vec![false, false]));
@@ -5219,24 +5229,24 @@ mod tests{
   // Expression-position `(x = s)` new variable binding cannot be moved twice,
   // and consuming `y = (x = s)` marks `x` moved so `x` and `y` cannot alias unmoved.
   let dbl_move = parse(r#"
-   fn take(s: String) {}
-   fn main() {
-       s: String = "hello";
-       _ = (x = s);
-       take(x);
-       take(x);
-   }
+   take(s: String) -> {}.
+   main() ->
+       s: String = "hello",
+       _ = (x = s),
+       take(x),
+       take(x)
+   .
   "#).unwrap();
   assert!(check(&dbl_move).iter().any(|e| e.code == "UseAfterMove"));
 
   let consume_assign = parse(r#"
-   fn take(s: String) {}
-   fn main() {
-       s: String = "hello";
-       y = (x = s);
-       take(x);
-       take(y);
-   }
+   take(s: String) -> {}.
+   main() ->
+       s: String = "hello",
+       y = (x = s),
+       take(x),
+       take(y)
+   .
   "#).unwrap();
   assert!(check(&consume_assign).iter().any(|e| e.code == "UseAfterMove"));
 
@@ -5254,17 +5264,16 @@ mod tests{
  fn non_converging_65_hop_loop_alias_chain_fails_closed_and_shadowed_match_restores_initial() {
   // Build a 66-hop reverse local assignment chain inside a `while` loop (`v66 = v65; ...; v1 = p`)
   // requiring > 64 iterations to reach `v66`, verifying fail-closed `readonly = false`.
-  let mut body = String::from("fn deep_leak(p: String, n: i64) -> String {
-");
-  for i in 1..=66 {
-   body.push_str(&format!("    v{i}: String = \"\";\n"));
-  }
-  body.push_str("    i: i64 = 0;\n    while i < n {\n");
-  for i in (2..=66).rev() {
-   body.push_str(&format!("        v{i} = v{},\n", i - 1));
-  }
-  body.push_str("        v1 = p,\n        i = i + 1\n    }\n    return v66;\n}\n");
-  let ast = parse(&body).unwrap();
+  let mut body = String::from("deep_leak(p: String, n: i64): String ->\n");
+   for i in 1..=66 {
+    body.push_str(&format!("    v{i}: String = \"\",\n"));
+   }
+   body.push_str("    i: i64 = 0,\n    while i < n {\n");
+   for i in (2..=66).rev() {
+    body.push_str(&format!("        v{i} = v{},\n", i - 1));
+   }
+   body.push_str("        v1 = p,\n        i = i + 1\n    },\n    return v66.\n");
+   let ast = parse(&body).unwrap();
   let ro = infer_readonly_params(&ast);
   assert_eq!(
    ro.get("deep_leak"),
@@ -5274,16 +5283,16 @@ mod tests{
 
   // `scan_match_with_mode` shadowing outer moved binding `x` in `Some(x)` must restore outer `x.moved == true`
   let shadow_ast = parse(r#"
-   fn take(s: String) {}
-   fn main(opt: Option<String>) {
-       x: String = "outer";
-       take(x);
+   take(s: String) -> {}.
+   main(opt: Option<String>) ->
+       x: String = "outer",
+       take(x),
        case opt of
-           Some(x) -> begin print(x); end;
+           Some(x) -> begin print(x) end;
            None -> begin end
-       end
-       print(x);
-   }
+       end,
+       print(x)
+   .
   "#).unwrap();
   let diags = check(&shadow_ast);
   assert!(

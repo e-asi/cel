@@ -1,4 +1,4 @@
-module service.shared_values;
+module service.shared_values.
 export [ValueCell, store/1, snapshot/1, overwrite/2, swap_value/2, close_value/1, reader/1, map_payload/2].
 
 actor ValueCell<T> {

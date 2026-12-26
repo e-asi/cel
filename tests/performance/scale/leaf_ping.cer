@@ -1,9 +1,9 @@
 //! Minimal leaf actor for directory cumulative spawn/stop benchmark.
 
 actor Leaf {
-    state { v: u64 = 0; }
-    on Ping(x: u64) -> u64 {
-        state.v = x;
-        return state.v;
-    }
+    state { v: u64 = 0 }
+    Ping(x: u64): u64 ->
+        state.v = x,
+        return state.v
+    .
 }

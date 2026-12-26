@@ -1,9 +1,9 @@
 //! QUIC / HTTP/3 流式服务模板：基于 `std/http3` 的多流回环监听 + TLS 证书加载 + 流帧路由。
 module quic_server.
-import http3;
-import fs;
-import binary;
-import os;
+import http3.
+import fs.
+import binary.
+import os.
 export [main/0, route_stream/2, run_quic_loopback/3].
 
 /// 纯函数流路由：区分流式数据上传与健康探针。
@@ -14,38 +14,38 @@ route_stream(uri: String, payload: String): {u64, String} ->
     end.
 
 actor QuicEndpoint {
-    on ServeOnce(listener: u64) -> Result<String, String> {
-        session = http3:accept_timeout(listener, 5000)?;
-        req = http3:accept_request_timeout(session, 5000)?;
-        parts = http3:read_request_timeout(req, 5000)?;
-        uri = binary:to_utf8(parts[1])?;
-        body = binary:to_utf8(parts[2])?;
-        {status, reply_body} = route_stream(uri, body);
-        hdrs: Vec<Binary> = vec:new();
-        _ = http3:respond(req, status, hdrs, binary:from_utf8(reply_body))?;
-        _ = http3:close(session);
-        return Ok("served");
-    }
+    ServeOnce(listener: u64): Result<String, String> ->
+        session = http3:accept_timeout(listener, 5000)?,
+        req = http3:accept_request_timeout(session, 5000)?,
+        parts = http3:read_request_timeout(req, 5000)?,
+        uri = binary:to_utf8(parts[1])?,
+        body = binary:to_utf8(parts[2])?,
+        {status, reply_body} = route_stream(uri, body),
+        hdrs: Vec<Binary> = vec:new(),
+        _ = http3:respond(req, status, hdrs, binary:from_utf8(reply_body))?,
+        _ = http3:close(session),
+        return Ok("served")
+    .
 }
 
 /// 真实 HTTP/3 over QUIC 客户端 + 服务端端到端流式验证（需 `--allow-io --io-root <cert_dir>`）。
-async fn run_quic_loopback(ca_file: String, cert_file: String, key_file: String) -> Result<String, String> {
-    ca_pem = fs:read_text(ca_file)?;
-    cert_pem = fs:read_text(cert_file)?;
-    key_pem = fs:read_text(key_file)?;
-    listener = http3:listen("127.0.0.1:0", cert_pem, key_pem)?;
-    addr = http3:local_addr(listener)?;
-    ep: ActorRef<QuicEndpoint> = await spawn(QuicEndpoint);
-    _ = try_request(ep, QuicEndpoint::ServeOnce(listener))?;
-    client = http3:connect_timeout(addr, "localhost", ca_pem, 5000)?;
-    hdrs: Vec<Binary> = vec:new();
-    resp = http3:send_request_timeout(client, "POST", "https://localhost/stream", hdrs, <<"ping-quic">>, 5000)?;
-    status_txt = binary:to_utf8(resp[0])?;
-    body_txt = binary:to_utf8(resp[1])?;
-    _ = http3:close(client);
-    _ = http3:close(listener);
-    return Ok("status=${status_txt},body=${body_txt}");
-}
+async run_quic_loopback(ca_file: String, cert_file: String, key_file: String): Result<String, String> ->
+    ca_pem = fs:read_text(ca_file)?,
+    cert_pem = fs:read_text(cert_file)?,
+    key_pem = fs:read_text(key_file)?,
+    listener = http3:listen("127.0.0.1:0", cert_pem, key_pem)?,
+    addr = http3:local_addr(listener)?,
+    ep: ActorRef<QuicEndpoint> = await spawn(QuicEndpoint),
+    _ = try_request(ep, QuicEndpoint::ServeOnce(listener))?,
+    client = http3:connect_timeout(addr, "localhost", ca_pem, 5000)?,
+    hdrs: Vec<Binary> = vec:new(),
+    resp = http3:send_request_timeout(client, "POST", "https://localhost/stream", hdrs, <<"ping-quic">>, 5000)?,
+    status_txt = binary:to_utf8(resp[0])?,
+    body_txt = binary:to_utf8(resp[1])?,
+    _ = http3:close(client),
+    _ = http3:close(listener),
+    return Ok("status=${status_txt},body=${body_txt}")
+.
 
 async main(): Result<String, String> ->
     args = os:args(),

@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_slow_consumer_backpressure(): Result<bool, String> ->
     {fast_del, slow_drop} = await chat_hub:run_broadcast_demo(),

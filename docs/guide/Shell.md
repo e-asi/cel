@@ -57,7 +57,7 @@
 | 输入 | 行为 |
 | --- | --- |
 | `n = 21.`、`n: i64 = 21.` | 首次为后续提交建立绑定，已有 `n` 时按原类型更新 |
-| `const LIMIT: u8 = 42;` | 保存编译期常量，作为独立声明提交 |
+| `const LIMIT: u8 = 42.` | 保存编译期常量，作为独立声明提交 |
 | `{n, ok} = {42, true}.` | 解构元组并保存成员绑定 |
 | `Some({n, ok}) = Some({42, true}).` | 匹配变体与元组，成功后保存新名字并更新已有名字 |
 | `tag: atom = 'ready'.` | 保存类型为 `atom` 的原子 |
@@ -87,7 +87,7 @@
 具名函数省略返回类型等同于写 `: void`。匿名函数 `fn (x) -> x * 2 end` 可用 `Fn<i64, i64>` 等上下文推断类型。无返回值的提交在 `shell --check` 中显示 `checked: void`。执行时的 JSON 报告包含 `"resultType":"void"` 和 `"result":{"type":"void","value":null}`。
 
 ```text
-1> const ANSWER: u8 = 40 + 2;
+1> const ANSWER: u8 = 40 + 2.
 2> {n, ready} = {ANSWER, true}.
 3> {n, ready}.
 {42, true}
@@ -128,7 +128,7 @@ c'λ'
 
 JSON 用字符串记录 `i128`、`u128` 的十进制值，字符用单标量字符串表示。原子键仍按 `{"atom":"ready"}` 编码。[整数位宽](../language/语言参考.md#整数位宽) · [字符](../language/语言参考.md#字符)
 
-随包标准库可以直接用 `load("decimal")` 加载，然后输入 `decimal:parse("0.10")`。集合模块也可以用 `load("queue")` 加载。源码中的 `import queue;` 在单文件 `run` 和多文件 `run-project` 中解析到同一随包模块。[模块与 API](../../stdlib/README.md)
+随包标准库可以直接用 `load("decimal")` 加载，然后输入 `decimal:parse("0.10")`。集合模块也可以用 `load("queue")` 加载。源码中的 `import queue.` 在单文件 `run` 和多文件 `run-project` 中解析到同一随包模块。[模块与 API](../../stdlib/README.md)
 
 数组、Vec、Slice 和 List 用同样的方括号模式。以下会话先从数组取出首元素和 Slice 尾部，再用 `case` 匹配 Vec。
 
@@ -281,8 +281,8 @@ true
 类型别名声明以 `;` 结束，再输入 Shell 的句点提交。后续提交可以在类型标注里引用它。泛型别名使用时给出类型实参。
 
 ```text
-1> type Id = u64;.
-2> type Items<T> = Vec<T>;.
+1> type Id = u64.
+2> type Items<T> = Vec<T>.
 3> ids: Items<Id> = vec_new().
 4> vec_push(ids, 42).
 5> ids[0].

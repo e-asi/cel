@@ -94,10 +94,10 @@ update<K, V>(m: Map<K, V>, key: K, value: V): Result<Map<K, V>, String> ->
 /// 对已有值原地应用回调，缺键时返回 `Err`。
 update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String> ->
     case maps:get(m, key) of
-        Some(old) -> {
-            maps:put(m, key, f(old));
+        Some(old) -> begin
+            maps:put(m, key, f(old)),
             Ok(m)
-        };
+        end;
         None -> Err("missing map key")
     end.
 

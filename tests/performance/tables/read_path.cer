@@ -1,58 +1,58 @@
-fn fill(t:u64,a:u64,b:u64)->Result<u64,String>{
-    i:u64=a;
+fill(t:u64,a:u64,b:u64):Result<u64,String> ->
+    i:u64=a,
     while i<b {
         k=<<i:64/big>>,
         assert(table:put(t,clone(k),k)?),
         i+=1
-    }
-    return Ok(i-a);
-}
-fn prepared_get(t:u64,keys:Vec<Binary>)->Result<u64,String>{
-    i:u64=0;
+    },
+    return Ok(i-a)
+.
+prepared_get(t:u64,keys:Vec<Binary>):Result<u64,String> ->
+    i:u64=0,
     while i<len(keys) {
         hit=case table:get(t,clone(keys[i]))? of Some(_) -> true; None -> false end,
         assert(hit),
         i+=1
-    }
-    return Ok(i);
-}
-fn get(t:u64,a:u64,b:u64,delta:u64)->Result<u64,String>{
-    i:u64=a;
+    },
+    return Ok(i)
+.
+get(t:u64,a:u64,b:u64,delta:u64):Result<u64,String> ->
+    i:u64=a,
     while i<b {
         k=<<i:64/big>>,
         case table:get(t,k)? of
-            Some(v) -> begin <<word:64/big>> = v; assert(word==i+delta); end;
-            None -> begin return Err("missing"); end
+            Some(v) -> begin <<word:64/big>> = v, assert(word==i+delta) end;
+            None -> begin return Err("missing") end
         end,
         i+=1
-    }
-    return Ok(i-a);
-}
-fn update(t:u64,a:u64,b:u64)->Result<u64,String>{
-    i:u64=a;
+    },
+    return Ok(i-a)
+.
+update(t:u64,a:u64,b:u64):Result<u64,String> ->
+    i:u64=a,
     while i<b {
         j=i+16777217,
         assert(table:put(t,<<i:64/big>>,<<j:64/big>>)?),
         i+=1
-    }
-    return Ok(i-a);
-}
+    },
+    return Ok(i-a)
+.
 actor Rows {
-    on Open()->u64 { return case table:new() of Ok(t)->t; Err(_)->0 end; }
-    on Size(t:u64)->u64 { return case table:size(t) of Ok(n)->n; Err(_)->0 end; }
-    on Fill(t:u64,a:u64,b:u64)->u64 { return case fill(t,a,b) of Ok(n)->n; Err(_)->0 end; }
-    on Ping()->u64 { return 1; }
-    on Codec(a:u64,b:u64)->u64 {
-        i:u64=a;
+    Open():u64 -> return case table:new() of Ok(t)->t; Err(_)->0 end .
+    Size(t:u64):u64 -> return case table:size(t) of Ok(n)->n; Err(_)->0 end .
+    Fill(t:u64,a:u64,b:u64):u64 -> return case fill(t,a,b) of Ok(n)->n; Err(_)->0 end .
+    Ping():u64 -> return 1 .
+    Codec(a:u64,b:u64):u64 ->
+        i:u64=a,
         while i<b {
             k=<<i:64/big>>,
             <<word:64/big>> = k,
             assert(word==i),
             i+=1
-        }
-        return i-a;
-    }
-    on PreparedGet(t:u64,keys:Vec<Binary>)->u64 { return case prepared_get(t,keys) of Ok(n)->n; Err(_)->0 end; }
-    on Get(t:u64,a:u64,b:u64,delta:u64)->u64 { return case get(t,a,b,delta) of Ok(n)->n; Err(_)->0 end; }
-    on Update(t:u64,a:u64,b:u64)->u64 { return case update(t,a,b) of Ok(n)->n; Err(_)->0 end; }
+        },
+        return i-a
+    .
+    PreparedGet(t:u64,keys:Vec<Binary>):u64 -> return case prepared_get(t,keys) of Ok(n)->n; Err(_)->0 end .
+    Get(t:u64,a:u64,b:u64,delta:u64):u64 -> return case get(t,a,b,delta) of Ok(n)->n; Err(_)->0 end .
+    Update(t:u64,a:u64,b:u64):u64 -> return case update(t,a,b) of Ok(n)->n; Err(_)->0 end .
 }

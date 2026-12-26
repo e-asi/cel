@@ -153,7 +153,7 @@ mod tests {
     #[test]
     fn internal_boundaries_can_carry_arguments_beyond_the_shell_binding_limit() {
         let parameters = (0..65).map(|index| format!("value{index}:i64")).collect::<Vec<_>>().join(",");
-        let ast = celc_parser::parse(&format!("fn entry({parameters}) {{}}" )).unwrap();
+        let ast = celc_parser::parse(&format!("entry({parameters}) -> {{}}.")).unwrap();
         let Item::Function(function) = &ast.items[0] else { panic!("expected entry"); };
         let plan = lower(&ast, "entry", &function.params).unwrap();
         assert_eq!(plan.bindings.len(), 65);
@@ -164,7 +164,7 @@ mod tests {
     fn sixty_four_bindings_and_large_slice_have_no_combined_layout() {
         let mut parameters = vec!["slice:[i64]".to_owned()];
         parameters.extend((0..63).map(|index| format!("value{index}:i64")));
-        let source = format!("fn entry({})->i64 {{ value0 }}", parameters.join(","));
+        let source = format!("entry({}):i64 -> value0.", parameters.join(","));
         let ast = celc_parser::parse(&source).unwrap();
         let Item::Function(function) = &ast.items[0] else { panic!("expected entry"); };
         let plan = lower(&ast, "entry", &function.params).unwrap();
@@ -183,14 +183,14 @@ mod tests {
 
     #[test]
     fn reply_and_multiple_retained_bindings_may_alias_one_register() {
-        let ast = celc_parser::parse("fn entry()->i64 { first:i64=7; second:i64=first; first }").unwrap();
+        let ast = celc_parser::parse("entry():i64 -> first:i64=7, second:i64=first, first .").unwrap();
         let plan = lower(&ast, "entry", &[parameter("first", "i64"), parameter("second", "i64")]).unwrap();
         let site = &plan.returns[0];
         let Some(Exit::Return(reply)) = plan.functions[0].blocks[site.block.0].exit else { panic!("expected reply"); };
         assert_eq!(site.values, vec![reply, reply]);
         verify(&plan).unwrap();
 
-        let ast = celc_parser::parse("fn entry(saved:i64) {}").unwrap();
+        let ast = celc_parser::parse("entry(saved:i64) -> {}.").unwrap();
         let plan = lower(&ast, "entry", &[parameter("saved", "i64")]).unwrap();
         assert_eq!(plan.functions[0].signature.result, None);
         assert_eq!(plan.returns[0].values, vec![Reg(0)]);
@@ -255,7 +255,7 @@ mod tests {
             }],
         });
         assert!(verify(&plan).is_err());
-        let ast = celc_parser::parse("fn entry(value:i64)->i64 { entry(value) }").unwrap();
+        let ast = celc_parser::parse("entry(value:i64):i64 -> entry(value) .").unwrap();
         assert!(lower(&ast, "entry", &[parameter("value", "i64")]).is_err());
     }
 }

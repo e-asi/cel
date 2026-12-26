@@ -1,4 +1,4 @@
-module protocol.versioned;
+module protocol.versioned.
 export [Versioned, Lookup, versioned/2].
 
 struct Versioned<T>{value:T,revision:u64}

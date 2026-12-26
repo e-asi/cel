@@ -6562,7 +6562,7 @@ mod direct_cancel_tests{
 
  #[test]
  fn direct_sends_keep_waking_a_draining_actor(){
-  let source="actor Counter{state{total:u64=0;} on Add(n:u64){state.total+=n;}}";
+  let source="actor Counter{state{total:u64=0} Add(n:u64) -> state.total+=n.}";
   let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let catalog=Arc::new(crate::local_actor::Catalog::compile(&ast,Arc::new(CodeImage::new(1,[0;32],1,()))).unwrap());
   let mut vm=Vm::new(3,16).unwrap();
@@ -6590,7 +6590,7 @@ mod direct_cancel_tests{
 
  #[test]
  fn direct_cancel_retires_parked_turn_and_queued_call_without_target_lock(){
-  let source="actor Worker{on Hold()->u64{std::process::wait_shutdown();return 1;}on Work(n:u64)->u64{return n;}}";
+  let source="actor Worker{Hold():u64 -> std::process::wait_shutdown(), return 1. Work(n:u64):u64 -> return n.}";
   let ast=celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let catalog=Arc::new(crate::local_actor::Catalog::compile(&ast,Arc::new(CodeImage::new(1,[0;32],1,()))).unwrap());
   let mut vm=Vm::new(1,32).unwrap();
@@ -6758,7 +6758,7 @@ mod concurrent_request_tests {
   const SENDERS: usize = 16;
   const CALLS: usize = 128;
   const STRIDE: u64 = (SENDERS * CALLS) as u64;
-  let source = "actor Counter { state { n:u64=0; } on Add(tag:u64)->u64 { state.n+=1; return state.n*2048+tag; } }";
+  let source = "actor Counter { state { n:u64=0 } Add(tag:u64):u64 -> state.n+=1, return state.n*2048+tag . }";
   let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let image = Arc::new(CodeImage::new(1,[1;32],1,()));
   let catalog = Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());
@@ -6830,7 +6830,7 @@ mod concurrent_request_tests {
 
  #[test]
  fn scoped_registry_tracks_parents_and_reap_cursor_wraps_cleanly(){
-  let source = "actor Worker { state { n:u64=0; } on Ping()->u64 { return state.n; } }";
+  let source = "actor Worker { state { n:u64=0 } Ping():u64 -> return state.n . }";
   let ast = celc_actor::local_actor::prepare(&celc_parser::parse(source).unwrap()).unwrap();
   let image = Arc::new(CodeImage::new(1,[2;32],1,()));
   let catalog = Arc::new(Catalog::compile(&ast,Arc::clone(&image)).unwrap());

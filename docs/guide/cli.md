@@ -88,6 +88,7 @@ cel serve-node FILE.cer --actor NAME --node NAME@HOST --accept PEER@HOST --cooki
 | --- | --- |
 | `--json` | `run`、`eval`、`run-project` 输出单个报告。Shell 分行输出事件。`serve` 与 `serve-node` 自带 NDJSON。 |
 | `--check` | 检查入口的链接、类型、效果或执行计划。全项目检查用 `cel check DIR`。 |
+| `--warn-unused` | 在 `check`、`run`、`compile`、`test` 中开启未读取局部变量告警 `W_UNUSED_VAR`（含外层相近变量拼写提示）；不开启时仍默认在编译期剥离未使用的纯数据构造语句。 |
 | `--stdin`、`--program`、`--batch`、`--async` | [eval](#eval) 的输入与执行模式。 |
 | `--actor NAME`、`--handler NAME_OR_ID`、`--arg CONSTANT` | `run` 或 `eval --program` 的单次 Actor 选择。常驻命令只用 `--actor` 选 Actor。 |
 | `--request 'Handler(constants)'` | 只对 `serve --check` 生效，可重复。 |

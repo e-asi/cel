@@ -29,31 +29,31 @@ fn c8_owned_cells_reclaim_on_return_and_reuse_slots_across_rounds() {
     let source = r#"
 struct ONode { value: u64, next: Owned<OChain> }
 enum OChain { End, Link(ONode) }
-fn build(n: u64) -> Result<OChain, String> {
-    if n == 0 -> begin return Ok(OChain::End); end end
-    tail: OChain = build(n - 1)?;
-    saved: Owned<OChain> = own_new(tail)?;
-    return Ok(OChain::Link(ONode { value: n, next: saved }));
-}
-fn sum(chain: OChain) -> Result<u64, String> {
+build(n: u64): Result<OChain, String> ->
+    if n == 0 -> begin return Ok(OChain::End) end end,
+    tail: OChain = build(n - 1)?,
+    saved: Owned<OChain> = own_new(tail)?,
+    return Ok(OChain::Link(ONode { value: n, next: saved }))
+.
+sum(chain: OChain): Result<u64, String> ->
     case chain of
         OChain::End -> Ok(0);
         OChain::Link(node) -> begin
-            tail: OChain = own_unbox(node.next)?;
-            return Ok(node.value + sum(tail)?);
+            tail: OChain = own_unbox(node.next)?,
+            return Ok(node.value + sum(tail)?)
         end
     end
-}
-fn main() -> Result<u64, String> {
-    total: u64 = 0;
-    i: u64 = 0;
+.
+main(): Result<u64, String> ->
+    total: u64 = 0,
+    i: u64 = 0,
     while i < 40 {
         c = build(32)?,
         total += sum(c)?,
         i += 1
-    }
-    return Ok(total);
-}
+    },
+    return Ok(total)
+.
 "#;
     let before = heap_codec::owned_stats();
     let e = run_with_slab(
@@ -89,12 +89,12 @@ fn main() -> Result<u64, String> {
 fn c8_owned_cells_reclaim_on_error_and_suspended_deadline() {
     let _slab = SLAB.lock().unwrap_or_else(|poison| poison.into_inner());
     let err_source = r#"
-fn main() -> Result<u64, String> {
-    a: Owned<u64> = own_new(11)?;
-    b: Owned<u64> = own_new(22)?;
-    assert(false);
-    return Ok(own_unbox(a)? + own_unbox(b)?);
-}
+main(): Result<u64, String> ->
+    a: Owned<u64> = own_new(11)?,
+    b: Owned<u64> = own_new(22)?,
+    assert(false),
+    return Ok(own_unbox(a)? + own_unbox(b)?)
+.
 "#;
     let before = heap_codec::owned_stats();
     let e = run_with_slab(err_source, Options::default());
@@ -110,24 +110,24 @@ fn main() -> Result<u64, String> {
     // Suspended resident Actor turn that expires while holding Owned<u64> in its continuation.
     let actor_source = r#"
 actor Holder {
-    state { saved: Option<Owned<u64>> = None; }
-    on Put(v: u64) -> Result<u64, String> {
-        cell: Owned<u64> = own_new(v)?;
-        state.saved = Some(cell);
-        return Ok(v);
-    }
-    on Get() -> Result<u64, String> {
+    state { saved: Option<Owned<u64>> = None }
+    Put(v: u64): Result<u64, String> ->
+        cell: Owned<u64> = own_new(v)?,
+        state.saved = Some(cell),
+        return Ok(v)
+    .
+    Get(): Result<u64, String> ->
         case clone(state.saved) of
-            Some(cell) -> begin return own_unbox(cell); end;
-            None -> begin return Err("empty"); end
+            Some(cell) -> begin return own_unbox(cell) end;
+            None -> begin return Err("empty") end
         end
-    }
-    on Clear() -> bool { state.saved = None; return true; }
-    on Expire() -> Result<u64, String> {
-        temp: Owned<u64> = own_new(99)?;
-        std::time::sleep_ms(1000);
-        return own_unbox(temp);
-    }
+    .
+    Clear(): bool -> state.saved = None, return true .
+    Expire(): Result<u64, String> ->
+        temp: Owned<u64> = own_new(99)?,
+        std::time::sleep_ms(1000),
+        return own_unbox(temp)
+    .
 }
 "#;
     let before_actor = heap_codec::owned_stats();
@@ -191,34 +191,34 @@ fn vm04_lazy_heap_reclaims_on_return_and_matches_wire_equality() {
 struct ChainNode { value: u64, next: Heap<Chain> }
 enum Chain { End, Link(ChainNode) }
 
-fn build(n: u64) -> Result<Heap<Chain>, String> {
-    acc: Heap<Chain> = heap_new(Chain::End)?;
-    i: u64 = 1;
+build(n: u64): Result<Heap<Chain>, String> ->
+    acc: Heap<Chain> = heap_new(Chain::End)?,
+    i: u64 = 1,
     while i <= n {
         acc = heap_new(Chain::Link(ChainNode { value: i, next: acc }))?,
         i = i + 1
-    }
-    return Ok(acc);
-}
+    },
+    return Ok(acc)
+.
 
-fn sum_chain(start: Heap<Chain>) -> Result<u64, String> {
+sum_chain(start: Heap<Chain>): Result<u64, String> ->
     case heap_unbox(start)? of
         Chain::End -> Ok(0);
         Chain::Link(node) -> begin
-            v: u64 = node.value;
-            rest: u64 = sum_chain(node.next)?;
+            v: u64 = node.value,
+            rest: u64 = sum_chain(node.next)?,
             Ok(v + rest)
         end
     end
-}
+.
 
-fn main() -> Result<u64, String> {
-    c1: Heap<Chain> = build(64)?;
-    c2: Heap<Chain> = build(64)?;
-    s1: u64 = sum_chain(c1)?;
-    s2: u64 = sum_chain(c2)?;
-    return Ok(s1 + s2);
-}
+main(): Result<u64, String> ->
+    c1: Heap<Chain> = build(64)?,
+    c2: Heap<Chain> = build(64)?,
+    s1: u64 = sum_chain(c1)?,
+    s2: u64 = sum_chain(c2)?,
+    return Ok(s1 + s2)
+.
 "#;
     let before = heap_codec::owned_stats();
     let result = run_with_slab(source, Options::default());

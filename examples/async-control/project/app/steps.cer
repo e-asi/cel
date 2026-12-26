@@ -1,4 +1,4 @@
-module app.steps;
+module app.steps.
 
 advance(value:i64): i64 ->
     if value<0  ->  return value  end,

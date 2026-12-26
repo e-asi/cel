@@ -1,4 +1,4 @@
-module examples.matching;
+module examples.matching.
 
 // A scalar case in a function that returns a tagged value.
 // Integer matches require an exhaustive '_' arm; bool matches

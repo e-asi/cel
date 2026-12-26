@@ -593,8 +593,11 @@ impl State{
    Expr::Record{name,fields}=>self.record_type(name,fields,locals,None).and_then(|t|type_name(&t).ok()),
    Expr::Array(values)=>{
     let element=self.infer(values.first()?,locals)?;
-    values.iter().all(|v|self.infer(v,locals).as_ref()==Some(&element))
-     .then(||format!("Array<{element};{}>",values.len()))
+    if !values.iter().all(|v|self.infer(v,locals).as_ref()==Some(&element)){return None;}
+    let is_copy=concrete(&element).ok().and_then(|ty|
+     super::sum_layout::ValueShape::parse_with_defs(&callable_placeholder(&ty),&self.types).ok()
+    ).is_some_and(|shape|shape.is_copy_value());
+    Some(if is_copy{format!("Array<{element};{}>",values.len())}else{format!("Vec<{element}>")})
    },
    Expr::MapLiteral(values)=>{
     let (key,value)=values.first()?;Some(format!("Map<{},{}>",self.infer(key,locals)?,self.infer(value,locals)?))
@@ -632,7 +635,10 @@ impl State{
      if !matches!(family.name.as_str(),"Option"|"Result"){return None;}
      family.arguments.first().and_then(|payload|type_name(payload).ok())
     }
-    other=>celc_parser::narrow::checked_cast_target(other).map(|t|format!("Option<{t}>"))
+    other=>{
+     if let Some(t)=celc_parser::narrow::typed_int_literal_target(other){return Some(t.to_owned());}
+     celc_parser::narrow::checked_cast_target(other).map(|t|format!("Option<{t}>"))
+    }
    },
    Expr::Binary{operator,left,right}=>match operator.as_str(){
     "=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"=>Some("bool".into()),
@@ -804,6 +810,11 @@ impl State{
   }
   match (expr,family.name.as_str(),family.arguments.as_slice()){
    (Expr::Array(values),"Array",[element,length]) if length.name.parse::<usize>().ok()==Some(values.len())=>{
+    let element=type_name(element).ok()?;
+    return values.iter().all(|value|self.infer_argument(value,locals,Some(&element)).as_deref()==Some(element.as_str()))
+     .then(||expected.to_owned());
+   }
+   (Expr::Array(values),"Vec",[element])=>{
     let element=type_name(element).ok()?;
     return values.iter().all(|value|self.infer_argument(value,locals,Some(&element)).as_deref()==Some(element.as_str()))
      .then(||expected.to_owned());
@@ -1063,6 +1074,7 @@ impl State{
     }
     Expr::Unary{operator:operator.clone(),operand:Box::new(self.expr(operand,locals,hint.as_deref())?)}
    },
+   Expr::Unary{operator,..} if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>expr.clone(),
    Expr::Unary{operator,operand} if celc_parser::list_patterns::pack_word_endian(operator).is_some()=>Expr::Unary{
     operator:operator.clone(),operand:Box::new(self.expr(operand,locals,None)?)
    },
@@ -1133,6 +1145,16 @@ impl State{
      let empty=Expr::Variable(format!("{LINKED_LIST}::Empty"));
      let list=values.iter().rev().cloned().fold(empty,|tail,head|list_patterns::prepend(LINKED_BUILD,head,tail));
      return self.expr(&list,locals,Some(expected));
+    }
+    if let Some(vec_elem)=expected.and_then(|t|concrete(t).ok())
+     .filter(|t|t.name=="Vec"&&t.arguments.len()==1).and_then(|t|t.arguments.first().cloned())
+    {
+     let elem_name=type_name(&vec_elem)?;
+     if values.is_empty(){
+      return Ok(Expr::Call{callee:Box::new(Expr::Variable("vec_new".into())),arguments:vec![]});
+     }
+     let rewritten=values.iter().map(|v|self.expr(v,locals,Some(&elem_name))).collect::<Result<Vec<_>>>()?;
+     return Ok(Expr::Call{callee:Box::new(Expr::Variable("vec_from".into())),arguments:vec![Expr::Array(rewritten)]});
     }
     let element=expected.and_then(|t|concrete(t).ok())
      .filter(|t|t.name=="Array").and_then(|t|t.arguments.first().cloned())
@@ -1583,7 +1605,12 @@ fn builtin_inherent_return(receiver:&str,name:&str)->Option<String>{
 }
 pub fn specialize(program:&Program)->Result<Program>{
  celc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;
- let result=if nominal::needed(program){nominal::prepare(program)?}else{specialize_inner(program)?};
+ let normalized=celc_parser::local_infer::normalize_program(program);
+ let program=normalized.as_ref().unwrap_or(program);
+ let mut result=if nominal::needed(program){nominal::prepare(program)?}else{specialize_inner(program)?};
+ if let Some(after)=celc_parser::local_infer::normalize_program(&result){
+  result=if nominal::needed(&after){nominal::prepare(&after)?}else{after};
+ }
  celc_parser::ast_budget::validate_program(&result).map_err(|e|Error(e.message))?;
  Ok(result)
 }
@@ -1744,11 +1771,11 @@ fn specialize_inner(program:&Program)->Result<Program>{
 mod tests{
  #[test]
  fn async_generic_instances_preserve_suspension_flags_bounds_and_reuse(){
-  let program=celc_parser::parse("async fn echo<T>(value:T)->T{return value;} async fn forward<T>(value:T)->T{return await echo(value);} async fn main()->String{a=await forward(\"kept\");b=await echo(\"second\");return a;}").unwrap();
+  let program=celc_parser::parse("async echo<T>(value:T):T -> return value. async forward<T>(value:T):T -> return await echo(value). async main():String -> a=await forward(\"kept\"),b=await echo(\"second\"),return a.").unwrap();
   let output=specialize(&program).unwrap();
   let instances=output.items.iter().filter_map(|item|match item{Item::Function(function) if function.name.starts_with(PREFIX)=>Some(function),_=>None}).collect::<Vec<_>>();
   assert_eq!(instances.len(),2);assert!(instances.iter().all(|function|function.is_async&&function.type_params.is_empty()));
-  for invalid in ["async fn integer<T:Integer>(value:T)->T{return value;} async fn main()->bool{return await integer(true);}","async fn free<T>()->T{return free();} async fn main(){await free();}"]{
+  for invalid in ["async integer<T:Integer>(value:T):T -> return value. async main():bool -> return await integer(true).","async free<T>():T -> return free(). async main() -> await free()."]{
    assert!(specialize(&celc_parser::parse(invalid).unwrap()).is_err());
   }
  }
@@ -1757,12 +1784,12 @@ mod tests{
  #[test]
  fn scalar_generics_keep_array_lengths_slice_elements_and_literal_context(){
   let program=parse(r#"
-   fn id<T>(value:T)->T{value}
-   fn first<T>(values:[T;2])->T{values[0]}
-   fn head<T>(values:[T])->T{values[0]}
-   fn make()->[u64;2]{[id(7),id(9)]}
-   fn read(values:[u64])->u64{head(values)}
-   fn value()->u64{first(make())}
+   id<T>(value:T):T -> value.
+   first<T>(values:[T;2]):T -> values[0].
+   head<T>(values:[T]):T -> values[0].
+   make():[u64;2] -> [id(7),id(9)].
+   read(values:[u64]):u64 -> head(values).
+   value():u64 -> first(make()).
   "#).unwrap();
   let expanded=specialize(&program).unwrap();
   for name in ["__cel_mono_id__u64","__cel_mono_first__u64","__cel_mono_head__u64"]{
@@ -1775,10 +1802,10 @@ mod tests{
   let program=parse(r#"
    struct Count{value:u64}
    enum Reading{Missing,Number(u64)}
-   fn id<T>(value:T)->T{value}
-   fn make()->Count{Count{value:id(7)}}
-   fn reading()->Reading{Reading::Number(id(9))}
-   fn read(count:Count)->u64{id(count.value)}
+   id<T>(value:T):T -> value.
+   make():Count -> Count{value:id(7)}.
+   reading():Reading -> Reading::Number(id(9)).
+   read(count:Count):u64 -> id(count.value).
   "#).unwrap();
   let expanded=specialize(&program).unwrap();
   assert_eq!(expanded.types,program.types);
@@ -1820,13 +1847,7 @@ mod tests{
  #[test]
  fn nested_option_result_generics_preserve_concrete_type_tree(){
   let program=parse(
-   "fn echo<T,E>(value:Option<Result<T,E>>)->Option<Result<T,E>>{return value;} \
-    fn swap<T,E>(value:Result<Option<T>,E>)->Result<Option<T>,E>{return value;} \
-    fn main()->Option<Result<u64,bool>>{ \
-     value:Option<Result<u64,bool>>=Some(Ok(7)); \
-     other:Result<Option<u64>,bool>=Ok(Some(9)); \
-     copied:Result<Option<u64>,bool>=swap(other); \
-     return echo(value);}"
+   "echo<T,E>(value:Option<Result<T,E>>):Option<Result<T,E>> -> return value. swap<T,E>(value:Result<Option<T>,E>):Result<Option<T>,E> -> return value. main():Option<Result<u64,bool>> -> value:Option<Result<u64,bool>>=Some(Ok(7)), other:Result<Option<u64>,bool>=Ok(Some(9)), copied:Result<Option<u64>,bool>=swap(other), return echo(value)."
   ).unwrap();
   let expanded=specialize(&program).unwrap();
   let function=expanded.items.iter().find_map(|item|match item{
@@ -1844,8 +1865,7 @@ mod tests{
  #[test]
  fn nested_constructor_return_context_infers_scalar_variables(){
   let program=parse(
-   "fn echo<T,E>(value:Option<Result<T,E>>)->Option<Result<T,E>>{return value;} \
-    fn main()->Option<Result<u64,bool>>{return echo(Some(Ok(7)));}"
+   "echo<T,E>(value:Option<Result<T,E>>):Option<Result<T,E>> -> return value. main():Option<Result<u64,bool>> -> return echo(Some(Ok(7)))."
   ).unwrap();
   let expanded=specialize(&program).unwrap();
   assert!(expanded.items.iter().any(|item|matches!(item,
@@ -1857,19 +1877,13 @@ mod tests{
   let depth=crate::sum_layout::max_type_depth();
   let mut ty="T".to_string();
   for _ in 0..=depth{ty=format!("Option<{ty}>");}
-  let source=format!("fn deep<T>(value:{ty})->i64{{return 1;}}");
+  let source=format!("deep<T>(value:{ty}):i64 -> return 1.");
   assert!(parse(&source).is_err()||specialize(&parse(&source).unwrap()).is_err());
  }
  #[test]
  fn shallow_option_result_templates_specialize_to_concrete_native_abi(){
   let program=parse(
-   "fn wrap<T>(value:T)->Option<T>{return Some(value);} \
-    fn forward<T>(value:Option<T>)->Option<T>{return value;} \
-    fn propagate<T,E>(value:Result<T,E>)->Result<T,E>{return value;} \
-    fn main()->Option<i64>{value:Option<i64>=wrap(7); \
-    next:Option<i64>=forward(value); \
-    response:Result<i64,bool>=Ok(9); \
-    ignored:Result<i64,bool>=propagate(response);return next;}"
+   "wrap<T>(value:T):Option<T> -> return Some(value). forward<T>(value:Option<T>):Option<T> -> return value. propagate<T,E>(value:Result<T,E>):Result<T,E> -> return value. main():Option<i64> -> value:Option<i64>=wrap(7), next:Option<i64>=forward(value), response:Result<i64,bool>=Ok(9), ignored:Result<i64,bool>=propagate(response),return next."
   ).unwrap();
   let out=specialize(&program).unwrap();
   for (name,expected) in [
@@ -1890,8 +1904,7 @@ mod tests{
  #[test]
  fn option_return_context_drives_u64_specialization_and_reuses_it(){
   let out=specialize(&parse(
-   "fn box_value<T:Integer>(value:T)->Option<T>{return Some(value);} \
-    fn main()->Option<u64>{n:Option<u64>=box_value(7);return box_value(8);}"
+   "box_value<T:Integer>(value:T):Option<T> -> return Some(value). main():Option<u64> -> n:Option<u64>=box_value(7),return box_value(8)."
   ).unwrap()).unwrap();
   assert_eq!(out.items.iter().filter(|item|matches!(item,
    Item::Function(f) if f.name=="__cel_mono_box_value__u64"
@@ -1903,10 +1916,7 @@ mod tests{
  #[test]
  fn constructor_literals_are_not_biased_by_generic_argument_order(){
   let source=
-   "fn choose<T>(a:Option<T>,b:T)->Option<T>{return a;} \
-    fn choose_reverse<T>(b:T,a:Option<T>)->Option<T>{return a;} \
-    fn main(){upper:u64=18446744073709551615; \
-    choose(Some(7),upper);choose_reverse(upper,Some(7));}";
+   "choose<T>(a:Option<T>,b:T):Option<T> -> return a. choose_reverse<T>(b:T,a:Option<T>):Option<T> -> return a. main() -> upper:u64=18446744073709551615, choose(Some(7),upper),choose_reverse(upper,Some(7)).";
   let expanded=specialize(&parse(source).unwrap()).unwrap();
   for name in ["__cel_mono_choose__u64","__cel_mono_choose_reverse__u64"]{
    assert!(expanded.items.iter().any(|item|matches!(item,
@@ -1919,16 +1929,16 @@ mod tests{
  }
  #[test]
  fn variant_bindings_supply_concrete_generic_arguments_per_arm(){
-  let ast=parse("fn identity<T>(value:T)->T{return value;}
-   fn read(value:Result<u64,bool>)->u64{
+  let ast=parse("identity<T>(value:T):T -> return value.
+   read(value:Result<u64,bool>):u64 ->
     case value of
-     Ok(payload) -> begin return identity(payload); end;
-     Err(payload) -> begin flag:bool=identity(payload);return 0; end
+     Ok(payload) -> begin return identity(payload) end;
+     Err(payload) -> begin flag:bool=identity(payload),return 0 end
     end
-   }
-   fn optional(value:Option<u64>)->u64{
-    case value of Some(payload) -> begin return identity(payload); end; None -> begin return 0; end end
-   }").unwrap();
+   .
+   optional(value:Option<u64>):u64 ->
+    case value of Some(payload) -> begin return identity(payload) end; None -> begin return 0 end end
+   .").unwrap();
   let output=specialize(&ast).unwrap();
   for name in ["__cel_mono_identity__u64","__cel_mono_identity__bool"]{
    assert_eq!(output.items.iter().filter(|item|matches!(item,
@@ -1938,34 +1948,28 @@ mod tests{
  }
  #[test]
  fn nested_variant_bindings_preserve_payload_types_without_leaking_scope(){
-  let ast=parse("fn identity<T>(value:T)->T{return value;}
-   fn read(value:Option<Result<u64,bool>>)->u64{
+  let ast=parse("identity<T>(value:T):T -> return value.
+   read(value:Option<Result<u64,bool>>):u64 ->
     case value of
      Some(inner) -> begin case inner of
-      Ok(number) -> begin return identity(number); end;
-      Err(reason) -> begin flag:bool=identity(reason);return 0; end
-     end end; None -> begin return 0; end
+      Ok(number) -> begin return identity(number) end;
+      Err(reason) -> begin flag:bool=identity(reason),return 0 end
+     end end; None -> begin return 0 end
     end
-   }").unwrap();
+   .").unwrap();
   let output=specialize(&ast).unwrap();
   crate::nested::lower(&output).unwrap();
-  let invalid=parse("fn identity<T>(value:T)->T{return value;}
-   fn read(value:Option<u64>)->u64{
-    case value of Some(payload) -> begin identity(payload); end; None -> begin end end
-    return identity(payload);
-   }").unwrap();
+  let invalid=parse("identity<T>(value:T):T -> return value.
+   read(value:Option<u64>):u64 ->
+    case value of Some(payload) -> begin identity(payload) end; None -> begin end end,
+    return identity(payload)
+   .").unwrap();
   assert!(specialize(&invalid).is_err(),"arm binding must not escape");
  }
  #[test]
  fn shallow_sum_constructors_infer_from_context_without_temp_locals(){
   let source=
-   "fn forward<T>(x:Option<T>)->Option<T>{return x;} \
-    fn pass<T,E>(x:Result<T,E>)->Result<T,E>{return x;} \
-    fn a()->Option<i64>{return forward(Some(7));} \
-    fn b()->Option<u64>{return forward(Some(7));} \
-    fn c()->Option<bool>{return forward(None());} \
-    fn d()->Result<u64,bool>{return pass(Ok(7));} \
-    fn e()->Result<i64,bool>{return pass(Err(true));}";
+   "forward<T>(x:Option<T>):Option<T> -> return x. pass<T,E>(x:Result<T,E>):Result<T,E> -> return x. a():Option<i64> -> return forward(Some(7)). b():Option<u64> -> return forward(Some(7)). c():Option<bool> -> return forward(None()). d():Result<u64,bool> -> return pass(Ok(7)). e():Result<i64,bool> -> return pass(Err(true)).";
   let output=specialize(&parse(source).unwrap()).unwrap();
   for name in [
    "__cel_mono_forward__i64",
@@ -1982,15 +1986,12 @@ mod tests{
  #[test]
  fn generic_sum_templates_reject_invalid_types_or_inconsistent_payloads(){
   for invalid in [
-   "fn bad<T>(x:Vec<T,bool>)->Option<T>{return None();}",
-   "fn bad<T>(x:Option<T,bool>)->Option<T>{return None();}",
-   "fn bad<T>(x:Result<T>)->Option<T>{return None();}",
-   "fn bad<T>(x:Option<String>)->Option<String>{return None();}",
-   "fn only_int<T:Integer>(x:Option<T>)->Option<T>{return x;} \
-    fn main()->Option<bool>{v:Option<bool>=Some(true);return only_int(v);}",
-   "fn equal<T>(a:Option<T>,b:Option<T>)->Option<T>{return a;} \
-    fn main()->Option<i64>{a:Option<i64>=Some(1); \
-    b:Option<bool>=Some(true);return equal(a,b);}",
+   "bad<T>(x:Vec<T,bool>):Option<T> -> return None().",
+   "bad<T>(x:Option<T,bool>):Option<T> -> return None().",
+   "bad<T>(x:Result<T>):Option<T> -> return None().",
+   "bad<T>(x:Option<String>):Option<String> -> return None().",
+   "only_int<T:Integer>(x:Option<T>):Option<T> -> return x. main():Option<bool> -> v:Option<bool>=Some(true),return only_int(v).",
+   "equal<T>(a:Option<T>,b:Option<T>):Option<T> -> return a. main():Option<i64> -> a:Option<i64>=Some(1), b:Option<bool>=Some(true),return equal(a,b).",
   ]{
    assert!(specialize(&parse(invalid).unwrap()).is_err(),"{invalid}");
   }
@@ -1998,10 +1999,7 @@ mod tests{
  #[test]
  fn specializes_bool_i64_and_u64_into_distinct_real_functions(){
   let program=parse(
-   "fn identity<T>(x:T)->T { return x; }\n\
-    fn i(a:i64)->i64 { return identity(a); }\n\
-    fn u(a:u64)->u64 { return identity(a); }\n\
-    fn b(a:bool)->bool { return identity(a); }"
+   "identity<T>(x:T):T -> return x .\ni(a:i64):i64 -> return identity(a) .\nu(a:u64):u64 -> return identity(a) .\nb(a:bool):bool -> return identity(a) ."
   ).unwrap();
   let result=specialize(&program).unwrap();
   let names=result.items.iter().filter_map(|item|match item{
@@ -2015,9 +2013,7 @@ mod tests{
  #[test]
  fn integer_generic_constraints_select_native_integer_only_instances(){
   let good=parse(
-   "fn twice<T:Integer>(x:T)->T{return x+x;} \
-    fn a(v:i64)->i64{return twice(v);} \
-    fn b(v:u64)->u64{return twice(v);}"
+   "twice<T:Integer>(x:T):T -> return x+x. a(v:i64):i64 -> return twice(v). b(v:u64):u64 -> return twice(v)."
   ).unwrap();
   let program=specialize(&good).unwrap();
   assert!(program.items.iter().any(|item|matches!(item,
@@ -2027,9 +2023,9 @@ mod tests{
    Item::Function(f) if f.name=="__cel_mono_twice__u64"
   )));
   for invalid in [
-   "fn twice<T:Integer>(x:T)->T{return x;} fn main()->bool{return twice(true);}",
-   "fn invert<T:Bool>(x:T)->T{return x;} fn main()->i64{return invert(3);}",
-   "fn unsupported<T:Hash>(x:T)->T{return x;} fn main()->i64{return 1;}",
+   "twice<T:Integer>(x:T):T -> return x. main():bool -> return twice(true).",
+   "invert<T:Bool>(x:T):T -> return x. main():i64 -> return invert(3).",
+   "unsupported<T:Hash>(x:T):T -> return x. main():i64 -> return 1.",
   ]{
    assert!(specialize(&parse(invalid).unwrap()).is_err(),
     "constraint error should reject: {invalid}");
@@ -2038,9 +2034,7 @@ mod tests{
  #[test]
  fn expected_u64_context_specializes_positive_literals_without_i64_casts(){
   let program=parse(
-   "fn id<T>(x:T)->T{return x;} \
-    fn u()->u64{value:u64=id(7);return value;} \
-    fn main()->u64{return id(id(9));}"
+   "id<T>(x:T):T -> return x. u():u64 -> value:u64=id(7),return value. main():u64 -> return id(id(9))."
   ).unwrap();
   let result=specialize(&program).unwrap();
   assert!(result.items.iter().any(|item|matches!(item,
@@ -2053,9 +2047,7 @@ mod tests{
  #[test]
  fn implicit_tail_context_specializes_u64_literals_and_nested_calls(){
   let program=parse(
-   "fn id<T>(x:T)->T{x} \
-    fn direct()->u64{id(7)} \
-    fn nested()->u64{id(id(9))}"
+   "id<T>(x:T):T -> x. direct():u64 -> id(7). nested():u64 -> id(id(9))."
   ).unwrap();
   let result=specialize(&program).unwrap();
   assert_eq!(result.items.iter().filter(|item|matches!(item,
@@ -2069,10 +2061,7 @@ mod tests{
  #[test]
  fn implicit_option_tail_context_guides_nested_generic_calls(){
   let program=parse(
-   "fn box_value<T:Integer>(value:T)->Option<T>{Some(value)} \
-    fn forward<T>(value:Option<T>)->Option<T>{value} \
-    fn optional()->Option<u64>{box_value(7)} \
-    fn forwarded()->Option<u64>{forward(box_value(9))}"
+   "box_value<T:Integer>(value:T):Option<T> -> Some(value). forward<T>(value:Option<T>):Option<T> -> value. optional():Option<u64> -> box_value(7). forwarded():Option<u64> -> forward(box_value(9))."
   ).unwrap();
   let result=specialize(&program).unwrap();
   for name in ["__cel_mono_box_value__u64","__cel_mono_forward__u64"]{
@@ -2087,17 +2076,16 @@ mod tests{
  }
  #[test]
  fn nested_statement_blocks_do_not_inherit_implicit_tail_context(){
-  let program=parse(
-   "fn id<T>(x:T)->T{return x;} \
-    fn value(flag:bool)->u64{ \
-     if flag -> begin id(1); end; _ -> begin id(2); end end  \
-     {id(3);} \
-     while false{id(4)} \
-     case flag of true -> begin id(5); end; false -> begin id(6); end end \
-     id(7) \
-    }"
-  ).unwrap();
-  let result=specialize(&program).unwrap();
+   let program=parse(
+    "id<T>(x:T):T -> return x. \
+     value(flag:bool):u64 -> \
+      if flag -> begin id(1) end; _ -> begin id(2) end end, \
+      begin id(3) end, \
+      while false{id(4)}, \
+      case flag of true -> begin id(5) end; false -> begin id(6) end end, \
+      id(7)."
+   ).unwrap();
+   let result=specialize(&program).unwrap();
   for name in ["__cel_mono_id__i64","__cel_mono_id__u64"]{
    assert_eq!(result.items.iter().filter(|item|matches!(item,
     Item::Function(f) if f.name==name
@@ -2108,15 +2096,14 @@ mod tests{
  #[test]
  fn implicit_tail_context_does_not_coerce_a_signed_variable(){
   let program=parse(
-   "fn id<T>(x:T)->T{return x;} fn value(x:i64)->u64{id(x)}"
+   "id<T>(x:T):T -> return x. value(x:i64):u64 -> id(x)."
   ).unwrap();
   assert!(specialize(&program).is_err(),
    "an implicit u64 return must not reinterpret an i64 argument");
  }
  #[test]
  fn templates_used_only_in_while_condition_are_not_dropped(){
-  let source="fn id<T>(x:T)->T{return x;} \
-    fn main()->i64{n:i64=0;while id(false){n+=1}return n;}";
+  let source="id<T>(x:T):T -> return x. main():i64 -> n:i64=0,while id(false){n+=1},return n.";
   let output=specialize(&parse(source).unwrap()).unwrap();
   assert!(output.items.iter().any(|item|matches!(item,
    Item::Function(f) if f.name=="__cel_mono_id__bool"
@@ -2124,9 +2111,7 @@ mod tests{
  }
  #[test]
  fn outer_concrete_generic_argument_guides_nested_template_expansion(){
-  let source="fn id<T>(x:T)->T{return x;} \
-    fn same<T>(a:T,b:T)->T{return a;} \
-    fn f(x:u64)->u64{return same(id(7),x);}";
+  let source="id<T>(x:T):T -> return x. same<T>(a:T,b:T):T -> return a. f(x:u64):u64 -> return same(id(7),x).";
   let result=specialize(&parse(source).unwrap()).unwrap();
   let names=result.items.iter().filter_map(|item|match item{
    Item::Function(f)=>Some(f.name.as_str()),_=>None
@@ -2138,9 +2123,7 @@ mod tests{
  #[test]
  fn generic_inference_is_not_biased_by_positive_literal_parameter_order(){
   let program=parse(
-   "fn same<T>(a:T,b:T)->T{return a;} \
-    fn first(x:u64)->u64{return same(7,x);} \
-    fn second(x:u64)->u64{return same(x,7);}"
+   "same<T>(a:T,b:T):T -> return a. first(x:u64):u64 -> return same(7,x). second(x:u64):u64 -> return same(x,7)."
   ).unwrap();
   let result=specialize(&program).unwrap();
   assert!(result.items.iter().any(|item|matches!(item,
@@ -2153,8 +2136,7 @@ mod tests{
  #[test]
  fn comparison_bool_result_must_not_force_numeric_generic_to_bool(){
   let program=parse(
-   "fn id<T>(x:T)->T{return x;} \
-    fn main()->bool{return id(7)==7;}"
+   "id<T>(x:T):T -> return x. main():bool -> return id(7)==7."
   ).unwrap();
   let result=specialize(&program).unwrap();
   assert!(result.items.iter().any(|item|matches!(item,
@@ -2167,8 +2149,7 @@ mod tests{
  #[test]
  fn specialization_is_memoized_for_nested_generic_calls(){
   let program=parse(
-   "fn id<T>(x:T)->T { return x; }\n\
-    fn call(a:i64)->i64 { return id(id(a)); }"
+   "id<T>(x:T):T -> return x .\ncall(a:i64):i64 -> return id(id(a)) ."
   ).unwrap();
   let result=specialize(&program).unwrap();
   assert_eq!(result.items.iter().filter(|item|matches!(item,
@@ -2178,10 +2159,10 @@ mod tests{
  #[test]
  fn unused_generic_templates_must_still_have_valid_inferable_signatures(){
   for bad in [
-   "fn f<T>(x:i64)->i64{return x;}",
-   "fn f<T>(x:NotDeclared)->i64{return 1;}",
-   "fn f<T>(x:Vec<T,bool>)->T{return x;}",
-   "fn f<i64>(x:i64)->i64{return x;}",
+   "f<T>(x:i64):i64 -> return x.",
+   "f<T>(x:NotDeclared):i64 -> return 1.",
+   "f<T>(x:Vec<T,bool>):T -> return x.",
+   "f<i64>(x:i64):i64 -> return x.",
   ]{
    assert!(specialize(&parse(bad).unwrap()).is_err(),
     "unused unsafe generic declaration accepted: {bad}");
@@ -2190,17 +2171,17 @@ mod tests{
  #[test]
  fn modules_without_generics_preserve_the_existing_ast(){
   let program=parse(
-   "fn text(x:String)->String{return x;} async fn event(x:i64)->i64{return x;}"
+   "text(x:String):String -> return x. async event(x:i64):i64 -> return x."
   ).unwrap();
   assert_eq!(specialize(&program).unwrap(),program);
  }
  #[test]
  fn rejects_unknown_inference_conflicts_and_unsupported_aggregates(){
   for source in [
-   "fn choose<T>(x:T,y:T)->T{return x;} fn f(a:i64,b:bool)->i64{return choose(a,b);}",
-   "fn empty<T>()->T{return 1;} fn f(){empty();}",
-   "fn bad<T>(x:Vec<T>)->T{return x;} fn f(a:i64)->i64{return bad(a);}",
-   "async fn generic<T:Hash>(x:T)->T{return x;}",
+   "choose<T>(x:T,y:T):T -> return x. f(a:i64,b:bool):i64 -> return choose(a,b).",
+   "empty<T>():T -> return 1. f() -> empty().",
+   "bad<T>(x:Vec<T>):T -> return x. f(a:i64):i64 -> return bad(a).",
+   "async generic<T:Hash>(x:T):T -> return x.",
   ]{
    let parsed=parse(source).unwrap();
    assert!(specialize(&parsed).is_err(),"should fail closed: {source}");

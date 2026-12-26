@@ -1,16 +1,16 @@
-fn main() -> i64 {
-    offset = 7;
-    factor = 2;
-    f0 = fn [offset: i64](x: i64) -> i64 { return x + offset; };
-    f1 = fn [factor: i64](x: i64) -> i64 { return x * factor; };
-    table: Vec<Fn<i64, i64>> = vec:from([f0, f1]);
-    acc = 0;
-    i = 0;
+main(): i64 ->
+    offset = 7,
+    factor = 2,
+    f0 = fn [offset: i64](x: i64): i64 -> return x + offset end,
+    f1 = fn [factor: i64](x: i64): i64 -> return x * factor end,
+    table: Vec<Fn<i64, i64>> = vec:from([f0, f1]),
+    acc = 0,
+    i = 0,
     while i < 100000 {
         g0 = table[0],
         g1 = table[1],
         acc = acc + g0(1) + g1(2),
         i = i + 1
-    }
-    return acc;
-}
+    },
+    return acc
+.

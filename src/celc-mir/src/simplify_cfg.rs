@@ -72,11 +72,13 @@ fn find_loop_headers(func: &Function) -> Vec<bool> {
 }
 
 fn simplify_function_inner(func: &mut Function) -> bool {
-    if func.blocks.len() < 3 {
+    if func.blocks.is_empty() || func.blocks.iter().any(|b| b.exit.is_none()) {
         return false;
     }
-    if func.blocks.iter().any(|b| b.exit.is_none()) {
-        return false;
+    if func.blocks.len() < 3 {
+        let pruned = prune_dead_pure_ops(func);
+        let cse_changed = cse_immutable_binary_const_index(func);
+        return pruned || cse_changed;
     }
 
     let mut ever_changed = false;
@@ -87,7 +89,7 @@ fn simplify_function_inner(func: &mut Function) -> bool {
         changed |= fold_const_branches(func);
         changed |= propagate_branch_booleans(func);
         if changed {
-            prune_dead_pure_ops(func);
+            let _ = prune_dead_pure_ops(func);
         }
         changed |= thread_bool_phi_branches(func);
         changed |= collapse_empty_jumps(func);
@@ -101,10 +103,10 @@ fn simplify_function_inner(func: &mut Function) -> bool {
 
     if ever_changed {
         simplify_trivial_phis(func);
-        prune_dead_pure_ops(func);
     }
+    let pruned = prune_dead_pure_ops(func);
     let cse_changed = cse_immutable_binary_const_index(func);
-    ever_changed || cse_changed
+    ever_changed || pruned || cse_changed
 }
 
 fn collect_const_bools(func: &Function) -> Vec<Option<bool>> {
@@ -827,8 +829,9 @@ fn prune_unreachable_blocks(func: &mut Function) {
     func.blocks = new_blocks;
 }
 
-fn prune_dead_pure_ops(func: &mut Function) {
-    for _ in 0..4 {
+fn prune_dead_pure_ops(func: &mut Function) -> bool {
+    let mut any_removed = false;
+    for _ in 0..8 {
         let mut used = vec![false; func.kinds.len()];
         for b in &func.blocks {
             for op in &b.operations {
@@ -851,19 +854,57 @@ fn prune_dead_pure_ops(func: &mut Function) {
         for b in &mut func.blocks {
             let before = b.operations.len();
             b.operations.retain(|op| match op {
-                Op::Const { dest, .. } | Op::Equal { dest, .. } | Op::Phi { dest, .. } => {
+                Op::Const { dest, .. }
+                | Op::Equal { dest, .. }
+                | Op::Phi { dest, .. }
+                | Op::Array { dest, .. }
+                | Op::Record { dest, .. }
+                | Op::Field { dest, .. }
+                | Op::WithField { dest, .. }
+                | Op::Make { dest, .. }
+                | Op::Test { dest, .. }
+                | Op::Len { dest, .. }
+                | Op::Capacity { dest, .. }
+
+                | Op::Unary {
+                    dest,
+                    op:
+                        crate::nested::Unary::Not
+                        | crate::nested::Unary::BitNot
+                        | crate::nested::Unary::IntCast,
+                    ..
+                }
+                | Op::Binary {
+                    dest,
+                    op:
+                        crate::nested::Binary::NotEqual
+                        | crate::nested::Binary::Less
+                        | crate::nested::Binary::LessEqual
+                        | crate::nested::Binary::Greater
+                        | crate::nested::Binary::GreaterEqual
+                        | crate::nested::Binary::Bits(
+                            celc_parser::bitwise::Bitwise::And
+                                | celc_parser::bitwise::Bitwise::Or
+                                | celc_parser::bitwise::Bitwise::Xor,
+                        ),
+                    ..
+                } if !func.kinds[dest.0].contains_heap()
+                    && operand_iter(op).all(|r| !func.kinds[r.0].contains_heap()) =>
+                {
                     used[dest.0]
                 }
                 _ => true,
             });
             if b.operations.len() != before {
                 removed = true;
+                any_removed = true;
             }
         }
         if !removed {
             break;
         }
     }
+    any_removed
 }
 
 /// Eliminates duplicate `Op::Index { source, index }` on immutable `Binary` values

@@ -10,7 +10,7 @@ actor JobBroker {
         dead_lettered: i64 = 0
     }
 
-    on Execute(attempts: i64, should_succeed: bool) -> String {
+    Execute(attempts: i64, should_succeed: bool): String ->
         return if should_succeed ->
             state.completed = state.completed + 1,
             "completed";
@@ -20,21 +20,21 @@ actor JobBroker {
         _ ->
             state.dead_lettered = state.dead_lettered + 1,
             "dlq"
-        end;
-    }
+        end
+    .
 
-    on Metrics() -> {i64, i64, i64} {
-        return {state.completed, state.retried, state.dead_lettered};
-    }
+    Metrics(): {i64, i64, i64} ->
+        return {state.completed, state.retried, state.dead_lettered}
+    .
 }
 
-async fn run_queue_demo() -> {i64, i64, i64} {
-    broker: ActorRef<JobBroker> = await spawn(JobBroker);
-    _ = await call(broker, JobBroker::Execute(0, true));
-    _ = await call(broker, JobBroker::Execute(0, false));
-    _ = await call(broker, JobBroker::Execute(1, false));
-    _ = await call(broker, JobBroker::Execute(2, false));
-    return await call(broker, JobBroker::Metrics());
-}
+async run_queue_demo(): {i64, i64, i64} ->
+    broker: ActorRef<JobBroker> = await spawn(JobBroker),
+    _ = await call(broker, JobBroker::Execute(0, true)),
+    _ = await call(broker, JobBroker::Execute(0, false)),
+    _ = await call(broker, JobBroker::Execute(1, false)),
+    _ = await call(broker, JobBroker::Execute(2, false)),
+    return await call(broker, JobBroker::Metrics())
+.
 
-async fn main() -> {i64, i64, i64} { return await run_queue_demo(); }
+async main(): {i64, i64, i64} -> return await run_queue_demo() .

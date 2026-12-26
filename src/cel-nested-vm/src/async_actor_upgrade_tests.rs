@@ -3,16 +3,16 @@ use std::time::Duration;
 fn source(bump:i64,new:bool)->String{
  let(label,items,lookup,blob,document)=if new{("wrong","vec_from([9])","#{9=>9}","<<9>>","Document{title:\"wrong\",bytes:<<9>>}")}
  else{("kept","vec_from([1,2])","#{1=>10}","<<0,255>>","Document{title:\"document\",bytes:<<4,5>>}")};
- let extra=if new{"added:String=\"new field\""}else{""};
+ let extra=if new{", added:String=\"new field\""}else{""};
  format!(r#"struct Document{{title:String,bytes:Binary}}
- async fn hold()->i64{{return 0;}}
+ async hold():i64 -> return 0.
  actor Store{{state{{
-  label:String="{label}" items:Vec<i64>={items}
-  lookup:Map<i64,i64>={lookup} blob:Binary={blob}
-  total:i64=0 document:Document={document} {extra}
- }} async on Add(value:i64)->i64{{
-  token=await hold();state.total+=value+{bump};return state.total;
- }}}}"#)
+  label:String="{label}", items:Vec<i64>={items},
+  lookup:Map<i64,i64>={lookup}, blob:Binary={blob},
+  total:i64=0, document:Document={document}{extra}
+ }} async Add(value:i64):i64 ->
+  _token=await hold(), state.total+=value+{bump}, return state.total.
+ }}"#)
 }
 fn plan(bump:i64,version:u32)->Arc<Plan>{
  Arc::new(Plan::compile_external(&celc_parser::parse(&source(bump,version>1)).unwrap(),"Store",version,&["hold"]).unwrap())

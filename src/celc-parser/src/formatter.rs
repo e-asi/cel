@@ -210,7 +210,7 @@ mod tests{
     }
     #[test]
     fn packed_words_reparse_after_formatting(){
-        let source="fn pack(n:i64)->Binary { return  <<(n+1):64/little-signed>>; }";
+        let source="pack(n:i64):Binary -> return  <<(n+1):64/little-signed>> .";
         let formatted=format_source(source).unwrap();
         assert_eq!(crate::parse(source).unwrap().items,crate::parse(&formatted).unwrap().items);
         assert!(formatted.contains("<<") && formatted.contains(":64/little-signed>>"));
@@ -221,7 +221,7 @@ mod tests{
     }
     #[test]
     fn pretty_formatter_indents_blocks_arrow_bodies_and_wraps_long_pipes(){
-        let src="fn demo(x: i64) -> i64 {\nif x > 0 ->\nreturn x;\n_ ->\nreturn 0\nend\n}\n";
+        let src="demo(x: i64): i64 ->\n{\nif x > 0 ->\nreturn x;\n_ ->\nreturn 0\nend\n}.\n";
         let pretty=format_source_pretty(src,80).unwrap();
         assert!(pretty.contains("    if x > 0 ->\n"),"{pretty}");
         assert!(pretty.contains("        return x;\n"),"{pretty}");

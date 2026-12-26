@@ -83,15 +83,15 @@ mod tests{
  use celc_mir::sum_layout::Value;
  fn plan()->ActorPlan{
   ActorPlan::compile(&parse(r#"
-   module app.state;
+   module app.state.
    actor State{
     state{
-     count:u64=18446744073709551615
+     count:u64=18446744073709551615,
      last:Option<Result<u64,bool>>=Some(Ok(7))
     }
-    on Read()->Option<Result<u64,bool>>{
-     return state.last;
-    }
+    Read():Option<Result<u64,bool>> ->
+     return state.last
+    .
    }
   "#).unwrap(),"State",4).unwrap()
  }

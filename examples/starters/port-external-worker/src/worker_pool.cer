@@ -1,8 +1,8 @@
 //! 外部进程隔离 Port 工作池模板：真实 `std/port` 子进程交互（`--allow-port /bin/cat`）+ 崩溃补位/熔断配额 Actor。
 module worker_pool.
-import port;
-import binary;
-import os;
+import port.
+import binary.
+import os.
 export [main/0, echo_via_port/1, run_pool_recovery_demo/0].
 
 /// 通过 `std/port` 按行分帧与受隔离外部进程交互（需 `--allow-port <cmd>`）。
@@ -30,7 +30,7 @@ actor PortSupervisor {
         tripped: bool = false
     }
 
-    on OnWorkerCrash() -> bool {
+    OnWorkerCrash(): bool ->
         return if state.restarts >= state.max_restarts ->
             state.tripped = true,
             state.active_workers = 0,
@@ -38,20 +38,20 @@ actor PortSupervisor {
         _ ->
             state.restarts = state.restarts + 1,
             true
-        end;
-    }
+        end
+    .
 
-    on Status() -> {i64, i64, bool} {
-        return {state.active_workers, state.restarts, state.tripped};
-    }
+    Status(): {i64, i64, bool} ->
+        return {state.active_workers, state.restarts, state.tripped}
+    .
 }
 
-async fn run_pool_recovery_demo() -> {i64, i64, bool} {
-    sup: ActorRef<PortSupervisor> = await spawn(PortSupervisor);
-    _ = await call(sup, PortSupervisor::OnWorkerCrash());
-    _ = await call(sup, PortSupervisor::OnWorkerCrash());
-    return await call(sup, PortSupervisor::Status());
-}
+async run_pool_recovery_demo(): {i64, i64, bool} ->
+    sup: ActorRef<PortSupervisor> = await spawn(PortSupervisor),
+    _ = await call(sup, PortSupervisor::OnWorkerCrash()),
+    _ = await call(sup, PortSupervisor::OnWorkerCrash()),
+    return await call(sup, PortSupervisor::Status())
+.
 
 async main(): Result<String, String> ->
     args = os:args(),

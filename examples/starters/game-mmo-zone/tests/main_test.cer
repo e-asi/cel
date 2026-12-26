@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_mmo_zone_aoi(): Result<bool, String> ->
     res = await mmo_zone:run_zone_tick(),

@@ -8,9 +8,9 @@ count_values<T>(values:Vec<T>): u64 ->
 sum_window(values:[i64]): i64 ->
     total:i64=0,
     for value in values {
-        if value<0  -> begin  continue;  end end,
+        if value<0  -> begin  continue  end end,
         total+=value,
-        if total>=100  -> begin  break;  end end
+        if total>=100  -> begin  break  end end
     },
     total.
 main(): i64 ->
@@ -48,7 +48,7 @@ main(): i64 ->
     pairs:i64=0,
     for left in [1,2] {
         for right in [3,4] {
-            if right==3  -> begin  continue;  end end,
+            if right==3  -> begin  continue  end end,
             pairs+=left*right
         }
     },

@@ -1,5 +1,5 @@
 module generic_shared_values.
-import service.shared_values;
+import service.shared_values.
 
 struct Item{label:String,count:u64}
 enum Status{Item(Item),Empty}

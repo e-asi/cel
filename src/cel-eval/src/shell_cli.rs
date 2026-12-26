@@ -1052,7 +1052,7 @@ mod tests {
         let eval_res = session.submit(&eval_call).unwrap();
         assert_eq!(eval_res.outcome.reply, Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("\"42\"".into())))));
 
-        let load_res = session.submit(r#"std::code::load_source("sh_mod", "module sh_mod; export [inc/1]; fn inc(x:i64)->i64{return x+1;}")"#).unwrap();
+        let load_res = session.submit(r#"std::code::load_source("sh_mod", "module sh_mod. export [inc/1]. inc(x:i64): i64 -> return x+1.")"#).unwrap();
         assert_eq!(load_res.outcome.reply, Some(celc_mir::sum_layout::Value::Ok(Box::new(celc_mir::sum_layout::Value::Text("sh_mod".into())))));
 
         let exports_call = super::shell_code_expr("exports", "sh_mod");
@@ -1112,7 +1112,7 @@ mod tests {
         let str_len = session.submit("string:len(s).").unwrap();
         assert_eq!(str_len.outcome.reply, Some(celc_mir::sum_layout::Value::U64(6)));
         // User-defined `eval` shadows the built-in shell shortcut.
-        session.submit("fn eval(x: i64) -> i64 { return x + 100; }").unwrap();
+        session.submit("eval(x: i64): i64 -> return x + 100 .").unwrap();
         let shadowed = session.submit("eval(5).").unwrap();
         assert_eq!(shadowed.outcome.reply, Some(celc_mir::sum_layout::Value::I64(105)));
     }
@@ -1292,7 +1292,7 @@ mod maybe_boundary_tests{
         session.set_cancel_flag(Some(Arc::clone(&cancel)));
 
         // Define and spawn a persistent background Actor in the Shell session.
-        session.submit("actor Counter { state { n: u64 = 0 } on Inc() -> u64 { state.n += 1; return state.n; } on Get() -> u64 { return state.n; } }").unwrap();
+        session.submit("actor Counter { state { n: u64 = 0 } Inc(): u64 -> state.n += 1, return state.n . Get(): u64 -> return state.n . }").unwrap();
         let spawn_res = session.submit("c = spawn(Counter).").unwrap();
         assert_eq!(spawn_res.outcome.error, None, "{:?}", spawn_res.outcome);
         let first = session.submit("call(c, Counter::Inc()).").unwrap();
@@ -1344,7 +1344,7 @@ mod maybe_boundary_tests{
         assert_eq!(after.outcome.reply, Some(celc_mir::sum_layout::Value::U64(2)));
 
         // Also verify Ctrl+C BREAK interrupts a CPU-bound infinite loop promptly.
-        session.submit("fn spin_forever() -> u64 { i: u64 = 0; while true { i += 1 } return i; }").unwrap();
+        session.submit("spin_forever(): u64 -> i: u64 = 0, while true { i += 1 }, return i .").unwrap();
         let started_loop = std::time::Instant::now();
         let sent_ctrl_c = AtomicBool::new(false);
         let mut break_out = Vec::new();

@@ -55,7 +55,7 @@ domain::math::module_info('debug_info').
 
 ## 在运行中的 VM 加载模块
 
-`code` 的操作均返回 `Result<成功类型,String>`。可以直接调用 `code:ensure_loaded("peer")`，也可以显式导入 `import code;`。每个 VM 独立保存搜索路径和加载版本，首次运行代码管理操作时才启动工作线程。
+`code` 的操作均返回 `Result<成功类型,String>`。可以直接调用 `code:ensure_loaded("peer")`，也可以显式导入 `import code.`。每个 VM 独立保存搜索路径和加载版本，首次运行代码管理操作时才启动工作线程。
 
 | 操作 | 行为 |
 | --- | --- |
@@ -67,12 +67,11 @@ domain::math::module_info('debug_info').
 | `load_file(name)` | 重新读取并校验完整依赖图。成功后发布新版本，失败后旧版本仍可调用 |
 | `apply(module, function, arguments)` | 同步动态调用公开、具体导出函数（无需 `await`）。`module` 与 `function` 为 `atom`，`arguments` 为 `Vec<Term>`（也支持字面量列表语法糖如 `[20, 22]`），返回 `Result<Term, String>`；首次命中未加载模块时自动加载 |
 
-```rust
-import term;
+```cer
+import term.
 
-fn main() -> Result<Term, String> {
-    return std::code::apply('peer', 'calc', [3]);
-}
+main(): Result<Term, String> ->
+    std::code::apply('peer', 'calc', [3]).
 ```
 
 已加载模块的 `apply` 可把目标函数加入当前执行帧，共用当前 Actor 的时间片。首次加载时会挂起等待代码服务。新版本热重载用于后续动态调用，先前已链接的调用继续持有原代码映像。运行中 Actor 的代码和状态升级见[发布与热更新](../deployment/hot-update.md)。

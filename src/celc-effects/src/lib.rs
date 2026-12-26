@@ -190,7 +190,7 @@ mod tests{
  fn initializer_and_trait_default_cannot_hide_explicit_await(){
   let source="actor A { state { n: i64 = await get() } Ping(): i64 -> state.n. }";
   assert!(check(&parse(source).unwrap()).iter().any(|d|d.code=="AwaitOutsideAsync"));
-  let source="trait T { fn read(value: Self) -> i64 { return await get(); } }";
+  let source="trait T { read(value: Self): i64 -> return await get() . }";
   assert!(check(&parse(source).unwrap()).iter().any(|d|d.code=="AwaitOutsideAsync"));
  }
  #[test]
@@ -201,7 +201,7 @@ mod tests{
  }
  #[test]
  fn record_fields_cannot_hide_suspension_or_upgrade_effects(){
-  let source="fn sync(){value=Wrap{first:0,second:Inner{value:await fetch()}};}";
+  let source="sync() -> value=Wrap{first:0,second:Inner{value:await fetch()}}.";
   assert!(check(&parse(source).unwrap()).iter().any(|d|d.code=="AwaitOutsideAsync"));
   let source="actor A version 2{code_change(1, old) -> Wrap{first:touch(),second:other()}.}";
   let diagnostics=check(&parse(source).unwrap());
@@ -210,7 +210,7 @@ mod tests{
  }
  #[test]
  fn array_elements_indices_and_slice_bounds_are_all_checked(){
-  let source="fn sync(){value=[await one(),await two()][await index()][await start()..await stop()];}";
+  let source="sync() -> value=[await one(),await two()][await index()][await start()..await stop()].";
   let diagnostics=check(&parse(source).unwrap());
   assert_eq!(diagnostics.iter().filter(|d|d.code=="AwaitOutsideAsync").count(),5,
    "every array/index/slice child must be checked: {diagnostics:?}");
@@ -229,7 +229,7 @@ mod tests{
  #[test]
  fn await_inside_match_requires_async_handler(){
   let ast=celc_parser::parse(
-   "fn sync(flag:bool) { case flag of true -> begin await fetch(); end; false -> begin return; end end }"
+   "sync(flag:bool) -> case flag of true -> begin await fetch() end; false -> begin return end end ."
   ).unwrap();
   assert!(check(&ast).iter().any(|d|d.code=="AwaitOutsideAsync"));
  }
@@ -241,12 +241,12 @@ mod tests{
  }
  #[test]
  fn rejects_await_in_sync(){
-  let ast=parse("fn main() -> i64 { return await foo(); }").unwrap();
+  let ast=parse("main(): i64 -> return await foo() .").unwrap();
   assert!(check(&ast).iter().any(|e|e.code=="AwaitOutsideAsync"));
  }
  #[test]
  fn initializer_detects_parenthesized_and_stdlib_suspending_calls(){
-  let paren="async fn slow() -> i64 { return 1; } actor A { state { n: i64 = (slow)() } Ping(): i64 -> state.n. }";
+  let paren="async slow(): i64 -> return 1 . actor A { state { n: i64 = (slow)() } Ping(): i64 -> state.n. }";
   assert!(check(&parse(paren).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"));
   let stdlib="actor A { state { n: i64 = std::fs::size(\"x\") } Ping(): i64 -> state.n. }";
   assert!(check(&parse(stdlib).unwrap()).iter().any(|d|d.code=="InitializerMaySuspend"));
@@ -264,7 +264,7 @@ mod tests{
  }
  #[test]
  fn ambiguous_function_summaries_union_all_definitions(){
-  let mut ast=parse("async fn dup() -> i64 { return 1; } fn other() -> i64 { return 2; } actor A { state { n: i64 = dup() } Ping(): i64 -> state.n. }").unwrap();
+  let mut ast=parse("async dup(): i64 -> return 1 . other(): i64 -> return 2 . actor A { state { n: i64 = dup() } Ping(): i64 -> state.n. }").unwrap();
   if let Item::Function(f)=&mut ast.items[1]{f.name="dup".into();}
   let summaries=summary::summarize(&ast).unwrap();
   assert!(summaries["dup"].contains(summary::Effects::SUSPEND));

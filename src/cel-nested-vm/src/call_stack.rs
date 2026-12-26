@@ -630,7 +630,7 @@ mod admission_tests {
  use super::*;
  #[test]
  fn preparation_accepts_large_register_layouts_without_artificial_cap(){
-  let ast=celc_parser::parse("fn entry(value:i64)->i64{return value;}").unwrap();
+  let ast=celc_parser::parse("entry(value:i64):i64 -> return value.").unwrap();
   let mut functions=nested::lower_with_captures(&ast,&HashMap::new()).unwrap();
   let mut body=functions.remove(0);let first=body.kinds.len();body.kinds.resize(2049,celc_mir::sum_layout::ValueShape::I64);
   for index in first..body.kinds.len(){body.blocks[0].operations.push(Op::Const{dest:Reg(index),value:Value::I64(0)});}

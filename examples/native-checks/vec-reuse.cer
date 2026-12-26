@@ -11,8 +11,8 @@ private_batches(n: u64): u64 ->
     while i < n {
         vec_push(batch, i),
         if len(batch) == 4 -> begin
-            for value in batch { sum += value }
-            batch = vec_new();
+            for value in batch { sum += value },
+            batch = vec_new()
         end end,
         i += 1
     },

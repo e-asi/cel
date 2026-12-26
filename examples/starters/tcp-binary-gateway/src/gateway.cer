@@ -1,8 +1,8 @@
 //! TCP 二进制网关模板：真实 `std/tcp` 监听 + 4 字节大端长度前缀帧 + 心跳 + 令牌桶限流 Actor。
 module gateway.
-import binary;
-import tcp;
-import os;
+import binary.
+import tcp.
+import os.
 export [main/0, encode_frame/2, decode_frame/1, handle_frame/2, serve/2, run_demo/0].
 
 /// 构造 4 字节大端长度前缀二进制帧（可与 TLS/TCP 流直连）。
@@ -53,27 +53,27 @@ actor RateLimiter {
         rejected: i64 = 0
     }
 
-    on Allow() -> bool {
+    Allow(): bool ->
         return if state.tokens > 0 ->
             state.tokens = state.tokens - 1,
             true;
         _ ->
             state.rejected = state.rejected + 1,
             false
-        end;
-    }
+        end
+    .
 
-    on Rejected() -> i64 {
-        return state.rejected;
-    }
+    Rejected(): i64 ->
+        return state.rejected
+    .
 }
 
 /// 真实 TCP 4 字节长度前缀帧服务器：接收 `max_frames` 帧后优雅停机。
-async fn serve(addr: String, max_frames: u64) -> Result<u64, String> {
-    listener = tcp:listen(addr)?;
-    limiter: ActorRef<RateLimiter> = await spawn(RateLimiter);
-    socket = tcp:accept(listener)?;
-    handled: u64 = 0;
+async serve(addr: String, max_frames: u64): Result<u64, String> ->
+    listener = tcp:listen(addr)?,
+    limiter: ActorRef<RateLimiter> = await spawn(RateLimiter),
+    socket = tcp:accept(listener)?,
+    handled: u64 = 0,
     while handled < max_frames {
         hdr = tcp:recv(socket, 4)?,
         if len(hdr) < 4 -> break end,
@@ -86,20 +86,20 @@ async fn serve(addr: String, max_frames: u64) -> Result<u64, String> {
         reply_wire = encode_frame("RES", reply_text)?,
         _ = tcp:write(socket, reply_wire)?,
         handled = handled + 1
-    }
-    _ = tcp:close(socket);
-    _ = tcp:close(listener);
-    return Ok(handled);
-}
+    },
+    _ = tcp:close(socket),
+    _ = tcp:close(listener),
+    return Ok(handled)
+.
 
-async fn run_demo() -> i64 {
-    limiter: ActorRef<RateLimiter> = await spawn(RateLimiter);
-    _ = await call(limiter, RateLimiter::Allow());
-    _ = await call(limiter, RateLimiter::Allow());
-    _ = await call(limiter, RateLimiter::Allow());
-    blocked = await call(limiter, RateLimiter::Allow());
-    return if blocked -> -1; _ -> await call(limiter, RateLimiter::Rejected()) end;
-}
+async run_demo(): i64 ->
+    limiter: ActorRef<RateLimiter> = await spawn(RateLimiter),
+    _ = await call(limiter, RateLimiter::Allow()),
+    _ = await call(limiter, RateLimiter::Allow()),
+    _ = await call(limiter, RateLimiter::Allow()),
+    blocked = await call(limiter, RateLimiter::Allow()),
+    return if blocked -> -1; _ -> await call(limiter, RateLimiter::Rejected()) end
+.
 
 async main(): Result<String, String> ->
     args = os:args(),

@@ -1,455 +1,455 @@
 // One operation or branch form per kernel. Every result contributes to the checksum.
 
-fn op_int_add(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_int_add(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x + y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_int_sub(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_int_sub(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += (x bor 65536) - y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_int_mul(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_int_mul(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x * y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_int_div(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_int_div(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x / y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_int_rem(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_int_rem(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x % y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_bit_and(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_bit_and(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x band y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_bit_or(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_bit_or(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x bor y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_bit_xor(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_bit_xor(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x bxor y,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_bit_not(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_bit_not(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += (bnot x) band 65535,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_shift_left(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_shift_left(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x bsl (y band 7),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_shift_right(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_shift_right(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += x bsr (y band 7),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_compare_eq(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_compare_eq(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 63) == y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_compare_ne(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_compare_ne(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 63) != y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_compare_lt(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_compare_lt(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 63) < y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_compare_le(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_compare_le(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 63) <= y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_compare_gt(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_compare_gt(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 63) > y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_compare_ge(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_compare_ge(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 63) >= y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_logic_and(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_logic_and(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 1) == 0 andalso (y band 2) != 0 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_logic_or(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_logic_or(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case (x band 1) == 0 orelse (y band 2) != 0 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_logic_not(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+op_logic_not(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case not ((x band 1) == 0) of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_if_predictable(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_if_predictable(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
-        if (x band 255) != 0 -> begin total += x + y; end; _ -> begin total += x bxor y; end end,
+        if (x band 255) != 0 -> begin total += x + y end; _ -> begin total += x bxor y end end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_if_alternating(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_if_alternating(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
-        if (i band 1) == 0 -> begin total += x + y; end; _ -> begin total += x bxor y; end end,
+        if (i band 1) == 0 -> begin total += x + y end; _ -> begin total += x bxor y end end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_if_mixed(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_if_mixed(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
-        if (x band 32768) == 0 -> begin total += x + y; end; _ -> begin total += x bxor y; end end,
+        if (x band 32768) == 0 -> begin total += x + y end; _ -> begin total += x bxor y end end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_case_literal(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_case_literal(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case x bsr 14 of 0 -> x + y; 1 -> x bxor y; 2 -> x bor y; _ -> x band y end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_case_guard(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_case_guard(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += case true of true when (x band 63) < y -> x + y; _ -> x bxor y end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_if_chain(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_if_chain(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
-        if x < 16384 -> begin total += x + y; end; x < 32768 -> begin total += x bxor y; end; x < 49152 -> begin total += x bor y; end; _ -> begin total += x band y; end end,
+        if x < 16384 -> begin total += x + y end; x < 32768 -> begin total += x bxor y end; x < 49152 -> begin total += x bor y end; _ -> begin total += x band y end end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn branch_match_option(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_match_option(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         entry: Option<u64> = case x band 1 of 0 -> Some(x); _ -> None end,
         total += case entry of Some(value) -> value + y; None -> y end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
 scalar_clause(0: u64, x: u64, y: u64): u64 -> x + y;
 scalar_clause(1: u64, x: u64, y: u64): u64 -> x bxor y;
 scalar_clause(2: u64, x: u64, y: u64): u64 -> x bor y;
 scalar_clause(_: u64, x: u64, y: u64): u64 -> x band y.
 
-fn branch_multi_clause(n: u64, seed: u64) -> u64 {
-    x = seed band 65535;
-    total: u64 = 0;
-    i: u64 = 0;
+branch_multi_clause(n: u64, seed: u64): u64 ->
+    x = seed band 65535,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         y = ((i + seed) band 63) + 1,
         total += scalar_clause(x bsr 14, x, y),
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_float_add(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    total: u64 = 0;
-    i: u64 = 0;
+op_float_add(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x += 0.25,
-        if x == 8.0 -> begin x = 0.0; end end,
+        if x == 8.0 -> begin x = 0.0 end end,
         y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
         total += case (x + y) > 2.5 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_float_sub(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    total: u64 = 0;
-    i: u64 = 0;
+op_float_sub(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x += 0.25,
-        if x == 8.0 -> begin x = 0.0; end end,
+        if x == 8.0 -> begin x = 0.0 end end,
         y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
         total += case (x - y) > 2.5 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_float_mul(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    total: u64 = 0;
-    i: u64 = 0;
+op_float_mul(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x += 0.25,
-        if x == 8.0 -> begin x = 0.0; end end,
+        if x == 8.0 -> begin x = 0.0 end end,
         y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
         total += case (x * y) > 2.5 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_float_div(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    total: u64 = 0;
-    i: u64 = 0;
+op_float_div(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x += 0.25,
-        if x == 8.0 -> begin x = 0.0; end end,
+        if x == 8.0 -> begin x = 0.0 end end,
         y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
         total += case (x / y) > 2.5 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_float_neg(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    total: u64 = 0;
-    i: u64 = 0;
+op_float_neg(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x += 0.25,
-        if x == 8.0 -> begin x = 0.0; end end,
+        if x == 8.0 -> begin x = 0.0 end end,
         y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
         total += case (-x) > -2.5 of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.
 
-fn op_float_compare(n: u64, seed: u64) -> u64 {
-    x: f64 = 0.0;
-    total: u64 = 0;
-    i: u64 = 0;
+op_float_compare(n: u64, seed: u64): u64 ->
+    x: f64 = 0.0,
+    total: u64 = 0,
+    i: u64 = 0,
     while i < n {
         x += 0.25,
-        if x == 8.0 -> begin x = 0.0; end end,
+        if x == 8.0 -> begin x = 0.0 end end,
         y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
         total += case (x) > y of true -> 1; false -> 0 end,
         i += 1
-    }
-    return total;
-}
+    },
+    return total
+.

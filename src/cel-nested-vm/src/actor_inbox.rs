@@ -457,14 +457,14 @@ mod tests{
  use celc_parser::parse;
  use std::time::{Duration,Instant};
  fn source(extra:&str)->String{
+  let extra = if extra.is_empty() { String::new() } else { format!(", {extra}") };
   format!(r#"
-   module app.mailbox;
+   module app.mailbox.
    actor Counter{{
-    state{{count:u64=0 {extra}}}
-    on Add(value:u64)->u64{{
-     state.count+=value;return state.count;
-    }}
-    on Read()->u64{{return state.count;}}
+    state{{count:u64=0{extra}}}
+    Add(value:u64):u64 ->
+     state.count+=value, return state.count.
+    Read():u64 -> return state.count.
    }}
   "#)
  }

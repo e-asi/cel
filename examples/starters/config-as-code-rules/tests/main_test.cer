@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_rule_hot_swap_and_rollback(): Result<bool, String> ->
     {d1, d2, d3} = await rule_engine:run_hot_swap_demo(),

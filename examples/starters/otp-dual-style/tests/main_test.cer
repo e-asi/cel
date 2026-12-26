@@ -1,5 +1,5 @@
 module main_test.
-import test;
+import test.
 
 async test_otp_dual_style_equivalence(): Result<bool, String> ->
     {v_erl, v_rust} = await dual_style:run_dual_style_demo(),

@@ -1,7 +1,7 @@
 //! 类型化 Actor 状态机辅助函数。Handler 使用 gen_statem:call/2,3 或 cast/2 收发事件。
 //! 状态变化时先重新处理推迟队列，取完后再接收新事件。
 module gen_statem.
-import gen_server;
+import gen_server.
 export [Machine, new/1, postpone/2, next_state/2, next_event/1, arm_timeout/2, timeout_generation/1, accepts_timeout/2].
 
 /// phase 是当前状态。generation 标识状态实例，用于识别已入队的旧超时消息。

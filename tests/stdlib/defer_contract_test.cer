@@ -56,7 +56,7 @@ actor FaultActor {
     CleanupFault(counter: u64): u64 ->
         defer record(counter, 8),
         defer begin
-            record(counter, 5);
+            record(counter, 5),
             _ = 10 / 0
         end,
         1.

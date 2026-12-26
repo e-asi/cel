@@ -1,18 +1,18 @@
-fn decode_s_aligned(pkt: Binary) -> i64 {
+decode_s_aligned(pkt: Binary): i64 ->
     return case pkt of
         <<s16:16/big-signed, s32:32/little-signed, s64:64/big-signed>> ->
             s16 + s32 + s64;
         _ -> 0
-    end;
-}
+    end
+.
 
-fn main() -> i64 {
-    frame = <<(-120):16/big-signed, (-50000):32/little-signed, 50125:64/big-signed>>;
-    i = 0;
-    acc: i64 = 0;
+main(): i64 ->
+    frame = <<(-120):16/big-signed, (-50000):32/little-signed, 50125:64/big-signed>>,
+    i = 0,
+    acc: i64 = 0,
     while i < 200000 {
         acc += decode_s_aligned(frame),
         i += 1
-    }
-    return acc;
-}
+    },
+    return acc
+.

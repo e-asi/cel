@@ -235,13 +235,13 @@ mod tests {
     #[test]
     fn awaited_inputs_keep_type_ownership_and_expression_guards() {
         for source in [
-            "async fn bad()->i64{1} async fn entry(){if await bad() -> begin  end end }",
-            "fn sync()->bool{true} async fn entry(){while await sync(){break}}",
-            "async fn bad()->bool{true} async fn entry(){for item in await bad(){}}",
-            "async fn yes()->bool{true} async fn entry(){__cel_async_control_input0=true;if await yes() -> begin  end end }",
-            "async fn take(value:String)->bool{true} async fn entry()->String{text=\"moved\";if await take(text) -> begin  end end return text;}",
-            "async fn take(value:String)->bool{true} async fn entry(){text=\"moved\";while await take(text){}}",
-            "async fn take(value:String)->Vec<i64>{return vec_from([1]);} async fn entry()->String{text=\"moved\";for item in await take(text){}return text;}",
+            "async bad():i64 -> 1. async entry() -> if await bad() -> begin  end end .",
+            "sync():bool -> true. async entry() -> while await sync(){break}.",
+            "async bad():bool -> true. async entry() -> for item in await bad(){}.",
+            "async yes():bool -> true. async entry() -> __cel_async_control_input0=true,if await yes() -> begin  end end .",
+            "async take(value:String):bool -> true. async entry():String -> text=\"moved\",if await take(text) -> begin  end end, return text.",
+            "async take(value:String):bool -> true. async entry() -> text=\"moved\",while await take(text){}.",
+            "async take(value:String):Vec<i64> -> return vec_from([1]). async entry():String -> text=\"moved\",for item in await take(text){},return text.",
         ] {
             let ast=celc_parser::parse(source).unwrap();
             assert!(crate::owned::lower_program(&ast,"entry").is_err(),"{source}");
@@ -249,16 +249,16 @@ mod tests {
     }
     #[test]
     fn packed_word_uses_the_awaited_integer_type_through_a_case() {
-        let ast=celc_parser::parse(r#"async fn number()->i64{return -2;}
-            async fn entry(flag:bool)->Binary {
-                return <<(case flag of true -> await number(); false -> 3 end):64/little>>;
-            }"#).unwrap();
+        let ast=celc_parser::parse(r#"async number():i64 -> return -2.
+            async entry(flag:bool):Binary ->
+                return <<(case flag of true -> await number(); false -> 3 end):64/little>>
+            ."#).unwrap();
         crate::owned::lower_program(&ast,"entry").unwrap();
     }
 
     #[test]
     fn awaited_inputs_support_more_than_256_sites() {
-        let source=format!("async fn yes()->bool{{true}} async fn entry(){{{}}}","if await yes() -> begin end end ".repeat(260));
+        let source=format!("async yes():bool -> true. async entry() -> {}.",vec!["if await yes() -> begin end end"; 260].join(", "));
         let ast=celc_parser::parse(&source).unwrap();
         crate::owned::lower_program(&ast,"entry").unwrap();
     }

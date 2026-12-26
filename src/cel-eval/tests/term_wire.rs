@@ -134,11 +134,11 @@ fn public_term_wire_roundtrip_runs_in_mir_and_cranelift() {
 
 #[test]
 fn packed_nil_nodes_respect_decode_memory_limits() {
-    let source = r#"fn count(bytes: Binary) -> u64 {
-        allowed: Vec<atom> = vec_new();
+    let source = r#"count(bytes: Binary): u64 ->
+        allowed: Vec<atom> = vec_new(),
         return case std::term::decode_tokens(bytes, allowed) of
-            Ok(nodes) -> len(nodes); Err(_) -> 0 end;
-    }"#;
+            Ok(nodes) -> len(nodes); Err(_) -> 0 end
+    ."#;
     let ast = celc_parser::parse(source).unwrap();
     let program = Program::new(celc_mir::nested::lower(&ast).unwrap()).unwrap();
     let mut bytes = b"UCT\x01\x08".to_vec();

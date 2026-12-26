@@ -1,49 +1,49 @@
 actor DictionaryWorker {
-    on Put(value: Binary) -> Result<Option<Binary>, String> {
-        return std_process_dict:put(<<1>>, value);
-    }
+    Put(value: Binary): Result<Option<Binary>, String> ->
+        return std_process_dict:put(<<1>>, value)
+    .
 
-    on Read() -> Result<Option<Binary>, String> { return std_process_dict:get(<<1>>); }
-    on Reset() -> Result<u64, String> { return Ok(len(std_process_dict:erase()?)); }
+    Read(): Result<Option<Binary>, String> -> return std_process_dict:get(<<1>>) .
+    Reset(): Result<u64, String> -> return Ok(len(std_process_dict:erase()?)) .
 }
 
-fn is_byte(value: Option<Binary>, expected: u64) -> bool {
-    return case value of Some(bytes) -> len(bytes) == 1 andalso bytes[0] == expected; None -> false end;
-}
+is_byte(value: Option<Binary>, expected: u64): bool ->
+    return case value of Some(bytes) -> len(bytes) == 1 andalso bytes[0] == expected; None -> false end
+.
 
-fn test_dictionary_operations_and_snapshots() -> Result<bool, String> {
-    assert(std_process_dict:size()? == 0);
-    assert(case std_process_dict:put(<<1>>, <<9>>)? of None -> true; Some(_) -> false end);
-    assert(is_byte(std_process_dict:put(<<1>>, <<8>>)?, 9));
-    before = std_process_dict:get()?;
-    assert(len(before) == 1);
-    {key, value} = before[0];
-    assert(key[0] == 1 andalso value[0] == 8);
-    assert(is_byte(std_process_dict:erase(<<1>>)?, 8));
-    assert(case std_process_dict:erase(<<1>>)? of None -> true; Some(_) -> false end);
-    assert(std_process_dict:size()? == 0);
-    {_, retained} = before[0];
-    return Ok(retained[0] == 8);
-}
+test_dictionary_operations_and_snapshots(): Result<bool, String> ->
+    assert(std_process_dict:size()? == 0),
+    assert(case std_process_dict:put(<<1>>, <<9>>)? of None -> true; Some(_) -> false end),
+    assert(is_byte(std_process_dict:put(<<1>>, <<8>>)?, 9)),
+    before = std_process_dict:get()?,
+    assert(len(before) == 1),
+    {key, value} = before[0],
+    assert(key[0] == 1 andalso value[0] == 8),
+    assert(is_byte(std_process_dict:erase(<<1>>)?, 8)),
+    assert(case std_process_dict:erase(<<1>>)? of None -> true; Some(_) -> false end),
+    assert(std_process_dict:size()? == 0),
+    {_, retained} = before[0],
+    return Ok(retained[0] == 8)
+.
 
-fn test_dictionary_is_actor_private_across_turns() -> Result<bool, String> {
-    first = spawn(DictionaryWorker);
-    second = spawn(DictionaryWorker);
-    assert(case call(first, DictionaryWorker::Put(<<4>>))? of None -> true; Some(_) -> false end);
-    assert(case call(second, DictionaryWorker::Read())? of None -> true; Some(_) -> false end);
-    assert(is_byte(call(first, DictionaryWorker::Read())?, 4));
+test_dictionary_is_actor_private_across_turns(): Result<bool, String> ->
+    first = spawn(DictionaryWorker),
+    second = spawn(DictionaryWorker),
+    assert(case call(first, DictionaryWorker::Put(<<4>>))? of None -> true; Some(_) -> false end),
+    assert(case call(second, DictionaryWorker::Read())? of None -> true; Some(_) -> false end),
+    assert(is_byte(call(first, DictionaryWorker::Read())?, 4)),
 
-    std_process_dict:put(<<1>>, <<6>>)?;
-    assert(is_byte(call(first, DictionaryWorker::Put(<<5>>))?, 4));
-    assert(call(first, DictionaryWorker::Reset())? == 1);
-    assert(case call(first, DictionaryWorker::Read())? of None -> true; Some(_) -> false end);
-    assert(is_byte(std_process_dict:get(<<1>>)?, 6));
+    std_process_dict:put(<<1>>, <<6>>)?,
+    assert(is_byte(call(first, DictionaryWorker::Put(<<5>>))?, 4)),
+    assert(call(first, DictionaryWorker::Reset())? == 1),
+    assert(case call(first, DictionaryWorker::Read())? of None -> true; Some(_) -> false end),
+    assert(is_byte(std_process_dict:get(<<1>>)?, 6)),
 
-    call(second, DictionaryWorker::Put(<<3>>))?;
-    stop(second, DictionaryWorker);
-    fresh = spawn(DictionaryWorker);
-    assert(case call(fresh, DictionaryWorker::Read())? of None -> true; Some(_) -> false end);
-    stop(fresh, DictionaryWorker);
-    stop(first, DictionaryWorker);
-    return Ok(len(std_process_dict:erase()?) == 1);
-}
+    call(second, DictionaryWorker::Put(<<3>>))?,
+    stop(second, DictionaryWorker),
+    fresh = spawn(DictionaryWorker),
+    assert(case call(fresh, DictionaryWorker::Read())? of None -> true; Some(_) -> false end),
+    stop(fresh, DictionaryWorker),
+    stop(first, DictionaryWorker),
+    return Ok(len(std_process_dict:erase()?) == 1)
+.

@@ -1,6 +1,6 @@
-module service.shared_documents;
+module service.shared_documents.
 export [Document, DocumentMaker, DocumentHolder].
-import service.shared_values;
+import service.shared_values.
 
 struct Document{title:String,revision:u64}
 actor DocumentMaker{
@@ -9,7 +9,7 @@ actor DocumentMaker{
         Ok(reader(cell)).
 }
 actor DocumentHolder{
-    state{read:Option<Fn<Result<Document,String>>>=None;}
+    state{read:Option<Fn<Result<Document,String>>>=None}
     Put(read:Fn<Result<Document,String>>): bool -> state.read=Some(read), true.
     Read(): Result<Document,String> ->
         case state.read of Some(read) -> return read(); None -> return Err("empty") end.

@@ -1,4 +1,4 @@
-module app.model;
+module app.model.
 
 struct Document { title:String, tags:Vec<String> }
 enum Event { Empty, Loaded(Document), Failed(String) }

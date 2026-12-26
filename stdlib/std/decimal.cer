@@ -4,7 +4,7 @@ export [Decimal, parse/1, format/1, add/2, subtract/2, multiply/2, compare/2, di
 
 /// 精确十进制小数：由 `BigInt` 系数与小数刻度 `scale` 组成。
 struct Decimal { coefficient: bigint::BigInt, scale: u64 }
-const MAX_SCALE: u64 = 4096;
+const MAX_SCALE: u64 = 4096.
 
 /// 解析十进制小数文本（如 `"-0.1500"`）。
 parse(text: String): Result<Decimal, String> ->
@@ -16,12 +16,12 @@ parse(text: String): Result<Decimal, String> ->
     while index < len(bytes) {
         byte = bytes[index],
         if byte == 46 -> begin
-            if point -> return Err("decimal contains more than one point") end
-            point = true;
+            if point -> return Err("decimal contains more than one point") end,
+            point = true
         end;
         _ -> begin
-            if index > 0 andalso (byte == 43 orelse byte == 45) -> return Err("misplaced decimal sign") end
-            binary:push(digits, byte);
+            if index > 0 andalso (byte == 43 orelse byte == 45) -> return Err("misplaced decimal sign") end,
+            binary:push(digits, byte),
             if point -> scale = scale + 1 end
         end end,
         index = index + 1

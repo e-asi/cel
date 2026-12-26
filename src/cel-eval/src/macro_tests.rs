@@ -10,11 +10,11 @@ fn macro_overloads_group_arguments_and_coexist_with_postfix_propagation() {
         -define(a(value), {value}).
         -define(a(left, right), left * right).
         -define(pass(value), value).
-        const BASE: i64 = ?a;
-        fn main() -> Option<{i64, i64, i64, {i64}}> {
-            value: Option<i64> = Some(42);
+        const BASE: i64 = ?a.
+        main(): Option<{i64, i64, i64, {i64}}> ->
+            value: Option<i64> = Some(42),
             Some({BASE, ?a(), ?a(1 + 2, 3), ?a(?pass(?pass(value))?)})
-        }
+        .
     "#;
     let result = evaluate(source, Mode::Program, Options::default()).unwrap();
     assert_eq!(result.outcome.reply, Some(Value::Some(Box::new(Value::Record(vec![
@@ -28,9 +28,9 @@ fn macro_stringification_reads_argument_tokens_without_expanding_them() {
         -define(spell(value), ??value).
         -define(forward(value), ?spell(value)).
         -define(a, 10).
-        fn main() -> {String, String, String} {
+        main(): {String, String, String} ->
             {?spell(?a), ?forward(1 /* skip */ + 2), ?spell(does_not_exist('ready', "x"))}
-        }
+        .
     "#;
     let result = evaluate(source, Mode::Program, Options::default()).unwrap();
     assert_eq!(result.outcome.reply, Some(Value::Record(vec![
@@ -63,7 +63,7 @@ fn coalescing_and_stringification_share_a_token_without_changing_macro_arguments
 #[test]
 fn a_return_statement_can_return_a_stringified_macro_argument() {
     let source = r#"
-        -define(factory(value), fn() -> String { return ??value; }).
+        -define(factory(value), fn(): String -> return ??value end).
         -define(single(fallback), {return ?? fallback}).
         pick(return: Option<i64>): {i64} -> ?single(42).
         main(): {String, {i64}} ->
@@ -94,18 +94,18 @@ fn coalescing_checks_the_left_type_and_both_branch_types() {
 #[test]
 fn coalescing_only_suspends_in_the_selected_fallback_branch() {
     let result = evaluate(r#"
-        async fn fallback() -> u64 {
-            await std::time::sleep_ms(0);
-            print("f");
-            return 42;
-        }
-        async fn main() -> u64 {
-            present: Option<u64> = Some(42);
-            first = present ?? await fallback();
-            second: u64 = None ?? await fallback();
-            assert(first == second);
-            return second;
-        }
+        async fallback(): u64 ->
+            await std::time::sleep_ms(0),
+            print("f"),
+            return 42
+        .
+        async main(): u64 ->
+            present: Option<u64> = Some(42),
+            first = present ?? await fallback(),
+            second: u64 = None ?? await fallback(),
+            assert(first == second),
+            return second
+        .
     "#, Mode::Program, Options::default()).unwrap();
     assert_eq!(result.outcome.reply, Some(Value::U64(42)));
     assert_eq!(result.outcome.output, b"f");
@@ -124,10 +124,7 @@ fn predefined_macros_follow_expansion_sites_in_files_and_actor_handlers() {
             Value::I64(9), Value::Text("main.cer".into()),
         ]),
     ])));
-    let source = "-define(here, {?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, ?FILE}).\n\
-        actor Worker { Report(value: i64) -> {String, atom, i64, i64, String} { ?here } }\n\
-        fn main() -> {String, atom, i64, i64, String} {\n\
-        worker = spawn(Worker); call(worker, Worker::Report(1))\n}";
+    let source = "-define(here, {?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, ?FILE}).\nactor Worker { Report(value: i64): {String, atom, i64, i64, String} -> ?here . }\nmain(): {String, atom, i64, i64, String} ->\nworker = spawn(Worker), call(worker, Worker::Report(1))\n.";
     let result = evaluate_source(source, "worker.cer", Mode::Program, Options::default(), Default::default()).unwrap();
     assert_eq!(result.outcome.reply, Some(Value::Record(vec![
         Value::Text("worker".into()), Value::Atom("Report".into()), Value::I64(1),
@@ -143,11 +140,11 @@ fn shell_macros_are_retained_and_failed_declarations_are_atomic() {
         session.submit("-define(a(value), {value}).").unwrap();
         session.submit("-define(spell(value), ??value).").unwrap();
         assert!(session.submit("-define(a, 0).").is_err());
-        assert!(session.submit("-define(rollback, 1). fn bad() -> bool { 42 }").is_err());
+        assert!(session.submit("-define(rollback, 1). bad(): bool -> 42 .").is_err());
         assert!(session.submit("?rollback").is_err());
         assert!(session.submit("?FUNC_NAME").is_err());
         assert!(session.submit("??a").is_err());
-        session.submit("fn site(n: i64) -> {atom, i64, i64} {\n{?FUNC_NAME, ?FUNC_ARITY, ?LINE}\n}").unwrap();
+        session.submit("site(n: i64): {atom, i64, i64} ->\n{?FUNC_NAME, ?FUNC_ARITY, ?LINE}\n.").unwrap();
         assert_eq!(session.definitions(), ["fn site", "macro a", "macro a/1", "macro spell/1"]);
         let result = session.submit("{?a, ?a(42), ?spell(1+2), site(0),\n?LINE, ?MODULE, ?FILE}").unwrap();
         if !check_only {
@@ -168,14 +165,14 @@ fn shell_macros_are_retained_and_failed_declarations_are_atomic() {
 #[test]
 fn macro_errors_report_the_call_site_and_bound_recursion() {
     for (source, message) in [
-        ("fn main()->i64 { ?missing }", "undefined macro ?missing"),
-        ("-define(a(x),x). fn main()->i64{?a(1,2)}", "undefined macro ?a/2"),
-        ("-define(a(x,x),x). fn main(){}", "duplicate macro parameter"),
-        ("-define(a(x),??missing). fn main(){}", "?? requires a parameter"),
-        ("-define(LINE,1). fn main(){}", "is reserved"),
-        ("-define(a,1) fn main(){}", "expected ."),
-        ("-define(a,?a). fn main()->i64 { ?a }", "nesting exceeds"),
-        ("fn main()->i64 { ?a } -define(a,1).", "undefined macro ?a"),
+        ("main():i64 -> ?missing .", "undefined macro ?missing"),
+        ("-define(a(x),x). main():i64 -> ?a(1,2) .", "undefined macro ?a/2"),
+        ("-define(a(x,x),x). main() -> {}.", "duplicate macro parameter"),
+        ("-define(a(x),??missing). main() -> {}.", "?? requires a parameter"),
+        ("-define(LINE,1). main() -> {}.", "is reserved"),
+        ("-define(a,1) main() -> {}.", "expected ."),
+        ("-define(a,?a). main():i64 -> ?a .", "nesting exceeds"),
+        ("main():i64 -> ?a . -define(a,1).", "undefined macro ?a"),
     ] {
         let Err(error) = evaluate(source, Mode::Program, Options::default()) else { panic!("expected error: {source}") };
         assert!(error.iter().any(|diag| diag.message.contains(message)), "{source}: {error:?}");

@@ -5,98 +5,98 @@ struct Player {
     tag: u64,
 }
 
-fn fill_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
-    i: u64 = start;
+fill_range(t: u64, start: u64, stop: u64): Result<u64, String> ->
+    i: u64 = start,
     while i < stop {
         assert(ets:insert_u64_4(t, i, i, i % 8, 1)?),
         i += 1
-    }
-    return Ok(stop - start);
-}
+    },
+    return Ok(stop - start)
+.
 
-fn lookup_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
-    i: u64 = start;
-    acc: u64 = 0;
+lookup_range(t: u64, start: u64, stop: u64): Result<u64, String> ->
+    i: u64 = start,
+    acc: u64 = 0,
     while i < stop {
         case ets:lookup_element_u64(t, i, #Player.score)? of
-            Some(v) -> begin acc += v; end;
-            None -> begin return Err("missing"); end
+            Some(v) -> begin acc += v end;
+            None -> begin return Err("missing") end
         end,
         i += 1
-    }
-    return Ok(acc);
-}
+    },
+    return Ok(acc)
+.
 
-fn update_elem_range(t: u64, start: u64, stop: u64) -> Result<u64, String> {
-    i: u64 = start;
+update_elem_range(t: u64, start: u64, stop: u64): Result<u64, String> ->
+    i: u64 = start,
     while i < stop {
         assert(ets:update_element_u64(t, i, #Player.kills, i + 1)?),
         i += 1
-    }
-    return Ok(stop - start);
-}
+    },
+    return Ok(stop - start)
+.
 
-fn same_key_counter(t: u64, key: u64, n: u64) -> Result<u64, String> {
-    i: u64 = 0;
-    last: i64 = 0;
+same_key_counter(t: u64, key: u64, n: u64): Result<u64, String> ->
+    i: u64 = 0,
+    last: i64 = 0,
     while i < n {
         last = ets:update_counter_u64(t, key, #Player.score, 1)?,
         i += 1
-    }
-    return Ok(n);
-}
+    },
+    return Ok(n)
+.
 
-fn same_key_read(t: u64, key: u64, n: u64) -> Result<u64, String> {
-    i: u64 = 0;
-    acc: u64 = 0;
+same_key_read(t: u64, key: u64, n: u64): Result<u64, String> ->
+    i: u64 = 0,
+    acc: u64 = 0,
     while i < n {
         case ets:lookup_element_u64(t, key, #Player.score)? of
-            Some(v) -> begin acc += v; end;
-            None -> begin return Err("missing"); end
+            Some(v) -> begin acc += v end;
+            None -> begin return Err("missing") end
         end,
         i += 1
-    }
-    return Ok(n);
-}
+    },
+    return Ok(n)
+.
 
 actor EtsConcBench {
-    on Open() -> u64 {
+    Open(): u64 ->
         return case ets:new_set("u64,i64,u64,u64", #Player.id) of
             Ok(t) -> begin
-                _ = ets:set_access(t, "public");
+                _ = ets:set_access(t, "public"),
                 t
             end;
             Err(_) -> 0
-        end;
-    }
-    on SeedHotKey(t: u64, key: u64) -> u64 {
+        end
+    .
+    SeedHotKey(t: u64, key: u64): u64 ->
         return case ets:insert_u64_4(t, key, 0, 0, 1) of
             Ok(_) -> 1;
             Err(_) -> 0
-        end;
-    }
-    on ReadScore(t: u64, key: u64) -> u64 {
+        end
+    .
+    ReadScore(t: u64, key: u64): u64 ->
         return case ets:lookup_element_u64(t, key, #Player.score) of
             Ok(Some(v)) -> v;
             _ -> 0
-        end;
-    }
-    on FillRange(t: u64, start: u64, stop: u64) -> u64 {
-        return case fill_range(t, start, stop) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on LookupRange(t: u64, start: u64, stop: u64) -> u64 {
-        return case lookup_range(t, start, stop) of Ok(acc) -> acc; Err(_) -> 0 end;
-    }
-    on UpdateElemRange(t: u64, start: u64, stop: u64) -> u64 {
-        return case update_elem_range(t, start, stop) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on SameKeyCounter(t: u64, key: u64, n: u64) -> u64 {
-        return case same_key_counter(t, key, n) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on SameKeyRead(t: u64, key: u64, n: u64) -> u64 {
-        return case same_key_read(t, key, n) of Ok(c) -> c; Err(_) -> 0 end;
-    }
-    on Size(t: u64) -> u64 {
-        return case ets:len(t) of Ok(c) -> c; Err(_) -> 0 end;
-    }
+        end
+    .
+    FillRange(t: u64, start: u64, stop: u64): u64 ->
+        return case fill_range(t, start, stop) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    LookupRange(t: u64, start: u64, stop: u64): u64 ->
+        return case lookup_range(t, start, stop) of Ok(acc) -> acc; Err(_) -> 0 end
+    .
+    UpdateElemRange(t: u64, start: u64, stop: u64): u64 ->
+        return case update_elem_range(t, start, stop) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    SameKeyCounter(t: u64, key: u64, n: u64): u64 ->
+        return case same_key_counter(t, key, n) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    SameKeyRead(t: u64, key: u64, n: u64): u64 ->
+        return case same_key_read(t, key, n) of Ok(c) -> c; Err(_) -> 0 end
+    .
+    Size(t: u64): u64 ->
+        return case ets:len(t) of Ok(c) -> c; Err(_) -> 0 end
+    .
 }

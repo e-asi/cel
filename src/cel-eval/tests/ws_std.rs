@@ -71,30 +71,30 @@ fn cer_websocket_session_negotiates_echoes_and_retires_on_receive_timeout() {
             "timed-out receive must retire the transport"
         );
     });
-    let source = r#"import std_ws; fn main() -> Result<bool,String> {
-        listener = std_ws:listen_timeout("127.0.0.1:0","","",2000)?;
-        addr = std_ws:local_addr(listener)?;
-        std::fs::write_text("endpoint.txt",addr)?;
-        protocols: Vec<String> = vec_new();
-        vec_push(protocols, "Binary.Echo");
-        session = std_ws:accept_protocols_timeout(listener,protocols,3000)?;
-        info = std_ws:handshake_info(session)?;
-        path = std::text::decode_utf8(info[0])?;
-        assert(str_eq(path,"/echo"));
-        selected = std::text::decode_utf8(info[1])?;
-        assert(str_eq(selected,"Binary.Echo"));
-        frame = std_ws:recv(session)?;
-        copy = clone(frame);
-        opcode = copy[0];
-        assert(opcode[0]==2);
-        std_ws:send_message(session,2,frame[1])?;
+    let source = r#"import std_ws. main(): Result<bool,String> ->
+        listener = std_ws:listen_timeout("127.0.0.1:0","","",2000)?,
+        addr = std_ws:local_addr(listener)?,
+        std::fs::write_text("endpoint.txt",addr)?,
+        protocols: Vec<String> = vec_new(),
+        vec_push(protocols, "Binary.Echo"),
+        session = std_ws:accept_protocols_timeout(listener,protocols,3000)?,
+        info = std_ws:handshake_info(session)?,
+        path = std::text::decode_utf8(info[0])?,
+        assert(str_eq(path,"/echo")),
+        selected = std::text::decode_utf8(info[1])?,
+        assert(str_eq(selected,"Binary.Echo")),
+        frame = std_ws:recv(session)?,
+        copy = clone(frame),
+        opcode = copy[0],
+        assert(opcode[0]==2),
+        std_ws:send_message(session,2,frame[1])?,
         case std_ws:recv_timeout(session,30) of
-            Ok(msg) -> begin assert(false); end;
-            Err(reason) -> begin assert(str_contains(reason,"timed out")); end
-        end
-        assert(not std_ws:close(session)?);
-        return std_ws:close(listener);
-    }"#;
+            Ok(msg) -> begin assert(false) end;
+            Err(reason) -> begin assert(str_contains(reason,"timed out")) end
+        end,
+        assert(not std_ws:close(session)?),
+        return std_ws:close(listener)
+    ."#;
     let runtime = Runtime {
         io: Some(Config {
             root: directory.0.clone(),
@@ -114,23 +114,23 @@ fn cer_websocket_session_negotiates_echoes_and_retires_on_receive_timeout() {
 fn a_selected_listener_adopts_the_parent_and_can_be_closed_only_by_its_controller() {
     let source = r#"
         actor Other {
-            on Close(id:u64)->Result<bool,String> { return std_ws:close(id); }
+            Close(id:u64):Result<bool,String> -> return std_ws:close(id) .
         }
-        fn listen()->Result<u64,String> { return std_ws:listen("127.0.0.1:0","",""); }
-        fn later()->Result<u64,String> {
-            std::time::sleep_ms(3000);
-            return Err("listener was not selected");
-        }
-        fn main()->Result<bool,String> {
-            id=select(listen(),later())?;
-            other=spawn(Other);
-            closed=call(other,Other::Close(id));
-            assert(case closed of Err(_) -> true; _ -> false end);
-            addr=std_ws:local_addr(id)?;
-            assert(str_contains(addr,"127.0.0.1:"));
-            stop(other,Other);
-            return std_ws:close(id);
-        }
+        listen():Result<u64,String> -> return std_ws:listen("127.0.0.1:0","","") .
+        later():Result<u64,String> ->
+            std::time::sleep_ms(3000),
+            return Err("listener was not selected")
+        .
+        main():Result<bool,String> ->
+            id=select(listen(),later())?,
+            other=spawn(Other),
+            closed=call(other,Other::Close(id)),
+            assert(case closed of Err(_) -> true; _ -> false end),
+            addr=std_ws:local_addr(id)?,
+            assert(str_contains(addr,"127.0.0.1:")),
+            stop(other,Other),
+            return std_ws:close(id)
+        .
     "#;
     let runtime = Runtime {
         io: Some(Config::default()),
@@ -145,28 +145,28 @@ fn a_selected_listener_adopts_the_parent_and_can_be_closed_only_by_its_controlle
 
 #[test]
 fn closing_a_ws_listener_wakes_an_actor_awaiting_accept() {
-    let source = r#"import std_ws;
+    let source = r#"import std_ws.
         actor Acceptor {
-            async on Wait(listener:u64)->bool {
+            async Wait(listener:u64):bool ->
                 case std_ws:accept_timeout(listener,5000) of
-                    Ok(h) -> begin return false; end;
-                    Err(reason) -> begin return not str_contains(reason,"timed out"); end
+                    Ok(h) -> begin return false end;
+                    Err(reason) -> begin return not str_contains(reason,"timed out") end
                 end
-            }
+            .
         }
-        async fn main()->Result<bool,String> {
-            listener=std_ws:listen("127.0.0.1:0","","")?;
-            worker=await spawn(Acceptor);
-            pending=await request(worker,Acceptor::Wait(listener));
-            await std::time::sleep_ms(50);
-            assert(std_ws:close(listener)?);
-            wake=await receive(pending,Acceptor::Wait,1000);
-            await stop(worker,Acceptor);
+        async main():Result<bool,String> ->
+            listener=std_ws:listen("127.0.0.1:0","","")?,
+            worker=await spawn(Acceptor),
+            pending=await request(worker,Acceptor::Wait(listener)),
+            await std::time::sleep_ms(50),
+            assert(std_ws:close(listener)?),
+            wake=await receive(pending,Acceptor::Wait,1000),
+            await stop(worker,Acceptor),
             case wake of
-                Ok(done) -> begin return Ok(case done of Some(result) -> result; None -> false end); end;
-                Err(reason) -> begin return Err(reason); end
+                Ok(done) -> begin return Ok(case done of Some(result) -> result; None -> false end) end;
+                Err(reason) -> begin return Err(reason) end
             end
-        }"#;
+        ."#;
     let runtime = Runtime {
         io: Some(Config::default()),
         ..Runtime::default()
@@ -181,47 +181,47 @@ fn closing_a_ws_listener_wakes_an_actor_awaiting_accept() {
 #[test]
 fn cer_websocket_direct_poller_echo_2000_frames() {
     let source = r#"
-import std_ws;
+import std_ws.
 actor WsEcho {
-    async on Serve(listener: u64, count: u64) -> Result<u64, String> {
-        session = std_ws:accept_timeout(listener, 5000)?;
-        i: u64 = 0;
+    async Serve(listener: u64, count: u64): Result<u64, String> ->
+        session = std_ws:accept_timeout(listener, 5000)?,
+        i: u64 = 0,
         while i < count {
             frame = std_ws:recv(session)?,
             std_ws:send_message(session, 2, frame[1])?,
             i += 1
-        }
-        _ = std_ws:close(session)?;
-        return Ok(i);
-    }
+        },
+        _ = std_ws:close(session)?,
+        return Ok(i)
+    .
 }
-async fn main() -> Result<u64, String> {
-    listener = std_ws:listen_timeout("127.0.0.1:0", "", "", 5000)?;
-    addr = std_ws:local_addr(listener)?;
-    count: u64 = 2000;
-    srv = await spawn(WsEcho);
-    pending = await request(srv, WsEcho::Serve(listener, count));
-    client = std_ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?;
-    payload = <<69>>;
+async main(): Result<u64, String> ->
+    listener = std_ws:listen_timeout("127.0.0.1:0", "", "", 5000)?,
+    addr = std_ws:local_addr(listener)?,
+    count: u64 = 2000,
+    srv = await spawn(WsEcho),
+    pending = await request(srv, WsEcho::Serve(listener, count)),
+    client = std_ws:connect_timeout(addr, "ws://localhost/echo", "", 5000)?,
+    payload = <<69>>,
     while len(payload) < 64 {
         payload = (std::binary::concat(clone(payload), payload))?
-    }
-    i: u64 = 0;
+    },
+    i: u64 = 0,
     while i < count {
         std_ws:send_message(client, 2, clone(payload))?,
         reply = std_ws:recv(client)?,
         assert(len(reply[1]) == 64),
         i += 1
-    }
-    _ = std_ws:close(client)?;
-    res = (await receive(pending, WsEcho::Serve, 10000))?;
-    _ = std_ws:close(listener)?;
-    await stop(srv, WsEcho);
+    },
+    _ = std_ws:close(client)?,
+    res = (await receive(pending, WsEcho::Serve, 10000))?,
+    _ = std_ws:close(listener)?,
+    await stop(srv, WsEcho),
     case res of
-        Some(Ok(n)) -> begin return Ok(n); end;
-        _ -> begin return Err("echo failed"); end
+        Some(Ok(n)) -> begin return Ok(n) end;
+        _ -> begin return Err("echo failed") end
     end
-}
+.
 "#;
     let runtime = Runtime {
         io: Some(Config::default()),
