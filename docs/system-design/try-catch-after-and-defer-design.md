@@ -288,3 +288,13 @@ break st;
 4. **强杀延迟不退化门禁**：进程在 `try while true {} catch _ -> () after ... end` 死循环中收到外部 `process:exit(pid, 'kill')`，实测收齐 `{'DOWN', ..., 'killed'}` 延迟维持 `<= 50 µs`（现基线 `~30 µs`），且 `ProcessCold.owned_resources` 挂载的 TCP/文件句柄 0 泄漏。
 5. **百万进程常驻内存零膨胀静态断言**：`size_of::<SlimActorHeap>() <= 128`、`size_of::<ProcessSlot>() == 320`、`size_of::<SavedCkptFrame>()` 保持原字节数不变，100 万常驻进程基准峰值 `VmRSS` 波动 `< 0.5%`。
 6. **热路径零回退基准门禁**：复跑 100 万轻进程与 20 万重状态游戏玩家基准（包一层外围消息级 `try ... catch ... after` 防崩壳），实测 `#1,000,000` 单跳 RTT 退化 `< 1.5%`（维持 `~570 – 585 ns`），且运行时慢路径回退计数 `fallback_spawns == 0 && fallback_messages == 0`。
+
+### 5.4 与《容器与数据布局重构总方案》的实施顺序与衔接契约
+
+为避免与并行推进的 [container_and_data_layout_audit.md](../performance/container_and_data_layout_audit.md)（Batch 1–6）在 `celc_parser::Expr` 全仓穷尽匹配、`celc-mir/src/clone_elision.rs`、`cranelift_jit/{lower.rs, ops.rs}` 及 `proc_stackless.rs` 上产生合并冲突与底层语义踩踏，本方案的源码实现遵循**“先合入容器与数据布局重构基线，再一次性接入 Stage 1–4”**的串行落地顺序，并在落盘编码时锁定以下五条跨方案衔接不变量：
+
+1. **支配树与 `BitSet` 克隆消除（衔接 Batch 1 #4、#26）**：在升级后的支配树与反向 `BitSet` 活跃性引擎中，`BasicBlock.fault_target` 必须作为一等 CFG 后继边参与支配树构建与 `live_out` 传递——含 `fault_target` 基本块内故障点之后的定义**不支配** `catch_pad_bb / after_fault_bb`，防止跨异常着陆边误删只读借用或存活根所需的 `clone`。
+2. **新三档数组与空 `Slice (u64::MAX, 0)` 越界着陆（衔接 Batch 1 #16–#18、#28、#29）**：内联定长数组、窄步长 `PackedScalar` 以及纯句柄对 `Slice<T> = (vec_handle, start_len)` 的 `Op::Index` 仍严格遵守“先校验 `idx >= len`（空切片 `len == 0` 直接命中越界短路，绝不解引用 `vec_headers[u64::MAX]`）、再读取基址”的钻石分支指令序，仅将越界冷块出口统一写为 `FAULT_BOUNDS` 并跳转当前块 `fault_target`（或函数默认 `abort_bb`），与 Batch 1 局部化的 `STACKTRACE / recoverable` 慢路径块同源合一。
+3. **持久化容器头单向独占不变量（衔接 Batch 3 P0-5 & Batch 4 P0-9）**：当外层容器句柄在 `catch / after` 存活且在 `try` 内发生写操作时，因 `moved = 0` 触发的 CoW 克隆必须同步遵守 P0-9（源句柄若发生共享跃迁立即清零持久化 `fast_cap / writable_cap`）与 P0-5（链式左值写逐跳校验自身 `cap > 0`），确保异常中断前半截嵌套写零穿透至 `catch` 快照。
+4. **循环八表水位回卷与 `catch` 入口禁盲截断（衔接 Batch 3 #1 P0-6）**：无逃逸长循环回边的八表（`binaries / texts / vecs / maps / term_nodes / jsons / map_strings / heap_cells|host_cells`）+ `ctx.heap_bytes` 配额同步回卷仅在正常循环回边（确认五通道零逃逸）生效；一旦循环中途抛异常跳出至外层 `catch / after`，**严禁**回卷八表长度（防止已写入外层存活结构体的新句柄或 `VecArena` 冷变体 `Enum` 悬垂），统一留待安全点紧缩 GC 按精确存活根回收。
+5. **扩展检查点根表与 `<= 128B SlimActorHeap` 预算（衔接 Batch 1 #27、Batch 2 `TermArena/JsonTape` & Batch 4 #19–#20）**：`after / defer` 挂起期持久化的隐藏帧槽 `__pending_exc_payload` 接入升级后的 `CheckpointRootLayout`（与跨 `await` 只读句柄、纯句柄 `Slice<T>`、`VecArena` 冷变体 `Enum`、`TermArena` 及 `JsonTape` 根统一扫描重映射），且不向 `SlimActorHeap` 新增任何字段，严守 `size_of::<SlimActorHeap>() <= 128` 静态死线。
