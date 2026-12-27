@@ -57,6 +57,12 @@ struct BenchRow {
     val: u64
 }
 
+struct ComplexRow {
+    id: u64,
+    key: Binary,
+    payload: Heap<term::Term>
+}
+
 metric_is_ns(m: Metric): bool ->
     return case m of
         Metric::Ns(_) -> true;
@@ -133,10 +139,23 @@ complex_ds_list(): Vec<String> ->
     out: Vec<String> = vec:new(),
     vec:push(out, "PdDs"),
     vec:push(out, "TupleDs"),
+    vec:push(out, "VecDs"),
+    vec:push(out, "StructDs"),
     vec:push(out, "ListsDs"),
     vec:push(out, "MapsDs"),
+    vec:push(out, "QueueDs"),
+    vec:push(out, "StackDs"),
+    vec:push(out, "SetsDs"),
+    vec:push(out, "OrdsetsDs"),
+    vec:push(out, "Gb_treesDs"),
+    vec:push(out, "EtsSetDs"),
+    vec:push(out, "EtsOrdDs"),
     vec:push(out, "TableSetDs"),
     vec:push(out, "TableOrdDs"),
+    vec:push(out, "BagTableDs"),
+    vec:push(out, "DupBagDs"),
+    vec:push(out, "CacheTblDs"),
+    vec:push(out, "ZsetTblDs"),
     vec:push(out, "PTermDs"),
     return out
 .
@@ -2075,29 +2094,103 @@ bench_atomics(num: u64): Result<TrialSample, String> ->
 // 11. Complex Heterogeneous Term Workloads (`DsTest/utTestDs.erl` `makeK`/`makeV`/`makeV2`)
 // =============================================================================
 
-prebuild_complex_kv(num: u64): Result<{Vec<Binary>, Vec<Binary>, Vec<Binary>, Vec<term::Term>, Vec<term::Term>}, String> ->
+struct ComplexDataset {
+    keys: Vec<Binary>,
+    skeys: Vec<String>,
+    okeys: Vec<u64>,
+    vals1: Vec<Binary>,
+    vals2: Vec<Binary>,
+    boxed1: Vec<Heap<term::Term>>,
+    boxed2: Vec<Heap<term::Term>>,
+    key_bytes: u64,
+    val_bytes: u64
+}
+
+term_order_u64(n: u64): u64 ->
+    rem = n % 4,
+    rank: u64 = if rem == 0 -> 0; rem == 3 -> 2; _ -> 1 end,
+    return (rank bsl 48) bor n
+.
+
+is_complex_ds(ds_name: String): bool ->
+    return case ds_name of
+        "PdDs" -> true;
+        "TupleDs" -> true;
+        "VecDs" -> true;
+        "StructDs" -> true;
+        "ListsDs" -> true;
+        "MapsDs" -> true;
+        "QueueDs" -> true;
+        "StackDs" -> true;
+        "SetsDs" -> true;
+        "OrdsetsDs" -> true;
+        "Gb_treesDs" -> true;
+        "EtsSetDs" -> true;
+        "EtsOrdDs" -> true;
+        "TableSetDs" -> true;
+        "TableOrdDs" -> true;
+        "BagTableDs" -> true;
+        "DupBagDs" -> true;
+        "CacheTblDs" -> true;
+        "ZsetTblDs" -> true;
+        "PTermDs" -> true;
+        _ -> false
+    end
+.
+
+has_any_complex(ds_list: Vec<String>): bool ->
+    for name in ds_list {
+        if is_complex_ds(name) -> begin return true end end
+    },
+    return false
+.
+
+build_complex_dataset(num: u64): Result<ComplexDataset, String> ->
     keys: Vec<Binary> = vec:with_capacity(num),
+    skeys: Vec<String> = vec:with_capacity(num),
+    okeys: Vec<u64> = vec:with_capacity(num),
     vals1: Vec<Binary> = vec:with_capacity(num),
     vals2: Vec<Binary> = vec:with_capacity(num),
-    tvals1: Vec<term::Term> = vec:with_capacity(num),
-    tvals2: Vec<term::Term> = vec:with_capacity(num),
+    boxed1: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    boxed2: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    key_bytes: u64 = 0,
+    val_bytes: u64 = 0,
     i: u64 = 1,
     while i <= num {
         k_term = make_k(i)?,
         v1_term = make_v(i)?,
         v2_term = make_v2(i)?,
-        vec:push(keys, table:key(k_term)?),
-        vec:push(vals1, term:term_to_binary(clone(v1_term))?),
-        vec:push(vals2, term:term_to_binary(clone(v2_term))?),
-        vec:push(tvals1, v1_term),
-        vec:push(tvals2, v2_term),
+        kb = table:key(k_term)?,
+        vb1 = term:term_to_binary(clone(v1_term))?,
+        vb2 = term:term_to_binary(clone(v2_term))?,
+        key_bytes += len(kb),
+        val_bytes += len(vb1),
+        vec:push(skeys, hex:encode(clone(kb))),
+        vec:push(okeys, term_order_u64(i)),
+        vec:push(keys, kb),
+        vec:push(vals1, vb1),
+        vec:push(vals2, vb2),
+        vec:push(boxed1, term:box_term(v1_term)?),
+        vec:push(boxed2, term:box_term(v2_term)?),
         i += 1
     },
-    return Ok({keys, vals1, vals2, tvals1, tvals2})
+    return Ok(ComplexDataset {
+        keys: keys,
+        skeys: skeys,
+        okeys: okeys,
+        vals1: vals1,
+        vals2: vals2,
+        boxed1: boxed1,
+        boxed2: boxed2,
+        key_bytes: key_bytes,
+        val_bytes: val_bytes
+    })
 .
 
-bench_complex_pd(num: u64): Result<TrialSample, String> ->
-    {keys, vals1, vals2, _, _} = prebuild_complex_kv(num)?,
+bench_complex_pd(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    vals1 = d.vals1,
+    vals2 = d.vals2,
     _ = process_dict:erase()?,
     defer { _ = process_dict:erase() },
 
@@ -2147,12 +2240,13 @@ bench_complex_pd(num: u64): Result<TrialSample, String> ->
     })
 .
 
-bench_complex_tuple(num: u64): Result<TrialSample, String> ->
-    {_, _, _, tvals1, tvals2} = prebuild_complex_kv(num)?,
+bench_complex_tuple(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    boxed1 = d.boxed1,
+    boxed2 = d.boxed2,
     ds = tuple_init(num)?,
     t1 = time:monotonic_ns(),
     i: u64 = 0,
-    while i < num { ds[i] = term:box_term(clone(tvals1[i]))?, i += 1 },
+    while i < num { ds[i] = clone(boxed1[i]), i += 1 },
     t2 = time:monotonic_ns(),
     byte_sz = len(term:term_to_binary(term::Term::Tuple(clone(ds)))?),
 
@@ -2169,7 +2263,7 @@ bench_complex_tuple(num: u64): Result<TrialSample, String> ->
 
     i = 0,
     t4_0 = time:monotonic_ns(),
-    while i < num { ds[i] = term:box_term(clone(tvals2[i]))?, i += 1 },
+    while i < num { ds[i] = clone(boxed2[i]), i += 1 },
     t4 = time:monotonic_ns(),
 
     i = 0,
@@ -2193,26 +2287,116 @@ bench_complex_tuple(num: u64): Result<TrialSample, String> ->
     })
 .
 
-bench_complex_maps(num: u64): Result<TrialSample, String> ->
-    {keys, vals1, vals2, tvals1, tvals2} = prebuild_complex_kv(num)?,
-    total_val_bytes: u64 = 0,
-    for b in vals1 { total_val_bytes += len(b) },
-    skeys: Vec<String> = vec:with_capacity(num),
-    for b in keys {
-        total_val_bytes += len(b),
-        vec:push(skeys, hex:encode(b))
-    },
-    _ = vals2,
+bench_complex_vec(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    boxed1 = d.boxed1,
+    boxed2 = d.boxed2,
+    ds: Vec<Heap<term::Term>> = vec:with_capacity(num),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { vec:push(ds, clone(boxed1[i])), i += 1 },
+    t2 = time:monotonic_ns(),
 
-    ds: Map<String, Heap<term::Term>> = maps:new(),
-    boxed1: Vec<Heap<term::Term>> = vec:with_capacity(num),
-    boxed2: Vec<Heap<term::Term>> = vec:with_capacity(num),
-    bi: u64 = 0,
-    while bi < num {
-        vec:push(boxed1, term:box_term(clone(tvals1[bi]))?),
-        vec:push(boxed2, term:box_term(clone(tvals2[bi]))?),
-        bi += 1
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        _ = clone(ds[i]),
+        hits += 1,
+        i += 1
     },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { ds[i] = clone(boxed2[i]), i += 1 },
+    t4 = time:monotonic_ns(),
+
+    f_hits: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    for item in clone(ds) {
+        _ = item,
+        f_hits += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_hits == num),
+
+    t6_0 = time:monotonic_ns(),
+    while len(ds) > 0 { _ = vec:pop(ds) },
+    t6 = time:monotonic_ns(),
+    assert(len(ds) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + d.val_bytes + num * 16)
+    })
+.
+
+bench_complex_struct(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    boxed1 = d.boxed1,
+    boxed2 = d.boxed2,
+    ds: Vec<ComplexRow> = vec:with_capacity(num),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num {
+        vec:push(ds, ComplexRow { id: i + 1, key: clone(keys[i]), payload: clone(boxed1[i]) }),
+        i += 1
+    },
+    t2 = time:monotonic_ns(),
+
+    i = 0,
+    r_sum: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        row_r = clone(ds[i]),
+        r_sum += row_r.id,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(r_sum == sum_1_to(num)),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num {
+        row = clone(ds[i]),
+        row.id += 1,
+        row.payload = clone(boxed2[i]),
+        ds[i] = row,
+        i += 1
+    },
+    t4 = time:monotonic_ns(),
+
+    f_sum: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    for row in clone(ds) { f_sum += row.id },
+    t5 = time:monotonic_ns(),
+    assert(f_sum == sum_1_to(num) + num),
+
+    t6_0 = time:monotonic_ns(),
+    while len(ds) > 0 { _ = vec:pop(ds) },
+    t6 = time:monotonic_ns(),
+    assert(len(ds) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + d.key_bytes + d.val_bytes + num * 32)
+    })
+.
+
+bench_complex_maps(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    skeys = d.skeys,
+    boxed1 = d.boxed1,
+    boxed2 = d.boxed2,
+    ds: Map<String, Heap<term::Term>> = maps:new(),
 
     t1 = time:monotonic_ns(),
     i: u64 = 0,
@@ -2251,7 +2435,7 @@ bench_complex_maps(num: u64): Result<TrialSample, String> ->
         update: Metric::Ns(t4 - t4_0),
         traverse: Metric::Ns(t5 - t5_0),
         delete: Metric::Ns(t6 - t6_0),
-        term_size: SizeMetric::Bytes(total_val_bytes + num * 16)
+        term_size: SizeMetric::Bytes(d.key_bytes + d.val_bytes + num * 16)
     })
 .
 
@@ -2296,24 +2480,12 @@ clist_edit(
     return Ok({rem, prefix})
 .
 
-bench_complex_lists(num: u64, max_quad: u64): Result<TrialSample, String> ->
-    if num > max_quad -> begin return Ok(skipped_sample()) end end,
-    {keys, vals1, _, tvals1, tvals2} = prebuild_complex_kv(num)?,
-    byte_sz: u64 = num * 24,
-    for b in vals1 { byte_sz += len(b) },
-    skeys: Vec<String> = vec:with_capacity(num),
-    for b in keys {
-        byte_sz += len(b),
-        vec:push(skeys, hex:encode(b))
-    },
-    boxed1: Vec<Heap<term::Term>> = vec:with_capacity(num),
-    boxed2: Vec<Heap<term::Term>> = vec:with_capacity(num),
-    bi: u64 = 0,
-    while bi < num {
-        vec:push(boxed1, term:box_term(clone(tvals1[bi]))?),
-        vec:push(boxed2, term:box_term(clone(tvals2[bi]))?),
-        bi += 1
-    },
+bench_complex_lists(num: u64, max_quad: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    if num > max_quad / 2 -> begin return Ok(skipped_sample()) end end,
+    skeys = d.skeys,
+    boxed1 = d.boxed1,
+    boxed2 = d.boxed2,
+    byte_sz: u64 = num * 24 + d.key_bytes + d.val_bytes,
 
     ds: list::List<{String, Heap<term::Term>}> = list:new(),
     t1 = time:monotonic_ns(),
@@ -2346,7 +2518,6 @@ bench_complex_lists(num: u64, max_quad: u64): Result<TrialSample, String> ->
     t4 = time:monotonic_ns(),
 
     cur = clone(ds),
-    f_cnt: u64 = 0,
     t5_0 = time:monotonic_ns(),
     f_cnt = list:length(cur)?,
     t5 = time:monotonic_ns(),
@@ -2372,8 +2543,311 @@ bench_complex_lists(num: u64, max_quad: u64): Result<TrialSample, String> ->
     })
 .
 
-bench_complex_table(num: u64, ordered: bool): Result<TrialSample, String> ->
-    {keys, vals1, vals2, _, _} = prebuild_complex_kv(num)?,
+bench_complex_queue(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    boxed1 = d.boxed1,
+    q: queue::Queue<Heap<term::Term>> = queue:new(),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { q = queue:push(q, clone(boxed1[i])), i += 1 },
+    t2 = time:monotonic_ns(),
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(queue:peek(clone(q))) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    f_hits: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    for item in queue:to_list(clone(q)) {
+        _ = item,
+        f_hits += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_hits == num),
+
+    i = 0,
+    d_hits: u64 = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num {
+        {next_q, item} = queue:pop(q),
+        q = next_q,
+        if option:is_some(item) -> begin d_hits += 1 end end,
+        i += 1
+    },
+    t6 = time:monotonic_ns(),
+    assert(d_hits == num),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(48 + d.val_bytes + num * 16)
+    })
+.
+
+bench_complex_stack(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    boxed1 = d.boxed1,
+    st: stack::Stack<Heap<term::Term>> = stack:new(),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { st = stack:push(st, clone(boxed1[i])), i += 1 },
+    t2 = time:monotonic_ns(),
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(stack:peek(clone(st))) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    f_hits: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    for item in clone(st.values) {
+        _ = item,
+        f_hits += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_hits == num),
+
+    i = 0,
+    d_hits: u64 = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num {
+        {next_st, item} = stack:pop(st),
+        st = next_st,
+        if option:is_some(item) -> begin d_hits += 1 end end,
+        i += 1
+    },
+    t6 = time:monotonic_ns(),
+    assert(d_hits == num),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + d.val_bytes + num * 16)
+    })
+.
+
+bench_complex_sets(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    skeys = d.skeys,
+    s: sets::Set<String> = sets:new(),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { s = sets:add_element(s, clone(skeys[i])), i += 1 },
+    t2 = time:monotonic_ns(),
+
+    reading = clone(s),
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if sets:is_element(clone(reading), clone(skeys[i])) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    t5_0 = time:monotonic_ns(),
+    f_cnt = len(sets:to_list(clone(s))),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { s = sets:del_element(s, clone(skeys[i])), i += 1 },
+    t6 = time:monotonic_ns(),
+    assert(sets:size(s) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(d.key_bytes + num * 24)
+    })
+.
+
+bench_complex_ordsets(num: u64, max_quad: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    if num > max_quad * 4 -> begin return Ok(skipped_sample()) end end,
+    okeys = d.okeys,
+    s: Vec<u64> = ordsets:new(),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { s = ordsets:add_element(s, okeys[i]), i += 1 },
+    t2 = time:monotonic_ns(),
+
+    reading = clone(s),
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if ordsets:is_element(clone(reading), okeys[i]) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    t5_0 = time:monotonic_ns(),
+    f_cnt = len(ordsets:to_list(clone(s))),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = num,
+    t6_0 = time:monotonic_ns(),
+    while i > 0 {
+        i -= 1,
+        s = ordsets:del_element(s, okeys[i])
+    },
+    t6 = time:monotonic_ns(),
+    assert(ordsets:size(s) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(24 + num * 8)
+    })
+.
+
+bench_complex_gb_trees(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    okeys = d.okeys,
+    boxed1 = d.boxed1,
+    boxed2 = d.boxed2,
+    tr: gb_trees::Tree<u64, Heap<term::Term>> = gb_trees:empty(),
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { tr = gb_trees:enter(tr, okeys[i], clone(boxed1[i])), i += 1 },
+    t2 = time:monotonic_ns(),
+    byte_sz = 24 + d.val_bytes + gb_trees:size(clone(tr)) * 40,
+
+    reading = clone(tr),
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(gb_trees:lookup(clone(reading), okeys[i])) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { tr = gb_trees:update(tr, okeys[i], clone(boxed2[i])), i += 1 },
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_cnt = len(gb_trees:to_list(clone(tr))),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = num,
+    t6_0 = time:monotonic_ns(),
+    while i > 0 {
+        i -= 1,
+        tr = gb_trees:delete_any(tr, okeys[i])
+    },
+    t6 = time:monotonic_ns(),
+    assert(gb_trees:size(tr) == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+make_bin_row2(k: Binary, v: Binary): Result<term::Term, String> ->
+    items: Vec<Heap<term::Term>> = vec:with_capacity(2),
+    vec:push(items, term:box_term(term::Term::Bin(k))?),
+    vec:push(items, term:box_term(term::Term::Bin(v))?),
+    return Ok(term::Term::Tuple(items))
+.
+
+bench_complex_ets(num: u64, ordered: bool, max_quad: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    // Generic `Term`-tuple ETS bridge suspends across `owned_async`; cap at `max_quad / 2`
+    // while `TableSetDs` / `TableOrdDs` cover JIT-direct dynamic key/value up to full scale.
+    if num > max_quad / 2 -> begin return Ok(skipped_sample()) end end,
+    keys = d.keys,
+    vals1 = d.vals1,
+    vals2 = d.vals2,
+    tbl = if ordered -> ets:new_ordered_set("encoded,binary", 0)?; _ -> ets:new_set("encoded,binary", 0)? end,
+    defer { _ = ets:close(tbl) },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num {
+        _ = ets:insert(tbl, make_bin_row2(clone(keys[i]), clone(vals1[i]))?)?,
+        i += 1
+    },
+    t2 = time:monotonic_ns(),
+    byte_sz = ets:used_bytes(tbl)?,
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(ets:lookup_element(tbl, term::Term::Bin(clone(keys[i])), 1)?) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num {
+        _ = ets:update_element(tbl, term::Term::Bin(clone(keys[i])), 1, term::Term::Bin(clone(vals2[i])))?,
+        i += 1
+    },
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    f_cnt = len(ets:tab2list(tbl)?),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num {
+        _ = ets:delete(tbl, term::Term::Bin(clone(keys[i])))?,
+        i += 1
+    },
+    t6 = time:monotonic_ns(),
+    assert(ets:len(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_table(num: u64, ordered: bool, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    vals1 = d.vals1,
+    vals2 = d.vals2,
     if ordered -> begin
         tbl = ordered_set_table:new()?,
         defer { _ = ordered_set_table:close(tbl) },
@@ -2476,8 +2950,227 @@ bench_complex_table(num: u64, ordered: bool): Result<TrialSample, String> ->
     })
 .
 
-bench_complex_pterm(num: u64): Result<TrialSample, String> ->
-    {keys, vals1, vals2, _, _} = prebuild_complex_kv(num)?,
+bench_complex_bag_table(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    vals1 = d.vals1,
+    tbl = bag_table:new()?,
+    defer { _ = bag_table:close(tbl) },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num {
+        _ = bag_table:insert(tbl, clone(keys[i / 4]), clone(vals1[i]))?,
+        i += 1
+    },
+    t2 = time:monotonic_ns(),
+    byte_sz = bag_table:used_bytes(tbl)?,
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if bag_table:contains(tbl, clone(keys[i / 4]), clone(vals1[i]))? -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    buckets = (num + 3) / 4,
+    b: u64 = 0,
+    f_cnt: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    while b < buckets {
+        f_cnt += len(bag_table:lookup(tbl, clone(keys[b]))?),
+        b += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num {
+        _ = bag_table:delete_object(tbl, clone(keys[i / 4]), clone(vals1[i]))?,
+        i += 1
+    },
+    t6 = time:monotonic_ns(),
+    assert(bag_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_dup_bag_table(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    vals1 = d.vals1,
+    tbl = duplicate_bag_table:new()?,
+    defer { _ = duplicate_bag_table:close(tbl) },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num {
+        _ = duplicate_bag_table:insert(tbl, clone(keys[i / 4]), clone(vals1[i]))?,
+        i += 1
+    },
+    t2 = time:monotonic_ns(),
+    byte_sz = duplicate_bag_table:used_bytes(tbl)?,
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if duplicate_bag_table:contains(tbl, clone(keys[i / 4]), clone(vals1[i]))? -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    buckets = (num + 3) / 4,
+    b: u64 = 0,
+    f_cnt: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    while b < buckets {
+        f_cnt += len(duplicate_bag_table:lookup(tbl, clone(keys[b]))?),
+        b += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num {
+        _ = duplicate_bag_table:delete_object(tbl, clone(keys[i / 4]), clone(vals1[i]))?,
+        i += 1
+    },
+    t6 = time:monotonic_ns(),
+    assert(duplicate_bag_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::NotSupport,
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_cache_table(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    vals1 = d.vals1,
+    vals2 = d.vals2,
+    tbl = cache_table:new(num * 2, num * 2048)?,
+    defer { _ = cache_table:close(tbl) },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    while i < num { _ = cache_table:put_ex(tbl, clone(keys[i]), clone(vals1[i]), 60000)?, i += 1 },
+    t2 = time:monotonic_ns(),
+    byte_sz = cache_table:used_bytes(tbl)?,
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(cache_table:get(tbl, clone(keys[i]))?) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { _ = cache_table:put_ex(tbl, clone(keys[i]), clone(vals2[i]), 60000)?, i += 1 },
+    t4 = time:monotonic_ns(),
+
+    i = 0,
+    live: u64 = 0,
+    t5_0 = time:monotonic_ns(),
+    while i < num {
+        if (cache_table:ttl(tbl, clone(keys[i]))? ?? 0) > 0 -> begin live += 1 end end,
+        i += 1
+    },
+    t5 = time:monotonic_ns(),
+    assert(live == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { _ = cache_table:remove(tbl, clone(keys[i]))?, i += 1 },
+    t6 = time:monotonic_ns(),
+    assert(cache_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_zset_table(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    tbl = zset_table:new(num * 2, num * 2048)?,
+    defer { _ = zset_table:close(tbl) },
+
+    t1 = time:monotonic_ns(),
+    i: u64 = 0,
+    s: f64 = 1.0,
+    while i < num {
+        _ = zset_table:zadd(tbl, clone(keys[i]), s)?,
+        s += 1.0,
+        i += 1
+    },
+    t2 = time:monotonic_ns(),
+    byte_sz = zset_table:used_bytes(tbl)?,
+
+    i = 0,
+    hits: u64 = 0,
+    t3_0 = time:monotonic_ns(),
+    while i < num {
+        if option:is_some(zset_table:zscore(tbl, clone(keys[i]))?) -> begin hits += 1 end end,
+        i += 1
+    },
+    t3 = time:monotonic_ns(),
+    assert(hits == num),
+
+    i = 0,
+    t4_0 = time:monotonic_ns(),
+    while i < num { _ = zset_table:zincrby(tbl, clone(keys[i]), 1.0)?, i += 1 },
+    t4 = time:monotonic_ns(),
+
+    t5_0 = time:monotonic_ns(),
+    rows = zset_table:zrange(tbl, 0, num - 1)?,
+    f_cnt = len(rows),
+    t5 = time:monotonic_ns(),
+    assert(f_cnt == num),
+
+    i = 0,
+    t6_0 = time:monotonic_ns(),
+    while i < num { _ = zset_table:zrem(tbl, clone(keys[i]))?, i += 1 },
+    t6 = time:monotonic_ns(),
+    assert(zset_table:size(tbl)? == 0),
+
+    return Ok(TrialSample {
+        insert: Metric::Ns(t2 - t1),
+        read: Metric::Ns(t3 - t3_0),
+        update: Metric::Ns(t4 - t4_0),
+        traverse: Metric::Ns(t5 - t5_0),
+        delete: Metric::Ns(t6 - t6_0),
+        term_size: SizeMetric::Bytes(byte_sz)
+    })
+.
+
+bench_complex_pterm(num: u64, d: ComplexDataset): Result<TrialSample, String> ->
+    keys = d.keys,
+    vals1 = d.vals1,
+    vals2 = d.vals2,
     t1 = time:monotonic_ns(),
     i: u64 = 0,
     while i < num { _ = persistent_term:put(clone(keys[i]), clone(vals1[i]))?, i += 1 },
@@ -2525,81 +3218,151 @@ bench_complex_pterm(num: u64): Result<TrialSample, String> ->
 // Dispatcher & Runner (`utSTestDs:start/0`, `runDs/2`, `runAvg/2`)
 // =============================================================================
 
-run_one(ds_name: String, num: u64, max_quad: u64): Result<TrialSample, String> ->
+run_one_with_dataset(
+    ds_name: String,
+    num: u64,
+    max_quad: u64,
+    ds_opt: Option<ComplexDataset>
+): Result<TrialSample, String> ->
+    if not is_complex_ds(clone(ds_name)) -> begin
+        return case ds_name of
+            "SPdDs" -> bench_s_pd(num);
+            "STupleDs" -> bench_s_tuple(num);
+            "SVecDs" -> bench_s_vec(num);
+            "SStructDs" -> bench_s_struct(num);
+            "SListsDs" -> bench_s_lists(num, max_quad);
+            "SMapsDs" -> bench_s_maps(num);
+            "SQueueDs" -> bench_s_queue(num);
+            "SStackDs" -> bench_s_stack(num);
+            "SSetsDs" -> bench_s_sets(num);
+            "SOrdsetsDs" -> bench_s_ordsets(num);
+            "SGb_treesDs" -> bench_s_gb_trees(num);
+            "SEtsSetDs" -> bench_ets_kind(num, false);
+            "SEtsOrdDs" -> bench_ets_kind(num, true);
+            "STableSetDs" -> bench_table_set(num);
+            "STableOrdDs" -> bench_table_ord(num);
+            "SBagTableDs" -> bench_bag_table(num);
+            "SDupBagDs" -> bench_dup_bag_table(num);
+            "SCacheTblDs" -> bench_cache_table(num);
+            "SZsetTblDs" -> bench_zset_table(num);
+            "SPTermDs" -> bench_pterm(num);
+            "SAtomicsDs" -> bench_atomics(num);
+            _ -> Err(string:concat("unknown container: ", ds_name))
+        end
+    end end,
+
+    d = case ds_opt of
+        Some(existing) -> existing;
+        None -> build_complex_dataset(num)?
+    end,
     return case ds_name of
-        "SPdDs" -> bench_s_pd(num);
-        "STupleDs" -> bench_s_tuple(num);
-        "SVecDs" -> bench_s_vec(num);
-        "SStructDs" -> bench_s_struct(num);
-        "SListsDs" -> bench_s_lists(num, max_quad);
-        "SMapsDs" -> bench_s_maps(num);
-        "SQueueDs" -> bench_s_queue(num);
-        "SStackDs" -> bench_s_stack(num);
-        "SSetsDs" -> bench_s_sets(num);
-        "SOrdsetsDs" -> bench_s_ordsets(num);
-        "SGb_treesDs" -> bench_s_gb_trees(num);
-        "SEtsSetDs" -> bench_ets_kind(num, false);
-        "SEtsOrdDs" -> bench_ets_kind(num, true);
-        "STableSetDs" -> bench_table_set(num);
-        "STableOrdDs" -> bench_table_ord(num);
-        "SBagTableDs" -> bench_bag_table(num);
-        "SDupBagDs" -> bench_dup_bag_table(num);
-        "SCacheTblDs" -> bench_cache_table(num);
-        "SZsetTblDs" -> bench_zset_table(num);
-        "SPTermDs" -> bench_pterm(num);
-        "SAtomicsDs" -> bench_atomics(num);
-        "PdDs" -> bench_complex_pd(num);
-        "TupleDs" -> bench_complex_tuple(num);
-        "ListsDs" -> bench_complex_lists(num, max_quad);
-        "MapsDs" -> bench_complex_maps(num);
-        "TableSetDs" -> bench_complex_table(num, false);
-        "TableOrdDs" -> bench_complex_table(num, true);
-        "PTermDs" -> bench_complex_pterm(num);
+        "PdDs" -> bench_complex_pd(num, d);
+        "TupleDs" -> bench_complex_tuple(num, d);
+        "VecDs" -> bench_complex_vec(num, d);
+        "StructDs" -> bench_complex_struct(num, d);
+        "ListsDs" -> bench_complex_lists(num, max_quad, d);
+        "MapsDs" -> bench_complex_maps(num, d);
+        "QueueDs" -> bench_complex_queue(num, d);
+        "StackDs" -> bench_complex_stack(num, d);
+        "SetsDs" -> bench_complex_sets(num, d);
+        "OrdsetsDs" -> bench_complex_ordsets(num, max_quad, d);
+        "Gb_treesDs" -> bench_complex_gb_trees(num, d);
+        "EtsSetDs" -> bench_complex_ets(num, false, max_quad, d);
+        "EtsOrdDs" -> bench_complex_ets(num, true, max_quad, d);
+        "TableSetDs" -> bench_complex_table(num, false, d);
+        "TableOrdDs" -> bench_complex_table(num, true, d);
+        "BagTableDs" -> bench_complex_bag_table(num, d);
+        "DupBagDs" -> bench_complex_dup_bag_table(num, d);
+        "CacheTblDs" -> bench_complex_cache_table(num, d);
+        "ZsetTblDs" -> bench_complex_zset_table(num, d);
+        "PTermDs" -> bench_complex_pterm(num, d);
         _ -> Err(string:concat("unknown container: ", ds_name))
     end
 .
 
+run_one(ds_name: String, num: u64, max_quad: u64): Result<TrialSample, String> ->
+    return run_one_with_dataset(ds_name, num, max_quad, None)
+.
+
 run_suite(ds_list: Vec<String>, v_nums: Vec<u64>, cnt: u64, show_detail: bool, max_quad: u64): Result<u64, String> ->
     if cnt == 0 -> begin return Err("cnt must be >= 1") end end,
-    print("Ds benchmark...\n"),
-    all_results: Vec<Vec<Vec<TrialSample>>> = vec:with_capacity(len(ds_list)),
+    print("Ds benchmark...
+"),
+    n_ds = len(ds_list),
+    n_scales = len(v_nums),
+    need_complex = has_any_complex(clone(ds_list)),
 
+    // Warm JIT once per container on size=8 outside recorded trials so V_Num=8 has zero compile overhead.
+    warm_ds: Option<ComplexDataset> = if need_complex -> Some(build_complex_dataset(8)?); _ -> None end,
     for ds_name in clone(ds_list) {
-        // Warm JIT once on size=8 outside recorded trials so V_Num=8 has zero compile overhead.
-        _ = run_one(clone(ds_name), 8, max_quad)?,
-        if show_detail -> begin print_detail_header() end end,
-        ds_scales: Vec<Vec<TrialSample>> = vec:with_capacity(len(v_nums)),
-        for num in clone(v_nums) {
+        _ = run_one_with_dataset(ds_name, 8, max_quad, clone(warm_ds))?
+    },
+
+    all_results: Vec<Vec<Vec<TrialSample>>> = vec:with_capacity(n_ds),
+    di: u64 = 0,
+    while di < n_ds {
+        empty_scales: Vec<Vec<TrialSample>> = vec:with_capacity(n_scales),
+        vec:push(all_results, empty_scales),
+        di += 1
+    },
+
+    // Share prebuilt heterogeneous dataset across containers at each scale so untimed fixture
+    // generation runs once per `V_Num` instead of `len(ds_list) * cnt` times.
+    si: u64 = 0,
+    while si < n_scales {
+        num = v_nums[si],
+        scale_ds: Option<ComplexDataset> = if need_complex -> Some(build_complex_dataset(num)?); _ -> None end,
+        di = 0,
+        while di < n_ds {
+            ds_name = clone(ds_list[di]),
             trials: Vec<TrialSample> = vec:with_capacity(cnt),
             r: u64 = 0,
             while r < cnt {
-                sample = run_one(clone(ds_name), num, max_quad)?,
-                if show_detail -> begin print_detail_row(clone(ds_name), num, clone(sample)) end end,
+                sample = run_one_with_dataset(clone(ds_name), num, max_quad, clone(scale_ds))?,
                 vec:push(trials, sample),
                 r += 1
             },
-            vec:push(ds_scales, trials)
+            row_scales = clone(all_results[di]),
+            vec:push(row_scales, trials),
+            all_results[di] = row_scales,
+            di += 1
         },
-        vec:push(all_results, ds_scales)
+        si += 1
     },
 
     if show_detail -> begin
-        print("Ds benchmark...Over calculate the AVG\n")
+        di = 0,
+        while di < n_ds {
+            ds_name = clone(ds_list[di]),
+            ds_scales = clone(all_results[di]),
+            print_detail_header(),
+            si = 0,
+            while si < n_scales {
+                num = v_nums[si],
+                for sample in clone(ds_scales[si]) {
+                    print_detail_row(clone(ds_name), num, sample)
+                },
+                si += 1
+            },
+            di += 1
+        },
+        print("Ds benchmark...Over calculate the AVG
+")
     end end,
 
     d_idx: u64 = 0,
-    while d_idx < len(ds_list) {
+    while d_idx < n_ds {
         ds_name = clone(ds_list[d_idx]),
         ds_scales = clone(all_results[d_idx]),
         print_avg_header(),
         s_idx: u64 = 0,
-        while s_idx < len(v_nums) {
+        while s_idx < n_scales {
             print_avg_row(clone(ds_name), v_nums[s_idx], clone(ds_scales[s_idx])),
             s_idx += 1
         },
         d_idx += 1
     },
-    return Ok(len(ds_list))
+    return Ok(n_ds)
 .
 
 start(): Result<u64, String> ->

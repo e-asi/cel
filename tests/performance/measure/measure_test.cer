@@ -140,6 +140,8 @@ test_completed_stdlib_container_apis(): Result<bool, String> ->
 .
 
 test_ds_test_simple_and_complex_containers(): Result<bool, String> ->
+    assert(len(ds_test:default_ds_list()) == 21),
+    assert(len(ds_test:complex_ds_list()) == 20),
     for ds_name in ds_test:default_ds_list() {
         sample = ds_test:run_one(clone(ds_name), 16, 128)?,
         assert(ds_test:metric_is_ns(clone(sample.insert))),

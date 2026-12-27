@@ -320,6 +320,21 @@ function runPairedContainersCrossPlatform(cel) {
 function containers() {
     const cel = ensureCelBin();
     run('crud-cel', process.execPath, [script('measure/run-crud.cjs'), '--json', ...(quick ? ['--quick'] : [])]);
+    run('ds-simple', process.execPath, [
+        script('measure/run-ds-test.cjs'),
+        `--cel=${cel}`,
+        '--compare-erlang',
+        `--jsonl=${stamp('ds-simple.jsonl')}`,
+        ...(quick ? ['--quick'] : []),
+    ], quick ? 900_000 : 2_700_000);
+    run('ds-complex', process.execPath, [
+        script('measure/run-ds-test.cjs'),
+        `--cel=${cel}`,
+        '--complex',
+        '--compare-erlang',
+        `--jsonl=${stamp('ds-complex.jsonl')}`,
+        ...(quick ? ['--quick'] : []),
+    ], quick ? 900_000 : 2_700_000);
     if (hasPwsh) {
         for (const size of quick ? [64] : [64, 256, 1024]) {
             pwsh(`crud-${size}`, 'measure/run-paired.ps1', ['-Cel', cel, '-PerOperation', '-WithRust', '-WithCpp',

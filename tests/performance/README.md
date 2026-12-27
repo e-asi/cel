@@ -135,6 +135,7 @@ pwsh -NoProfile -File tests/performance/run-table-timer.ps1 -Suite Compare -Full
 | 场景 | 入口 |
 | --- | --- |
 | Rust、Erlang、cel、C++、Go 五语言进程内微基准与 `startup` 冷启动对照 | `node tests/performance/four-language/run.cjs` |
+| 全容器多尺度矩阵对照（21 类简单标量容器 + 20 类复杂异构 `Term` 容器，Cel vs Erlang/OTP `DsTestSimple` / `DsTest`，自动写入 `ds-simple.jsonl` / `ds-complex.jsonl`） | `node tests/performance/run.cjs --suite containers --quick` |
 | 跨语言稳态 TCP Echo 吞吐/RTT 对照（Rust / Go / Erlang / Cel，单连接 RTT + 64 并发连接，逐帧内容校验） | `node tests/performance/run.cjs --suite tcp-steady --quick` |
 | Cel 自身子系统 QPS 与分阶段编译基准（前端 parse/prepare/compile、稳态 `std::fs`、HTTP/1.1 keep-alive/短连接、2 节点分布式 RPC） | `node tests/performance/run.cjs --suite cel-self --quick` |
 | Cel 规模退化验收套件（目录累计 spawn、mass exit pg A/B、idle RSS、OrderedMap CoW 斜率、Cache 字节淘汰、WalkCache、DuplicateBag、正则 LRU、时间轮） | `node tests/performance/run.cjs --suite scale --quick` |

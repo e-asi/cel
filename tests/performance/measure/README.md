@@ -86,16 +86,23 @@ $env:CEL_EXPERIMENTAL_ACTOR_NATIVE_JIT = '0'
 
 ## 全容器多尺度矩阵基准（`ds_test.cer`，对齐 `DsTestSimple` / `DsTest`）
 
-`src/ds_test.cer` 与 `run-ds-test.cjs` 按 `erlang/DsTestSimple/utSTestDs.erl` 和 `erlang/DsTest/utTestDs.erl` 的口径输出分尺度逐项耗时与内存表（`DsName / V_Num / insert/per / read/per / update/per / for/per / delete/per / termSize`）：默认覆盖 `V_Num = [8, 16, 32, 64, 128, 256, 516, 1024, 2048, 4096, 8192, 16384]`、每尺度采样 `Cnt = 12` 轮并剔除最大与最小值后求截尾均值；覆盖 `SPdDs`、`STupleDs`、`SVecDs`、`SStructDs`、`SListsDs`、`SMapsDs`、`SQueueDs`、`SStackDs`、`SSetsDs`、`SOrdsetsDs`、`SGb_treesDs`、`SEtsSetDs`、`SEtsOrdDs`、`STableSetDs`、`STableOrdDs`、`SBagTableDs`、`SDupBagDs`、`SCacheTblDs`、`SZsetTblDs`、`SPTermDs`、`SAtomicsDs` 共 21 类简单键值容器及 7 类复杂异构 `Term` 键值容器（`--complex`）。
+`src/ds_test.cer` 与 `run-ds-test.cjs` 按 `erlang/DsTestSimple/utSTestDs.erl` 和 `erlang/DsTest/utTestDs.erl` 的口径输出分尺度逐项耗时与内存表（`DsName / V_Num / insert/per / read/per / update/per / for/per / delete/per / termSize`）：默认覆盖 `V_Num = [8, 16, 32, 64, 128, 256, 516, 1024, 2048, 4096, 8192, 16384]`、每尺度采样 `Cnt = 12` 轮并剔除最大与最小值后求截尾均值。
+
+- **简单标量键值矩阵（21 类）**：`SPdDs`、`STupleDs`、`SVecDs`、`SStructDs`、`SListsDs`、`SMapsDs`、`SQueueDs`、`SStackDs`、`SSetsDs`、`SOrdsetsDs`、`SGb_treesDs`、`SEtsSetDs`、`SEtsOrdDs`、`STableSetDs`、`STableOrdDs`、`SBagTableDs`、`SDupBagDs`、`SCacheTblDs`、`SZsetTblDs`、`SPTermDs`、`SAtomicsDs`。
+- **复杂异构 `Term` 键值矩阵（`--complex`，20 类）**：使用 `utTestDs:makeK/makeV/makeV2` 同构的整数、元组、嵌套列表、浮点与二进制混合动态键值，覆盖 `PdDs`、`TupleDs`、`VecDs`、`StructDs`、`ListsDs`、`MapsDs`、`QueueDs`、`StackDs`、`SetsDs`、`OrdsetsDs`、`Gb_treesDs`、`EtsSetDs`、`EtsOrdDs`、`TableSetDs`、`TableOrdDs`、`BagTableDs`、`DupBagDs`、`CacheTblDs`、`ZsetTblDs`、`PTermDs`。
+- **Erlang 同机对照与全量集成**：传入 `--compare-erlang` 会在简单与复杂两种模式下自动编译运行对应的 Erlang `DsTestSimple` / `DsTest` 模块（补齐 `SStackDs`、`SBagTableDs`、`SDupBagDs`、`SPTermDs`、`SAtomicsDs` 与 `QueueDs`、`StackDs`、`BagTableDs`、`DupBagDs`、`PTermDs` 五阶段完整计时与清理），打印 `erl_ns / cel_ns` 加速比与内存比汇总表；传入 `--jsonl=<FILE>` 输出兼容 `metrics-bridge.cjs` 的标准化 JSONL 指标。统一入口 `node tests/performance/run.cjs --suite containers` 已默认串联执行 `ds-simple` 与 `ds-complex` 并汇总入 `metrics.json`。
 
 ```sh
 # 完整 12 轮 * 12 尺度矩阵（也可直接在 Cel 代码中调用 ds_test:start()）
 node tests/performance/measure/run-ds-test.cjs
 
-# 快速预览并与本机原始 Erlang DsTestSimple 同机同尺度对照
-node tests/performance/measure/run-ds-test.cjs --quick --compare-erlang
+# 简单标量与复杂异构 Term 两种模式下与本机 Erlang/OTP 同尺度对照并导出 JSONL
+node tests/performance/measure/run-ds-test.cjs --quick --compare-erlang --jsonl=target/ds-simple.jsonl
+node tests/performance/measure/run-ds-test.cjs --complex --quick --compare-erlang --jsonl=target/ds-complex.jsonl
 
-# 打印逐轮明细（--detail）或测试复杂混合 Term 负载（--complex）
+# 通过统一性能入口一并执行容器套件（含 CRUD、ds-simple、ds-complex 与 retained-map）
+node tests/performance/run.cjs --suite containers --quick
+
+# 打印逐轮明细（--detail）或只跑指定容器（--only）
 node tests/performance/measure/run-ds-test.cjs --detail --cnt=5 --sizes=8,64,516 --only=SPdDs,SVecDs,SMapsDs,SEtsSetDs
-node tests/performance/measure/run-ds-test.cjs --complex --quick
 ```
