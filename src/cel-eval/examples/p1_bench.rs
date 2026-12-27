@@ -33,24 +33,24 @@ fn compile_catalog(source: &str) -> (Arc<Catalog>, Arc<CodeImage>) {
 fn bench_p1_preemption_p99(workers: usize) {
     let source = r#"
     actor Heavy {
-        state { acc: u64 = 0; }
-        on Crunch(iters: u64, seed: u64) -> u64 {
-            x: u64 = seed;
-            i: u64 = 0;
+        state { acc: u64 = 0 }
+        Crunch(iters: u64, seed: u64): u64 ->
+            x: u64 = seed,
+            i: u64 = 0,
             while i < iters {
                 x = ((x band 4294967295) * 1664525 + 1013904223) bxor (x bsr 7),
                 i += 1
-            }
-            state.acc = state.acc bxor x;
-            return x;
-        }
+            },
+            state.acc = state.acc bxor x,
+            return x
+        .
     }
     actor Short {
-        state { hits: u64 = 0; }
-        on Ping(v: u64) -> u64 {
-            state.hits += 1;
-            return state.hits + v;
-        }
+        state { hits: u64 = 0 }
+        Ping(v: u64): u64 ->
+            state.hits += 1,
+            return state.hits + v
+        .
     }
     "#;
     let (catalog, image) = compile_catalog(source);
@@ -145,27 +145,27 @@ fn bench_p1_preemption_p99(workers: usize) {
 fn bench_p1_large_payload(workers: usize, payload_bytes: usize, iters: usize) {
     let source = r#"
     actor Receiver {
-        state { bytes: u64 = 0; }
-        on Ingest(buf: Binary) -> u64 {
-            n: u64 = len(buf);
-            state.bytes += n;
-            return n + buf[0] + buf[n - 1];
-        }
+        state { bytes: u64 = 0 }
+        Ingest(buf: Binary): u64 ->
+            n: u64 = len(buf),
+            state.bytes += n,
+            return n + buf[0] + buf[n - 1]
+        .
     }
     actor Relay {
-        on Forward(target: ActorRef<Receiver>, buf: Binary, rounds: u64) -> Result<u64, String> {
-            total: u64 = 0;
-            i: u64 = 0;
+        Forward(target: ActorRef<Receiver>, buf: Binary, rounds: u64): Result<u64, String> ->
+            total: u64 = 0,
+            i: u64 = 0,
             while i < rounds {
                 pending = request(target, Receiver::Ingest(clone(buf))),
                 case receive(pending, Receiver::Ingest, 5000)? of
-                    Some(v) -> begin total += v; end;
-                    None -> begin return Err("timeout"); end
+                    Some(v) -> begin total += v end;
+                    None -> begin return Err("timeout") end
                 end,
                 i += 1
-            }
-            return Ok(total);
-        }
+            },
+            return Ok(total)
+        .
     }
     "#;
     let (catalog, image) = compile_catalog(source);

@@ -29,7 +29,7 @@ fn compile_catalog(source: &str) -> (Arc<Catalog>, Arc<CodeImage>) {
 }
 
 fn bench_spawn_100k() {
-    let source = "actor Leaf { state { v: u64 = 0; } on Set(x: u64) { state.v = x; } on Get() -> u64 { return state.v; } }";
+    let source = "actor Leaf { state { v: u64 = 0 } Set(x: u64) -> state.v = x. Get(): u64 -> return state.v. }";
     let (catalog, image) = compile_catalog(source);
     let count: usize = support::option("--actors", 100_000) as usize;
     let mut vm = Vm::new(4, 128).unwrap();
@@ -147,24 +147,24 @@ fn run_concurrent_calls(
 fn bench_table_leaderboard(workers: usize) {
     let source = r#"
     actor Leaderboard {
-        state { table: u64 = 0; }
-        on Init() -> Result<u64, String> {
-            t = std::table::new(16, 1048576)?;
-            assert(std::table::put(t, <<1>>, <<"init">>)?) ;
-            state.table = t;
-            return Ok(t);
-        }
-        on Publish(snapshot: Binary) -> Result<bool, String> {
-            return std::table::put(state.table, <<1>>, snapshot);
-        }
+        state { table: u64 = 0 }
+        Init(): Result<u64, String> ->
+            t = std::table::new(16, 1048576)?,
+            assert(std::table::put(t, <<1>>, <<"init">>)?),
+            state.table = t,
+            return Ok(t)
+        .
+        Publish(snapshot: Binary): Result<bool, String> ->
+            return std::table::put(state.table, <<1>>, snapshot)
+        .
     }
     actor Player {
-        on ReadBoard(table: u64) -> Result<u64, String> {
-            case std::table::get(table, <<1>>)? of
-                Some(bytes) -> begin return Ok(len(bytes)); end;
-                None -> begin return Err("missing"); end
+        ReadBoard(table: u64): Result<u64, String> ->
+            return case std::table::get(table, <<1>>)? of
+                Some(bytes) -> Ok(len(bytes));
+                None -> Err("missing")
             end
-        }
+        .
     }
     "#;
     let (catalog, image) = compile_catalog(source);
@@ -259,7 +259,7 @@ fn main() {
     // 1. Scalar u64 concurrent scheduling
     run_concurrent_calls(
         "scalar_u64",
-        "actor Counter { state { total: u64 = 0; } on Add(v: u64) -> u64 { state.total += v; return state.total; } }",
+        "actor Counter { state { total: u64 = 0 } Add(v: u64): u64 -> state.total += v, return state.total. }",
         "Counter",
         1,
         workers,
@@ -272,7 +272,7 @@ fn main() {
     let bin_template = vec![0x5Au8; 4096];
     run_concurrent_calls(
         "binary_4k",
-        "actor BinEcho { on Process(b: Binary) -> u64 { return len(b) + b[0] + b[4095]; } }",
+        "actor BinEcho { Process(b: Binary): u64 -> return len(b) + b[0] + b[4095]. }",
         "BinEcho",
         1,
         workers,
@@ -288,11 +288,11 @@ fn main() {
         r#"
         struct Packet { id: u64, items: Vec<u64> }
         actor PacketProc {
-            on Sum(p: Packet) -> u64 {
-                acc: u64 = p.id;
-                for x in p.items { acc += x }
-                return acc;
-            }
+            Sum(p: Packet): u64 ->
+                acc: u64 = p.id,
+                for x in p.items { acc += x },
+                return acc
+            .
         }
         "#,
         "PacketProc",
@@ -320,14 +320,14 @@ fn main() {
         "map_16",
         r#"
         actor MapProc {
-            on ReadSum(m: Map<String, u64>) -> u64 {
-                acc: u64 = 0;
-                case map_get(m, "k0") of Some(v) -> begin acc += v; end; None -> begin end end
-                case map_get(m, "k5") of Some(v) -> begin acc += v; end; None -> begin end end
-                case map_get(m, "k10") of Some(v) -> begin acc += v; end; None -> begin end end
-                case map_get(m, "k15") of Some(v) -> begin acc += v; end; None -> begin end end
-                return acc;
-            }
+            ReadSum(m: Map<String, u64>): u64 ->
+                acc: u64 = 0,
+                case map_get(m, "k0") of Some(v) -> begin acc += v end; None -> begin _ = 0 end end,
+                case map_get(m, "k5") of Some(v) -> begin acc += v end; None -> begin _ = 0 end end,
+                case map_get(m, "k10") of Some(v) -> begin acc += v end; None -> begin _ = 0 end end,
+                case map_get(m, "k15") of Some(v) -> begin acc += v end; None -> begin _ = 0 end end,
+                return acc
+            .
         }
         "#,
         "MapProc",

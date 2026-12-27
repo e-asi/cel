@@ -106,23 +106,23 @@ fn main() {
     // 1. Multi-arg tuple message: Order(id: u64, price: u64, qty: u64)
     let tuple_src = r#"
     actor OrderBook {
-        state { count: u64 = 0; volume: u64 = 0; last_id: u64 = 0; }
-        on Order(id: u64, price: u64, qty: u64) {
-            state.count += 1;
-            state.volume += price * qty;
-            state.last_id = id;
-        }
-        on Count() -> u64 { return state.count; }
+        state { count: u64 = 0, volume: u64 = 0, last_id: u64 = 0 }
+        Order(id: u64, price: u64, qty: u64) ->
+            state.count += 1,
+            state.volume += price * qty,
+            state.last_id = id
+        .
+        Count(): u64 -> return state.count.
     }
     actor Trader {
-        on Run(target: ActorRef<OrderBook>, count: u64) -> u64 {
-            i: u64 = 0;
+        Run(target: ActorRef<OrderBook>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 send(target, OrderBook::Order(i, 100, 2)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     run_burst("tuple_3_scalar", tuple_src, "OrderBook", "Trader", workers, pairs, per_pair, per_pair);
@@ -131,24 +131,24 @@ fn main() {
     let struct_src = r#"
     struct Tick { seq: u64, price: i64, qty: u64 }
     actor FeedSink {
-        state { count: u64 = 0; volume: u64 = 0; last_price: i64 = 0; }
-        on OnTick(t: Tick) {
-            state.count += 1;
-            state.volume += t.qty;
-            state.last_price = t.price;
-        }
-        on Count() -> u64 { return state.count; }
+        state { count: u64 = 0, volume: u64 = 0, last_price: i64 = 0 }
+        OnTick(t: Tick) ->
+            state.count += 1,
+            state.volume += t.qty,
+            state.last_price = t.price
+        .
+        Count(): u64 -> return state.count.
     }
     actor FeedSender {
-        on Run(target: ActorRef<FeedSink>, count: u64) -> u64 {
-            i: u64 = 0;
+        Run(target: ActorRef<FeedSink>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 t = Tick { seq: i, price: 4200, qty: 3 },
                 send(target, FeedSink::OnTick(t)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     run_burst("struct_3_scalar", struct_src, "FeedSink", "FeedSender", workers, pairs, per_pair, per_pair);
@@ -157,23 +157,23 @@ fn main() {
     let mixed_src = r#"
     struct Event { id: u64, tag: String, delta: i64 }
     actor AuditSink {
-        state { count: u64 = 0; sum: i64 = 0; }
-        on Record(ev: Event) {
-            state.count += 1;
-            state.sum += ev.delta;
-        }
-        on Count() -> u64 { return state.count; }
+        state { count: u64 = 0, sum: i64 = 0 }
+        Record(ev: Event) ->
+            state.count += 1,
+            state.sum += ev.delta
+        .
+        Count(): u64 -> return state.count.
     }
     actor AuditSender {
-        on Run(target: ActorRef<AuditSink>, count: u64) -> u64 {
-            i: u64 = 0;
+        Run(target: ActorRef<AuditSink>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 ev = Event { id: i, tag: "order.fill", delta: 5 },
                 send(target, AuditSink::Record(ev)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     run_burst("struct_mixed_string", mixed_src, "AuditSink", "AuditSender", workers, pairs, per_pair, per_pair);
@@ -182,24 +182,24 @@ fn main() {
     let mixed_read_src = r#"
     struct Event { id: u64, tag: String, delta: i64 }
     actor FilterSink {
-        state { count: u64 = 0; sum: i64 = 0; }
-        on Record(ev: Event) {
-            state.count += 1;
-            add: i64 = case ev.tag == "order.fill" of true -> ev.delta; false -> 0 end;
-            state.sum += add;
-        }
-        on Count() -> u64 { return state.count; }
+        state { count: u64 = 0, sum: i64 = 0 }
+        Record(ev: Event) ->
+            state.count += 1,
+            add: i64 = case ev.tag == "order.fill" of true -> ev.delta; false -> 0 end,
+            state.sum += add
+        .
+        Count(): u64 -> return state.count.
     }
     actor FilterSender {
-        on Run(target: ActorRef<FilterSink>, count: u64) -> u64 {
-            i: u64 = 0;
+        Run(target: ActorRef<FilterSink>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 ev = Event { id: i, tag: "order.fill", delta: 5 },
                 send(target, FilterSink::Record(ev)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     run_burst("struct_mixed_read_str", mixed_read_src, "FilterSink", "FilterSender", workers, pairs, per_pair, per_pair);
@@ -208,20 +208,20 @@ fn main() {
     let map_term_src = r#"
     enum Term { Nil, Int(i64), Str(String), Bool(bool) }
     actor MapSink {
-        state { count: u64 = 0; sum: i64 = 0; }
-        on OnMap(m: Map<atom, Term>) {
-            state.count += 1;
+        state { count: u64 = 0, sum: i64 = 0 }
+        OnMap(m: Map<atom, Term>) ->
+            state.count += 1,
             add: i64 = case map_get(m, 'delta') of
                 Some(Term::Int(d)) -> d;
                 _ -> 0
-            end;
-            state.sum += add;
-        }
-        on Count() -> u64 { return state.count; }
+            end,
+            state.sum += add
+        .
+        Count(): u64 -> return state.count.
     }
     actor MapSender {
-        on Run(target: ActorRef<MapSink>, count: u64) -> u64 {
-            i: u64 = 0;
+        Run(target: ActorRef<MapSink>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 m: Map<atom, Term> = map_new(),
                 map_put(m, 'id', Term::Int(1)),
@@ -229,9 +229,9 @@ fn main() {
                 map_put(m, 'delta', Term::Int(5)),
                 send(target, MapSink::OnMap(m)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     run_burst("map_term", map_term_src, "MapSink", "MapSender", workers, pairs, per_pair, per_pair);
@@ -240,20 +240,20 @@ fn main() {
     let list_term_src = r#"
     enum Term { Nil, Int(i64), Str(String), Bool(bool) }
     actor ListSink {
-        state { count: u64 = 0; sum: i64 = 0; }
-        on OnList(xs: Vec<Term>) {
-            state.count += 1;
+        state { count: u64 = 0, sum: i64 = 0 }
+        OnList(xs: Vec<Term>) ->
+            state.count += 1,
             add: i64 = case len(xs) == 3 of
                 true -> case xs[2] of Term::Int(d) -> d; _ -> 0 end;
                 false -> 0
-            end;
-            state.sum += add;
-        }
-        on Count() -> u64 { return state.count; }
+            end,
+            state.sum += add
+        .
+        Count(): u64 -> return state.count.
     }
     actor ListSender {
-        on Run(target: ActorRef<ListSink>, count: u64) -> u64 {
-            i: u64 = 0;
+        Run(target: ActorRef<ListSink>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 xs: Vec<Term> = vec_new(),
                 vec_push(xs, Term::Int(1)),
@@ -261,9 +261,9 @@ fn main() {
                 vec_push(xs, Term::Int(5)),
                 send(target, ListSink::OnList(xs)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     run_burst("list_term", list_term_src, "ListSink", "ListSender", workers, pairs, per_pair, per_pair);

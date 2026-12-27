@@ -21,35 +21,35 @@ fn compile_catalog(source: &str) -> (Arc<Catalog>, Arc<CodeImage>) {
 
 const SOURCE: &str = r#"
 actor Room {
-    state { total: u64 = 0; done: u64 = 0; }
-    on Push(v: u64) { state.total += v; }
-    on Done(counter: u64, expected: u64) {
-        state.done += 1;
+    state { total: u64 = 0, done: u64 = 0 }
+    Push(v: u64) -> state.total += v.
+    Done(counter: u64, expected: u64) ->
+        state.done += 1,
         if state.done == expected ->
             begin
                 case std::atomic::store_u64(counter, state.total + 1) of
-                    Ok(value) -> begin assert(value); end;
-                    Err(error) -> begin assert(false); end
+                    Ok(value) -> begin assert(value) end;
+                    Err(error) -> begin assert(false) end
                 end
             end
         end
-    }
-    on Ping() -> u64 { return 7; }
+    .
+    Ping(): u64 -> return 7.
 }
 actor Sender {
-    on Blast(target: ActorRef<Room>, count: u64) -> u64 {
-        i: u64 = 0;
-        while i < count { send(target, Room::Push(1)), i += 1 }
-        return count;
-    }
-    on Mark(target: ActorRef<Room>, counter: u64, expected: u64) -> u64 {
-        send(target, Room::Done(counter, expected));
-        return 1;
-    }
+    Blast(target: ActorRef<Room>, count: u64): u64 ->
+        i: u64 = 0,
+        while i < count { send(target, Room::Push(1)), i += 1 },
+        return count
+    .
+    Mark(target: ActorRef<Room>, counter: u64, expected: u64): u64 ->
+        send(target, Room::Done(counter, expected)),
+        return 1
+    .
 }
 actor Observer {
-    on Init() -> u64 { return case std::atomic::new_u64(0) of Ok(v) -> v; Err(e) -> 0 end; }
-    on Read(handle: u64) -> u64 { return case std::atomic::load_u64(handle) of Ok(v) -> v; Err(e) -> 0 end; }
+    Init(): u64 -> return case std::atomic::new_u64(0) of Ok(v) -> v; Err(e) -> 0 end.
+    Read(handle: u64): u64 -> return case std::atomic::load_u64(handle) of Ok(v) -> v; Err(e) -> 0 end.
 }
 "#;
 

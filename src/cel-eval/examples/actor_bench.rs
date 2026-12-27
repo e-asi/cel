@@ -23,35 +23,35 @@ use cel_eval::resident::{Config, Plan};
 use celc_actor::nested_contract::TypedReply;
 use celc_mir::sum_layout::Value;
 const SOURCE: &str = r#"actor Counter {
- state { total:u64=0 }
- on Add(value:u64)->u64 { state.total+=value;return state.total; }
+ state { total: u64 = 0 }
+ Add(value: u64): u64 -> state.total += value, return state.total.
 }"#;
 const LOCAL_CALL_SOURCE: &str = r#"
 actor Counter {
-    state { total:u64=0 }
-    on Add(value:u64)->u64 { state.total+=value; return state.total; }
+    state { total: u64 = 0 }
+    Add(value: u64): u64 -> state.total += value, return state.total.
 }
-fn relay(target:ActorRef<Counter>,count:u64)->u64 {
-    remaining:u64=count;
-    last:u64=0;
-    while remaining>0 {
-        last=call(target,Counter::Add(1)),
-        remaining-=1
-    }
-    return last;
-}
+relay(target: ActorRef<Counter>, count: u64): u64 ->
+    remaining: u64 = count,
+    last: u64 = 0,
+    while remaining > 0 {
+        last = call(target, Counter::Add(1)),
+        remaining -= 1
+    },
+    return last
+.
 actor Caller {
-    state { target:Option<ActorRef<Counter>>=None }
-    on Initialize() {
-        counter:ActorRef<Counter>=spawn(Counter);
-        state.target=Some(counter);
-    }
-    on Run(count:u64)->u64 {
-        case clone(state.target) of
-            Some(target) -> return relay(target,count);
-            None -> return 0
+    state { target: Option<ActorRef<Counter>> = None }
+    Initialize() ->
+        counter: ActorRef<Counter> = spawn(Counter),
+        state.target = Some(counter)
+    .
+    Run(count: u64): u64 ->
+        return case clone(state.target) of
+            Some(target) -> relay(target, count);
+            None -> 0
         end
-    }
+    .
 }
 "#;
 const LOCAL_CALL_BATCH: u64 = 64;

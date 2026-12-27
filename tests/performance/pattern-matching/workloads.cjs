@@ -5,19 +5,19 @@ function buildWorkloads(counts) {
     const cases = [];
     function add(name, cel, otp, expected, setup = {}) {
         cases.push({ name, expected });
-        definitions.cel.push(`fn ${name}(n: i64, seed: i64) -> i64 {
-    ${setup.cel ?? ''}
-    x = seed;
-    acc: i64 = 0;
-    i: i64 = 0;
+        definitions.cel.push(`${name}(n: i64, seed: i64): i64 ->
+    ${setup.cel ? setup.cel + ',' : ''}
+    x = seed,
+    acc: i64 = 0,
+    i: i64 = 0,
     while i < n {
         x = (x * 5 + 1) band 65535,
         slot = x bsr 5,
         acc += ${cel},
         i += 1
-    }
-    return acc;
-}`);
+    },
+    return acc
+.`);
         const argument = setup.otpValues ? `, ${setup.otpValues}` : '';
         const binding = setup.otpValues ? ', Values' : '';
         const unused = setup.otpValues ? ', _Values' : '';
@@ -64,14 +64,14 @@ guarded(0, a, b) when a == b -> b + 2;
 guarded(1, a, b) when a >= b -> a + b + 3;
 guarded(_, _, _) -> 1.
 
-fn guarded_case(tag: i64, a: i64, b: i64) -> i64 {
+guarded_case(tag: i64, a: i64, b: i64): i64 ->
     return case {tag, a, b} of
         {0, x, y} when x < y -> x + 1;
         {0, x, y} when x == y -> y + 2;
         {1, x, y} when x >= y -> x + y + 3;
         _ -> 1
-    end;
-}`);
+    end
+.`);
     definitions.otp.push(`guarded(0, A, B) when A < B -> A + 1;
 guarded(0, A, B) when A =:= B -> B + 2;
 guarded(1, A, B) when A >= B -> A + B + 3;
@@ -102,9 +102,9 @@ guarded_case(Tag, A, B) ->
 
     const routes = ['GET', 'POST', 'PUT', 'DELETE'];
     const misses = ['GETX', 'POSTX', 'PATCH', 'DELET'];
-    definitions.cel.push(`fn route(value: String) -> i64 {
-    return case value of ${routes.map((value, i) => `"${value}" -> ${i + 2};`).join(' ')} _ -> 1 end;
-}`);
+    definitions.cel.push(`route(value: String): i64 ->
+    return case value of ${routes.map((value, i) => `"${value}" -> ${i + 2};`).join(' ')} _ -> 1 end
+.`);
     definitions.otp.push(`route(Value) ->
     case Value of ${routes.map((value, i) => `<<"${value}">> -> ${i + 2};`).join(' ')} _ -> 1 end.`);
     for (const [mix, words] of [['hit', routes], ['miss', misses], ['mixed', [routes[0], misses[1], routes[2], misses[3]]]]) {
@@ -114,21 +114,21 @@ guarded_case(Tag, A, B) ->
             (_, slot) => routes.indexOf(words[slot & 3]) + 2, setup);
     }
 
-    definitions.cel.push(`fn prefix(value: List<i64>) -> i64 {
-    return case value of [a, b, c | _] -> a + 2 * b + 3 * c; [a, b | _] -> a + 2 * b; [a] -> a; [] -> 0 end;
-}
-fn nested(value: Option<{i64, List<i64>}>) -> i64 {
-    return case value of Some({1, [a, b | _]}) -> a + b; Some({2, [a | _]}) -> a * 2; _ -> 0 end;
-}`);
+    definitions.cel.push(`prefix(value: List<i64>): i64 ->
+    return case value of [a, b, c | _] -> a + 2 * b + 3 * c; [a, b | _] -> a + 2 * b; [a] -> a; [] -> 0 end
+.
+nested(value: Option<{i64, List<i64>}>): i64 ->
+    return case value of Some({1, [a, b | _]}) -> a + b; Some({2, [a | _]}) -> a * 2; _ -> 0 end
+.`);
     definitions.otp.push(`prefix(Value) ->
     case Value of [A, B, C | _] -> A + 2 * B + 3 * C; [A, B | _] -> A + 2 * B; [A] -> A; [] -> 0 end.
 nested(Value) ->
     case Value of {some, {1, [A, B | _]}} -> A + B; {some, {2, [A | _]}} -> A * 2; _ -> 0 end.`);
-    const lists = `base = seed band 7;
-    empty: List<i64> = [];
-    one: List<i64> = [7 + base];
-    two: List<i64> = [3 + base, 5 + base];
-    four: List<i64> = [2 + base, 3 + base, 5 + base, 7 + base];`;
+    const lists = `base = seed band 7,
+    empty: List<i64> = [],
+    one: List<i64> = [7 + base],
+    two: List<i64> = [3 + base, 5 + base],
+    four: List<i64> = [2 + base, 3 + base, 5 + base, 7 + base]`;
     const beamList = values => `[${values.map(value => `${value} + (Seed band 7)`).join(', ')}]`;
     const one = beamList([7]);
     const two = beamList([3, 5]);
@@ -143,54 +143,54 @@ nested(Value) ->
             const base = seed & 7;
             return [0, 0, 8 + 2 * base, 4 + 2 * base][slot & 3];
         }, {
-            cel: `${lists}
-    missing: Option<{i64, List<i64>}> = None;
-    short: Option<{i64, List<i64>}> = Some({1, one});
-    pair: Option<{i64, List<i64>}> = Some({1, two});
-    tagged: Option<{i64, List<i64>}> = Some({2, four});`,
+            cel: `${lists},
+    missing: Option<{i64, List<i64>}> = None,
+    short: Option<{i64, List<i64>}> = Some({1, one}),
+    pair: Option<{i64, List<i64>}> = Some({1, two}),
+    tagged: Option<{i64, List<i64>}> = Some({2, four})`,
             otpValues: `{none, {some, {1, ${one}}}, {some, {1, ${two}}}, {some, {2, ${four}}}}`,
         });
 
 
     // Paired Binary vs Scheme A Bitfield / Signed 12+24-bit / UTF-8 vs UTF-16 pattern dispatch
-    definitions.cel.push(`fn match_byte_tlv(pkt: Binary) -> i64 {
+    definitions.cel.push(`match_byte_tlv(pkt: Binary): i64 ->
     return case pkt of
         <<202, blen, word:16/big, body:blen/binary, rest/binary>> when blen == 3 ->
             ((word + body[0] * 3 + body[2] * 5 + len(rest)) as? i64) ?? 0;
         _ -> 0
-    end;
-}
-fn match_bitfield_tlv(pkt: Binary) -> i64 {
+    end
+.
+match_bitfield_tlv(pkt: Binary): i64 ->
     return case pkt of
         <<1:1, 5:3, blen:4, word:16/big, body:blen/binary, rest/binary>> when blen == 3 ->
             ((word + body[0] * 3 + body[2] * 5 + len(rest)) as? i64) ?? 0;
         _ -> 0
-    end;
-}
-fn match_signed_aligned(pkt: Binary) -> i64 {
+    end
+.
+match_signed_aligned(pkt: Binary): i64 ->
     return case pkt of
         <<7, delta:32/little-signed, trl>> -> delta + (((trl) as? i64) ?? 0);
         _ -> 0
-    end;
-}
-fn match_signed_bitfield(pkt: Binary) -> i64 {
+    end
+.
+match_signed_bitfield(pkt: Binary): i64 ->
     return case pkt of
         <<7:4, s12:12/big-signed, s24:24/little-signed, trl>> -> s12 + s24 + (((trl) as? i64) ?? 0);
         _ -> 0
-    end;
-}
-fn match_utf8_head(pkt: Binary) -> i64 {
+    end
+.
+match_utf8_head(pkt: Binary): i64 ->
     return case pkt of
         <<"OK"/utf8, cp/utf8, tail:2/binary>> -> ((cp + tail[0]) as? i64) ?? 0;
         _ -> 0
-    end;
-}
-fn match_utf16_head(pkt: Binary) -> i64 {
+    end
+.
+match_utf16_head(pkt: Binary): i64 ->
     return case pkt of
         <<"OK"/utf16-little, cp/utf16-little, tail:2/binary>> -> ((cp + tail[0]) as? i64) ?? 0;
         _ -> 0
-    end;
-}`);
+    end
+.`);
 
     definitions.otp.push(`match_byte_tlv(Pkt) ->
     case Pkt of
@@ -227,11 +227,11 @@ match_utf16_head(Pkt) ->
         _ -> 0
     end.`);
 
-    const byteTlvSetup = `w0: u64 = ((seed band 255) as? u64) ?? 0;
-    p0: Binary = <<202, 3, (w0 + 256):16/big, w0, 11, 19, 99>>;
-    p1: Binary = <<203, 3, 256:16/big, 1, 11, 19, 99>>;
-    p2: Binary = <<202, 3, (w0 + 512):16/big, (w0 + 1), 11, 23, 99>>;
-    p3: Binary = <<202, 6, 256:16/big, 1, 11, 19, 99>>;`;
+    const byteTlvSetup = `w0: u64 = ((seed band 255) as? u64) ?? 0,
+    p0: Binary = <<202, 3, (w0 + 256):16/big, w0, 11, 19, 99>>,
+    p1: Binary = <<203, 3, 256:16/big, 1, 11, 19, 99>>,
+    p2: Binary = <<202, 3, (w0 + 512):16/big, (w0 + 1), 11, 23, 99>>,
+    p3: Binary = <<202, 6, 256:16/big, 1, 11, 19, 99>>`;
     const otpByteTlv = `{<<202, 3, ((Seed band 255) + 256):16/big, (Seed band 255), 11, 19, 99>>, <<203, 3, 256:16/big, 1, 11, 19, 99>>, <<202, 3, ((Seed band 255) + 512):16/big, ((Seed band 255) + 1), 11, 23, 99>>, <<202, 6, 256:16/big, 1, 11, 19, 99>>}`;
     add('binary_byte_tlv',
         'match_byte_tlv(case slot band 3 of 0 -> p0; 1 -> p1; 2 -> p2; _ -> p3 end)',
@@ -242,11 +242,11 @@ match_utf16_head(Pkt) ->
         },
         { cel: byteTlvSetup, otpValues: otpByteTlv });
 
-    const bitfieldTlvSetup = `w0: u64 = ((seed band 255) as? u64) ?? 0;
-    p0: Binary = <<1:1, 5:3, 3:4, (w0 + 256):16/big, w0, 11, 19, 99>>;
-    p1: Binary = <<1:1, 6:3, 3:4, 256:16/big, 1, 11, 19, 99>>;
-    p2: Binary = <<1:1, 5:3, 3:4, (w0 + 512):16/big, (w0 + 1), 11, 23, 99>>;
-    p3: Binary = <<1:1, 5:3, 6:4, 256:16/big, 1, 11, 19, 99>>;`;
+    const bitfieldTlvSetup = `w0: u64 = ((seed band 255) as? u64) ?? 0,
+    p0: Binary = <<1:1, 5:3, 3:4, (w0 + 256):16/big, w0, 11, 19, 99>>,
+    p1: Binary = <<1:1, 6:3, 3:4, 256:16/big, 1, 11, 19, 99>>,
+    p2: Binary = <<1:1, 5:3, 3:4, (w0 + 512):16/big, (w0 + 1), 11, 23, 99>>,
+    p3: Binary = <<1:1, 5:3, 6:4, 256:16/big, 1, 11, 19, 99>>`;
     const otpBitfieldTlv = `{<<1:1, 5:3, 3:4, ((Seed band 255) + 256):16/big, (Seed band 255), 11, 19, 99>>, <<1:1, 6:3, 3:4, 256:16/big, 1, 11, 19, 99>>, <<1:1, 5:3, 3:4, ((Seed band 255) + 512):16/big, ((Seed band 255) + 1), 11, 23, 99>>, <<1:1, 5:3, 6:4, 256:16/big, 1, 11, 19, 99>>}`;
     add('binary_bitfield_tlv',
         'match_bitfield_tlv(case slot band 3 of 0 -> p0; 1 -> p1; 2 -> p2; _ -> p3 end)',
@@ -257,11 +257,11 @@ match_utf16_head(Pkt) ->
         },
         { cel: bitfieldTlvSetup, otpValues: otpBitfieldTlv });
 
-    const signedAlignedSetup = `b: i64 = seed band 63;
-    s0: Binary = <<7, (-101000 - b):32/little-signed, 9>>;
-    s1: Binary = <<8, 500:32/little-signed, 9>>;
-    s2: Binary = <<7, (50500 + b):32/little-signed, 5>>;
-    s3: Binary = <<7, 1, 2>>;`;
+    const signedAlignedSetup = `b: i64 = seed band 63,
+    s0: Binary = <<7, (-101000 - b):32/little-signed, 9>>,
+    s1: Binary = <<8, 500:32/little-signed, 9>>,
+    s2: Binary = <<7, (50500 + b):32/little-signed, 5>>,
+    s3: Binary = <<7, 1, 2>>`;
     const otpSignedAligned = `{<<7, (-101000 - (Seed band 63)):32/little-signed, 9>>, <<8, 500:32/little-signed, 9>>, <<7, (50500 + (Seed band 63)):32/little-signed, 5>>, <<7, 1, 2>>}`;
     add('binary_signed_aligned',
         'match_signed_aligned(case slot band 3 of 0 -> s0; 1 -> s1; 2 -> s2; _ -> s3 end)',
@@ -272,11 +272,11 @@ match_utf16_head(Pkt) ->
         },
         { cel: signedAlignedSetup, otpValues: otpSignedAligned });
 
-    const signedBitfieldSetup = `b: i64 = seed band 63;
-    s0: Binary = <<7:4, (-1000 - b):12/big-signed, (-100000):24/little-signed, 9>>;
-    s1: Binary = <<8:4, 500:12/big-signed, 100:24/little-signed, 9>>;
-    s2: Binary = <<7:4, (500 + b):12/big-signed, 50000:24/little-signed, 5>>;
-    s3: Binary = <<7, 1, 2>>;`;
+    const signedBitfieldSetup = `b: i64 = seed band 63,
+    s0: Binary = <<7:4, (-1000 - b):12/big-signed, (-100000):24/little-signed, 9>>,
+    s1: Binary = <<8:4, 500:12/big-signed, 100:24/little-signed, 9>>,
+    s2: Binary = <<7:4, (500 + b):12/big-signed, 50000:24/little-signed, 5>>,
+    s3: Binary = <<7, 1, 2>>`;
     const otpSignedBitfield = `{<<7:4, (-1000 - (Seed band 63)):12/big-signed, (-100000):24/little-signed, 9>>, <<8:4, 500:12/big-signed, 100:24/little-signed, 9>>, <<7:4, (500 + (Seed band 63)):12/big-signed, 50000:24/little-signed, 5>>, <<7, 1, 2>>}`;
     add('binary_signed_bitfield',
         'match_signed_bitfield(case slot band 3 of 0 -> s0; 1 -> s1; 2 -> s2; _ -> s3 end)',
@@ -287,11 +287,11 @@ match_utf16_head(Pkt) ->
         },
         { cel: signedBitfieldSetup, otpValues: otpSignedBitfield });
 
-    const utf8Setup = `t: u64 = ((seed band 31) as? u64) ?? 0;
-    u0: Binary = <<"OK"/utf8, 955/utf8, t, 1>>;
-    u1: Binary = <<"OK"/utf8, 0xFF, 0xFE, t, 1>>;
-    u2: Binary = <<"OK"/utf8, 128640/utf8, (t + 3), 1>>;
-    u3: Binary = <<"NO"/utf8, 65/utf8, t, 1>>;`;
+    const utf8Setup = `t: u64 = ((seed band 31) as? u64) ?? 0,
+    u0: Binary = <<"OK"/utf8, 955/utf8, t, 1>>,
+    u1: Binary = <<"OK"/utf8, 0xFF, 0xFE, t, 1>>,
+    u2: Binary = <<"OK"/utf8, 128640/utf8, (t + 3), 1>>,
+    u3: Binary = <<"NO"/utf8, 65/utf8, t, 1>>`;
     const otpUtf8 = `{<<"OK"/utf8, 955/utf8, (Seed band 31), 1>>, <<"OK"/utf8, 255, 254, (Seed band 31), 1>>, <<"OK"/utf8, 128640/utf8, ((Seed band 31) + 3), 1>>, <<"NO"/utf8, 65/utf8, (Seed band 31), 1>>}`;
     add('binary_utf8_match',
         'match_utf8_head(case slot band 3 of 0 -> u0; 1 -> u1; 2 -> u2; _ -> u3 end)',
@@ -302,11 +302,11 @@ match_utf16_head(Pkt) ->
         },
         { cel: utf8Setup, otpValues: otpUtf8 });
 
-    const utf16Setup = `t: u64 = ((seed band 31) as? u64) ?? 0;
-    u0: Binary = <<"OK"/utf16-little, 20013/utf16-little, t, 1>>;
-    u1: Binary = <<"OK"/utf16-little, 0x00, 0xD8, t, 1>>;
-    u2: Binary = <<"OK"/utf16-little, 128640/utf16-little, (t + 3), 1>>;
-    u3: Binary = <<"NO"/utf16-little, 65/utf16-little, t, 1>>;`;
+    const utf16Setup = `t: u64 = ((seed band 31) as? u64) ?? 0,
+    u0: Binary = <<"OK"/utf16-little, 20013/utf16-little, t, 1>>,
+    u1: Binary = <<"OK"/utf16-little, 0x00, 0xD8, t, 1>>,
+    u2: Binary = <<"OK"/utf16-little, 128640/utf16-little, (t + 3), 1>>,
+    u3: Binary = <<"NO"/utf16-little, 65/utf16-little, t, 1>>`;
     const otpUtf16 = `{<<"OK"/utf16-little, 20013/utf16-little, (Seed band 31), 1>>, <<"OK"/utf16-little, 0, 216, (Seed band 31), 1>>, <<"OK"/utf16-little, 128640/utf16-little, ((Seed band 31) + 3), 1>>, <<"NO"/utf16-little, 65/utf16-little, (Seed band 31), 1>>}`;
     add('binary_utf16_match',
         'match_utf16_head(case slot band 3 of 0 -> u0; 1 -> u1; 2 -> u2; _ -> u3 end)',

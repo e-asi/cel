@@ -32,19 +32,19 @@ fn compile_catalog(source: &str) -> (Arc<Catalog>, Arc<CodeImage>) {
 fn bench_p0_internal_send_burst(workers: usize) {
     let source = r#"
     actor Sink {
-        state { total: u64 = 0; }
-        on Push(v: u64) { state.total += v; }
-        on Total() -> u64 { return state.total; }
+        state { total: u64 = 0 }
+        Push(v: u64) -> state.total += v.
+        Total(): u64 -> return state.total.
     }
     actor Sender {
-        on Blast(target: ActorRef<Sink>, count: u64) -> u64 {
-            i: u64 = 0;
+        Blast(target: ActorRef<Sink>, count: u64): u64 ->
+            i: u64 = 0,
             while i < count {
                 send(target, Sink::Push(1)),
                 i += 1
-            }
-            return count;
-        }
+            },
+            return count
+        .
     }
     "#;
     let (catalog, image) = compile_catalog(source);
@@ -133,7 +133,7 @@ fn bench_p0_internal_send_burst(workers: usize) {
 fn bench_p0_million_actors(workers: usize) {
     let count: usize = support::option("--million", 1_000_000) as usize;
     assert!(count > 0, "actor count must be positive");
-    let source = "actor Leaf { state { v: u64 = 0; } on Set(x: u64) -> u64 { state.v = x; return state.v; } on Get() -> u64 { return state.v; } }";
+    let source = "actor Leaf { state { v: u64 = 0 } Set(x: u64): u64 -> state.v = x, return state.v. Get(): u64 -> return state.v. }";
     let (catalog, image) = compile_catalog(source);
     let mut vm = Vm::new(workers, 128).unwrap();
     let service = Service::attach_local(
@@ -231,24 +231,24 @@ fn bench_p0_deep_ref_selective() {
 fn bench_p2_table_owner_crash_storm(workers: usize) {
     let source = r#"
     actor TableOwner {
-        state { t: u64 = 0; }
-        on Alloc() -> Result<bool, String> {
-            tbl = std::table::new(256, 65536)?;
-            i: u64 = 0;
+        state { t: u64 = 0 }
+        Alloc(): Result<bool, String> ->
+            tbl = std::table::new(256, 65536)?,
+            i: u64 = 0,
             while i < 64 {
-                assert(std::table::put(tbl, <<i>>, <<"payload-data-0123456789">>)?) ,
+                assert(std::table::put(tbl, <<i>>, <<"payload-data-0123456789">>)?),
                 i += 1
-            }
-            state.t = tbl;
-            return Ok(true);
-        }
+            },
+            state.t = tbl,
+            return Ok(true)
+        .
     }
     actor Player {
-        state { score: u64 = 0; }
-        on Tick(v: u64) -> u64 {
-            state.score += v;
-            return state.score;
-        }
+        state { score: u64 = 0 }
+        Tick(v: u64): u64 ->
+            state.score += v,
+            return state.score
+        .
     }
     "#;
     let (catalog, image) = compile_catalog(source);

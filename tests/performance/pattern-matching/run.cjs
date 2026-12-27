@@ -26,7 +26,7 @@ const samples = options.quick ? 2 : 7;
 const { definitions, cases } = buildWorkloads(counts);
 const entries = cases.map(c => c.name);
 const sources = { cel: path.join(out, 'workloads.cer'), otp: path.join(out, 'pattern_workloads.erl') };
-fs.writeFileSync(sources.cel, 'import list;\n\n' + definitions.cel.join('\n\n') + '\n');
+fs.writeFileSync(sources.cel, 'import list.\n\n' + definitions.cel.join('\n\n') + '\n');
 fs.writeFileSync(sources.otp, `-module(pattern_workloads).
 -export([main/0, ${entries.map(entry => `${entry}/2`).join(', ')}]).
 
