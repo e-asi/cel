@@ -1000,7 +1000,7 @@ pub fn narrow_literal(kind:NarrowInt,number:i128)->Option<Value>{
  if !kind.contains(number){return None;}
  Some(if kind.signed(){Value::I64(number as i64)}else{Value::U64(number as u64)})
 }
-fn narrow_value(kind:NarrowInt,value:&Value)->bool{
+pub(crate) fn narrow_value(kind:NarrowInt,value:&Value)->bool{
  match value{
   Value::I64(number) if kind.signed()=>kind.contains(i128::from(*number)),
   Value::U64(number) if !kind.signed()=>kind.contains(i128::from(*number)),

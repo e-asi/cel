@@ -182,6 +182,8 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::binary::concat_parts(parts: Vec<Binary>) -> Result<Binary, String>` | 依顺序拼接所有字节串。超过 codec 限额时报执行错误。 |
 | `std::binary::base64_encode(bytes: Binary) -> String` | 使用标准字母表编码 Base64，末尾按需添加填充。 |
 | `std::binary::base64_decode(text: String) -> Result<Binary, String>` | 解码带标准填充的 Base64。非法字符、空白或错误的填充返回 Err。 |
+| `std::binary::base64_encode_bytes(bytes: Binary) -> Binary` | 编码标准 Base64 并直接输出 ASCII `Binary`，免除 `String` 中转。 |
+| `std::binary::base64_decode_bytes(bytes: Binary) -> Result<Binary, String>` | 直接解码标准 Base64 `Binary` 切片。非法字符或错误填充返回 `Err`。 |
 | `std::binary::base64url_encode(bytes: Binary) -> String` | 使用 URL 安全字母表编码 Base64，省略填充。 |
 | `std::binary::base64url_decode(text: String) -> Result<Binary, String>` | 解码无填充的 URL 安全 Base64。非法输入返回 Err。 |
 | `std::binary::find(bytes: Binary, pattern: Binary) -> Option<u64>` | 返回首次匹配的字节偏移。空模式匹配偏移 0。 |
@@ -190,6 +192,8 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | `std::text::trim(text: String) -> String` | 去掉两端的 Unicode 空白。 |
 | `std::text::lower_ascii(text: String) -> String` | 将 ASCII 大写字母转为小写，保留其他字符。 |
 | `std::text::upper_ascii(text: String) -> String` | 将 ASCII 小写字母转为大写，保留其他字符。 |
+| `std::text::byte_at(text: String, index: u64) -> u64` | 按字节下标 `O(1)` 读取 UTF-8 字符串的单个无符号字节值（越界触发值错误）。 |
+| `std::text::join(parts: Vec<String>, separator: String) -> String` | 单遍统计总字节长度并一次性预分配拼接字符串列表。 |
 
 ### 字素、大小写与文本转换
 
@@ -215,6 +219,10 @@ recv_small_packet(socket: u64): Result<Option<Binary>, String> ->
 | --- | --- |
 | `std::uri::normalize(uri: String) -> Result<String, String>` | 按 RFC 3986 规范化绝对 URI，处理大小写、转义和点路径段。 |
 | `std::uri::resolve(reference: String, base: String) -> Result<String, String>` | 按 RFC 3986 将 URI 引用解析到不带片段的绝对基址上。 |
+| `std::uri::percent_encode(text: String) -> String` | 按 RFC 3986 非保留字符集执行单遍百分号编码。 |
+| `std::uri::percent_decode(text: String) -> Result<String, String>` | 单遍解码百分号转义序列并校验 UTF-8 合法性。 |
+| `std::uri::compose_query(pairs: Vec<{String, String}>) -> String` | 将 `{键, 值}` 列表按 `application/x-www-form-urlencoded` 编码为查询串。 |
+| `std::uri::dissect_query(query: String) -> Result<Vec<{String, String}>, String>` | 单遍解析 URL 查询串并返回解码后的 `{键, 值}` 列表。 |
 
 ## JSON
 
@@ -469,6 +477,21 @@ HTTP 请求头参数是按名称、值交替排列的 Binary，可保留重复�
 | `std::atomic::fetch_add_u64(handle: u64, delta: u64) -> Result<u64, String>` | 加上 delta 并返回旧值。超出 u64 范围返回 Err，此次调用不写入。 |
 | `std::atomic::fetch_sub_u64(handle: u64, delta: u64) -> Result<u64, String>` | 减去 delta 并返回旧值。超出 u64 范围返回 Err，此次调用不写入。 |
 | `std::atomic::close(handle: u64) -> Result<bool, String>` | 创建者关闭原子量，所有别名同时失效。 |
+| `std::atomic::new_u64_array(size: u64) -> Result<u64, String>` | 创建长度为 `size`、初值为 0 的扁平连续 `AtomicU64` 数组，返回句柄。 |
+| `std::atomic::new_i64_array(size: u64) -> Result<u64, String>` | 创建长度为 `size`、初值为 0 的扁平连续 `AtomicI64` 数组，返回句柄。 |
+| `std::atomic::array_len(handle: u64) -> Result<u64, String>` | 返回原子整数数组的元素个数。 |
+| `std::atomic::array_load_u64(handle: u64, index: u64) -> Result<u64, String>` | 读取 `u64` 原子数组在 `index` 处的当前值。 |
+| `std::atomic::array_store_u64(handle: u64, index: u64, value: u64) -> Result<bool, String>` | 向 `u64` 原子数组的 `index` 位置写入 `value`。 |
+| `std::atomic::array_exchange_u64(handle: u64, index: u64, value: u64) -> Result<u64, String>` | 原子替换 `u64` 数组在 `index` 处的值并返回旧值。 |
+| `std::atomic::array_compare_exchange_u64(handle: u64, index: u64, expected: u64, value: u64) -> Result<bool, String>` | 当 `u64` 数组在 `index` 处等于 `expected` 时写入 `value` 并返回 `true`。 |
+| `std::atomic::array_fetch_add_u64(handle: u64, index: u64, delta: u64) -> Result<u64, String>` | 对 `u64` 数组 `index` 处原子加 `delta` 并返回旧值（溢出不写入并返回 `Err`）。 |
+| `std::atomic::array_fetch_sub_u64(handle: u64, index: u64, delta: u64) -> Result<u64, String>` | 对 `u64` 数组 `index` 处原子减 `delta` 并返回旧值（下溢不写入并返回 `Err`）。 |
+| `std::atomic::array_load_i64(handle: u64, index: u64) -> Result<i64, String>` | 读取 `i64` 原子数组在 `index` 处的当前值。 |
+| `std::atomic::array_store_i64(handle: u64, index: u64, value: i64) -> Result<bool, String>` | 向 `i64` 原子数组的 `index` 位置写入 `value`。 |
+| `std::atomic::array_exchange_i64(handle: u64, index: u64, value: i64) -> Result<i64, String>` | 原子替换 `i64` 数组在 `index` 处的值并返回旧值。 |
+| `std::atomic::array_compare_exchange_i64(handle: u64, index: u64, expected: i64, value: i64) -> Result<bool, String>` | 当 `i64` 数组在 `index` 处等于 `expected` 时写入 `value` 并返回 `true`。 |
+| `std::atomic::array_fetch_add_i64(handle: u64, index: u64, delta: i64) -> Result<i64, String>` | 对 `i64` 数组 `index` 处原子加 `delta` 并返回旧值（溢出不写入并返回 `Err`）。 |
+| `std::atomic::array_fetch_sub_i64(handle: u64, index: u64, delta: i64) -> Result<i64, String>` | 对 `i64` 数组 `index` 处原子减 `delta` 并返回旧值（溢出不写入并返回 `Err`）。 |
 
 ## 行为细节与签名维护
 
@@ -555,6 +578,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::zip::create(entries: Vec<{String, Binary}>) -> Result<Binary, String>` | 将 `{路径, 内容}` 列表打包为内存 ZIP 归档。 |
 | `std::zip::extract(archive: Binary) -> Result<Vec<{String, Binary}>, String>` | 从内存 ZIP 归档解包所有文件条目。 |
 | `std::zip::list_dir(archive: Binary) -> Result<Vec<{String, u64, u64, u64}>, String>` | 列出内存 ZIP 归档的条目名、未压缩大小、压缩大小与 CRC-32。 |
+| `std::zip::extract_file(archive: Binary, name: String) -> Result<Option<Binary>, String>` | 按中央目录定向解压指定文件条目，不存在时返回 `Ok(None)`。 |
 
 ## 密码学（crypto）
 
@@ -591,6 +615,8 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | --- | --- |
 | `std::re::compile(pattern: String) -> Result<String, String>` | 校验并准备正则表达式，成功时返回模式文本，可交给 `captures`。 |
 | `std::re::captures(subject: String, pattern: String, offset: u64) -> Result<Option<Vec<Option<{u64, u64}>>>, String>` | 从 UTF-8 字符边界的字节偏移处搜索，返回整体及各捕获组的 `{字节起点, 字节数}`。未匹配的组及未命中的搜索各用对应层的 `None` 表示。 |
+| `std::re::compile_id(pattern: String) -> Result<u64, String>` | 编译并驻留正则表达式，返回线程本地缓存自动机 ID。 |
+| `std::re::captures_id(subject: String, id: u64, pattern: String, offset: u64) -> Result<Option<Vec<Option<{u64, u64}>>>, String>` | 按预编译自动机 ID `O(1)` 命中缓存并从 `offset` 搜索捕获组（未命中时按 `pattern` 回填）。 |
 
 ## 二进制检索与变换（binary）
 
@@ -808,6 +834,8 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::persistent_term::get(key: Binary) -> Result<Option<Binary>, String>` | 从运行域的共享存储读取二进制值。键不存在时返回 `None`。 |
 | `std::persistent_term::put(key: Binary, value: Binary) -> Result<bool, String>` | 插入或替换运行域内共享的键值。超过存储预算时返回 `Err`。 |
 | `std::persistent_term::erase(key: Binary) -> Result<bool, String>` | 删除共享键，返回是否删除了已有键。 |
+| `std::persistent_term::entries() -> Result<Vec<{Binary, Binary}>, String>` | 无锁读取当前运行域全部 `persistent_term` 键值快照列表。 |
+| `std::persistent_term::info() -> Result<{u64, u64}, String>` | 无锁返回 `{条目总数, 累计键值字节数}` 统计信息。 |
 | `std::sys::get_status(actor: u64) -> Result<String, String>` | 读取指定 Actor 的运行状态文本。 |
 | `std::sys::count_children(parent: u64) -> Result<{u64, u64}, String>` | 返回 `{子项总数, 处于 ready 状态的子项数}`。 |
 | `std::sys::which_children(parent: u64) -> Result<Vec<{u64, u64, String}>, String>` | 列出子项的 `{规格 ID, 当前 Actor ID, 阶段}`。无当前 Actor 时其 ID 为 0。 |

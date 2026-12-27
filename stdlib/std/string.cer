@@ -2,8 +2,11 @@
 module string.
 export_all.
 
-/// 返回字符串的 UTF-8 字节长度（`string:len/1` 的别名；`len/eq/concat/slice/clone/push/insert/remove_range/replace_range/truncate/clear/contains/starts_with/ends_with/find/is_empty` 由编译器直接内建支持）。
+/// 返回字符串的 UTF-8 字节长度（`string:len/1` 的别名）。
 length(s: String): u64 -> string:len(s).
+
+/// 按 0 基字节偏移读取单个 UTF-8 字节（0..=255），零切片分配。
+byte_at(s: String, index: u64): u64 -> std::text::byte_at(s, index).
 
 /// 将字符串重复拼接 `count` 次。
 repeat(s: String, count: u64): String ->
@@ -22,28 +25,9 @@ repeat(s: String, count: u64): String ->
     },
     out.
 
-/// 使用分隔符 `sep` 连接字符串向量中的所有元素。
+/// 使用分隔符 `sep` 单趟连接字符串向量中的所有元素（零 `Vec<Binary>` 绕转、零重复 UTF-8 校验）。
 join(parts: Vec<String>, sep: String): String ->
-    n = len(parts),
-    if n == 0 -> return "" end,
-    if n == 1 -> return clone(parts[0]) end,
-    chunks: Vec<Binary> = vec:new(),
-    sep_bin = std::text::encode_utf8(sep),
-    has_sep = len(sep_bin) > 0,
-    i: u64 = 0,
-    while i < n {
-        if i > 0 andalso has_sep -> vec:push(chunks, clone(sep_bin)) end,
-        vec:push(chunks, std::text::encode_utf8(parts[i])),
-        i += 1
-    },
-    case std::binary::concat_parts(chunks) of
-        Ok(joined) ->
-            case std::text::decode_utf8(joined) of
-                Ok(s) -> s;
-                Err(_) -> ""
-            end;
-        Err(_) -> ""
-    end.
+    std::text::join(parts, sep).
 
 /// 将字符串编码为 UTF-8 `Binary` 字节串。
 to_bytes(s: String): Binary -> std::text::encode_utf8(s).

@@ -41,7 +41,7 @@ use super::ops::{lower_clone_value, lower_op, pack_slot_to_i64, unpack_slot_from
 use super::{
     binary, codecs, contains_carrier, create_jit_module, decode_entry_value, decode_value,
     encode_entry_value, encode_value, function_locally_eligible, heap_cells, host_call, host_heap,
-    is_heap_carrier, logical_frame_bytes, map, print_builtin_kind,
+    is_heap_carrier, is_json_shape, json_tape, logical_frame_bytes, map, print_builtin_kind, term_arena,
     register_runtime_clone_plan, slot_count, slots, stack, text, vec, Arena, ArenaVec,
     BorrowedText, ClonePlan, CodeMemory, JitContext, ShapeLayout, DUMMY_DEADLINE, FAULT_ARITHMETIC,
     FAULT_BRIDGE, FAULT_CANCELLED, FAULT_CODEC, FAULT_DEADLINE, FAULT_DEPTH, FAULT_HOST_CALL,
@@ -60,7 +60,7 @@ type StacklessTrampoline = unsafe extern "C" fn(*mut JitContext<'_>, u64) -> i32
 /// (zero pointers, zero `JitContext` pool handles, trivial copy/drop).
 #[inline]
 pub(crate) fn is_self_contained_flat_shape(shape: &ValueShape) -> bool {
-    if is_heap_carrier(shape) {
+    if is_heap_carrier(shape) || is_json_shape(shape) {
         return false;
     }
     match shape {
@@ -72,16 +72,24 @@ pub(crate) fn is_self_contained_flat_shape(shape: &ValueShape) -> bool {
         | ValueShape::Char
         | ValueShape::Atom
         | ValueShape::Float(_) => true,
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            is_self_contained_flat_shape(elem)
+        }
         ValueShape::Struct { fields, .. } => {
             fields.iter().all(|(_, fs)| is_self_contained_flat_shape(fs))
         }
-        ValueShape::Option(inner) => is_self_contained_flat_shape(inner),
+        ValueShape::Option(inner) => {
+            !super::has_u64_max_niche(inner) && is_self_contained_flat_shape(inner)
+        }
         ValueShape::Result(ok, err) => {
             is_self_contained_flat_shape(ok) && is_self_contained_flat_shape(err)
         }
-        ValueShape::Enum { variants, .. } => variants
-            .iter()
-            .all(|(_, ps)| ps.as_ref().is_none_or(is_self_contained_flat_shape)),
+        ValueShape::Enum { variants, .. } => {
+            !super::has_indirect_enum_variant(shape)
+                && variants
+                    .iter()
+                    .all(|(_, ps)| ps.as_ref().is_none_or(is_self_contained_flat_shape))
+        }
         _ => false,
     }
 }
@@ -220,83 +228,502 @@ const INITIAL_GC_HANDLE_THRESHOLD: usize = 64;
 /// words = `20` `u64` words (`160 B`) of zero-spill actor checkpoint state!).
 pub(crate) const SLIM_FRAME_TAIL_WORDS: usize = 2;
 
-/// Cold/infrequent sub-arenas allocated ONLY when an actor holds non-constant dynamic `Map<String,_>`
-/// keys, `Binary` values, `Heap<T>`/`Owned<T>` cells, runtime clone plans, or `> 20` frame words.
-pub(crate) struct SlimColdArenas {
-    map_strings: map::FastIndexSet<map::MapString<'static>>,
+const SMALL_UNPAIRED_HDR_CAP: usize = 4;
+
+/// Paired 24-byte `VecArena` (`8 + 8 + 4 + 4 = 24 B`) enabling `O(1)` 24B mount/unmount into
+/// `JitContext` for large handle sets (`cap > 4`) while omitting separate `Vec<JitVecHeader>`
+/// heap blocks for tiny sleeping actors (`cap <= 4`, `hdrs_ptr.is_null()`).
+pub(crate) struct VecArena {
+    pub(in crate::cranelift_jit) hdrs_ptr: *mut vec::JitVecHeader,
+    pub(in crate::cranelift_jit) items_ptr: *mut vec::JitVec,
+    pub(crate) len: u32,
+    pub(crate) cap: u32,
+}
+
+impl VecArena {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            hdrs_ptr: std::ptr::null_mut(),
+            items_ptr: std::ptr::NonNull::<vec::JitVec>::dangling().as_ptr(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn from_unpaired_small(items: Vec<vec::JitVec>) -> Self {
+        if items.is_empty() && items.capacity() == 0 {
+            return Self::new();
+        }
+        let len = items.len() as u32;
+        let cap = items.capacity() as u32;
+        let mut items_md = std::mem::ManuallyDrop::new(items);
+        Self {
+            hdrs_ptr: std::ptr::null_mut(),
+            items_ptr: items_md.as_mut_ptr(),
+            len,
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn from_paired(mut items: Vec<vec::JitVec>, mut hdrs: Vec<vec::JitVecHeader>) -> Self {
+        if items.is_empty() && items.capacity() == 0 {
+            return Self::new();
+        }
+
+        if hdrs.len() != items.len() {
+            hdrs.clear();
+            hdrs.reserve_exact(items.capacity());
+            hdrs.extend(items.iter().map(vec::make_vec_header));
+        }
+        if hdrs.capacity() != items.capacity() {
+            let mut aligned = Vec::with_capacity(items.capacity());
+            aligned.extend_from_slice(&hdrs);
+            hdrs = aligned;
+            if hdrs.capacity() != items.capacity() {
+                let mut aligned_items = Vec::with_capacity(hdrs.capacity());
+                aligned_items.extend(items);
+                items = aligned_items;
+            }
+        }
+        debug_assert_eq!(items.len(), hdrs.len());
+        debug_assert_eq!(items.capacity(), hdrs.capacity());
+        let len = items.len() as u32;
+        let cap = items.capacity() as u32;
+        let mut items_md = std::mem::ManuallyDrop::new(items);
+        let mut hdrs_md = std::mem::ManuallyDrop::new(hdrs);
+        Self {
+            hdrs_ptr: hdrs_md.as_mut_ptr(),
+            items_ptr: items_md.as_mut_ptr(),
+            len,
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn mount_into(
+        &mut self,
+        dst_items: &mut Vec<vec::JitVec>,
+        dst_hdrs: &mut Vec<vec::JitVecHeader>,
+        dst_hdrs_ptr: &mut *const vec::JitVecHeader,
+    ) {
+        if self.cap == 0 {
+            dst_items.clear();
+            dst_hdrs.clear();
+        } else {
+            let len = self.len as usize;
+            let cap = self.cap as usize;
+            let items_ptr = self.items_ptr;
+            let hdrs_ptr = self.hdrs_ptr;
+            self.hdrs_ptr = std::ptr::null_mut();
+            self.items_ptr = std::ptr::NonNull::<vec::JitVec>::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            *dst_items = unsafe { Vec::from_raw_parts(items_ptr, len, cap) };
+            if hdrs_ptr.is_null() {
+                dst_hdrs.clear();
+                dst_hdrs.extend(dst_items.iter().map(vec::make_vec_header));
+            } else {
+                *dst_hdrs = unsafe { Vec::from_raw_parts(hdrs_ptr, len, cap) };
+            }
+        }
+        *dst_hdrs_ptr = dst_hdrs.as_ptr();
+    }
+}
+
+impl Drop for VecArena {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let len = self.len as usize;
+            let cap = self.cap as usize;
+            let items_ptr = self.items_ptr;
+            let hdrs_ptr = self.hdrs_ptr;
+            self.hdrs_ptr = std::ptr::null_mut();
+            self.items_ptr = std::ptr::NonNull::<vec::JitVec>::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            unsafe {
+                drop(Vec::from_raw_parts(items_ptr, len, cap));
+                if !hdrs_ptr.is_null() {
+                    drop(Vec::from_raw_parts(hdrs_ptr, len, cap));
+                }
+            }
+        }
+    }
+}
+
+/// Paired 24-byte `MapArena` (`8 + 8 + 4 + 4 = 24 B`) enabling `O(1)` 24B mount/unmount into
+/// `JitContext` for large handle sets (`cap > 4`) while omitting separate `Vec<ScalarMapHeader>`
+/// heap blocks for tiny sleeping actors (`cap <= 4`, `hdrs_ptr.is_null()`).
+pub(crate) struct MapArena {
+    pub(in crate::cranelift_jit) hdrs_ptr: *mut map::ScalarMapHeader,
+    pub(in crate::cranelift_jit) items_ptr: *mut map::JitMap,
+    pub(crate) len: u32,
+    pub(crate) cap: u32,
+}
+
+impl MapArena {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            hdrs_ptr: std::ptr::null_mut(),
+            items_ptr: std::ptr::NonNull::<map::JitMap>::dangling().as_ptr(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn from_unpaired_small(items: Vec<map::JitMap>) -> Self {
+        if items.is_empty() && items.capacity() == 0 {
+            return Self::new();
+        }
+        let len = items.len() as u32;
+        let cap = items.capacity() as u32;
+        let mut items_md = std::mem::ManuallyDrop::new(items);
+        Self {
+            hdrs_ptr: std::ptr::null_mut(),
+            items_ptr: items_md.as_mut_ptr(),
+            len,
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn from_paired(mut items: Vec<map::JitMap>, mut hdrs: Vec<map::ScalarMapHeader>) -> Self {
+        if items.is_empty() && items.capacity() == 0 {
+            return Self::new();
+        }
+
+        if hdrs.len() != items.len() {
+            hdrs.clear();
+            hdrs.reserve_exact(items.capacity());
+            hdrs.extend(items.iter().map(map::JitMap::scalar_header));
+        }
+        if hdrs.capacity() != items.capacity() {
+            let mut aligned = Vec::with_capacity(items.capacity());
+            aligned.extend_from_slice(&hdrs);
+            hdrs = aligned;
+            if hdrs.capacity() != items.capacity() {
+                let mut aligned_items = Vec::with_capacity(hdrs.capacity());
+                aligned_items.extend(items);
+                items = aligned_items;
+            }
+        }
+        debug_assert_eq!(items.len(), hdrs.len());
+        debug_assert_eq!(items.capacity(), hdrs.capacity());
+        let len = items.len() as u32;
+        let cap = items.capacity() as u32;
+        let mut items_md = std::mem::ManuallyDrop::new(items);
+        let mut hdrs_md = std::mem::ManuallyDrop::new(hdrs);
+        Self {
+            hdrs_ptr: hdrs_md.as_mut_ptr(),
+            items_ptr: items_md.as_mut_ptr(),
+            len,
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn mount_into(
+        &mut self,
+        dst_items: &mut Vec<map::JitMap>,
+        dst_hdrs: &mut Vec<map::ScalarMapHeader>,
+        dst_hdrs_ptr: &mut *const map::ScalarMapHeader,
+    ) {
+        if self.cap == 0 {
+            dst_items.clear();
+            dst_hdrs.clear();
+        } else {
+            let len = self.len as usize;
+            let cap = self.cap as usize;
+            let items_ptr = self.items_ptr;
+            let hdrs_ptr = self.hdrs_ptr;
+            self.hdrs_ptr = std::ptr::null_mut();
+            self.items_ptr = std::ptr::NonNull::<map::JitMap>::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            *dst_items = unsafe { Vec::from_raw_parts(items_ptr, len, cap) };
+            if hdrs_ptr.is_null() {
+                dst_hdrs.clear();
+                dst_hdrs.extend(dst_items.iter().map(map::JitMap::scalar_header));
+            } else {
+                *dst_hdrs = unsafe { Vec::from_raw_parts(hdrs_ptr, len, cap) };
+            }
+        }
+        *dst_hdrs_ptr = dst_hdrs.as_ptr();
+    }
+}
+
+impl Drop for MapArena {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let len = self.len as usize;
+            let cap = self.cap as usize;
+            let items_ptr = self.items_ptr;
+            let hdrs_ptr = self.hdrs_ptr;
+            self.hdrs_ptr = std::ptr::null_mut();
+            self.items_ptr = std::ptr::NonNull::<map::JitMap>::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            unsafe {
+                drop(Vec::from_raw_parts(items_ptr, len, cap));
+                if !hdrs_ptr.is_null() {
+                    drop(Vec::from_raw_parts(hdrs_ptr, len, cap));
+                }
+            }
+        }
+    }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<VecArena>() == 24 && std::mem::size_of::<MapArena>() == 24
+);
+
+#[derive(Default)]
+pub(crate) struct BinaryColdArena {
     binaries: binary::BinaryPool,
     binary_headers: Vec<vec::VecHeader<u8>>,
     binary_caps: Vec<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct HostBridgeCold {
     pinned_binary_buffers: Vec<binary::SharedBytes>,
     host_cells: Vec<host_heap::FastHostCell>,
     host_vm_cells: HashMap<usize, Value>,
     runtime_clone_plans: Vec<Arc<ClonePlan>>,
     runtime_clone_shapes: Vec<ValueShape>,
-    pub(crate) frame_overflow: Vec<u64>,
 }
 
-impl SlimColdArenas {
+impl HostBridgeCold {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pinned_binary_buffers.is_empty()
+            && self.host_cells.is_empty()
+            && self.host_vm_cells.is_empty()
+            && self.runtime_clone_plans.is_empty()
+            && self.runtime_clone_shapes.is_empty()
+    }
+}
+
+/// Compact `<= 96 B` cold arena bundle (`P1-1`) where each rare sub-arena is allocated lazily.
+pub(crate) struct SlimDataArenas {
+    pub(crate) binaries: Option<Box<BinaryColdArena>>,
+    pub(crate) frame_overflow: Box<[u64]>,
+    pub(in crate::cranelift_jit) map_strings: Option<Box<map::FastIndexSet<map::MapString<'static>>>>,
+    pub(crate) term_nodes: Option<Box<ArenaVec<u64>>>,
+    pub(in crate::cranelift_jit) jsons: Option<Box<json_tape::JsonArena>>,
+    pub(crate) host_bridge: Option<Box<HostBridgeCold>>,
+}
+
+const _: () = assert!(std::mem::size_of::<SlimDataArenas>() <= 96);
+
+impl SlimDataArenas {
+    #[inline]
     fn new_empty() -> Self {
         Self {
-            map_strings: map::FastIndexSet::default(),
-            binaries: binary::BinaryPool::new(),
-            binary_headers: Vec::new(),
-            binary_caps: Vec::new(),
-            pinned_binary_buffers: Vec::new(),
-            host_cells: Vec::new(),
-            host_vm_cells: HashMap::new(),
-            runtime_clone_plans: Vec::new(),
-            runtime_clone_shapes: Vec::new(),
-            frame_overflow: Vec::new(),
+            binaries: None,
+            frame_overflow: Box::new([]),
+            map_strings: None,
+            term_nodes: None,
+            jsons: None,
+            host_bridge: None,
         }
     }
 
     #[inline]
     fn is_completely_empty(&self) -> bool {
-        self.map_strings.is_empty()
-            && self.binaries.len() == 0
-            && self.binary_headers.is_empty()
-            && self.pinned_binary_buffers.is_empty()
-            && self.host_cells.is_empty()
-            && self.host_vm_cells.is_empty()
-            && self.runtime_clone_plans.is_empty()
+        self.binaries.as_ref().is_none_or(|b| b.binaries.len() == 0 && b.binary_headers.is_empty())
             && self.frame_overflow.is_empty()
+            && self.map_strings.as_ref().is_none_or(|m| m.is_empty())
+            && self.term_nodes.as_ref().is_none_or(|t| t.is_empty())
+            && self.jsons.as_ref().is_none_or(|j| j.is_empty())
+            && self.host_bridge.as_ref().is_none_or(|h| his_empty(h))
     }
 }
 
-/// Compact (`184 B`) per-actor native container heap (`String`, `Vec`, `Map`, plus lazy `SlimColdArenas`).
-///
-/// Allocated lazily ONLY when an actor creates heap containers or `17..=20` checkpoint words
-/// (`0` bytes allocated for `<= 16`-word pure-scalar actors!). Stored directly as a tagged pointer
-/// in `PCB.frame.spill_frame_ptr` (eliminating `ColdJitAux` `288B` + `spill_words` `160B`!).
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum SlimColdPayload {
-    /// Actor holds exactly 1 unpinned `CowBinary` at handle `0` (`32 B` instead of `518 B` full arenas).
-    SingleBin0(binary::CowBinary),
-    Full(SlimColdArenas),
+#[inline]
+fn his_empty(h: &HostBridgeCold) -> bool {
+    h.is_empty()
 }
 
+pub(crate) const COLD_TAG_MASK: usize = 0b11;
+pub(crate) const COLD_TAG_EMPTY: usize = 0b00;
+pub(crate) const COLD_TAG_SINGLE_BIN0: usize = 0b01;
+pub(crate) const COLD_TAG_OVERFLOW_ONLY: usize = 0b10;
+pub(crate) const COLD_TAG_FULL: usize = 0b11;
+
+/// Low-2-bit tagged cold pointer (`P1-1`) eliminating `Box<Enum>` max-variant size bloat:
+/// - `00`: empty (`0 B` heap)
+/// - `01`: `Box<binary::CowBinary>` (`32 B` exact heap allocation)
+/// - `10`: `Box<Box<[u64]>>` (`16 B` fat-pointer box + exact `frame_overflow` slice)
+/// - `11`: `Box<SlimDataArenas>` (`56 B <= 96 B` cold arena directory)
+#[repr(transparent)]
+pub(crate) struct TaggedColdPtr(usize);
+
+impl TaggedColdPtr {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    pub(crate) fn tag(&self) -> usize {
+        if self.0 == 0 {
+            COLD_TAG_EMPTY
+        } else {
+            self.0 & COLD_TAG_MASK
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) fn from_single_bin0(bin: binary::CowBinary) -> Self {
+        Self::from_boxed_single_bin0(Box::new(bin))
+    }
+
+    #[inline]
+    pub(crate) fn from_boxed_single_bin0(boxed: Box<binary::CowBinary>) -> Self {
+        let raw = Box::into_raw(boxed) as usize;
+        debug_assert_eq!(raw & COLD_TAG_MASK, 0);
+        Self(raw | COLD_TAG_SINGLE_BIN0)
+    }
+
+    #[inline]
+    pub(crate) fn from_overflow(ov: Box<[u64]>) -> Self {
+        let raw = Box::into_raw(Box::new(ov)) as usize;
+        debug_assert_eq!(raw & COLD_TAG_MASK, 0);
+        Self(raw | COLD_TAG_OVERFLOW_ONLY)
+    }
+
+    #[inline]
+    pub(crate) fn from_full(full: SlimDataArenas) -> Self {
+        let raw = Box::into_raw(Box::new(full)) as usize;
+        debug_assert_eq!(raw & COLD_TAG_MASK, 0);
+        Self(raw | COLD_TAG_FULL)
+    }
+
+    #[inline]
+    pub(crate) fn as_full(&self) -> Option<&SlimDataArenas> {
+        if self.tag() == COLD_TAG_FULL {
+            Some(unsafe { &*((self.0 & !COLD_TAG_MASK) as *const SlimDataArenas) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_full_mut(&mut self) -> Option<&mut SlimDataArenas> {
+        if self.tag() == COLD_TAG_FULL {
+            Some(unsafe { &mut *((self.0 & !COLD_TAG_MASK) as *mut SlimDataArenas) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_overflow(&self) -> Option<&[u64]> {
+        match self.tag() {
+            COLD_TAG_OVERFLOW_ONLY => {
+                let b = unsafe { &*((self.0 & !COLD_TAG_MASK) as *const Box<[u64]>) };
+                Some(b.as_ref())
+            }
+            COLD_TAG_FULL => {
+                let f = unsafe { &*((self.0 & !COLD_TAG_MASK) as *const SlimDataArenas) };
+                Some(f.frame_overflow.as_ref())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_single_bin0(&mut self) -> Option<Box<binary::CowBinary>> {
+        if self.tag() == COLD_TAG_SINGLE_BIN0 {
+            let ptr = (self.0 & !COLD_TAG_MASK) as *mut binary::CowBinary;
+            self.0 = 0;
+            Some(unsafe { Box::from_raw(ptr) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        let raw = self.0;
+        if raw == 0 {
+            return;
+        }
+        self.0 = 0;
+        let ptr = raw & !COLD_TAG_MASK;
+        unsafe {
+            match raw & COLD_TAG_MASK {
+                COLD_TAG_SINGLE_BIN0 => drop(Box::from_raw(ptr as *mut binary::CowBinary)),
+                COLD_TAG_OVERFLOW_ONLY => drop(Box::from_raw(ptr as *mut Box<[u64]>)),
+                COLD_TAG_FULL => drop(Box::from_raw(ptr as *mut SlimDataArenas)),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for TaggedColdPtr {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+const SLIM_GC_THRESH_MASK: u32 = 0x1FFF_FFFF;
+const SLIM_FLAG_HOT_ACTIVE: u32 = 1 << 29;
+const SLIM_FLAG_INIT_COMPACTED: u32 = 1 << 30;
+const SLIM_FLAG_HAS_EMPTY_BIN0: u32 = 1 << 31;
+
+/// 120-byte `SlimActorHeap` (`<= 120 B` payload fits inside a 128-byte allocator chunk including
+/// 8-byte allocator metadata, saving 16 B/actor across 1M resident processes vs 128B->144B bin!).
 pub(crate) struct SlimActorHeap {
     pub(crate) frame_tail: [u64; SLIM_FRAME_TAIL_WORDS],
-    texts: text::TextArena,
-    vecs: Vec<vec::JitVec>,
-    maps: Vec<map::JitMap>,
-    heap_bytes: usize,
-    gc_threshold: u32,
-    init_compacted: bool,
-    has_empty_bin0: bool,
-    pub(crate) cold: Option<Box<SlimColdPayload>>,
+    pub(crate) texts: text::TextArena,
+    pub(crate) vecs: VecArena,
+    pub(crate) maps: MapArena,
+    heap_units_16b: u32,
+    gc_thresh_and_flags: u32,
+    pub(crate) cold: TaggedColdPtr,
     pub(crate) rare_aux_ptr: *mut (),
 }
 
 pub(crate) type ActorJitHeap = SlimActorHeap;
 
-const _: () = assert!(std::mem::size_of::<SlimActorHeap>() <= 128);
+const _: () = assert!(std::mem::size_of::<SlimActorHeap>() == 120);
+const _: () = assert!(std::mem::size_of::<binary::CowBinary>() <= 48);
 
-// SAFETY: Every buffer inside `SlimActorHeap` is exclusively owned by one parked or
-// single-worker-mounted actor at a time; internal raw header pointers (`vec_headers`,
-// `map_scalar_headers`, `binary_headers`, `PinnedSlice`) point into heap allocations
-// moved together with `SlimActorHeap` and refreshed on mount.
 unsafe impl Send for SlimActorHeap {}
 
 impl SlimActorHeap {
@@ -304,58 +731,124 @@ impl SlimActorHeap {
         Self {
             frame_tail: [0u64; SLIM_FRAME_TAIL_WORDS],
             texts: text::TextArena::new(),
-            vecs: Vec::new(),
-            maps: Vec::new(),
-            heap_bytes: 0,
-            gc_threshold: INITIAL_GC_HANDLE_THRESHOLD as u32,
-            init_compacted: false,
-            has_empty_bin0: false,
-            cold: None,
+            vecs: VecArena::new(),
+            maps: MapArena::new(),
+            heap_units_16b: 0,
+            gc_thresh_and_flags: (INITIAL_GC_HANDLE_THRESHOLD as u32) & SLIM_GC_THRESH_MASK,
+            cold: TaggedColdPtr::empty(),
             rare_aux_ptr: std::ptr::null_mut(),
         }
     }
 
     #[inline]
-    fn is_cold_full(&self) -> bool {
-        matches!(self.cold.as_deref(), Some(SlimColdPayload::Full(_)))
+    pub(crate) fn heap_bytes(&self) -> usize {
+        (self.heap_units_16b as usize) * 16
     }
 
     #[inline]
-    fn promote_cold_full(&mut self) -> &mut SlimColdArenas {
+    pub(crate) fn set_heap_bytes(&mut self, bytes: usize) {
+        self.heap_units_16b = bytes.div_ceil(16).min(u32::MAX as usize) as u32;
+    }
+
+    #[inline]
+    pub(crate) fn gc_threshold(&self) -> u32 {
+        self.gc_thresh_and_flags & SLIM_GC_THRESH_MASK
+    }
+
+    #[inline]
+    pub(crate) fn set_gc_threshold(&mut self, thresh: u32) {
+        let flags = self.gc_thresh_and_flags & !SLIM_GC_THRESH_MASK;
+        self.gc_thresh_and_flags = flags | (thresh.min(SLIM_GC_THRESH_MASK) & SLIM_GC_THRESH_MASK);
+    }
+
+    #[inline]
+    pub(crate) fn init_compacted(&self) -> bool {
+        (self.gc_thresh_and_flags & SLIM_FLAG_INIT_COMPACTED) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_init_compacted(&mut self, v: bool) {
+        if v {
+            self.gc_thresh_and_flags |= SLIM_FLAG_INIT_COMPACTED;
+        } else {
+            self.gc_thresh_and_flags &= !SLIM_FLAG_INIT_COMPACTED;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hot_active(&self) -> bool {
+        (self.gc_thresh_and_flags & SLIM_FLAG_HOT_ACTIVE) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_hot_active(&mut self, v: bool) {
+        if v {
+            self.gc_thresh_and_flags |= SLIM_FLAG_HOT_ACTIVE;
+        } else {
+            self.gc_thresh_and_flags &= !SLIM_FLAG_HOT_ACTIVE;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_empty_bin0(&self) -> bool {
+        (self.gc_thresh_and_flags & SLIM_FLAG_HAS_EMPTY_BIN0) != 0
+    }
+
+    #[inline]
+    fn set_has_empty_bin0(&mut self, v: bool) {
+        if v {
+            self.gc_thresh_and_flags |= SLIM_FLAG_HAS_EMPTY_BIN0;
+        } else {
+            self.gc_thresh_and_flags &= !SLIM_FLAG_HAS_EMPTY_BIN0;
+        }
+    }
+
+    #[inline]
+    fn is_cold_full(&self) -> bool {
+        self.cold.tag() == COLD_TAG_FULL
+    }
+
+    #[inline]
+    fn promote_cold_full(&mut self) -> &mut SlimDataArenas {
         if !self.is_cold_full() {
-            let mut full = SlimColdArenas::new_empty();
-            if self.has_empty_bin0 {
-                self.has_empty_bin0 = false;
+            let mut full = SlimDataArenas::new_empty();
+            if self.has_empty_bin0() {
+                self.set_has_empty_bin0(false);
+                let mut ba = BinaryColdArena::default();
                 let view = binary::CowBinary::empty();
-                full.binaries.push(view);
-                let sl = full.binaries[0].as_slice();
-                full.binary_headers.push(vec::VecHeader {
+                ba.binaries.push(view);
+                let sl = ba.binaries[0].as_slice();
+                ba.binary_headers.push(vec::VecHeader {
                     ptr: sl.as_ptr(),
                     len: 0,
                 });
-                full.binary_caps.push(binary::INLINE_BIN_CAP as u64);
-            } else if let Some(boxed) = self.cold.take() {
-                if let SlimColdPayload::SingleBin0(view) = *boxed {
-                    let wcap = if matches!(&view, binary::CowBinary::Inline { .. }) {
-                        binary::INLINE_BIN_CAP as u64
-                    } else {
-                        0
-                    };
-                    full.binaries.push(view);
-                    let sl = full.binaries[0].as_slice();
-                    full.binary_headers.push(vec::VecHeader {
-                        ptr: sl.as_ptr(),
-                        len: sl.len() as u64,
-                    });
-                    full.binary_caps.push(wcap);
-                }
+                ba.binary_caps.push(binary::INLINE_BIN_CAP as u64);
+                full.binaries = Some(Box::new(ba));
+            } else if let Some(boxed_bin) = self.cold.take_single_bin0() {
+                let view = *boxed_bin;
+                let wcap = if matches!(&view, binary::CowBinary::Inline { .. }) {
+                    binary::INLINE_BIN_CAP as u64
+                } else {
+                    0
+                };
+                let mut ba = BinaryColdArena::default();
+                ba.binaries.push(view);
+                let sl = ba.binaries[0].as_slice();
+                ba.binary_headers.push(vec::VecHeader {
+                    ptr: sl.as_ptr(),
+                    len: sl.len() as u64,
+                });
+                ba.binary_caps.push(wcap);
+                full.binaries = Some(Box::new(ba));
+            } else if self.cold.tag() == COLD_TAG_OVERFLOW_ONLY {
+                let raw = std::mem::replace(&mut self.cold, TaggedColdPtr::empty());
+                let ptr = (raw.0 & !COLD_TAG_MASK) as *mut Box<[u64]>;
+                std::mem::forget(raw);
+                full.frame_overflow = unsafe { *Box::from_raw(ptr) };
             }
-            self.cold = Some(Box::new(SlimColdPayload::Full(full)));
+            self.cold = TaggedColdPtr::from_full(full);
         }
-        match self.cold.as_deref_mut() {
-            Some(SlimColdPayload::Full(c)) => c,
-            _ => unreachable!(),
-        }
+        self.cold.as_full_mut().expect("promoted full cold arenas")
     }
 
     #[inline]
@@ -363,154 +856,181 @@ impl SlimActorHeap {
         !self.texts.is_empty()
             || !self.vecs.is_empty()
             || !self.maps.is_empty()
-            || self.has_empty_bin0
-            || match self.cold.as_deref() {
-                None => false,
-                Some(SlimColdPayload::SingleBin0(_)) => true,
-                Some(SlimColdPayload::Full(c)) => {
-                    !c.map_strings.is_empty()
-                        || c.binaries.len() > 0
-                        || !c.host_cells.is_empty()
-                        || !c.runtime_clone_plans.is_empty()
+            || self.has_empty_bin0()
+            || match self.cold.tag() {
+                COLD_TAG_EMPTY | COLD_TAG_OVERFLOW_ONLY => false,
+                COLD_TAG_SINGLE_BIN0 => true,
+                COLD_TAG_FULL => {
+                    let c = self.cold.as_full().unwrap();
+                    c.map_strings.as_ref().is_some_and(|m| !m.is_empty())
+                        || c.binaries.as_ref().is_some_and(|b| b.binaries.len() > 0)
+                        || c.term_nodes.as_ref().is_some_and(|t| !t.is_empty())
+                        || c.jsons.as_ref().is_some_and(|j| !j.is_empty())
+                        || c.host_bridge.as_ref().is_some_and(|h| !h.is_empty())
                 }
+                _ => false,
             }
     }
 
     #[inline]
     pub(crate) fn overflow_words(&self) -> &[u64] {
-        match self.cold.as_deref() {
-            Some(SlimColdPayload::Full(c)) => c.frame_overflow.as_slice(),
-            _ => &[],
-        }
+        self.cold.as_overflow().unwrap_or(&[])
     }
 
     #[inline]
-    pub(crate) fn set_overflow_words(&mut self, tail_after_20: &[u64], shrink: bool) {
+    pub(crate) fn set_overflow_words(&mut self, tail_after_20: &[u64], _shrink: bool) {
         if tail_after_20.is_empty() {
-            if let Some(SlimColdPayload::Full(c)) = self.cold.as_deref_mut() {
-                c.frame_overflow.clear();
-                if shrink {
-                    c.frame_overflow.shrink_to_fit();
+            match self.cold.tag() {
+                COLD_TAG_OVERFLOW_ONLY => {
+                    self.cold.clear();
                 }
-                if c.is_completely_empty() && c.binaries.capacity() == 0 && c.map_strings.capacity() == 0 {
-                    self.cold = None;
+                COLD_TAG_FULL => {
+                    if let Some(c) = self.cold.as_full_mut() {
+                        c.frame_overflow = Box::new([]);
+                        if c.is_completely_empty() {
+                            self.cold.clear();
+                        }
+                    }
                 }
+                _ => {}
+            }
+        } else if self.cold.is_empty() && !self.has_empty_bin0() {
+            self.cold = TaggedColdPtr::from_overflow(tail_after_20.to_vec().into_boxed_slice());
+        } else if self.cold.tag() == COLD_TAG_OVERFLOW_ONLY {
+            let ptr = (self.cold.0 & !COLD_TAG_MASK) as *mut Box<[u64]>;
+            let slot = unsafe { &mut *ptr };
+            if slot.len() == tail_after_20.len() {
+                slot.copy_from_slice(tail_after_20);
+            } else {
+                *slot = tail_after_20.to_vec().into_boxed_slice();
             }
         } else {
             let c = self.promote_cold_full();
-            c.frame_overflow.clear();
-            c.frame_overflow.extend_from_slice(tail_after_20);
-            if shrink {
-                c.frame_overflow.shrink_to_fit();
+            if c.frame_overflow.len() == tail_after_20.len() {
+                c.frame_overflow.copy_from_slice(tail_after_20);
+            } else {
+                c.frame_overflow = tail_after_20.to_vec().into_boxed_slice();
             }
         }
     }
 
     #[inline]
-    fn ctx_has_any_heap(ctx: &JitContext<'_>) -> bool {
+    pub(crate) fn ctx_has_any_heap(ctx: &JitContext<'_>) -> bool {
         !ctx.texts.is_empty()
             || !ctx.vecs.is_empty()
             || !ctx.maps.is_empty()
             || ctx.binaries.len() > 0
             || ctx.host_cells_len > 0
             || !ctx.host_cells.is_empty()
+            || !ctx.term_nodes.is_empty()
+            || !ctx.jsons.is_empty()
     }
 
     #[inline]
     fn ctx_needs_cold_arenas(ctx: &JitContext<'_>) -> bool {
         !ctx.map_strings.is_empty()
             || ctx.binaries.len() > 0
+            || !ctx.pinned_binary_buffers.is_empty()
             || ctx.host_cells_len > 0
             || !ctx.host_cells.is_empty()
+            || !ctx.host_vm_cells.is_empty()
+            || !ctx.term_nodes.is_empty()
+            || !ctx.jsons.is_empty()
             || !ctx.runtime_clone_plans.is_empty()
     }
 
     #[inline]
-    fn ctx_total_handles(ctx: &JitContext<'_>) -> usize {
+    pub(crate) fn ctx_total_handles(ctx: &JitContext<'_>) -> usize {
         ctx.texts.len()
             + ctx.vecs.len()
             + ctx.maps.len()
             + ctx.map_strings.len()
             + ctx.binaries.len()
             + ctx.host_cells_len
+            + (ctx.term_nodes.len() / term_arena::TERM_NODE_WORDS)
+            + ctx.jsons.len()
     }
 
+    /// `O(1)` 24B-paired mount into `JitContext` (`#19`, `P0-9`, `0` handle loops!).
     #[inline]
-    fn mount_into_ctx(&mut self, ctx: &mut JitContext<'static>) {
+    pub(crate) fn mount_into_ctx(&mut self, ctx: &mut JitContext<'_>) {
         std::mem::swap(&mut ctx.texts, &mut self.texts);
         ctx.text_fast_handle = u64::MAX;
         ctx.text_fast_ptr = std::ptr::null_mut();
         ctx.text_fast_len = 0;
         ctx.text_fast_cap = 0;
 
-        std::mem::swap(&mut ctx.vecs, &mut self.vecs);
-        ctx.vec_headers.clear();
-        if !ctx.vecs.is_empty() {
-            ctx.vec_headers.extend(ctx.vecs.iter().map(vec::JitVec::header));
-        }
-        ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+        self.vecs
+            .mount_into(&mut ctx.vecs, &mut ctx.vec_headers, &mut ctx.vec_headers_ptr);
+        ctx.vecs_len_dirty = false;
         ctx.scratch_vec_handle = u64::MAX;
         ctx.scratch_vec_handle2 = u64::MAX;
 
-        std::mem::swap(&mut ctx.maps, &mut self.maps);
-        ctx.map_scalar_headers.clear();
-        if !ctx.maps.is_empty() {
-            ctx.map_scalar_headers
-                .extend(ctx.maps.iter().map(map::JitMap::scalar_header));
-        }
-        ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+        self.maps.mount_into(
+            &mut ctx.maps,
+            &mut ctx.map_scalar_headers,
+            &mut ctx.map_scalar_headers_ptr,
+        );
         ctx.clear_string_key_cache_if_dirty();
         ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
         ctx.clear_io_read_slots_if_dirty();
+        ctx.bins_len_dirty = false;
 
-        if self.has_empty_bin0 {
-            self.has_empty_bin0 = false;
+        if self.has_empty_bin0() {
+            self.set_has_empty_bin0(false);
             binary::mount_empty_slot0_fast(ctx);
-        } else if let Some(boxed) = self.cold.as_mut() {
-            match &mut **boxed {
-                SlimColdPayload::SingleBin0(b) => {
-                    let taken = std::mem::replace(b, binary::CowBinary::empty());
-                    let _ = binary::push_view(ctx, taken);
-                }
-                SlimColdPayload::Full(c) => {
-                    std::mem::swap(&mut ctx.map_strings, &mut c.map_strings);
-                    std::mem::swap(&mut ctx.binaries, &mut c.binaries);
-                    std::mem::swap(&mut ctx.binary_headers, &mut c.binary_headers);
-                    std::mem::swap(&mut ctx.binary_caps, &mut c.binary_caps);
-                    std::mem::swap(
-                        &mut ctx.pinned_binary_buffers,
-                        &mut c.pinned_binary_buffers,
-                    );
-                    ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
-                    ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
-
-                    std::mem::swap(&mut ctx.host_cells, &mut c.host_cells);
-                    std::mem::swap(&mut ctx.host_vm_cells, &mut c.host_vm_cells);
-                    ctx.host_cells_len = ctx.host_cells.len();
-                    ctx.host_cells_cap = ctx.host_cells.capacity();
-                    ctx.host_cells_ptr = if ctx.host_cells_cap > 0 {
-                        ctx.host_cells.as_mut_ptr()
-                    } else {
-                        std::ptr::null_mut()
-                    };
-
-                    std::mem::swap(&mut ctx.runtime_clone_plans, &mut c.runtime_clone_plans);
-                    std::mem::swap(&mut ctx.runtime_clone_shapes, &mut c.runtime_clone_shapes);
-                }
+        } else if let Some(mut boxed_bin) = self.cold.take_single_bin0() {
+            let view = std::mem::replace(&mut *boxed_bin, binary::CowBinary::empty());
+            ctx.recycled_single_bin0 = Some(boxed_bin);
+            let _ = binary::push_view(ctx, view);
+        } else if let Some(c) = self.cold.as_full_mut() {
+            if let Some(ms) = c.map_strings.as_mut() {
+                map::put_map_strings_from_static(&mut ctx.map_strings, ms);
+            }
+            if let Some(ba) = c.binaries.as_mut() {
+                std::mem::swap(&mut ctx.binaries, &mut ba.binaries);
+                std::mem::swap(&mut ctx.binary_headers, &mut ba.binary_headers);
+                std::mem::swap(&mut ctx.binary_caps, &mut ba.binary_caps);
+                ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+                ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+            }
+            if let Some(hb) = c.host_bridge.as_mut() {
+                std::mem::swap(&mut ctx.pinned_binary_buffers, &mut hb.pinned_binary_buffers);
+                std::mem::swap(&mut ctx.host_cells, &mut hb.host_cells);
+                std::mem::swap(&mut ctx.host_vm_cells, &mut hb.host_vm_cells);
+                ctx.host_cells_len = ctx.host_cells.len();
+                ctx.host_cells_cap = ctx.host_cells.capacity();
+                ctx.host_cells_ptr = if ctx.host_cells_cap > 0 {
+                    ctx.host_cells.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                std::mem::swap(&mut ctx.runtime_clone_plans, &mut hb.runtime_clone_plans);
+                std::mem::swap(&mut ctx.runtime_clone_shapes, &mut hb.runtime_clone_shapes);
+            }
+            if let Some(tn) = c.term_nodes.as_mut() {
+                std::mem::swap(&mut ctx.term_nodes, tn);
+                ctx.sync_term_nodes_view();
+            }
+            if let Some(js) = c.jsons.as_mut() {
+                std::mem::swap(&mut ctx.jsons, js);
             }
         }
-        ctx.heap_bytes = self.heap_bytes;
+        ctx.heap_bytes = self.heap_bytes();
     }
 
+    /// Dirty-bit `O(1)` unmount from `JitContext` (`#19`, `0` length-scan loops on clean turns!).
     #[inline]
-    fn unmount_from_ctx(&mut self, ctx: &mut JitContext<'static>) {
+    pub(crate) fn unmount_from_ctx(&mut self, ctx: &mut JitContext<'_>) {
         ctx.sync_text_fast();
-        if !ctx.vecs.is_empty() {
+        if ctx.vecs_len_dirty && !ctx.vecs.is_empty() {
             vec::sync_all_vec_lens(ctx);
         }
-        if ctx.binaries.len() > 0 {
+        ctx.vecs_len_dirty = false;
+        if ctx.bins_len_dirty && ctx.binaries.len() > 0 {
             binary::sync_all_binary_lens(ctx);
         }
+        ctx.bins_len_dirty = false;
         if ctx.host_cells_len > 0 {
             host_heap::sync_host_cells_len(ctx);
         }
@@ -521,40 +1041,58 @@ impl SlimActorHeap {
         ctx.text_fast_len = 0;
         ctx.text_fast_cap = 0;
 
-        std::mem::swap(&mut self.vecs, &mut ctx.vecs);
-        ctx.vec_headers.clear();
-        ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+        let keep_unpaired_small = !self.hot_active();
+        let taken_vecs = std::mem::take(&mut ctx.vecs);
+        if keep_unpaired_small && taken_vecs.capacity() <= SMALL_UNPAIRED_HDR_CAP {
+            ctx.vec_headers.clear();
+            ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+            self.vecs = VecArena::from_unpaired_small(taken_vecs);
+        } else {
+            let taken_vhdrs = std::mem::take(&mut ctx.vec_headers);
+            ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+            self.vecs = VecArena::from_paired(taken_vecs, taken_vhdrs);
+        }
         ctx.scratch_vec_handle = u64::MAX;
         ctx.scratch_vec_handle2 = u64::MAX;
 
-        std::mem::swap(&mut self.maps, &mut ctx.maps);
-        ctx.map_scalar_headers.clear();
-        ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+        let taken_maps = std::mem::take(&mut ctx.maps);
+        if keep_unpaired_small && taken_maps.capacity() <= SMALL_UNPAIRED_HDR_CAP {
+            ctx.map_scalar_headers.clear();
+            ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+            self.maps = MapArena::from_unpaired_small(taken_maps);
+        } else {
+            let taken_mhdrs = std::mem::take(&mut ctx.map_scalar_headers);
+            ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+            self.maps = MapArena::from_paired(taken_maps, taken_mhdrs);
+        }
         ctx.clear_string_key_cache_if_dirty();
         ctx.scratch_bin_handles = [u64::MAX, u64::MAX];
         ctx.clear_io_read_slots_if_dirty();
 
-        let single_unpinned_bin_only = !self.is_cold_full()
+        let single_unpinned_bin_only = self.cold.is_empty()
             && ctx.map_strings.is_empty()
             && ctx.binaries.len() == 1
             && ctx.pinned_binary_buffers.is_empty()
             && ctx.host_cells_len == 0
             && ctx.host_cells.is_empty()
             && ctx.host_vm_cells.is_empty()
+            && ctx.term_nodes.is_empty()
+            && ctx.jsons.is_empty()
             && ctx.runtime_clone_plans.is_empty();
 
         if single_unpinned_bin_only {
             if matches!(&ctx.binaries[0], binary::CowBinary::Inline { len: 0, .. }) {
-                self.has_empty_bin0 = true;
-                self.cold = None;
+                self.set_has_empty_bin0(true);
             } else {
-                let b = ctx.binaries[0].clone();
-                self.has_empty_bin0 = false;
-                if let Some(existing) = self.cold.as_mut() {
-                    **existing = SlimColdPayload::SingleBin0(b);
-                } else {
-                    self.cold = Some(Box::new(SlimColdPayload::SingleBin0(b)));
-                }
+                let b = std::mem::replace(&mut ctx.binaries[0], binary::CowBinary::empty());
+                self.set_has_empty_bin0(false);
+                self.cold = match ctx.recycled_single_bin0.take() {
+                    Some(mut boxed) => {
+                        *boxed = b;
+                        TaggedColdPtr::from_boxed_single_bin0(boxed)
+                    }
+                    None => TaggedColdPtr::from_single_bin0(b),
+                };
             }
             ctx.binaries.clear();
             ctx.binary_headers.clear();
@@ -563,28 +1101,64 @@ impl SlimActorHeap {
             ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
         } else if self.is_cold_full() || Self::ctx_needs_cold_arenas(ctx) {
             let c = self.promote_cold_full();
-            std::mem::swap(&mut c.map_strings, &mut ctx.map_strings);
-            std::mem::swap(&mut c.binaries, &mut ctx.binaries);
-            std::mem::swap(&mut c.binary_headers, &mut ctx.binary_headers);
-            std::mem::swap(&mut c.binary_caps, &mut ctx.binary_caps);
-            std::mem::swap(&mut c.pinned_binary_buffers, &mut ctx.pinned_binary_buffers);
-            ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
-            ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
-
-            std::mem::swap(&mut c.host_cells, &mut ctx.host_cells);
-            std::mem::swap(&mut c.host_vm_cells, &mut ctx.host_vm_cells);
-            ctx.host_cells_ptr = std::ptr::null_mut();
-            ctx.host_cells_len = 0;
-            ctx.host_cells_cap = 0;
-
-            std::mem::swap(&mut c.runtime_clone_plans, &mut ctx.runtime_clone_plans);
-            std::mem::swap(&mut c.runtime_clone_shapes, &mut ctx.runtime_clone_shapes);
-
-            if c.is_completely_empty() && c.binaries.capacity() == 0 && c.map_strings.capacity() == 0 {
-                self.cold = None;
+            if !ctx.map_strings.is_empty() || c.map_strings.is_some() {
+                let taken = map::take_map_strings_static(&mut ctx.map_strings);
+                if taken.is_empty() && taken.capacity() == 0 {
+                    c.map_strings = None;
+                } else {
+                    *c.map_strings.get_or_insert_with(Default::default) = Box::new(taken);
+                }
+            }
+            if ctx.binaries.len() > 0 || !ctx.binary_headers.is_empty() || c.binaries.is_some() {
+                let ba = c.binaries.get_or_insert_with(Default::default);
+                std::mem::swap(&mut ba.binaries, &mut ctx.binaries);
+                std::mem::swap(&mut ba.binary_headers, &mut ctx.binary_headers);
+                std::mem::swap(&mut ba.binary_caps, &mut ctx.binary_caps);
+                ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+                ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+                if ba.binaries.len() == 0 && ba.binary_headers.capacity() == 0 {
+                    c.binaries = None;
+                }
+            }
+            let need_hb = !ctx.pinned_binary_buffers.is_empty()
+                || !ctx.host_cells.is_empty()
+                || !ctx.host_vm_cells.is_empty()
+                || !ctx.runtime_clone_plans.is_empty()
+                || c.host_bridge.is_some();
+            if need_hb {
+                let hb = c.host_bridge.get_or_insert_with(Default::default);
+                std::mem::swap(&mut hb.pinned_binary_buffers, &mut ctx.pinned_binary_buffers);
+                std::mem::swap(&mut hb.host_cells, &mut ctx.host_cells);
+                std::mem::swap(&mut hb.host_vm_cells, &mut ctx.host_vm_cells);
+                ctx.host_cells_ptr = std::ptr::null_mut();
+                ctx.host_cells_len = 0;
+                ctx.host_cells_cap = 0;
+                std::mem::swap(&mut hb.runtime_clone_plans, &mut ctx.runtime_clone_plans);
+                std::mem::swap(&mut hb.runtime_clone_shapes, &mut ctx.runtime_clone_shapes);
+                if hb.is_empty() && hb.host_cells.capacity() == 0 {
+                    c.host_bridge = None;
+                }
+            }
+            if !ctx.term_nodes.is_empty() || c.term_nodes.is_some() {
+                let tn = c.term_nodes.get_or_insert_with(|| Box::new(ArenaVec::new_in(Arena)));
+                std::mem::swap(tn.as_mut(), &mut ctx.term_nodes);
+                ctx.sync_term_nodes_view();
+                if tn.is_empty() && tn.capacity() == 0 {
+                    c.term_nodes = None;
+                }
+            }
+            if !ctx.jsons.is_empty() || c.jsons.is_some() {
+                let js = c.jsons.get_or_insert_with(|| Box::new(json_tape::JsonArena::new()));
+                std::mem::swap(js.as_mut(), &mut ctx.jsons);
+                if js.is_empty() {
+                    c.jsons = None;
+                }
+            }
+            if c.is_completely_empty() {
+                self.cold.clear();
             }
         }
-        self.heap_bytes = ctx.heap_bytes;
+        self.set_heap_bytes(ctx.heap_bytes);
         ctx.heap_bytes = 0;
     }
 }
@@ -598,6 +1172,13 @@ fn collect_map_key_text_offsets(shape: &ValueShape, base: usize, out: &mut Vec<u
         ValueShape::Text | ValueShape::HeapText => {
             out.push(base);
             1
+        }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let mut cursor = 0usize;
+            for _ in 0..*len {
+                cursor += collect_map_key_text_offsets(elem, base + cursor, out);
+            }
+            cursor
         }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0usize;
@@ -624,6 +1205,13 @@ struct MarkRemap {
     next_map_key: u32,
     host_cells: Vec<u32>,
     next_host_cell: u32,
+    term_nodes: Vec<u32>,
+    next_term_node: u32,
+    live_jsons: Vec<(u32, u32)>,
+    json_slots_to_patch: Vec<*mut u64>,
+    shared_vec_arcs: std::collections::HashMap<usize, Arc<ArenaVec<u64>>>,
+    shared_scalar_maps: std::collections::HashMap<usize, Arc<map::ScalarTable>>,
+    shared_multi_maps: std::collections::HashMap<usize, Arc<map::MultiTable>>,
 }
 
 impl MarkRemap {
@@ -642,6 +1230,13 @@ impl MarkRemap {
             next_map_key: 0,
             host_cells: vec![u32::MAX; ctx.host_cells_len],
             next_host_cell: 0,
+            term_nodes: vec![u32::MAX; ctx.term_nodes.len() / term_arena::TERM_NODE_WORDS],
+            next_term_node: 0,
+            live_jsons: Vec::new(),
+            json_slots_to_patch: Vec::new(),
+            shared_vec_arcs: std::collections::HashMap::new(),
+            shared_scalar_maps: std::collections::HashMap::new(),
+            shared_multi_maps: std::collections::HashMap::new(),
         }
     }
 
@@ -661,7 +1256,7 @@ impl MarkRemap {
 
 fn mark_and_remap_slots(
     ctx: &mut JitContext<'_>,
-    table: &StacklessProcTable,
+    host_heap_ops: &host_heap::Operations,
     state: &mut MarkRemap,
     shape: &ValueShape,
     slots: &mut [u64],
@@ -669,7 +1264,65 @@ fn mark_and_remap_slots(
     if is_self_contained_flat_shape(shape) {
         return;
     }
+    if is_json_shape(shape) {
+        let (doc_id, node_idx) = json_tape::unpack_json_handle(slots[0]);
+        if doc_id < ctx.jsons.len() {
+            state.live_jsons.push((doc_id as u32, node_idx as u32));
+            state.json_slots_to_patch.push(&mut slots[0] as *mut u64);
+        }
+        return;
+    }
     if is_heap_carrier(shape) {
+        if term_arena::is_term_arena_handle(slots[0]) {
+            let old_idx = (slots[0] & !term_arena::TERM_ARENA_BIT) as usize;
+            if old_idx >= state.term_nodes.len() {
+                return;
+            }
+            let mapped = state.term_nodes[old_idx];
+            if mapped != u32::MAX {
+                slots[0] = term_arena::TERM_ARENA_BIT | u64::from(mapped);
+                return;
+            }
+            let new_id = state.next_term_node;
+            state.next_term_node += 1;
+            state.term_nodes[old_idx] = new_id;
+            slots[0] = term_arena::TERM_ARENA_BIT | u64::from(new_id);
+
+            let base = old_idx * term_arena::TERM_NODE_WORDS;
+            let shape_id = ctx.term_nodes[base] as u32;
+            let tag = ctx.term_nodes[base + 1];
+            let mut h_slot = [ctx.term_nodes[base + 2]];
+            match tag {
+                6 => {
+                    mark_and_remap_slots(ctx, host_heap_ops, state, &ValueShape::HeapText, &mut h_slot);
+                    ctx.term_nodes[base + 2] = h_slot[0];
+                }
+                7 => {
+                    mark_and_remap_slots(ctx, host_heap_ops, state, &ValueShape::Binary, &mut h_slot);
+                    ctx.term_nodes[base + 2] = h_slot[0];
+                }
+                8 | 9 => {
+                    if let Some((vec_shape, _)) =
+                        term_arena::term_container_shapes(host_heap_ops, shape_id)
+                    {
+                        let vs = vec_shape.clone();
+                        mark_and_remap_slots(ctx, host_heap_ops, state, &vs, &mut h_slot);
+                        ctx.term_nodes[base + 2] = h_slot[0];
+                    }
+                }
+                10 => {
+                    if let Some((_, map_shape)) =
+                        term_arena::term_container_shapes(host_heap_ops, shape_id)
+                    {
+                        let ms = map_shape.clone();
+                        mark_and_remap_slots(ctx, host_heap_ops, state, &ms, &mut h_slot);
+                        ctx.term_nodes[base + 2] = h_slot[0];
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let old_idx = slots[0] as usize;
         if old_idx >= state.host_cells.len() {
             return;
@@ -689,11 +1342,11 @@ fn mark_and_remap_slots(
             let mut h_slot = [cell.words[1]];
             match cell.words[0] {
                 6 => {
-                    mark_and_remap_slots(ctx, table, state, &ValueShape::HeapText, &mut h_slot);
+                    mark_and_remap_slots(ctx, host_heap_ops, state, &ValueShape::HeapText, &mut h_slot);
                     ctx.host_cells[old_idx].words[1] = h_slot[0];
                 }
                 7 => {
-                    mark_and_remap_slots(ctx, table, state, &ValueShape::Binary, &mut h_slot);
+                    mark_and_remap_slots(ctx, host_heap_ops, state, &ValueShape::Binary, &mut h_slot);
                     ctx.host_cells[old_idx].words[1] = h_slot[0];
                 }
                 _ => {}
@@ -701,7 +1354,7 @@ fn mark_and_remap_slots(
             return;
         }
         if let Some((inner_shape, fast_len, compact_tag)) =
-            host_heap::fast_cell_shape(&table.host_heap_ops, cell.meta)
+            host_heap::fast_cell_shape(host_heap_ops, cell.meta)
         {
             if !is_self_contained_flat_shape(inner_shape) {
                 let mut unpacked = [0u64; 4];
@@ -711,7 +1364,7 @@ fn mark_and_remap_slots(
                 } else {
                     unpacked[..fast_len].copy_from_slice(&cell.words[..fast_len]);
                 }
-                mark_and_remap_slots(ctx, table, state, inner_shape, &mut unpacked[..fast_len]);
+                mark_and_remap_slots(ctx, host_heap_ops, state, inner_shape, &mut unpacked[..fast_len]);
                 if compact_tag {
                     ctx.host_cells[old_idx].words.copy_from_slice(&unpacked[1..4]);
                 } else {
@@ -758,7 +1411,29 @@ fn mark_and_remap_slots(
                 slots[0] = u64::from(new_id);
             }
         }
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            if !is_self_contained_flat_shape(elem) {
+                if let Some(es) = slot_count(elem) {
+                    for i in 0..*len {
+                        let start = i * es;
+                        if start + es <= slots.len() {
+                            mark_and_remap_slots(ctx, host_heap_ops, state, elem, &mut slots[start..start + es]);
+                        }
+                    }
+                }
+            }
+        }
+        ValueShape::Slice(elem) => {
+            let (_, slen) = super::unpack_slice_meta(slots[1]);
+            if slen == 0 || slots[0] == u64::MAX {
+                slots[0] = u64::MAX;
+                slots[1] = 0;
+                return;
+            }
+            let vec_shape = ValueShape::Vector(elem.clone());
+            mark_and_remap_slots(ctx, host_heap_ops, state, &vec_shape, &mut slots[..1]);
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) => {
             let old_idx = slots[0] as usize;
             if old_idx >= state.vecs.len() {
                 return;
@@ -775,21 +1450,35 @@ fn mark_and_remap_slots(
 
             if !is_self_contained_flat_shape(elem) {
                 let elem_slots = ctx.vecs[old_idx].elem_slots;
-                let mut owned_buf = match std::mem::replace(
+                match std::mem::replace(
                     &mut ctx.vecs[old_idx].data,
                     vec::VecStorage::Owned(ArenaVec::new_in(Arena)),
                 ) {
-                    vec::VecStorage::Owned(buf) => buf,
-                    vec::VecStorage::Shared { buf, start, end } => {
-                        let mut copy = ArenaVec::new_in(Arena);
-                        copy.extend_from_slice(&buf[start..end]);
-                        copy
+                    vec::VecStorage::Owned(mut owned_buf) => {
+                        for chunk in owned_buf.chunks_exact_mut(elem_slots) {
+                            mark_and_remap_slots(ctx, host_heap_ops, state, elem, chunk);
+                        }
+                        ctx.vecs[old_idx].data = vec::VecStorage::Owned(owned_buf);
                     }
-                };
-                for chunk in owned_buf.chunks_exact_mut(elem_slots) {
-                    mark_and_remap_slots(ctx, table, state, elem, chunk);
+                    vec::VecStorage::Shared { buf, start, end } => {
+                        let key = Arc::as_ptr(&buf) as usize;
+                        let new_arc = if let Some(existing) = state.shared_vec_arcs.get(&key) {
+                            Arc::clone(existing)
+                        } else {
+                            let mut cloned_buf = (*buf).clone();
+                            for chunk in cloned_buf.chunks_exact_mut(elem_slots) {
+                                mark_and_remap_slots(ctx, host_heap_ops, state, elem, chunk);
+                            }
+                            let arc = Arc::new(cloned_buf);
+                            state.shared_vec_arcs.insert(key, Arc::clone(&arc));
+                            arc
+                        };
+                        ctx.vecs[old_idx].data = vec::VecStorage::Shared { buf: new_arc, start, end };
+                    }
+                    other => {
+                        ctx.vecs[old_idx].data = other;
+                    }
                 }
-                ctx.vecs[old_idx].data = vec::VecStorage::Owned(owned_buf);
             }
         }
         ValueShape::Map(_) => {
@@ -831,24 +1520,52 @@ fn mark_and_remap_slots(
                 );
                 match &mut taken {
                     map::JitMap::Scalar { entries, .. } => {
-                        let st = Arc::make_mut(entries);
-                        let _ = st.for_each_val_mut(|val_word| {
-                            mark_and_remap_slots(
-                                ctx,
-                                table,
-                                state,
-                                v_shape,
-                                std::slice::from_mut(val_word),
-                            );
-                            true
-                        });
+                        if Arc::strong_count(entries) == 1 {
+                            let st = Arc::get_mut(entries).unwrap();
+                            let _ = st.for_each_val_mut(|val_word| {
+                                mark_and_remap_slots(ctx, host_heap_ops, state, v_shape, std::slice::from_mut(val_word));
+                                true
+                            });
+                        } else {
+                            let key = Arc::as_ptr(entries) as usize;
+                            let new_arc = if let Some(existing) = state.shared_scalar_maps.get(&key) {
+                                Arc::clone(existing)
+                            } else {
+                                let mut cloned_st = (**entries).clone();
+                                let _ = cloned_st.for_each_val_mut(|val_word| {
+                                    mark_and_remap_slots(ctx, host_heap_ops, state, v_shape, std::slice::from_mut(val_word));
+                                    true
+                                });
+                                let arc = Arc::new(cloned_st);
+                                state.shared_scalar_maps.insert(key, Arc::clone(&arc));
+                                arc
+                            };
+                            *entries = new_arc;
+                        }
                     }
                     map::JitMap::Multi { entries, .. } => {
-                        let mt = Arc::make_mut(entries);
-                        let _ = mt.for_each_val_mut(|val_slice| {
-                            mark_and_remap_slots(ctx, table, state, v_shape, val_slice);
-                            true
-                        });
+                        if Arc::strong_count(entries) == 1 {
+                            let mt = Arc::get_mut(entries).unwrap();
+                            let _ = mt.for_each_val_mut(|val_slice| {
+                                mark_and_remap_slots(ctx, host_heap_ops, state, v_shape, val_slice);
+                                true
+                            });
+                        } else {
+                            let key = Arc::as_ptr(entries) as usize;
+                            let new_arc = if let Some(existing) = state.shared_multi_maps.get(&key) {
+                                Arc::clone(existing)
+                            } else {
+                                let mut cloned_mt = (**entries).clone();
+                                let _ = cloned_mt.for_each_val_mut(|val_slice| {
+                                    mark_and_remap_slots(ctx, host_heap_ops, state, v_shape, val_slice);
+                                    true
+                                });
+                                let arc = Arc::new(cloned_mt);
+                                state.shared_multi_maps.insert(key, Arc::clone(&arc));
+                                arc
+                            };
+                            *entries = new_arc;
+                        }
                     }
                     map::JitMap::ScalarPersistent { .. } | map::JitMap::Host { .. } => {}
                 }
@@ -861,28 +1578,35 @@ fn mark_and_remap_slots(
                 let Some(w) = slot_count(fs) else {
                     return;
                 };
-                mark_and_remap_slots(ctx, table, state, fs, &mut slots[cursor..cursor + w]);
+                mark_and_remap_slots(ctx, host_heap_ops, state, fs, &mut slots[cursor..cursor + w]);
                 cursor += w;
             }
         }
         ValueShape::Option(inner) => {
-            if slots[0] != 0 {
+            if super::has_u64_max_niche(inner) {
+                if slots[0] != u64::MAX {
+                    mark_and_remap_slots(ctx, host_heap_ops, state, inner, &mut slots[..1]);
+                }
+            } else if !super::is_niche_bool_option_inner(inner) && slots[0] != 0 {
                 if let Some(w) = slot_count(inner) {
-                    mark_and_remap_slots(ctx, table, state, inner, &mut slots[1..1 + w]);
+                    mark_and_remap_slots(ctx, host_heap_ops, state, inner, &mut slots[1..1 + w]);
                 }
             }
         }
         ValueShape::Result(ok, err) => {
             let branch = if slots[0] == 0 { ok } else { err };
             if let Some(w) = slot_count(branch) {
-                mark_and_remap_slots(ctx, table, state, branch, &mut slots[1..1 + w]);
+                mark_and_remap_slots(ctx, host_heap_ops, state, branch, &mut slots[1..1 + w]);
             }
         }
         ValueShape::Enum { variants, .. } => {
             let tag = slots[0] as usize;
             if let Some((_, Some(ps))) = variants.get(tag) {
-                if let Some(w) = slot_count(ps) {
-                    mark_and_remap_slots(ctx, table, state, ps, &mut slots[1..1 + w]);
+                if super::is_enum_cold_payload_in(variants, ps) {
+                    let vec_shape = ValueShape::Vector(Box::new(ps.clone()));
+                    mark_and_remap_slots(ctx, host_heap_ops, state, &vec_shape, &mut slots[1..2]);
+                } else if let Some(w) = slot_count(ps) {
+                    mark_and_remap_slots(ctx, host_heap_ops, state, ps, &mut slots[1..1 + w]);
                 }
             }
         }
@@ -921,7 +1645,7 @@ fn compact_ctx_from_frame_roots(
             if word_off + width <= words.len() {
                 mark_and_remap_slots(
                     ctx,
-                    table,
+                    &table.host_heap_ops,
                     &mut state,
                     shape,
                     &mut words[word_off..word_off + width],
@@ -930,6 +1654,46 @@ fn compact_ctx_from_frame_roots(
         }
     }
 
+    finish_compact_ctx_from_mark_state(ctx, state, shrink)
+}
+
+pub(in crate::cranelift_jit) fn compact_ctx_from_shape_roots(
+    ctx: &mut JitContext<'_>,
+    host_heap_ops: &host_heap::Operations,
+    shapes: &[ValueShape],
+    slots: &mut [u64],
+    shrink: bool,
+) -> usize {
+    ctx.sync_text_fast();
+    if !ctx.vecs.is_empty() {
+        vec::sync_all_vec_lens(ctx);
+    }
+    if ctx.binaries.len() > 0 {
+        binary::sync_all_binary_lens(ctx);
+    }
+    if ctx.host_cells_len > 0 {
+        host_heap::sync_host_cells_len(ctx);
+    }
+    let mut state = MarkRemap::new(ctx);
+    let mut cursor = 0usize;
+    for shape in shapes {
+        let Some(w) = slot_count(shape) else {
+            break;
+        };
+        if cursor + w <= slots.len() {
+            mark_and_remap_slots(ctx, host_heap_ops, &mut state, shape, &mut slots[cursor..cursor + w]);
+        }
+        cursor += w;
+    }
+    finish_compact_ctx_from_mark_state(ctx, state, shrink)
+}
+
+#[allow(clippy::too_many_lines)]
+fn finish_compact_ctx_from_mark_state(
+    ctx: &mut JitContext<'_>,
+    mut state: MarkRemap,
+    shrink: bool,
+) -> usize {
     let mut live_bytes = 0usize;
 
     // 1. Compact `texts` and clear `string_key_cache` if dirty so no stale handle->key_id survives.
@@ -943,6 +1707,8 @@ fn compact_ctx_from_frame_roots(
         ctx.text_fast_len = 0;
         ctx.text_fast_cap = 0;
         ctx.clear_string_key_cache_if_dirty();
+    } else if shrink {
+        ctx.texts.shrink_unused_chunks();
     }
 
     // 2. Compact `binaries`.
@@ -983,21 +1749,31 @@ fn compact_ctx_from_frame_roots(
                 }
             }
             let mut out_vecs = Vec::with_capacity(cap);
-            let mut out_hdrs = Vec::with_capacity(cap);
+            let reuse_warm_hdrs = cap <= SMALL_UNPAIRED_HDR_CAP;
+            let mut out_hdrs = if reuse_warm_hdrs {
+                ctx.vec_headers.clear();
+                Vec::new()
+            } else {
+                Vec::with_capacity(cap)
+            };
             for opt in ordered {
                 let mut v = opt.expect("mapped live JitVec");
                 if shrink {
-                    if let Some(buf) = v.data.as_owned_mut() {
-                        buf.shrink_to_fit();
-                    }
+                    vec::shrink_vec_storage(&mut v);
                 }
                 live_bytes = live_bytes.saturating_add(v.data.readable_cap() * 8 + 64);
                 let hdr = vec::make_vec_header(&v);
                 out_vecs.push(v);
-                out_hdrs.push(hdr);
+                if reuse_warm_hdrs {
+                    ctx.vec_headers.push(hdr);
+                } else {
+                    out_hdrs.push(hdr);
+                }
             }
             ctx.vecs = out_vecs;
-            ctx.vec_headers = out_hdrs;
+            if !reuse_warm_hdrs {
+                ctx.vec_headers = out_hdrs;
+            }
         }
         ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
         ctx.scratch_vec_handle = u64::MAX;
@@ -1036,7 +1812,7 @@ fn compact_ctx_from_frame_roots(
                         ctx.map_strings.shrink_to(0);
                     }
                 } else if need_key_remap {
-                    let mut ordered_keys: Vec<Option<map::MapString<'static>>> =
+                    let mut ordered_keys: Vec<Option<map::MapString<'_>>> =
                         (0..new_key_n).map(|_| None).collect();
                     let old_keys = std::mem::take(&mut ctx.map_strings);
                     for (old_k, entry) in old_keys.into_iter().enumerate() {
@@ -1091,20 +1867,34 @@ fn compact_ctx_from_frame_roots(
                     }
                 }
                 let mut out_maps = Vec::with_capacity(cap);
-                let mut out_hdrs = Vec::with_capacity(cap);
+                let reuse_warm_hdrs = cap <= SMALL_UNPAIRED_HDR_CAP;
+                let mut out_hdrs = if reuse_warm_hdrs {
+                    ctx.map_scalar_headers.clear();
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(cap)
+                };
                 for opt in ordered {
                     let (mut m, offs) = opt.expect("mapped live JitMap");
                     if (need_key_remap || shrink) && !offs.is_empty() {
                         m.remap_text_key_ordinals(&offs, &state.map_keys, shrink);
+                    } else if shrink {
+                        m.shrink_for_hibernate();
                     }
                     live_map_entries = live_map_entries.saturating_add(m.len());
                     live_bytes = live_bytes.saturating_add(m.len() * 32 + 64);
                     let hdr = m.scalar_header();
                     out_maps.push(m);
-                    out_hdrs.push(hdr);
+                    if reuse_warm_hdrs {
+                        ctx.map_scalar_headers.push(hdr);
+                    } else {
+                        out_hdrs.push(hdr);
+                    }
                 }
                 ctx.maps = out_maps;
-                ctx.map_scalar_headers = out_hdrs;
+                if !reuse_warm_hdrs {
+                    ctx.map_scalar_headers = out_hdrs;
+                }
             }
         }
         let key_str_bytes: usize = ctx
@@ -1169,6 +1959,44 @@ fn compact_ctx_from_frame_roots(
         }
     }
 
+    // 6. Compact `term_nodes` (`TermArena`).
+    if !state.term_nodes.is_empty() {
+        let new_n = state.next_term_node as usize;
+        if new_n == 0 {
+            ctx.term_nodes.clear();
+            if shrink || ctx.term_nodes.capacity() > 256 {
+                ctx.term_nodes.shrink_to_fit();
+            }
+        } else {
+            let mut out_nodes = ArenaVec::with_capacity_in(new_n * term_arena::TERM_NODE_WORDS, Arena);
+            out_nodes.resize(new_n * term_arena::TERM_NODE_WORDS, 0);
+            for (old_idx, &dst) in state.term_nodes.iter().enumerate() {
+                if dst != u32::MAX {
+                    let s_off = old_idx * term_arena::TERM_NODE_WORDS;
+                    let d_off = (dst as usize) * term_arena::TERM_NODE_WORDS;
+                    out_nodes[d_off..d_off + term_arena::TERM_NODE_WORDS]
+                        .copy_from_slice(&ctx.term_nodes[s_off..s_off + term_arena::TERM_NODE_WORDS]);
+                }
+            }
+            live_bytes = live_bytes.saturating_add(new_n * 32);
+            ctx.term_nodes = out_nodes;
+        }
+        ctx.sync_term_nodes_view();
+    }
+
+    // 7. Compact `jsons` (`JsonTape` arena with >4 KiB <1/8 live anti-pinning split).
+    if !ctx.jsons.is_empty() {
+        let (remap, json_bytes) = ctx.jsons.compact_from_live_handles(&state.live_jsons, shrink);
+        for (&(old_d, old_n), &ptr) in state.live_jsons.iter().zip(state.json_slots_to_patch.iter()) {
+            if let Some(&new_h) = remap.get(&(old_d, old_n)) {
+                unsafe {
+                    *ptr = new_h;
+                }
+            }
+        }
+        live_bytes = live_bytes.saturating_add(json_bytes);
+    }
+
     ctx.heap_bytes = live_bytes;
     (state.next_text as usize)
         + (state.next_bin as usize)
@@ -1176,6 +2004,8 @@ fn compact_ctx_from_frame_roots(
         + (state.next_map as usize)
         + ctx.map_strings.len()
         + (state.next_host_cell as usize)
+        + (state.next_term_node as usize)
+        + ctx.jsons.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,6 +2047,14 @@ enum UnboxedVecData {
         start: usize,
         end: usize,
     },
+    PackedSharedFlat {
+        stride: u8,
+        signed: bool,
+        capacity: usize,
+        buf: Arc<ArenaVec<u64>>,
+        start_elem: usize,
+        end_elem: usize,
+    },
     Words {
         elem_slots: usize,
         capacity: usize,
@@ -1224,7 +2062,7 @@ enum UnboxedVecData {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum UnboxedMapData {
     /// Zero-copy `O(1)` `Arc<ScalarTable>` CoW transfer for flat scalar or constant-string-keyed maps.
     SharedScalar {
@@ -1232,13 +2070,67 @@ enum UnboxedMapData {
         const_strs: Option<Arc<Vec<&'static str>>>,
         entries: Arc<map::ScalarTable>,
     },
-    Words {
+    /// Zero-copy `O(1)` `Arc<PersistentScalarTable>` CoW transfer (`0` allocations).
+    SharedScalarPersistent {
+        entries: Arc<map::PersistentScalarTable>,
+    },
+    /// Zero-copy `O(1)` `Arc<MultiTable>` CoW transfer for flat-key/flat-val multi-slot maps (`0` allocations).
+    SharedMulti {
         key_slots: usize,
         val_slots: usize,
-        keys: Box<[u64]>,
-        vals: Box<[u64]>,
+        entries: Arc<map::MultiTable>,
+    },
+    /// Contiguous range inside `FlatEnvelope::word_tape` (`0` per-entry `Vec` allocations!).
+    TapeSpan {
+        key_slots: usize,
+        val_slots: usize,
+        count: usize,
+        keys_off: usize,
+        vals_off: usize,
     },
 }
+
+impl std::fmt::Debug for UnboxedMapData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SharedScalar { pool_id, entries, .. } => f
+                .debug_struct("SharedScalar")
+                .field("pool_id", pool_id)
+                .field("len", &entries.len())
+                .finish(),
+            Self::SharedScalarPersistent { entries } => f
+                .debug_struct("SharedScalarPersistent")
+                .field("len", &entries.len())
+                .finish(),
+            Self::SharedMulti {
+                key_slots,
+                val_slots,
+                entries,
+            } => f
+                .debug_struct("SharedMulti")
+                .field("key_slots", key_slots)
+                .field("val_slots", val_slots)
+                .field("len", &entries.len())
+                .finish(),
+            Self::TapeSpan {
+                key_slots,
+                val_slots,
+                count,
+                keys_off,
+                vals_off,
+            } => f
+                .debug_struct("TapeSpan")
+                .field("key_slots", key_slots)
+                .field("val_slots", val_slots)
+                .field("count", count)
+                .field("keys_off", keys_off)
+                .field("vals_off", vals_off)
+                .finish(),
+        }
+    }
+}
+
+pub(crate) type FlatEnvelope = UnboxedComposite;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnboxedComposite {
@@ -1246,6 +2138,7 @@ pub(crate) struct UnboxedComposite {
     cold_used: bool,
     root_inline: [u64; COMP_INLINE_WORDS],
     root_overflow: Vec<u64>,
+    word_tape: Vec<u64>,
     texts_len: usize,
     texts_inline: [Option<CompTextSlot>; COMP_INLINE_TEXTS],
     texts_overflow: Vec<CompTextSlot>,
@@ -1253,6 +2146,7 @@ pub(crate) struct UnboxedComposite {
     vecs: Vec<UnboxedVecData>,
     maps: Vec<UnboxedMapData>,
     carriers: Vec<Value>,
+    jsons: Vec<(Arc<json_tape::JsonTapeDoc>, u32)>,
 }
 
 impl UnboxedComposite {
@@ -1270,6 +2164,10 @@ impl UnboxedComposite {
         self.root_overflow.clear();
         if self.root_overflow.capacity() > 64 {
             self.root_overflow.shrink_to(0);
+        }
+        self.word_tape.clear();
+        if self.word_tape.capacity() > 256 {
+            self.word_tape.shrink_to(0);
         }
         self.texts_overflow.clear();
         if self.texts_overflow.capacity() > 16 {
@@ -1290,6 +2188,10 @@ impl UnboxedComposite {
         self.carriers.clear();
         if self.carriers.capacity() > 16 {
             self.carriers.shrink_to(0);
+        }
+        self.jsons.clear();
+        if self.jsons.capacity() > 16 {
+            self.jsons.shrink_to(0);
         }
     }
 
@@ -1628,6 +2530,71 @@ pub(crate) enum UnboxedProcMsg {
     Composite(UnboxedCompositeHandle),
 }
 
+
+impl UnboxedComposite {
+    pub(in crate::cranelift_jit) fn pack_args_from_ctx(
+        ctx: &mut JitContext<'_>,
+        payload_args: &[(ValueShape, std::ops::Range<usize>)],
+        total_slots: usize,
+    ) -> Option<Self> {
+        let mut comp = Self::default();
+        comp.init_root_len(total_slots);
+        let mut root_tmp = vec![0u64; total_slots];
+        let mut cursor = 0usize;
+        for (shape, range) in payload_args {
+            let w = range.len();
+            let src_copy: Vec<u64> = ctx.arg_slots.get(range.clone())?.to_vec();
+            pack_composite_slots(ctx, shape, &src_copy, &mut comp, &mut root_tmp[cursor..cursor + w])?;
+            cursor += w;
+        }
+        if total_slots <= COMP_INLINE_WORDS {
+            comp.root_inline[..total_slots].copy_from_slice(&root_tmp);
+        } else {
+            comp.root_overflow = root_tmp;
+        }
+        Some(comp)
+    }
+
+    pub(in crate::cranelift_jit) fn unpack_args_into_ctx(
+        &self,
+        ctx: &mut JitContext<'_>,
+        arg_shapes: &[ValueShape],
+        dst_start: usize,
+    ) -> bool {
+        let src_root = self.root_words();
+        let mut cursor = 0usize;
+        for shape in arg_shapes {
+            let Some(w) = slot_count(shape) else { return false };
+            if cursor + w > src_root.len() || dst_start + cursor + w > ctx.arg_slots.len() {
+                return false;
+            }
+            let mut tmp = vec![0u64; w];
+            if unpack_composite_slots(ctx, shape, self, &src_root[cursor..cursor + w], &mut tmp).is_none() {
+                return false;
+            }
+            ctx.arg_slots[dst_start + cursor..dst_start + cursor + w].copy_from_slice(&tmp);
+            cursor += w;
+        }
+        true
+    }
+
+    pub(in crate::cranelift_jit) fn decode_args_to_values(
+        &self,
+        arg_shapes: &[ValueShape],
+    ) -> Option<Vec<Value>> {
+        let src_root = self.root_words();
+        let mut out = Vec::with_capacity(arg_shapes.len());
+        let mut cursor = 0usize;
+        for shape in arg_shapes {
+            let w = slot_count(shape)?;
+            let (v, _) = composite_slots_to_value(shape, self, &src_root[cursor..cursor + w])?;
+            cursor += w;
+            out.push(v);
+        }
+        Some(out)
+    }
+}
+
 impl UnboxedProcMsg {
     #[inline(always)]
     pub(crate) fn into_user_envelope(self, sender: cel_proc::Pid, unboxed_tag: u32) -> cel_proc::Envelope {
@@ -1799,6 +2766,22 @@ fn pack_composite_slots(
         dst.copy_from_slice(src);
         return Some(());
     }
+    if is_json_shape(shape) {
+        let (doc_id, node_idx) = json_tape::unpack_json_handle(src[0]);
+        let doc = ctx.jsons.get_doc(doc_id)?;
+        let node = doc.nodes.get(node_idx)?;
+        let span_len = (node.end - node.start) as usize;
+        let pair = if doc.raw.len() > 4096 && span_len.saturating_mul(8) < doc.raw.len() {
+            let sub = json_tape::JsonTapeDoc::from_trusted_or_raw(&doc.raw[node.start as usize..node.end as usize]);
+            (sub, 0u32)
+        } else {
+            (Arc::clone(doc), node_idx as u32)
+        };
+        let id = comp.jsons.len() as u64;
+        comp.jsons.push(pair);
+        dst[0] = id;
+        return Some(());
+    }
     if is_heap_carrier(shape) {
         host_heap::sync_host_cells_len(ctx);
         let val = host_heap::export(ctx, src[0])?;
@@ -1817,18 +2800,81 @@ fn pack_composite_slots(
             dst[0] = export_ctx_bin_word(ctx, src[0], comp)?;
             Some(())
         }
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let es = slot_count(elem)?;
+            for i in 0..*len {
+                pack_composite_slots(ctx, elem, &src[i * es..(i + 1) * es], comp, &mut dst[i * es..(i + 1) * es])?;
+            }
+            Some(())
+        }
+        ValueShape::Slice(elem) => {
+            let (start, slen) = super::unpack_slice_meta(src[1]);
+            if slen == 0 {
+                dst[0] = u64::MAX;
+                dst[1] = 0;
+                return Some(());
+            }
+            if src[0] == u64::MAX {
+                return None;
+            }
+            let idx = usize::try_from(src[0]).ok()?;
+            vec::sync_vec_len(ctx, idx);
+            if start.checked_add(slen)? > ctx.vecs.get(idx)?.len() {
+                return None;
+            }
+            if is_self_contained_flat_shape(elem) {
+                let item = match vec::share_flat_storage(ctx, idx)? {
+                    vec::SharedVecExport::Words { elem_slots, buf, start: bs, .. } => {
+                        let s = bs + start * elem_slots;
+                        let e = s + slen * elem_slots;
+                        UnboxedVecData::SharedFlat { elem_slots, capacity: slen, buf, start: s, end: e }
+                    }
+                    vec::SharedVecExport::Packed { stride, signed, buf, start_elem: bs, .. } => {
+                        let s = bs + start;
+                        let e = s + slen;
+                        UnboxedVecData::PackedSharedFlat { stride, signed, capacity: slen, buf, start_elem: s, end_elem: e }
+                    }
+                };
+                let id = comp.vecs.len() as u64;
+                comp.vecs.push(item);
+                dst[0] = id;
+                dst[1] = super::pack_slice_meta(0, slen)?;
+                return Some(());
+            }
+            let elem_slots = ctx.vecs[idx].elem_slots;
+            let s_w = start.checked_mul(elem_slots)?;
+            let total_words = slen.checked_mul(elem_slots)?;
+            let raw_words: Vec<u64> = ctx.vecs[idx].data.as_slice().get(s_w..s_w + total_words)?.to_vec();
+            let mut out_w = vec![0u64; total_words];
+            for (src_chunk, dst_chunk) in raw_words
+                .chunks_exact(elem_slots)
+                .zip(out_w.chunks_exact_mut(elem_slots))
+            {
+                pack_composite_slots(ctx, elem, src_chunk, comp, dst_chunk)?;
+            }
+            let id = comp.vecs.len() as u64;
+            comp.vecs.push(UnboxedVecData::Words {
+                elem_slots,
+                capacity: slen,
+                words: out_w.into_boxed_slice(),
+            });
+            dst[0] = id;
+            dst[1] = super::pack_slice_meta(0, slen)?;
+            Some(())
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) => {
             let idx = src[0] as usize;
             if is_self_contained_flat_shape(elem) {
-                let (elem_slots, capacity, buf, start, end) = vec::share_flat_storage(ctx, idx)?;
+                let item = match vec::share_flat_storage(ctx, idx)? {
+                    vec::SharedVecExport::Words { elem_slots, capacity, buf, start, end } => {
+                        UnboxedVecData::SharedFlat { elem_slots, capacity, buf, start, end }
+                    }
+                    vec::SharedVecExport::Packed { stride, signed, capacity, buf, start_elem, end_elem } => {
+                        UnboxedVecData::PackedSharedFlat { stride, signed, capacity, buf, start_elem, end_elem }
+                    }
+                };
                 let id = comp.vecs.len() as u64;
-                comp.vecs.push(UnboxedVecData::SharedFlat {
-                    elem_slots,
-                    capacity,
-                    buf,
-                    start,
-                    end,
-                });
+                comp.vecs.push(item);
                 dst[0] = id;
                 return Some(());
             }
@@ -1861,6 +2907,9 @@ fn pack_composite_slots(
             let key_slots = slot_count(&k_shape)?;
             let val_slots = slot_count(&v_shape)?;
             let idx = src[0] as usize;
+            if !map::ensure_native_map(ctx, idx) {
+                return None;
+            }
 
             // Zero-copy `O(1)` `Arc<ScalarTable>` CoW transfer for flat scalar maps and
             // constant-string-keyed scalar maps!
@@ -1899,83 +2948,121 @@ fn pack_composite_slots(
                 }
             }
 
-            enum RawMapSnap {
+            if is_self_contained_flat_shape(&k_shape) && is_self_contained_flat_shape(&v_shape) {
+                let shared_other = match ctx.maps.get(idx)? {
+                    map::JitMap::ScalarPersistent { entries, .. } => {
+                        Some(UnboxedMapData::SharedScalarPersistent {
+                            entries: Arc::clone(entries),
+                        })
+                    }
+                    map::JitMap::Multi { entries, .. } => Some(UnboxedMapData::SharedMulti {
+                        key_slots,
+                        val_slots,
+                        entries: Arc::clone(entries),
+                    }),
+                    _ => None,
+                };
+                if let Some(mdata) = shared_other {
+                    if let Some(hdr) = ctx.map_scalar_headers.get_mut(idx) {
+                        hdr.writable_cap = 0;
+                    }
+                    let id = comp.maps.len() as u64;
+                    comp.maps.push(mdata);
+                    dst[0] = id;
+                    return Some(());
+                }
+            }
+
+            enum FlatMapRaw {
                 Host(celc_mir::ordered_map::OrderedMap),
-                Pairs(Vec<(Vec<u64>, Vec<u64>)>),
+                Flat { count: usize, raw: Vec<u64> },
             }
             let snap = match ctx.maps.get(idx)? {
-                map::JitMap::Host { entries, .. } => RawMapSnap::Host(entries.clone()),
-                map::JitMap::Scalar { entries, .. } => RawMapSnap::Pairs(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (vec![*k], vec![*v]))
-                        .collect(),
-                ),
-                map::JitMap::ScalarPersistent { entries, .. } => RawMapSnap::Pairs(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (vec![*k], vec![*v]))
-                        .collect(),
-                ),
-                map::JitMap::Multi { entries, .. } => RawMapSnap::Pairs(
-                    entries
-                        .iter()
-                        .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                        .collect(),
-                ),
+                map::JitMap::Host { entries, .. } => FlatMapRaw::Host((**entries).clone()),
+                map::JitMap::Scalar { entries, .. } => {
+                    let count = entries.len();
+                    let mut raw = Vec::with_capacity(count * 2);
+                    for (&k, &v) in entries.iter() {
+                        raw.push(k);
+                        raw.push(v);
+                    }
+                    FlatMapRaw::Flat { count, raw }
+                }
+                map::JitMap::ScalarPersistent { entries, .. } => {
+                    let count = entries.len();
+                    let mut raw = Vec::with_capacity(count * 2);
+                    for &(k, v) in entries.iter() {
+                        raw.push(k);
+                        raw.push(v);
+                    }
+                    FlatMapRaw::Flat { count, raw }
+                }
+                map::JitMap::Multi { entries, .. } => {
+                    let count = entries.len();
+                    let mut raw = Vec::with_capacity(count * (key_slots + val_slots));
+                    for (k, v) in entries.iter() {
+                        raw.extend_from_slice(k);
+                        raw.extend_from_slice(v);
+                    }
+                    FlatMapRaw::Flat { count, raw }
+                }
             };
 
-            let (keys_box, vals_box) = match snap {
-                RawMapSnap::Host(entries) => {
-                    let n = entries.len();
-                    let mut keys = vec![0u64; n * key_slots];
-                    let mut vals = vec![0u64; n * val_slots];
+            let count = match &snap {
+                FlatMapRaw::Host(e) => e.len(),
+                FlatMapRaw::Flat { count, .. } => *count,
+            };
+            let mut keys_tmp = vec![0u64; count * key_slots];
+            let mut vals_tmp = vec![0u64; count * val_slots];
+            match snap {
+                FlatMapRaw::Host(entries) => {
                     for (i, (kv, vv)) in entries.iter().enumerate() {
                         pack_value_into_composite(
                             &k_shape,
                             kv,
                             comp,
-                            &mut keys[i * key_slots..(i + 1) * key_slots],
+                            &mut keys_tmp[i * key_slots..(i + 1) * key_slots],
                         )?;
                         pack_value_into_composite(
                             &v_shape,
                             vv,
                             comp,
-                            &mut vals[i * val_slots..(i + 1) * val_slots],
+                            &mut vals_tmp[i * val_slots..(i + 1) * val_slots],
                         )?;
                     }
-                    (keys.into_boxed_slice(), vals.into_boxed_slice())
                 }
-                RawMapSnap::Pairs(pairs) => {
-                    let n = pairs.len();
-                    let mut keys = vec![0u64; n * key_slots];
-                    let mut vals = vec![0u64; n * val_slots];
-                    for (i, (kw, vw)) in pairs.into_iter().enumerate() {
+                FlatMapRaw::Flat { count, raw } => {
+                    let stride = key_slots + val_slots;
+                    for i in 0..count {
+                        let base = i * stride;
                         pack_map_key_slots(
                             ctx,
                             &k_shape,
-                            &kw,
+                            &raw[base..base + key_slots],
                             comp,
-                            &mut keys[i * key_slots..(i + 1) * key_slots],
+                            &mut keys_tmp[i * key_slots..(i + 1) * key_slots],
                         )?;
                         pack_composite_slots(
                             ctx,
                             &v_shape,
-                            &vw,
+                            &raw[base + key_slots..base + stride],
                             comp,
-                            &mut vals[i * val_slots..(i + 1) * val_slots],
+                            &mut vals_tmp[i * val_slots..(i + 1) * val_slots],
                         )?;
                     }
-                    (keys.into_boxed_slice(), vals.into_boxed_slice())
                 }
-            };
-
+            }
+            let keys_off = comp.word_tape.len();
+            comp.word_tape.extend_from_slice(&keys_tmp);
+            let vals_off = comp.word_tape.len();
+            comp.word_tape.extend_from_slice(&vals_tmp);
             let id = comp.maps.len() as u64;
-            comp.maps.push(UnboxedMapData::Words {
+            comp.maps.push(UnboxedMapData::TapeSpan {
                 key_slots,
                 val_slots,
-                keys: keys_box,
-                vals: vals_box,
+                count,
+                keys_off,
+                vals_off,
             });
             dst[0] = id;
             Some(())
@@ -1996,6 +3083,18 @@ fn pack_composite_slots(
             Some(())
         }
         ValueShape::Option(inner) => {
+            if super::has_u64_max_niche(inner) {
+                if src[0] == u64::MAX {
+                    dst[0] = u64::MAX;
+                } else {
+                    pack_composite_slots(ctx, inner, &src[..1], comp, &mut dst[..1])?;
+                }
+                return Some(());
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                dst[0] = src[0] & 0xFF;
+                return Some(());
+            }
             dst.fill(0);
             dst[0] = src[0];
             if src[0] != 0 {
@@ -2017,8 +3116,13 @@ fn pack_composite_slots(
             dst[0] = src[0];
             let (_, ps_opt) = variants.get(src[0] as usize)?;
             if let Some(ps) = ps_opt {
-                let w = slot_count(ps)?;
-                pack_composite_slots(ctx, ps, &src[1..1 + w], comp, &mut dst[1..1 + w])?;
+                if super::is_enum_cold_payload_in(variants, ps) {
+                    let vec_shape = ValueShape::Vector(Box::new(ps.clone()));
+                    pack_composite_slots(ctx, &vec_shape, &src[1..2], comp, &mut dst[1..2])?;
+                } else {
+                    let w = slot_count(ps)?;
+                    pack_composite_slots(ctx, ps, &src[1..1 + w], comp, &mut dst[1..1 + w])?;
+                }
             }
             Some(())
         }
@@ -2065,6 +3169,14 @@ fn pack_map_key_slots(
                 map::MapString::Owned(s) => Arc::new(s.as_ref().to_owned()),
             };
             dst[0] = comp.push_text(arc);
+            Some(())
+        }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let w = slot_count(elem)?;
+            for i in 0..*len {
+                let off = i * w;
+                pack_map_key_slots(ctx, elem, &src[off..off + w], comp, &mut dst[off..off + w])?;
+            }
             Some(())
         }
         ValueShape::Struct { fields, .. } => {
@@ -2116,6 +3228,19 @@ fn pack_value_into_composite(
         dst.copy_from_slice(&v);
         return Some(());
     }
+    if is_json_shape(shape) {
+        let Value::Record(fields) = val else {
+            return None;
+        };
+        let [Value::Text(s)] = fields.as_slice() else {
+            return None;
+        };
+        let doc = json_tape::JsonTapeDoc::from_trusted_or_raw(s);
+        let id = comp.jsons.len() as u64;
+        comp.jsons.push((doc, 0));
+        dst[0] = id;
+        return Some(());
+    }
     if is_heap_carrier(shape) {
         let Value::Record(fields) = val else {
             return None;
@@ -2163,8 +3288,44 @@ fn pack_value_into_composite(
             dst[0] = id;
             Some(())
         }
-        (ValueShape::Array(elem, _), Value::Array(elements))
-        | (ValueShape::Slice(elem), Value::Slice(elements)) => {
+        (ValueShape::Array(elem, len), Value::Array(elements))
+            if super::is_inline_array(elem, *len) =>
+        {
+            if elements.len() != *len { return None; }
+            let es = slot_count(elem)?;
+            for (i, ev) in elements.iter().enumerate() {
+                pack_value_into_composite(elem, ev, comp, &mut dst[i * es..(i + 1) * es])?;
+            }
+            Some(())
+        }
+        (ValueShape::Slice(elem), Value::Slice(elements)) => {
+            if elements.is_empty() {
+                dst[0] = u64::MAX;
+                dst[1] = 0;
+                return Some(());
+            }
+            let meta = super::pack_slice_meta(0, elements.len())?;
+            let elem_slots = slot_count(elem)?;
+            let mut words = vec![0u64; elements.len().checked_mul(elem_slots)?];
+            for (i, ev) in elements.iter().enumerate() {
+                pack_value_into_composite(
+                    elem,
+                    ev,
+                    comp,
+                    &mut words[i * elem_slots..(i + 1) * elem_slots],
+                )?;
+            }
+            let id = comp.vecs.len() as u64;
+            comp.vecs.push(UnboxedVecData::Words {
+                elem_slots,
+                capacity: elements.len(),
+                words: words.into_boxed_slice(),
+            });
+            dst[0] = id;
+            dst[1] = meta;
+            Some(())
+        }
+        (ValueShape::Array(elem, _), Value::Array(elements)) => {
             let elem_slots = slot_count(elem)?;
             let mut words = vec![0u64; elements.len().checked_mul(elem_slots)?];
             for (i, ev) in elements.iter().enumerate() {
@@ -2204,12 +3365,18 @@ fn pack_value_into_composite(
                     &mut vals[i * val_slots..(i + 1) * val_slots],
                 )?;
             }
+            let count = entries.len();
+            let keys_off = comp.word_tape.len();
+            comp.word_tape.extend_from_slice(&keys);
+            let vals_off = comp.word_tape.len();
+            comp.word_tape.extend_from_slice(&vals);
             let id = comp.maps.len() as u64;
-            comp.maps.push(UnboxedMapData::Words {
+            comp.maps.push(UnboxedMapData::TapeSpan {
                 key_slots,
                 val_slots,
-                keys: keys.into_boxed_slice(),
-                vals: vals.into_boxed_slice(),
+                count,
+                keys_off,
+                vals_off,
             });
             dst[0] = id;
             Some(())
@@ -2225,11 +3392,27 @@ fn pack_value_into_composite(
             }
             Some(())
         }
-        (ValueShape::Option(_), Value::None) => {
+        (ValueShape::Option(inner), Value::None) => {
+            if super::has_u64_max_niche(inner) {
+                dst[0] = u64::MAX;
+                return Some(());
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                dst[0] = 2;
+                return Some(());
+            }
             dst.fill(0);
             Some(())
         }
         (ValueShape::Option(inner), Value::Some(v)) => {
+            if super::has_u64_max_niche(inner) {
+                return pack_value_into_composite(inner, v, comp, &mut dst[..1]);
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                let Value::Bool(b) = v.as_ref() else { return None; };
+                dst[0] = u64::from(*b);
+                return Some(());
+            }
             dst.fill(0);
             dst[0] = 1;
             let w = slot_count(inner)?;
@@ -2252,8 +3435,22 @@ fn pack_value_into_composite(
             let (_, ps_opt) = variants.get(*tag as usize)?;
             match (ps_opt, payload) {
                 (Some(ps), Some(pv)) => {
-                    let w = slot_count(ps)?;
-                    pack_value_into_composite(ps, pv, comp, &mut dst[1..1 + w])
+                    if super::is_enum_cold_payload_in(variants, ps) {
+                        let w = slot_count(ps)?;
+                        let mut words = vec![0u64; w];
+                        pack_value_into_composite(ps, pv, comp, &mut words)?;
+                        let id = comp.vecs.len() as u64;
+                        comp.vecs.push(UnboxedVecData::Words {
+                            elem_slots: w,
+                            capacity: 1,
+                            words: words.into_boxed_slice(),
+                        });
+                        dst[1] = id;
+                        Some(())
+                    } else {
+                        let w = slot_count(ps)?;
+                        pack_value_into_composite(ps, pv, comp, &mut dst[1..1 + w])
+                    }
                 }
                 (None, None) => Some(()),
                 _ => None,
@@ -2274,6 +3471,15 @@ fn unpack_composite_slots(
         dst.copy_from_slice(src);
         return Some(());
     }
+    if is_json_shape(shape) {
+        let (doc, node_idx) = comp.jsons.get(src[0] as usize)?;
+        let node = doc.nodes.get(*node_idx as usize)?;
+        if !map::check_mem(ctx, (node.end - node.start) as usize) {
+            return None;
+        }
+        dst[0] = ctx.jsons.push_handle(Arc::clone(doc), *node_idx)?;
+        return Some(());
+    }
     if is_heap_carrier(shape) {
         let field = comp.carriers.get(src[0] as usize)?;
         dst[0] = host_heap::import(ctx, field)?;
@@ -2289,8 +3495,86 @@ fn unpack_composite_slots(
             dst[0] = import_ctx_bin_word(ctx, src[0], comp)?;
             Some(())
         }
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let es = slot_count(elem)?;
+            for i in 0..*len {
+                unpack_composite_slots(ctx, elem, comp, &src[i * es..(i + 1) * es], &mut dst[i * es..(i + 1) * es])?;
+            }
+            Some(())
+        }
+        ValueShape::Slice(elem) => {
+            let (_, slen) = super::unpack_slice_meta(src[1]);
+            if slen == 0 || src[0] == u64::MAX {
+                dst[0] = u64::MAX;
+                dst[1] = 0;
+                return Some(());
+            }
+            let arr_shape = ValueShape::Array(elem.clone(), slen.max(9));
+            let mut h_buf = [0u64; 1];
+            unpack_composite_slots(ctx, &arr_shape, comp, &src[..1], &mut h_buf)?;
+            let idx = h_buf[0] as usize;
+            if matches!(ctx.vecs[idx].data, vec::VecStorage::Owned(_)) {
+                let taken = match std::mem::replace(
+                    &mut ctx.vecs[idx].data,
+                    vec::VecStorage::Owned(ArenaVec::new_in(Arena)),
+                ) {
+                    vec::VecStorage::Owned(v) => v,
+                    _ => unreachable!(),
+                };
+                let full_end = taken.len();
+                ctx.vecs[idx].data = vec::VecStorage::Shared {
+                    buf: Arc::new(taken),
+                    start: 0,
+                    end: full_end,
+                };
+                vec::sync_vec_header(ctx, idx);
+            } else if let Some(hdr) = ctx.vec_headers.get_mut(idx) {
+                hdr.fast_cap = 0;
+            }
+            dst[0] = h_buf[0];
+            dst[1] = super::pack_slice_meta(0, slen)?;
+            Some(())
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) => {
             match comp.vecs.get(src[0] as usize)? {
+                UnboxedVecData::PackedSharedFlat {
+                    stride,
+                    signed,
+                    capacity,
+                    buf,
+                    start_elem,
+                    end_elem,
+                } => {
+                    let count = end_elem.saturating_sub(*start_elem);
+                    if !map::check_mem(ctx, count.saturating_mul(*stride as usize)) {
+                        return None;
+                    }
+                    let max_len = shape.sequence_capacity_verified().unwrap_or_else(|_| {
+                        celc_mir::sum_layout::max_container_items().max(count.max(1))
+                    });
+                    let cap = if matches!(shape, ValueShape::Vector(_)) {
+                        (*capacity).max(count)
+                    } else {
+                        count
+                    };
+                    dst[0] = vec::push_vec(
+                        ctx,
+                        vec::JitVec {
+                            elem_slots: 1,
+                            elem_shape_id: u32::MAX,
+                            max_len,
+                            capacity: cap,
+                            data: vec::VecStorage::PackedShared {
+                                buf: Arc::clone(buf),
+                                start_elem: *start_elem,
+                                end_elem: *end_elem,
+                                stride: *stride,
+                                signed: *signed,
+                            },
+                        },
+                    );
+                    Some(())
+                }
                 UnboxedVecData::SharedFlat {
                     elem_slots,
                     capacity,
@@ -2332,6 +3616,29 @@ fn unpack_composite_slots(
                     capacity,
                     words,
                 } => {
+                    if let Some((stride, signed)) = super::packed_stride_info(elem) {
+                        let count = words.len();
+                        let storage = vec::alloc_packed_from_words(ctx, words, stride, signed)?;
+                        let max_len = shape.sequence_capacity_verified().unwrap_or_else(|_| {
+                            celc_mir::sum_layout::max_container_items().max(count.max(1))
+                        });
+                        let cap = if matches!(shape, ValueShape::Vector(_)) {
+                            (*capacity).max(count)
+                        } else {
+                            count
+                        };
+                        dst[0] = vec::push_vec(
+                            ctx,
+                            vec::JitVec {
+                                elem_slots: 1,
+                                elem_shape_id: u32::MAX,
+                                max_len,
+                                capacity: cap,
+                                data: storage,
+                            },
+                        );
+                        return Some(());
+                    }
                     let mut data = vec::try_alloc_words(ctx, words.len())?;
                     if is_self_contained_flat_shape(elem) {
                         data.extend_from_slice(words);
@@ -2413,15 +3720,48 @@ fn unpack_composite_slots(
                         }
                     }
                 }
-                UnboxedMapData::Words {
+                UnboxedMapData::SharedScalarPersistent { entries } => {
+                    if !map::check_mem(ctx, entries.len().saturating_mul(16)) {
+                        return None;
+                    }
+                    map::JitMap::ScalarPersistent {
+                        max_len,
+                        entries: Arc::clone(entries),
+                    }
+                }
+                UnboxedMapData::SharedMulti {
                     key_slots,
                     val_slots,
-                    keys,
-                    vals,
+                    entries,
+                } => {
+                    if !map::check_mem(
+                        ctx,
+                        entries
+                            .len()
+                            .saturating_mul((*key_slots + *val_slots) * 8 + 16),
+                    ) {
+                        return None;
+                    }
+                    map::JitMap::Multi {
+                        key_slots: *key_slots,
+                        val_slots: *val_slots,
+                        max_len,
+                        val_shape_id: u32::MAX,
+                        entries: Arc::clone(entries),
+                    }
+                }
+                UnboxedMapData::TapeSpan {
+                    key_slots,
+                    val_slots,
+                    count,
+                    keys_off,
+                    vals_off,
                 } => {
                     let k_slots = *key_slots;
                     let v_slots = *val_slots;
-                    let n = keys.len().checked_div(k_slots).unwrap_or(0);
+                    let n = *count;
+                    let keys = comp.word_tape.get(*keys_off..*keys_off + n * k_slots)?;
+                    let vals = comp.word_tape.get(*vals_off..*vals_off + n * v_slots)?;
                     if k_slots == 1 && v_slots == 1 {
                         let mut hm = map::ScalarTable::new();
                         if !hm.reserve_slots(n, 0, &mut ctx.heap_bytes, ctx.max_memory_bytes) {
@@ -2512,6 +3852,18 @@ fn unpack_composite_slots(
             Some(())
         }
         ValueShape::Option(inner) => {
+            if super::has_u64_max_niche(inner) {
+                if src[0] == u64::MAX {
+                    dst[0] = u64::MAX;
+                } else {
+                    unpack_composite_slots(ctx, inner, comp, &src[..1], &mut dst[..1])?;
+                }
+                return Some(());
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                dst[0] = src[0] & 0xFF;
+                return Some(());
+            }
             dst.fill(0);
             dst[0] = src[0];
             if src[0] != 0 {
@@ -2533,8 +3885,13 @@ fn unpack_composite_slots(
             dst[0] = src[0];
             let (_, ps_opt) = variants.get(src[0] as usize)?;
             if let Some(ps) = ps_opt {
-                let w = slot_count(ps)?;
-                unpack_composite_slots(ctx, ps, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+                if super::is_enum_cold_payload_in(variants, ps) {
+                    let vec_shape = ValueShape::Vector(Box::new(ps.clone()));
+                    unpack_composite_slots(ctx, &vec_shape, comp, &src[1..2], &mut dst[1..2])?;
+                } else {
+                    let w = slot_count(ps)?;
+                    unpack_composite_slots(ctx, ps, comp, &src[1..1 + w], &mut dst[1..1 + w])?;
+                }
             }
             Some(())
         }
@@ -2565,6 +3922,14 @@ fn try_unpack_fast_owned(
             dst[0] = import_ctx_bin_word(ctx, src[0], comp)?;
             Some(())
         }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let w = slot_count(elem)?;
+            for i in 0..*len {
+                let off = i * w;
+                try_unpack_fast_owned(ctx, elem, comp, &src[off..off + w], &mut dst[off..off + w])?;
+            }
+            Some(())
+        }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0usize;
             for (_, fs) in fields {
@@ -2581,6 +3946,18 @@ fn try_unpack_fast_owned(
             Some(())
         }
         ValueShape::Option(inner) => {
+            if super::has_u64_max_niche(inner) {
+                if src[0] == u64::MAX {
+                    dst[0] = u64::MAX;
+                } else {
+                    try_unpack_fast_owned(ctx, inner, comp, &src[..1], &mut dst[..1])?;
+                }
+                return Some(());
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                dst[0] = src[0] & 0xFF;
+                return Some(());
+            }
             dst.fill(0);
             dst[0] = src[0];
             if src[0] != 0 {
@@ -2598,6 +3975,9 @@ fn try_unpack_fast_owned(
             Some(())
         }
         ValueShape::Enum { variants, .. } => {
+            if super::has_indirect_enum_variant(shape) {
+                return None;
+            }
             dst.fill(0);
             dst[0] = src[0];
             let (_, ps_opt) = variants.get(src[0] as usize)?;
@@ -2637,6 +4017,14 @@ fn unpack_map_key_slots(
             }
             Some(())
         }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let w = slot_count(elem)?;
+            for i in 0..*len {
+                let off = i * w;
+                unpack_map_key_slots(ctx, elem, comp, &src[off..off + w], &mut dst[off..off + w])?;
+            }
+            Some(())
+        }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0usize;
             for (_, fs) in fields {
@@ -2667,6 +4055,12 @@ fn composite_slots_to_value(
     if is_self_contained_flat_shape(shape) {
         return decode_value(shape, src);
     }
+    if is_json_shape(shape) {
+        let (doc, node_idx) = comp.jsons.get(src[0] as usize)?;
+        let node = doc.nodes.get(*node_idx as usize)?;
+        let s = doc.raw.get(node.start as usize..node.end as usize)?.to_owned();
+        return Some((Value::Record(vec![Value::Text(s)]), 1));
+    }
     if is_heap_carrier(shape) {
         let field = comp.carriers.get(src[0] as usize)?.clone();
         return Some((Value::Record(vec![field]), 1));
@@ -2681,8 +4075,47 @@ fn composite_slots_to_value(
             }
             Some((Value::Bytes(comp.binaries.get(src[0] as usize)?.clone()), 1))
         }
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let mut cursor = 0;
+            let mut elements = Vec::with_capacity(*len);
+            for _ in 0..*len {
+                let (ev, used) = composite_slots_to_value(elem, comp, &src[cursor..])?;
+                cursor += used;
+                elements.push(ev);
+            }
+            Some((Value::Array(elements), cursor))
+        }
+        ValueShape::Slice(elem) => {
+            let (_, slen) = super::unpack_slice_meta(src[1]);
+            if slen == 0 || src[0] == u64::MAX {
+                return Some((Value::Slice(Vec::new()), 2));
+            }
+            let arr_shape = ValueShape::Array(elem.clone(), slen.max(9));
+            let (Value::Array(elements), _) = composite_slots_to_value(&arr_shape, comp, &src[..1])? else {
+                return None;
+            };
+            Some((Value::Slice(elements), 2))
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) => {
+            let packed_words_tmp: Vec<u64>;
             let (elem_slots, cap, slice): (usize, usize, &[u64]) = match comp.vecs.get(src[0] as usize)? {
+                UnboxedVecData::PackedSharedFlat {
+                    stride,
+                    signed,
+                    capacity,
+                    buf,
+                    start_elem,
+                    end_elem,
+                } => {
+                    let count = end_elem.saturating_sub(*start_elem);
+                    let mut w = Vec::with_capacity(count);
+                    let base = buf.as_ptr() as *const u8;
+                    for i in 0..count {
+                        w.push(unsafe { vec::read_packed_at(base, *start_elem + i, *stride, *signed) });
+                    }
+                    packed_words_tmp = w;
+                    (1, *capacity, packed_words_tmp.as_slice())
+                }
                 UnboxedVecData::SharedFlat {
                     elem_slots,
                     capacity,
@@ -2735,13 +4168,38 @@ fn composite_slots_to_value(
                     )?;
                     Some((Value::Map(map), 1))
                 }
-                UnboxedMapData::Words {
+                UnboxedMapData::SharedScalarPersistent { entries } => {
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        entries.len(),
+                        entries.iter().map(|&(raw_k, raw_v)| {
+                            let kv = decode_value(k_shape, &[raw_k])?.0;
+                            let vv = decode_value(v_shape, &[raw_v])?.0;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
+                }
+                UnboxedMapData::SharedMulti { entries, .. } => {
+                    let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
+                        entries.len(),
+                        entries.iter().map(|(raw_k, raw_v)| {
+                            let kv = decode_value(k_shape, raw_k)?.0;
+                            let vv = decode_value(v_shape, raw_v)?.0;
+                            Some((kv, vv))
+                        }),
+                    )?;
+                    Some((Value::Map(map), 1))
+                }
+                UnboxedMapData::TapeSpan {
                     key_slots,
                     val_slots,
-                    keys,
-                    vals,
+                    count,
+                    keys_off,
+                    vals_off,
                 } => {
-                    let n = keys.len().checked_div(*key_slots).unwrap_or(0);
+                    let n = *count;
+                    let keys = comp.word_tape.get(*keys_off..*keys_off + n * *key_slots)?;
+                    let vals = comp.word_tape.get(*vals_off..*vals_off + n * *val_slots)?;
                     let map = celc_mir::ordered_map::OrderedMap::try_from_unique_iter(
                         n,
                         (0..n).map(|i| {
@@ -2776,6 +4234,23 @@ fn composite_slots_to_value(
         }
         ValueShape::Option(inner) => {
             let w = slot_count(shape)?;
+            if super::has_u64_max_niche(inner) {
+                if src[0] == u64::MAX {
+                    return Some((Value::None, 1));
+                }
+                return Some((
+                    Value::Some(Box::new(composite_slots_to_value(inner, comp, &src[..1])?.0)),
+                    1,
+                ));
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                return match src[0] as u8 {
+                    0 => Some((Value::Some(Box::new(Value::Bool(false))), 1)),
+                    1 => Some((Value::Some(Box::new(Value::Bool(true))), 1)),
+                    2 => Some((Value::None, 1)),
+                    _ => None,
+                };
+            }
             if src[0] == 0 {
                 Some((Value::None, w))
             } else {
@@ -2804,7 +4279,24 @@ fn composite_slots_to_value(
             let tag = u32::try_from(src[0]).ok()?;
             let (_, ps_opt) = variants.get(tag as usize)?;
             let payload = match ps_opt {
-                Some(ps) => Some(Box::new(composite_slots_to_value(ps, comp, &src[1..])?.0)),
+                Some(ps) => {
+                    if super::is_enum_cold_payload_in(variants, ps) {
+                        let vec_idx = usize::try_from(src[1]).ok()?;
+                        let pw = slot_count(ps)?;
+                        match comp.vecs.get(vec_idx)? {
+                            UnboxedVecData::Words { words, .. } => {
+                                Some(Box::new(composite_slots_to_value(ps, comp, words.get(..pw)?)?.0))
+                            }
+                            UnboxedVecData::SharedFlat { buf, start, end, .. } => {
+                                let slice = buf.get(*start..*end)?;
+                                Some(Box::new(composite_slots_to_value(ps, comp, slice.get(..pw)?)?.0))
+                            }
+                            _ => return None,
+                        }
+                    } else {
+                        Some(Box::new(composite_slots_to_value(ps, comp, &src[1..])?.0))
+                    }
+                }
                 None => None,
             };
             Some((Value::Variant { tag, payload }, w))
@@ -2901,7 +4393,7 @@ impl FastMsgPlan {
             bins: &mut [u8; COMP_INLINE_BINS],
             b_len: &mut usize,
         ) -> Option<()> {
-            if is_heap_carrier(shape) {
+            if is_heap_carrier(shape) || is_json_shape(shape) {
                 return None;
             }
             if is_self_contained_flat_shape(shape) {
@@ -2928,6 +4420,12 @@ impl FastMsgPlan {
                     *cursor += 1;
                     Some(())
                 }
+                ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+                    for _ in 0..*len {
+                        walk_flat(elem, cursor, texts, t_len, bins, b_len)?;
+                    }
+                    Some(())
+                }
                 ValueShape::Struct { fields, .. } => {
                     for (_, fs) in fields {
                         walk_flat(fs, cursor, texts, t_len, bins, b_len)?;
@@ -2944,6 +4442,10 @@ impl FastMsgPlan {
         }
 
         match shape {
+            ValueShape::Option(inner) if super::is_niche_option(shape) => {
+                let _ = inner;
+                return None;
+            }
             ValueShape::Option(inner) => {
                 let mut vtable = [FastVariantPlan::default(); FAST_MSG_MAX_VARIANTS];
                 vtable[0] = FastVariantPlan {
@@ -2997,7 +4499,10 @@ impl FastMsgPlan {
                 })
             }
             ValueShape::Enum { variants, .. } => {
-                if variants.is_empty() || variants.len() > FAST_MSG_MAX_VARIANTS {
+                if variants.is_empty()
+                    || variants.len() > FAST_MSG_MAX_VARIANTS
+                    || super::has_indirect_enum_variant(shape)
+                {
                     return None;
                 }
                 let mut vtable = [FastVariantPlan::default(); FAST_MSG_MAX_VARIANTS];
@@ -3035,6 +4540,17 @@ impl FastMsgPlan {
                 })
             }
             _ => {
+                fn has_nested_niche_handle_opt(s: &ValueShape) -> bool {
+                    match s {
+                        ValueShape::Option(i) => super::has_u64_max_niche(i),
+                        ValueShape::Array(e, n) if super::is_inline_array(e, *n) => has_nested_niche_handle_opt(e),
+                        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, fs)| has_nested_niche_handle_opt(fs)),
+                        _ => false,
+                    }
+                }
+                if has_nested_niche_handle_opt(shape) {
+                    return None;
+                }
                 let mut cursor = 0usize;
                 let mut texts = [0u8; COMP_INLINE_TEXTS];
                 let mut t_len = 0usize;
@@ -3118,6 +4634,7 @@ pub(crate) trait ProcJitWordCodec {
         param_shapes: &[ValueShape],
         param_words: &[u64],
     ) -> Result<(Vec<u64>, Option<Box<ActorJitHeap>>), Fault>;
+    fn read_cold_enum_payload(&self, vec_handle: u64, expected_words: usize) -> Option<Vec<u64>>;
     fn request_hibernate_gc(&mut self);
 }
 
@@ -3698,6 +5215,7 @@ impl ProcJitWordCodec for JitContext<'_> {
         runner.ctx.const_text_arcs = self.const_text_arcs;
         runner.ctx.const_static_strs = self.const_static_strs;
         runner.ctx.const_text_index = self.const_text_index;
+        runner.ctx.const_text_len_mask = self.const_text_len_mask;
         runner.ctx.const_pool_id = self.const_pool_id;
 
         let mut child_words = vec![0u64; n];
@@ -3723,6 +5241,12 @@ impl ProcJitWordCodec for JitContext<'_> {
             None
         };
         Ok((child_words, heap))
+    }
+
+    fn read_cold_enum_payload(&self, vec_handle: u64, expected_words: usize) -> Option<Vec<u64>> {
+        let idx = usize::try_from(vec_handle).ok()?;
+        let v = self.vecs.get(idx)?;
+        Some(v.data.as_slice().get(..expected_words)?.to_vec())
     }
 
     fn request_hibernate_gc(&mut self) {
@@ -3785,6 +5309,272 @@ pub(crate) fn build_initial_heap_from_values(
         None
     };
     Some((out_words, heap))
+}
+
+pub(crate) fn shape_contains_text(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => true,
+        ValueShape::Vector(inner)
+        | ValueShape::Array(inner, _)
+        | ValueShape::Slice(inner)
+        | ValueShape::Option(inner) => shape_contains_text(inner),
+        ValueShape::Result(ok, err) => shape_contains_text(ok) || shape_contains_text(err),
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| shape_contains_text(k) || shape_contains_text(v)),
+        ValueShape::Struct { fields, .. } => fields.iter().any(|(_, fs)| shape_contains_text(fs)),
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, ps)| ps.as_ref().is_some_and(shape_contains_text)),
+        _ => is_heap_carrier(shape),
+    }
+}
+
+pub(crate) fn detach_const_texts_in_slots(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    slots: &mut [u64],
+) {
+    if !shape_contains_text(shape) {
+        return;
+    }
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => {
+            let h = slots[0];
+            if (h & (text::CONST_TEXT_TAG | text::BORROWED_TEXT_TAG)) != 0 {
+                if let Some(st) = text::resolve_str(ctx, h) {
+                    let owned = st.to_owned();
+                    let new_h = ctx.texts.len() as u64;
+                    ctx.texts.push(owned);
+                    slots[0] = new_h;
+                }
+            }
+        }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            if let Some(es) = slot_count(elem) {
+                for i in 0..*len {
+                    let start = i * es;
+                    if start + es <= slots.len() {
+                        detach_const_texts_in_slots(ctx, elem, &mut slots[start..start + es]);
+                    }
+                }
+            }
+        }
+        ValueShape::Slice(elem) => {
+            let (_, slen) = super::unpack_slice_meta(slots[1]);
+            if slen > 0 && slots[0] != u64::MAX {
+                let vs = ValueShape::Vector(elem.clone());
+                detach_const_texts_in_slots(ctx, &vs, &mut slots[..1]);
+            }
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) => {
+            let idx = slots[0] as usize;
+            if idx >= ctx.vecs.len() {
+                return;
+            }
+            let es = ctx.vecs[idx].elem_slots;
+            let has_tagged = ctx.vecs[idx]
+                .data
+                .as_slice()
+                .iter()
+                .any(|&w| (w & (text::CONST_TEXT_TAG | text::BORROWED_TEXT_TAG | map::CONST_MAP_KEY_BIT)) != 0);
+            if !has_tagged && matches!(elem.as_ref(), ValueShape::Text | ValueShape::HeapText) {
+                return;
+            }
+            let mut buf = ctx.vecs[idx].data.as_slice().to_vec();
+            let orig = buf.clone();
+            for chunk in buf.chunks_exact_mut(es) {
+                detach_const_texts_in_slots(ctx, elem, chunk);
+            }
+            if buf != orig {
+                let mut av = ArenaVec::with_capacity_in(buf.len(), Arena);
+                av.extend_from_slice(&buf);
+                ctx.vecs[idx].data = vec::VecStorage::Owned(av);
+                vec::sync_vec_header(ctx, idx);
+            }
+        }
+        ValueShape::Map(_) => {
+            let idx = slots[0] as usize;
+            if idx >= ctx.maps.len() {
+                return;
+            }
+            let Ok((k_shape, v_shape)) = shape.map_parts() else {
+                return;
+            };
+            let mut text_offs = Vec::new();
+            collect_map_key_text_offsets(k_shape, 0, &mut text_offs);
+            if !text_offs.is_empty() && !ctx.const_texts.is_null() {
+                let pool = unsafe { &*ctx.const_texts };
+                let mut taken = std::mem::replace(
+                    &mut ctx.maps[idx],
+                    map::JitMap::Scalar {
+                        max_len: 0,
+                        val_shape_id: u32::MAX,
+                        entries: Arc::new(map::ScalarTable::new()),
+                    },
+                );
+                taken.materialize_const_key_ordinals(&text_offs, pool, &mut ctx.map_strings);
+                ctx.maps[idx] = taken;
+            }
+            if shape_contains_text(v_shape) {
+                let mut taken = std::mem::replace(
+                    &mut ctx.maps[idx],
+                    map::JitMap::Scalar {
+                        max_len: 0,
+                        val_shape_id: u32::MAX,
+                        entries: Arc::new(map::ScalarTable::new()),
+                    },
+                );
+                match &mut taken {
+                    map::JitMap::Scalar { entries, .. } => {
+                        let st = Arc::make_mut(entries);
+                        let _ = st.for_each_val_mut(|vw| {
+                            detach_const_texts_in_slots(ctx, v_shape, std::slice::from_mut(vw));
+                            true
+                        });
+                    }
+                    map::JitMap::Multi { entries, .. } => {
+                        let mt = Arc::make_mut(entries);
+                        let _ = mt.for_each_val_mut(|vs| {
+                            detach_const_texts_in_slots(ctx, v_shape, vs);
+                            true
+                        });
+                    }
+                    _ => {}
+                }
+                ctx.map_scalar_headers[idx] = taken.scalar_header();
+                ctx.maps[idx] = taken;
+            }
+        }
+        ValueShape::Struct { fields, .. } => {
+            let mut cursor = 0usize;
+            for (_, fs) in fields {
+                let Some(w) = slot_count(fs) else { return; };
+                if cursor + w <= slots.len() {
+                    detach_const_texts_in_slots(ctx, fs, &mut slots[cursor..cursor + w]);
+                }
+                cursor += w;
+            }
+        }
+        ValueShape::Option(inner) => {
+            if super::has_u64_max_niche(inner) {
+                if slots[0] != u64::MAX {
+                    detach_const_texts_in_slots(ctx, inner, &mut slots[..1]);
+                }
+            } else if !super::is_niche_bool_option_inner(inner) && slots[0] != 0 {
+                if let Some(w) = slot_count(inner) {
+                    if 1 + w <= slots.len() {
+                        detach_const_texts_in_slots(ctx, inner, &mut slots[1..1 + w]);
+                    }
+                }
+            }
+        }
+        ValueShape::Result(ok, err) => {
+            let branch = if slots[0] == 0 { ok } else { err };
+            if let Some(w) = slot_count(branch) {
+                if 1 + w <= slots.len() {
+                    detach_const_texts_in_slots(ctx, branch, &mut slots[1..1 + w]);
+                }
+            }
+        }
+        ValueShape::Enum { variants, .. } => {
+            let tag = slots[0] as usize;
+            if let Some((_, Some(ps))) = variants.get(tag) {
+                if super::is_enum_cold_payload_in(variants, ps) {
+                    let vs = ValueShape::Vector(Box::new(ps.clone()));
+                    detach_const_texts_in_slots(ctx, &vs, &mut slots[1..2]);
+                } else if let Some(w) = slot_count(ps) {
+                    if 1 + w <= slots.len() {
+                        detach_const_texts_in_slots(ctx, ps, &mut slots[1..1 + w]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn detach_const_texts_in_ctx(
+    ctx: &mut JitContext<'_>,
+    shapes: &[ValueShape],
+    slots: &mut [u64],
+) {
+    ctx.sync_text_fast();
+    if ctx.vecs_len_dirty && !ctx.vecs.is_empty() {
+        vec::sync_all_vec_lens(ctx);
+    }
+    let mut cursor = 0usize;
+    for shape in shapes {
+        let Some(w) = slot_count(shape) else { break; };
+        if cursor + w <= slots.len() {
+            detach_const_texts_in_slots(ctx, shape, &mut slots[cursor..cursor + w]);
+        }
+        cursor += w;
+    }
+}
+
+/// Persistent `SlimActorHeap` + flattened `u64` state slots for `ScheduledActor` (`Wave 6B`,
+/// `#21`, `#24(ActorStore)`). Uses `std::sync::Mutex<SlimActorHeap>` so `&mut self` hot turns
+/// access `self.heap.get_mut()` in `0` atomic instructions while `&self` snapshots / Observer
+/// previews safely mount -> decode -> unmount without breaking `Actor: Send + Sync`.
+pub(crate) struct NativeSlimState {
+    pub(crate) heap: std::sync::Mutex<SlimActorHeap>,
+    pub(crate) slots: Box<[u64]>,
+    pub(crate) shapes: Box<[ValueShape]>,
+    pub(crate) has_text: bool,
+}
+
+impl NativeSlimState {
+    pub(crate) fn from_values(shapes: &[ValueShape], values: &[Value]) -> Option<Self> {
+        if shapes.is_empty() || shapes.len() != values.len() {
+            return None;
+        }
+        if shapes.iter().any(|s| is_heap_carrier(s) || is_json_shape(s)) {
+            return None;
+        }
+        let (words, heap_opt) = build_initial_heap_from_values(shapes, values)?;
+        let heap = heap_opt.map(|b| *b).unwrap_or_else(SlimActorHeap::new_empty);
+        let has_text = shapes.iter().any(shape_contains_text);
+        Some(Self {
+            heap: std::sync::Mutex::new(heap),
+            slots: words.into_boxed_slice(),
+            shapes: shapes.to_vec().into_boxed_slice(),
+            has_text,
+        })
+    }
+
+    pub(crate) fn decode_values(&self) -> Option<Vec<Value>> {
+        let mut heap = self.heap.lock().ok()?;
+        let runner_box = TLS_PROC_JIT_RUNNERS
+            .try_with(|pool| pool.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ProcJitRunner::new(256, 64));
+        let mut guard = RunnerCheckoutGuard {
+            runner: Some(runner_box),
+            arenas_unmounted: false,
+        };
+        let runner = guard.runner.as_mut().unwrap();
+        heap.mount_into_ctx(&mut runner.ctx);
+        let mut out = Vec::with_capacity(self.shapes.len());
+        let mut cursor = 0usize;
+        let mut ok = true;
+        for shape in self.shapes.iter() {
+            match super::decode_entry_value(&runner.ctx, shape, &self.slots[cursor..]) {
+                Some((v, used)) => {
+                    cursor += used;
+                    out.push(v);
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        heap.unmount_from_ctx(&mut runner.ctx);
+        guard.arenas_unmounted = true;
+        ok.then_some(out)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3941,6 +5731,15 @@ fn small_words_to_value(shape: &ValueShape, src: &[u64]) -> Option<(Value, usize
             let (buf7, n) = decode_inline_bin_word(*src.first()?)?;
             Some((Value::Bytes(VmSharedBytes::from(&buf7[..n])), 1))
         }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let w = slot_count(elem)?;
+            let mut out = Vec::with_capacity(*len);
+            for i in 0..*len {
+                let off = i * w;
+                out.push(small_words_to_value(elem, &src[off..off + w])?.0);
+            }
+            Some((Value::Array(out), *len * w))
+        }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0usize;
             let mut out = Vec::with_capacity(fields.len());
@@ -3953,6 +5752,20 @@ fn small_words_to_value(shape: &ValueShape, src: &[u64]) -> Option<(Value, usize
         }
         ValueShape::Option(inner) => {
             let w = slot_count(shape)?;
+            if super::has_u64_max_niche(inner) {
+                if src[0] == u64::MAX {
+                    return Some((Value::None, 1));
+                }
+                return Some((Value::Some(Box::new(small_words_to_value(inner, &src[..1])?.0)), 1));
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                return match src[0] as u8 {
+                    0 => Some((Value::Some(Box::new(Value::Bool(false))), 1)),
+                    1 => Some((Value::Some(Box::new(Value::Bool(true))), 1)),
+                    2 => Some((Value::None, 1)),
+                    _ => None,
+                };
+            }
             if src[0] == 0 {
                 Some((Value::None, w))
             } else {
@@ -3968,6 +5781,9 @@ fn small_words_to_value(shape: &ValueShape, src: &[u64]) -> Option<(Value, usize
             }
         }
         ValueShape::Enum { variants, .. } => {
+            if super::has_indirect_enum_variant(shape) {
+                return None;
+            }
             let w = slot_count(shape)?;
             let tag = u32::try_from(src[0]).ok()?;
             let (_, ps_opt) = variants.get(tag as usize)?;
@@ -4004,6 +5820,7 @@ pub(crate) struct SharedConstTextPool {
     pub(crate) static_strs: Vec<&'static str>,
     pub(crate) arcs: Vec<Arc<String>>,
     pub(crate) index: map::FastIndexSet<Box<str>>,
+    pub(crate) len_mask: u64,
 }
 
 impl SharedConstTextPool {
@@ -4023,6 +5840,9 @@ impl SharedConstTextPool {
                 .insert(pool_id, static_strs.clone().into_boxed_slice());
         }
         let arcs: Vec<Arc<String>> = texts.iter().cloned().map(Arc::new).collect();
+        let len_mask = texts
+            .iter()
+            .fold(0u64, |acc, s| acc | (1u64 << s.len().min(63)));
         let index: map::FastIndexSet<Box<str>> = texts
             .iter()
             .map(|s| Box::<str>::from(s.as_str()))
@@ -4033,6 +5853,7 @@ impl SharedConstTextPool {
             static_strs,
             arcs,
             index,
+            len_mask,
         })
     }
 }
@@ -4047,6 +5868,7 @@ pub(crate) struct StacklessProcTable {
     clone_plans: Vec<ClonePlan>,
     host_heap_ops: host_heap::Operations,
     host_calls: host_call::Calls,
+    pub(crate) uses_pdict_or_tables: bool,
     #[allow(dead_code)]
     pub(crate) closure_total_words: Option<usize>,
     funcs: Vec<CompiledStacklessFn>,
@@ -4478,6 +6300,7 @@ impl StacklessProcTable {
                 &mut dispatch_tables,
                 &mut clone_shapes,
                 use_host_cells.then_some(&mut host_heap_ops),
+                None,
                 &mut host_calls,
                 None,
             )?;
@@ -4717,6 +6540,33 @@ impl StacklessProcTable {
         if use_host_cells {
             host_call::bind_uct_term_shapes(&mut host_calls, &mut host_heap_ops);
         }
+        let uses_pdict_or_tables = host_call::calls_have_resumable_bridge(&host_calls)
+            || needed_helpers
+                .values()
+                .copied()
+                .chain(stackless_sub_fns.values().copied())
+                .chain(valid_roots.iter().filter_map(Option::as_ref))
+                .chain(valid_general.iter())
+                .any(|function| {
+                    function
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.operations)
+                        .any(|op| match op {
+                            Op::Call { name, .. } | Op::CallUnit { name, .. } => {
+                                match celc_async_mir::owned::table_point_callee(name) {
+                                    Some(
+                                        "std::time::monotonic_ns"
+                                        | "std::time::monotonic_us"
+                                        | "std::time::monotonic_ms",
+                                    ) => false,
+                                    Some(_) => true,
+                                    None => false,
+                                }
+                            }
+                            _ => false,
+                        })
+                });
         let const_pool = SharedConstTextPool::from_texts(const_texts.clone());
 
         Ok(Some(Self {
@@ -4728,6 +6578,7 @@ impl StacklessProcTable {
             clone_plans,
             host_heap_ops,
             host_calls,
+            uses_pdict_or_tables,
             closure_total_words,
             funcs,
             variants: out_variants,
@@ -5017,8 +6868,7 @@ fn extract_spawn_variant_targets(
         let Some(&target_fn) = helpers_by_name.get(target_name) else {
             continue;
         };
-        if target_fn.recoverable
-            || !target_fn.captures.is_empty()
+        if !target_fn.captures.is_empty()
             || target_fn.parameters.len() != call_args.len()
             || !target_fn
                 .signature
@@ -5061,7 +6911,7 @@ fn extract_spawn_variant_targets(
 /// inside `compile_stackless_fn`, returning all user helper callees (both suspending and
 /// non-suspending).
 fn collect_stackless_callees(func: &Function) -> Option<Vec<String>> {
-    if func.recoverable || !func.captures.is_empty() || func.blocks.is_empty() {
+    if !func.captures.is_empty() || func.blocks.is_empty() {
         return None;
     }
     for s in &func.kinds {
@@ -5714,8 +7564,7 @@ fn inline_call_at(
     op_idx: usize,
     callee: &Function,
 ) -> Option<()> {
-    if callee.recoverable
-        || !callee.captures.is_empty()
+    if !callee.captures.is_empty()
         || callee.blocks.is_empty()
         || callee.blocks[0]
             .operations
@@ -6417,6 +8266,14 @@ fn compile_stackless_fn(
     let fuel = Counter::Local;
     let vector_plan = VectorPlan::build(func, None);
     let elided_clones = super::lower::find_elided_clones(func, helper_fns);
+    let (raw_fused_get_len_sites, raw_fused_get_len_bins) = super::lower::find_fused_get_len(func);
+    // Only enable existence-only fused_get_len sites (`bin_r` absent) in stackless functions so
+    // no live `ValueShape::Binary` register across suspension checkpoints ever carries a length word.
+    let fused_get_len_sites: std::collections::HashSet<usize> = if raw_fused_get_len_bins.is_empty() {
+        raw_fused_get_len_sites
+    } else {
+        std::collections::HashSet::new()
+    };
     let guarded_indices = celc_mir::vector_liveness::guarded_indices(func);
     let resets = celc_mir::vector_liveness::private_vec_resets(func).unwrap_or_default();
     let copies = vector_plan
@@ -6463,8 +8320,61 @@ fn compile_stackless_fn(
         }
     }
 
+    let mut used_regs = vec![false; nr];
+    for blk in &func.blocks {
+        for o in &blk.operations {
+            match o {
+                Op::Phi { sources, .. } => {
+                    for &(_, r) in sources {
+                        if r.0 < nr {
+                            used_regs[r.0] = true;
+                        }
+                    }
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(o) {
+                        if r.0 < nr {
+                            used_regs[r.0] = true;
+                        }
+                    }
+                }
+            }
+        }
+        match &blk.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if r.0 < nr {
+                    used_regs[r.0] = true;
+                }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < nr {
+                        used_regs[r.0] = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let dead_ok_results = super::shared_fast_ops::find_dead_ok_results(func, &used_regs);
+    let ephemeral_pack_u64 = super::shared_fast_ops::find_ephemeral_pack_u64_filtered(func, true);
     let mut helpers = RuntimeHelperRefs::new(module, helper_ids, &mut ctx.func, fuel);
     let mut builder = FunctionBuilder::new(&mut ctx.func, fn_ctx);
+    let (ephemeral_bin_slot0, ephemeral_bin_slot1) = if !ephemeral_pack_u64.is_empty() {
+        let s0 = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        let s1 = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        (Some(s0), Some(s1))
+    } else {
+        (None, None)
+    };
 
     let prologue = builder.create_block();
     builder.append_block_params_for_function_params(prologue);
@@ -6915,10 +8825,157 @@ fn compile_stackless_fn(
                         }
                     }
                 }
+                Op::Call { dest, .. } if ephemeral_pack_u64.contains_key(&dest.0) => {
+                    for (&ty, &var) in layouts[dest.0].iter().zip(reg_vars[dest.0].iter()) {
+                        let z = zero_clif_val(&mut builder, ty);
+                        builder.def_var(var, z);
+                    }
+                    continue;
+                }
                 Op::Call { dest, name, args }
                     if classify_heap_intrinsic(name).is_some()
                         || codecs::operation(name).is_some() =>
                 {
+                    if let Some(hk) = classify_heap_intrinsic(name) {
+                        if args.len() == 1 {
+                            if let Some((op_id, shape_id, is_pack)) =
+                                host_heap::intern_std_term_op(host_heap_ops, name)
+                            {
+                                let dest_slots = &layouts[dest.0];
+                                if is_pack && reg_vars[args[0].0].len() == 3 && dest_slots.len() >= 2 {
+                                    let v0 = builder.use_var(reg_vars[args[0].0][0]);
+                                    let v1 = builder.use_var(reg_vars[args[0].0][1]);
+                                    let v2 = builder.use_var(reg_vars[args[0].0][2]);
+                                    let tag = pack_slot_to_i64(&mut builder, v0, layouts[args[0].0][0]);
+                                    let w0 = pack_slot_to_i64(&mut builder, v1, layouts[args[0].0][1]);
+                                    let w1 = pack_slot_to_i64(&mut builder, v2, layouts[args[0].0][2]);
+                                    let sid = builder.ins().iconst(types::I32, i64::from(shape_id));
+                                    let call = helpers.call_term_box_fast(&mut builder, &[ctx_ptr, sid, tag, w0, w1]);
+                                    let h = builder.inst_results(call)[0];
+                                    let failed = builder.ins().icmp_imm(IntCC::Equal, h, -1);
+                                    let fault_tramp = builder.create_block();
+                                    builder.set_cold_block(fault_tramp);
+                                    let ok_blk = builder.create_block();
+                                    builder.ins().brif(failed, fault_tramp, &[], ok_blk, &[]);
+                                    builder.switch_to_block(fault_tramp);
+                                    let raw_f = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                    let f8 = builder.ins().ireduce(types::I8, raw_f);
+                                    builder.ins().jump(fault_block, &[f8]);
+                                    builder.switch_to_block(ok_blk);
+                                    let z0 = builder.ins().iconst(types::I64, 0);
+                                    let d0 = unpack_slot_from_i64(&mut builder, z0, dest_slots[0]);
+                                    let d1 = unpack_slot_from_i64(&mut builder, h, dest_slots[1]);
+                                    builder.def_var(reg_vars[dest.0][0], d0);
+                                    builder.def_var(reg_vars[dest.0][1], d1);
+                                    for (&ty, &var) in dest_slots[2..].iter().zip(reg_vars[dest.0][2..].iter()) {
+                                        let zp = builder.ins().iconst(types::I64, 0);
+                                        let dv = unpack_slot_from_i64(&mut builder, zp, ty);
+                                        builder.def_var(var, dv);
+                                    }
+                                    continue;
+                                } else if !is_pack && reg_vars[args[0].0].len() == 1 && dest_slots.len() == 4 {
+                                    let h_raw = builder.use_var(reg_vars[args[0].0][0]);
+                                    let elide = dead_ok_results[dest.0] || elided_clones.contains(dest);
+                                    let vals = super::lower::emit_inline_term_unbox(
+                                        &mut builder,
+                                        &mut helpers,
+                                        ctx_ptr,
+                                        fault_block,
+                                        op_id,
+                                        shape_id,
+                                        h_raw,
+                                        elide,
+                                        dest_slots,
+                                    );
+                                    for (&var, v) in reg_vars[dest.0].iter().zip(vals) {
+                                        builder.def_var(var, v);
+                                    }
+                                    continue;
+                                }
+                            }
+                            if hk == heap_cells::HeapIntrinsic::HeapUnpack {
+                                if let Some((op_id, shape_id, fast_len, compact_tag, needs_clone)) =
+                                    host_heap::intern_fast_unpack_any(host_heap_ops, name)
+                                {
+                                    let elide = !needs_clone || dead_ok_results[dest.0] || elided_clones.contains(dest);
+                                    let dest_slots = &layouts[dest.0];
+                                    let n_payload = fast_len as usize;
+                                    if elide && reg_vars[args[0].0].len() == 1 && dest_slots.len() == 1 + n_payload {
+                                        let h_raw = builder.use_var(reg_vars[args[0].0][0]);
+                                        let handle = pack_slot_to_i64(&mut builder, h_raw, layouts[args[0].0][0]);
+                                        let expected_low = host_heap::expected_meta_low(shape_id, false, compact_tag) as i64;
+                                        let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_HOST_CELLS_LEN);
+                                        let check_meta = builder.create_block();
+                                        let fast_blk = builder.create_block();
+                                        let slow_blk = builder.create_block();
+                                        builder.set_cold_block(slow_blk);
+                                        let done_blk = builder.create_block();
+                                        for &ty in dest_slots {
+                                            builder.append_block_param(done_blk, ty);
+                                        }
+                                        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, handle, cur_len);
+                                        builder.ins().brif(in_bounds, check_meta, &[], slow_blk, &[]);
+
+                                        builder.switch_to_block(check_meta);
+                                        let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_HOST_CELLS_PTR);
+                                        let byte_off = builder.ins().ishl_imm(handle, 5);
+                                        let cell_ptr = builder.ins().iadd(cells_ptr, byte_off);
+                                        let low = builder.ins().uload32(MemFlags::trusted(), cell_ptr, 0);
+                                        let meta_key = if compact_tag {
+                                            builder.ins().band_imm(low, 0x00FF_FFFF)
+                                        } else {
+                                            low
+                                        };
+                                        let is_fast = builder.ins().icmp_imm(IntCC::Equal, meta_key, expected_low);
+                                        builder.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
+
+                                        builder.switch_to_block(fast_blk);
+                                        let mut fast_vals = Vec::with_capacity(dest_slots.len());
+                                        let zero64 = builder.ins().iconst(types::I64, 0);
+                                        fast_vals.push(unpack_slot_from_i64(&mut builder, zero64, dest_slots[0]));
+                                        if compact_tag {
+                                            let tag_raw = builder.ins().ushr_imm(low, 24);
+                                            fast_vals.push(unpack_slot_from_i64(&mut builder, tag_raw, dest_slots[1]));
+                                            for (i, &ty) in dest_slots[2..].iter().enumerate() {
+                                                let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8 + (i as i32) * 8);
+                                                fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                        } else {
+                                            for (i, &ty) in dest_slots[1..].iter().enumerate() {
+                                                let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8 + (i as i32) * 8);
+                                                fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                        }
+                                        builder.ins().jump(done_blk, &fast_vals);
+
+                                        builder.switch_to_block(slow_blk);
+                                        store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, 0, handle);
+                                        let op_c = builder.ins().iconst(types::I32, i64::from(op_id));
+                                        let call = helpers.call_host_heap(&mut builder, &[ctx_ptr, op_c]);
+                                        let st_raw = builder.inst_results(call)[0];
+                                        let st = call_fault(&mut builder, st_raw);
+                                        let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+                                        let slow_ok = builder.create_block();
+                                        builder.set_cold_block(slow_ok);
+                                        builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                        builder.switch_to_block(slow_ok);
+                                        let mut slow_vals = Vec::with_capacity(dest_slots.len());
+                                        for (i, &ty) in dest_slots.iter().enumerate() {
+                                            let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, (i as i32) * 8);
+                                            slow_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                        }
+                                        builder.ins().jump(done_blk, &slow_vals);
+
+                                        builder.switch_to_block(done_blk);
+                                        for (&var, &v) in reg_vars[dest.0].iter().zip(builder.block_params(done_blk).to_vec().iter()) {
+                                            builder.def_var(var, v);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let host_op = if classify_heap_intrinsic(name).is_some() {
                         let id = host_heap::intern(host_heap_ops, name)?;
                         codecs::Codec::HostHeap(id)
@@ -7154,6 +9211,31 @@ fn compile_stackless_fn(
                                 }
                             }
                             continue;
+                        } else {
+                            let res_vals = super::shared_fast_ops::lower_non_atomic_direct_table_op(
+                                &mut builder,
+                                func,
+                                dop,
+                                args,
+                                dest,
+                                |b, r| b.use_var(reg_vars[r.0][0]),
+                                &const_ints,
+                                &ephemeral_pack_u64,
+                                &dead_ok_results,
+                                &fused_get_len_sites,
+                                ephemeral_bin_slot0,
+                                ephemeral_bin_slot1,
+                                &mut helpers,
+                                fuel,
+                                ctx_ptr,
+                                fault_block,
+                            )?;
+                            if let (Some(d), Some(vals)) = (dest, res_vals) {
+                                for (&var, &v) in reg_vars[d.0].iter().zip(vals.iter()) {
+                                    builder.def_var(var, v);
+                                }
+                            }
+                            continue;
                         }
                     }
                     let move_mask = vector_plan
@@ -7213,6 +9295,81 @@ fn compile_stackless_fn(
                     }
                 }
                 Op::Call { dest, name, args } => {
+                    if args.len() == 1 {
+                        let term_fn = super::lower::strip_std_term_fn(name);
+                        if let Some(tf) = term_fn {
+                            let is_box = tf == "box_term" || tf.starts_with("box_term__");
+                            let is_unbox = tf == "unbox_term" || tf.starts_with("unbox_term__");
+                            if is_box || is_unbox {
+                                let term_op_info = helper_fns.get(name.as_str()).and_then(|callee_fn| {
+                                    callee_fn.blocks.iter().flat_map(|b| &b.operations).find_map(|cop| {
+                                        if let Op::Call { name: cname, .. } = cop {
+                                            if classify_heap_intrinsic(cname.as_str()).is_some() {
+                                                return host_heap::intern_std_term_op(host_heap_ops, cname.as_str());
+                                            }
+                                        }
+                                        None
+                                    })
+                                });
+                                let dest_slots = &layouts[dest.0];
+                                if let Some((_op_id, shape_id, true)) = term_op_info.filter(|_| is_box) {
+                                    if reg_vars[args[0].0].len() == 3 && dest_slots.len() >= 2 {
+                                        let v0 = builder.use_var(reg_vars[args[0].0][0]);
+                                        let v1 = builder.use_var(reg_vars[args[0].0][1]);
+                                        let v2 = builder.use_var(reg_vars[args[0].0][2]);
+                                        let tag = pack_slot_to_i64(&mut builder, v0, layouts[args[0].0][0]);
+                                        let w0 = pack_slot_to_i64(&mut builder, v1, layouts[args[0].0][1]);
+                                        let w1 = pack_slot_to_i64(&mut builder, v2, layouts[args[0].0][2]);
+                                        let sid = builder.ins().iconst(types::I32, i64::from(shape_id));
+                                        let call = helpers.call_term_box_fast(&mut builder, &[ctx_ptr, sid, tag, w0, w1]);
+                                        let h = builder.inst_results(call)[0];
+                                        let failed = builder.ins().icmp_imm(IntCC::Equal, h, -1);
+                                        let fault_tramp = builder.create_block();
+                                        builder.set_cold_block(fault_tramp);
+                                        let ok_blk = builder.create_block();
+                                        builder.ins().brif(failed, fault_tramp, &[], ok_blk, &[]);
+                                        builder.switch_to_block(fault_tramp);
+                                        let raw_f = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                        let f8 = builder.ins().ireduce(types::I8, raw_f);
+                                        builder.ins().jump(fault_block, &[f8]);
+                                        builder.switch_to_block(ok_blk);
+                                        let z0 = builder.ins().iconst(types::I64, 0);
+                                        let d0 = unpack_slot_from_i64(&mut builder, z0, dest_slots[0]);
+                                        let d1 = unpack_slot_from_i64(&mut builder, h, dest_slots[1]);
+                                        builder.def_var(reg_vars[dest.0][0], d0);
+                                        builder.def_var(reg_vars[dest.0][1], d1);
+                                        for (&ty, &var) in dest_slots[2..].iter().zip(reg_vars[dest.0][2..].iter()) {
+                                            let zp = builder.ins().iconst(types::I64, 0);
+                                            let dv = unpack_slot_from_i64(&mut builder, zp, ty);
+                                            builder.def_var(var, dv);
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if let Some((op_id, shape_id, false)) = term_op_info.filter(|_| is_unbox) {
+                                    if reg_vars[args[0].0].len() == 1 && dest_slots.len() == 4 {
+                                        let h_raw = builder.use_var(reg_vars[args[0].0][0]);
+                                        let elide = dead_ok_results[dest.0] || elided_clones.contains(dest);
+                                        let vals = super::lower::emit_inline_term_unbox(
+                                            &mut builder,
+                                            &mut helpers,
+                                            ctx_ptr,
+                                            fault_block,
+                                            op_id,
+                                            shape_id,
+                                            h_raw,
+                                            elide,
+                                            dest_slots,
+                                        );
+                                        for (&var, v) in reg_vars[dest.0].iter().zip(vals) {
+                                            builder.def_var(var, v);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for &arg in args {
                         regs_scratch[arg.0].clear();
                         for &var in &reg_vars[arg.0] {
@@ -7285,7 +9442,11 @@ fn compile_stackless_fn(
                     builder.ins().brif(failed, fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                 }
-                Op::Clone { dest, source } if elided_clones.contains(dest) => {
+                Op::Clone { dest, source }
+                | Op::TextClone { dest, source }
+                | Op::VecClone { dest, source }
+                    if elided_clones.contains(dest) =>
+                {
                     for (&dst_var, &src_var) in
                         reg_vars[dest.0].iter().zip(reg_vars[source.0].iter())
                     {
@@ -7309,6 +9470,7 @@ fn compile_stackless_fn(
                             guarded: guarded_indices.contains_key(dest),
                             same_elem_base: None,
                             elide_clone: elided_clones.contains(dest),
+                            lens_in_place: false,
                             concat_key_pair: None,
                         },
                         Op::WithIndex { dest, .. } => super::ops::IndexRead {
@@ -7316,7 +9478,13 @@ fn compile_stackless_fn(
                             guarded: guarded_indices.contains_key(dest),
                             same_elem_base: None,
                             elide_clone: false,
+                            lens_in_place: false,
                             concat_key_pair: None,
+                        },
+                        Op::MapGet { dest, .. } => super::ops::IndexRead {
+                            elide_clone: elided_clones.contains(dest),
+                            lens_in_place: false,
+                            ..Default::default()
                         },
                         _ => super::ops::IndexRead::default(),
                     };
@@ -7546,7 +9714,7 @@ impl ProcJitRunner {
             heap_pure_prefix: 0,
             heap_pure_cap: 0,
             heap_pure_base_len: 0,
-            cons_cells_ptr: std::ptr::null_mut(),
+            cons_cells_ptr: &super::heap_cells::EMPTY_CONS_SENTINEL as *const [u64; 2] as *mut [u64; 2],
             cons_bytes_len: 16,
             cons_bytes_cap: 0,
             cons_bytes_base: 16,
@@ -7588,6 +9756,10 @@ impl ProcJitRunner {
             heap_cell_words: ArenaVec::new_in(Arena),
             host_cells: Vec::new(),
             host_vm_cells: HashMap::new(),
+            term_nodes: ArenaVec::new_in(Arena),
+            term_nodes_ptr: std::ptr::null(),
+            term_nodes_len: 0,
+            jsons: json_tape::JsonArena::new(),
             host_heap_ops: std::ptr::null(),
             host_calls: std::ptr::null(),
             const_texts: std::ptr::null(),
@@ -7601,6 +9773,7 @@ impl ProcJitRunner {
             allow_borrowed_entry_texts: false,
             map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
+            text_map_ords: ArenaVec::new_in(Arena),
             output: Vec::new(),
             max_output_bytes: usize::MAX,
             codec_error: None,
@@ -7643,10 +9816,16 @@ impl ProcJitRunner {
             proc_hibernate_gc: false,
             string_key_cache_dirty: false,
             io_read_slots_dirty: false,
+            vecs_len_dirty: false,
+            bins_len_dirty: false,
             const_text_arcs: std::ptr::null(),
             const_static_strs: std::ptr::null(),
             const_text_index: std::ptr::null(),
+            const_text_len_mask: 0,
             const_pool_id: 0,
+            captured_slots: Vec::new(),
+            captured_slots_ptr: std::ptr::null_mut(),
+            recycled_single_bin0: None,
         };
 
         let mut boxed = Box::new(Self {
@@ -7693,6 +9872,7 @@ impl ProcJitRunner {
         self.ctx.const_text_arcs = &table.const_pool.arcs;
         self.ctx.const_static_strs = &table.const_pool.static_strs;
         self.ctx.const_text_index = &table.const_pool.index;
+        self.ctx.const_text_len_mask = table.const_pool.len_mask;
         self.ctx.const_pool_id = table.const_pool.pool_id;
         self.ctx.const_bytes = &table.const_bytes;
         self.ctx.clone_plans = &table.clone_plans;
@@ -7803,6 +9983,13 @@ impl ProcJitRunner {
             self.ctx.cons_bytes_len = 16;
             self.ctx.cons_bytes_base = 16;
         }
+        if !self.ctx.term_nodes.is_empty() {
+            self.ctx.term_nodes.clear();
+            self.ctx.sync_term_nodes_view();
+        }
+        if !self.ctx.jsons.is_empty() {
+            self.ctx.jsons.clear();
+        }
         if !self.ctx.runtime_clone_plans.is_empty() {
             self.ctx.runtime_clone_plans.clear();
             self.ctx.runtime_clone_shapes.clear();
@@ -7829,9 +10016,18 @@ fn known_variant_active_words(func: &Function, reg: Reg) -> Option<usize> {
             match op {
                 Op::Make { dest, variant, .. } if *dest == reg => {
                     let (_, payload_shape) = ShapeLayout::variant_info(dest_shape, *variant)?;
-                    let w = match payload_shape {
-                        None => 1,
-                        Some(ps) => 1 + slot_count(ps)?,
+                    let w = if super::is_niche_option(dest_shape) {
+                        1
+                    } else if let ValueShape::Enum { variants, .. } = dest_shape {
+                        match payload_shape {
+                            None => 1,
+                            Some(ps) => 1 + super::enum_variant_inline_slots_in(variants, ps)?,
+                        }
+                    } else {
+                        match payload_shape {
+                            None => 1,
+                            Some(ps) => 1 + slot_count(ps)?,
+                        }
                     };
                     if active.is_some() {
                         return None;
@@ -7994,6 +10190,7 @@ pub(crate) enum StacklessWakeup<'a> {
     },
     IoBinaryOk {
         bytes: VmSharedBytes,
+        #[allow(dead_code)]
         is_some_opt: bool,
     },
     IoErr {
@@ -8108,30 +10305,32 @@ where
         ctx.table_point_host = Some(unsafe {
             std::mem::transmute::<&dyn DirectSendHost, &'static dyn DirectSendHost>(host)
         });
-        ctx.pdict_cell = host.pdict_cell().map(|c| unsafe {
-            std::mem::transmute::<
-                &RefCell<Option<Box<crate::process_dict::Dictionary>>>,
-                &'static RefCell<Option<Box<crate::process_dict::Dictionary>>>,
-            >(c)
-        });
-        ctx.sync_pdict_fast_ptr();
-        ctx.table_slot_cell = host.table_slot_cell().map(|c| unsafe {
-            std::mem::transmute::<
-                &RefCell<Option<crate::concurrent::TableSlot>>,
-                &'static RefCell<Option<crate::concurrent::TableSlot>>,
-            >(c)
-        });
-        ctx.table_registry = host.table_registry_owner().map(|(owner, reg)| {
-            (
-                owner,
-                unsafe {
-                    std::mem::transmute::<
-                        &crate::concurrent::Registry,
-                        &'static crate::concurrent::Registry,
-                    >(reg)
-                },
-            )
-        });
+        if table.uses_pdict_or_tables {
+            ctx.pdict_cell = host.pdict_cell().map(|c| unsafe {
+                std::mem::transmute::<
+                    &RefCell<Option<Box<crate::process_dict::Dictionary>>>,
+                    &'static RefCell<Option<Box<crate::process_dict::Dictionary>>>,
+                >(c)
+            });
+            ctx.sync_pdict_fast_ptr();
+            ctx.table_slot_cell = host.table_slot_cell().map(|c| unsafe {
+                std::mem::transmute::<
+                    &RefCell<Option<crate::concurrent::TableSlot>>,
+                    &'static RefCell<Option<crate::concurrent::TableSlot>>,
+                >(c)
+            });
+            ctx.table_registry = host.table_registry_owner().map(|(owner, reg)| {
+                (
+                    owner,
+                    unsafe {
+                        std::mem::transmute::<
+                            &crate::concurrent::Registry,
+                            &'static crate::concurrent::Registry,
+                        >(reg)
+                    },
+                )
+            });
+        }
         ctx.cancel_ptr = cancel.map_or(std::ptr::null(), |a| a.as_ref() as *const AtomicBool);
         ctx.has_deadline = deadline.is_some();
         if let Some(dl) = deadline {
@@ -8308,17 +10507,11 @@ where
                 Err(f) => wakeup_err = Some(f.into()),
             }
         }
-        StacklessWakeup::IoBinaryOk { bytes, is_some_opt } => {
+        StacklessWakeup::IoBinaryOk { bytes, is_some_opt: _ } => {
             match runner.ctx.alloc_binary(bytes) {
                 Ok(bh) => {
-                    if is_some_opt {
-                        runner.ctx.ret_slots[0] = 0;
-                        runner.ctx.ret_slots[1] = 1;
-                        runner.ctx.ret_slots[2] = bh;
-                    } else {
-                        runner.ctx.ret_slots[0] = 0;
-                        runner.ctx.ret_slots[1] = bh;
-                    }
+                    runner.ctx.ret_slots[0] = 0;
+                    runner.ctx.ret_slots[1] = bh;
                 }
                 Err(f) => wakeup_err = Some(f.into()),
             }
@@ -8502,9 +10695,9 @@ where
             let cur_handles = SlimActorHeap::ctx_total_handles(&runner.ctx);
             let thresh = actor_heap
                 .as_ref()
-                .map_or(INITIAL_GC_HANDLE_THRESHOLD, |h| h.gc_threshold as usize);
+                .map_or(INITIAL_GC_HANDLE_THRESHOLD, |h| h.gc_threshold() as usize);
             let first_park_compact =
-                is_parked && !actor_heap.as_ref().is_some_and(|h| h.init_compacted);
+                is_parked && !actor_heap.as_ref().is_some_and(|h| h.init_compacted());
             let do_shrink = force_shrink || first_park_compact;
             if do_shrink || cur_handles > thresh {
                 let live_handles = if outer_multi_frames.is_empty() {
@@ -8525,9 +10718,12 @@ where
                     (live_handles.saturating_mul(2)).clamp(INITIAL_GC_HANDLE_THRESHOLD, u32::MAX as usize) as u32;
                 if SlimActorHeap::ctx_has_any_heap(&runner.ctx) {
                     let h = actor_heap.get_or_insert_with(|| Box::new(SlimActorHeap::new_empty()));
-                    h.gc_threshold = next_thresh;
+                    h.set_gc_threshold(next_thresh);
+                    if force_shrink {
+                        h.set_hot_active(false);
+                    }
                     if is_parked {
-                        h.init_compacted = true;
+                        h.set_init_compacted(true);
                     }
                     h.unmount_from_ctx(&mut runner.ctx);
                     guard.arenas_unmounted = true;
@@ -8536,7 +10732,17 @@ where
                 }
             } else {
                 let h = actor_heap.get_or_insert_with(|| Box::new(SlimActorHeap::new_empty()));
-                h.unmount_from_ctx(&mut runner.ctx);
+                if !h.hot_active() && h.init_compacted() {
+                    // First wake-up (e.g. 1-shot AOE burst) stays unpaired (0 mallocs); arm hot_active
+                    // so the 2nd+ wake-up pairs O(1) headers for sub-700ns hot RTT loops!
+                    h.set_hot_active(true);
+                    let keep_prev = h.hot_active();
+                    h.set_hot_active(false);
+                    h.unmount_from_ctx(&mut runner.ctx);
+                    h.set_hot_active(keep_prev);
+                } else {
+                    h.unmount_from_ctx(&mut runner.ctx);
+                }
                 guard.arenas_unmounted = true;
             }
         } else {
@@ -8643,5 +10849,230 @@ where
         fuel_used,
         max_depth: max_depth_used,
         peak_memory_bytes,
+    }
+}
+
+#[cfg(test)]
+mod wave6_tests {
+    use super::*;
+    use crate::owned_async::DirectArgs;
+    use celc_mir::ordered_map::OrderedMap;
+
+    #[test]
+    fn wave6a_6c_6d_slim_heap_128b_o1_mount_p0_9_and_flat_envelope_p0_10() {
+        // 1. P1-1 physical layout checks
+        assert_eq!(std::mem::size_of::<VecArena>(), 24);
+        assert_eq!(std::mem::size_of::<MapArena>(), 24);
+        assert!(std::mem::size_of::<SlimActorHeap>() <= 128);
+        assert!(std::mem::size_of::<SlimDataArenas>() <= 96);
+
+        // 2. TaggedColdPtr 4-tier lifecycle (00 -> 01 -> 11 & 00 -> 10 -> 00)
+        let mut heap = SlimActorHeap::new_empty();
+        assert_eq!(heap.cold.tag(), COLD_TAG_EMPTY);
+        heap.set_overflow_words(&[101, 202, 303], false);
+        assert_eq!(heap.cold.tag(), COLD_TAG_OVERFLOW_ONLY);
+        assert_eq!(heap.overflow_words(), &[101, 202, 303]);
+        heap.set_overflow_words(&[], true);
+        assert_eq!(heap.cold.tag(), COLD_TAG_EMPTY);
+
+        let mut bin_runner = checkout_tls_runner(0, 64, 64);
+        bin_runner.ctx.max_memory_bytes = 64 * 1024 * 1024;
+        let b0 = bin_runner
+            .ctx
+            .alloc_binary(VmSharedBytes::from(b"single-cold-bin".to_vec()))
+            .unwrap();
+        assert_eq!(b0, 0);
+        heap.unmount_from_ctx(&mut bin_runner.ctx);
+        assert_eq!(heap.cold.tag(), COLD_TAG_SINGLE_BIN0);
+        heap.mount_into_ctx(&mut bin_runner.ctx);
+        assert_eq!(bin_runner.ctx.binaries.len(), 1);
+        assert_eq!(bin_runner.ctx.binaries[0].as_slice(), b"single-cold-bin");
+
+        // 3. P0-9 share-transition write-cap zeroing on Text fast handle
+        let th = bin_runner.ctx.alloc_text(String::from("hello")).unwrap();
+        bin_runner.ctx.text_fast_handle = th;
+        bin_runner.ctx.text_fast_len = 5;
+        bin_runner.ctx.text_fast_cap = 32;
+        let shared_arc = text::export_shared_arc(&mut bin_runner.ctx, th).unwrap();
+        assert_eq!(shared_arc.as_str(), "hello");
+        assert_eq!(
+            bin_runner.ctx.text_fast_cap, 0,
+            "P0-9: export_shared_arc must disarm text_fast_cap"
+        );
+
+        let mut sender_runner = checkout_tls_runner(0, 64, 64);
+        sender_runner.ctx.max_memory_bytes = 64 * 1024 * 1024;
+        let sender = &mut sender_runner.ctx;
+
+        // 4. Dirty-bit O(1) mount/unmount & P0-10 FlatEnvelope single-slab zero-copy CoW isolation
+        let elem_u64 = ValueShape::U64;
+        let vec_shape = ValueShape::Vector(Box::new(elem_u64.clone()));
+        let slice_shape = ValueShape::Slice(Box::new(elem_u64));
+        let multi_val_shape = ValueShape::Struct {
+            name: "Pair".into(),
+            fields: vec![
+                ("a".into(), ValueShape::U64),
+                ("b".into(), ValueShape::U64),
+            ],
+        };
+        let map_shape = ValueShape::Map(Box::new(ValueShape::Struct {
+            name: "__cel_map_entry".into(),
+            fields: vec![
+                ("key".into(), ValueShape::U64),
+                ("value".into(), multi_val_shape),
+            ],
+        }));
+        let cold_payload_shape = ValueShape::Struct {
+            name: "Wide6".into(),
+            fields: (0..6)
+                .map(|i| (format!("f{i}"), ValueShape::U64))
+                .collect(),
+        };
+        let cold_enum_shape = ValueShape::Enum {
+            name: "Asym".into(),
+            variants: vec![
+                ("Hot".into(), Some(ValueShape::U64)),
+                ("Cold".into(), Some(cold_payload_shape)),
+            ],
+        };
+        let msg_shape = ValueShape::Struct {
+            name: "MixedEnvelope".into(),
+            fields: vec![
+                ("bin".into(), ValueShape::Binary),
+                ("vec".into(), vec_shape),
+                ("sl".into(), slice_shape),
+                ("mp".into(), map_shape),
+                ("en".into(), cold_enum_shape),
+            ],
+        };
+
+        let mp_entries = OrderedMap::try_from_unique_iter(
+            1000,
+            (0..1000u64).map(|k| {
+                Some((
+                    Value::U64(k),
+                    Value::Record(vec![Value::U64(k * 3), Value::U64(k * 7 + 1)]),
+                ))
+            }),
+        )
+        .expect("build 1000-entry OrderedMap");
+        let wide_fields = (0..6u64).map(|i| Value::U64(900 + i)).collect::<Vec<_>>();
+        let orig_val = Value::Record(vec![
+            Value::bytes(b"payload-bytes".to_vec()),
+            Value::Vector {
+                elements: (0..16u64).map(Value::U64).collect(),
+                capacity: 16,
+            },
+            Value::Slice(vec![Value::U64(11), Value::U64(22), Value::U64(33)]),
+            Value::Map(mp_entries),
+            Value::Variant {
+                tag: 1,
+                payload: Some(Box::new(Value::Record(wide_fields))),
+            },
+        ]);
+
+        let n_slots = super::super::slot_count(&msg_shape).expect("MixedEnvelope slots");
+        assert_eq!(n_slots, 7); // bin(1) + vec(1) + sl(2) + mp(1) + en(2)
+        let mut slots = Vec::with_capacity(n_slots);
+        super::super::encode_entry_value(sender, &msg_shape, &orig_val, &mut slots)
+            .expect("encode MixedEnvelope");
+        assert_eq!(slots.len(), n_slots);
+
+        let mut actor_heap = SlimActorHeap::new_empty();
+        actor_heap.unmount_from_ctx(sender);
+        assert_eq!(actor_heap.vecs.len(), 3);
+        assert_eq!(actor_heap.maps.len(), 1);
+        actor_heap.mount_into_ctx(sender);
+
+        // Export into single-slab FlatEnvelope via ProcJitWordCodec::pack_msg
+        let env = sender
+            .pack_msg(&msg_shape, &slots)
+            .expect("export MixedEnvelope to FlatEnvelope");
+        let UnboxedProcMsg::Composite(ref comp_handle) = env else {
+            panic!("expected FlatEnvelope Composite");
+        };
+        assert_eq!(comp_handle.get().maps.len(), 1);
+        assert!(
+            matches!(comp_handle.get().maps[0], UnboxedMapData::SharedMulti { .. }),
+            "1K flat Pair map must transfer via O(1) zero-copy SharedMulti without 2001 Vec allocs"
+        );
+        // P0-10: sender writable fast-caps on shared Vec and shared Multi map must now be 0!
+        let vec_h = slots[1] as usize;
+        let map_h = slots[4] as usize;
+        assert_eq!(
+            sender.vec_headers[vec_h].fast_cap, 0,
+            "P0-10: sender vec_headers.fast_cap must be 0 after zero-copy FlatEnvelope share"
+        );
+        assert_eq!(
+            sender.map_scalar_headers[map_h].writable_cap, 0,
+            "P0-10: sender map writable_cap must be 0 after zero-copy FlatEnvelope share"
+        );
+
+        // Mutate sender's Vec and Map after sending — must CoW-detach and leave FlatEnvelope intact!
+        vec::jit_vec_push1(sender, vec_h as u64, 999_999, 0);
+        map::jit_map_put_1x2(sender, map_h as u64, 0, 0, 777_777, 888_888);
+
+        // Also test FlatMsgDesc::Envelope / FlatJitPayload::pack + unpack_args_into_ctx + into_direct_args (#8)
+        let mut flat_sender_runner = checkout_tls_runner(0, 64, 64);
+        flat_sender_runner.ctx.max_memory_bytes = 64 * 1024 * 1024;
+        let mut arg_vec = Vec::with_capacity(n_slots);
+        super::super::encode_entry_value(
+            &mut flat_sender_runner.ctx,
+            &msg_shape,
+            &orig_val,
+            &mut arg_vec,
+        )
+        .expect("encode into arg_vec");
+        flat_sender_runner.ctx.arg_slots[..n_slots].copy_from_slice(&arg_vec);
+        let payload_args = vec![(msg_shape.clone(), 0..n_slots)];
+        let fdesc = super::super::flat_msg::FlatMsgDesc::compile(&payload_args)
+            .expect("FlatMsgDesc::compile must support MixedEnvelope via FlatDescKind::Envelope");
+        assert!(matches!(
+            fdesc.kind,
+            super::super::flat_msg::FlatDescKind::Envelope { .. }
+        ));
+        let mut fpayload = super::super::flat_msg::FlatJitPayload::pack(
+            &mut flat_sender_runner.ctx,
+            &fdesc,
+            &payload_args,
+        )
+        .expect("FlatJitPayload::pack Envelope");
+        let mut flat_receiver_runner = checkout_tls_runner(0, 64, 64);
+        flat_receiver_runner.ctx.max_memory_bytes = 64 * 1024 * 1024;
+        flat_receiver_runner.ctx.arg_slots[..n_slots].fill(0);
+        assert!(
+            fpayload
+                .envelope
+                .as_mut()
+                .expect("FlatKind::Envelope payload")
+                .clone()
+                .unpack_args_into_ctx(&mut flat_receiver_runner.ctx, &fdesc.arg_shapes, 0),
+            "unpack FlatEnvelope into receiver JitContext"
+        );
+        let (flat_decoded, _) = super::super::decode_entry_value(
+            &flat_receiver_runner.ctx,
+            &msg_shape,
+            &flat_receiver_runner.ctx.arg_slots[..n_slots],
+        )
+        .expect("decode FlatJitPayload Envelope");
+        assert_eq!(flat_decoded, orig_val);
+        let DirectArgs::One(direct_val) = (*fpayload).into_direct_args() else {
+            panic!("expected DirectArgs::One from FlatJitPayload::into_direct_args");
+        };
+        assert_eq!(direct_val, orig_val);
+
+        // Import FlatEnvelope into fresh receiver JitContext and verify 100% bit-exact value
+        let mut recv_runner = checkout_tls_runner(0, 64, 64);
+        recv_runner.ctx.max_memory_bytes = 64 * 1024 * 1024;
+        let mut recv_slots = vec![0u64; n_slots];
+        recv_runner
+            .ctx
+            .unpack_msg(&msg_shape, env, &mut recv_slots)
+            .expect("unpack MixedEnvelope on receiver");
+        let (decoded, used) =
+            super::super::decode_entry_value(&recv_runner.ctx, &msg_shape, &recv_slots)
+                .expect("decode MixedEnvelope on receiver");
+        assert_eq!(used, n_slots);
+        assert_eq!(decoded, orig_val);
     }
 }

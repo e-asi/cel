@@ -216,9 +216,31 @@ impl ReplayCache {
         true
     }
 }
+#[repr(align(64))]
+struct AlignedReplayShard(Mutex<ReplayCache>);
+
+struct ShardedReplayCache {
+    shards: [AlignedReplayShard; 16],
+}
+
+impl ShardedReplayCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| AlignedReplayShard(Mutex::new(ReplayCache::new()))),
+        }
+    }
+
+    #[inline]
+    fn check_and_record(&self, nonce: [u8; AUTH_NONCE_BYTES], now: Instant) -> bool {
+        let idx = ((nonce[0] ^ nonce[7]) as usize) & 15;
+        locked(&self.shards[idx].0).check_and_record(nonce, now)
+    }
+}
+
 struct Registry {
-    state: Mutex<RegistryState>,
-    replay: Mutex<ReplayCache>,
+    snapshot: arc_swap::ArcSwap<BTreeMap<String, DiscoveryEntry>>,
+    write_state: Mutex<RegistryState>,
+    replay: ShardedReplayCache,
     limit: usize,
 }
 struct RegistryState {
@@ -229,7 +251,7 @@ impl Registry {
     fn register(
         self: &Arc<Self>, identity: NodeIdentity, address: SocketAddr,
     ) -> Result<(DiscoveryEntry, Lease), Status> {
-        let mut state = locked(&self.state);
+        let mut state = locked(&self.write_state);
         let name = identity.name.as_str().to_owned();
         if state.entries.contains_key(&name) { return Err(Status::AlreadyRegistered); }
         if state.entries.len() >= self.limit { return Err(Status::Busy); }
@@ -237,6 +259,7 @@ impl Registry {
         state.next_generation = generation.checked_add(1).ok_or(Status::Exhausted)?;
         let entry = DiscoveryEntry { identity, address, generation };
         state.entries.insert(name.clone(), entry.clone());
+        self.snapshot.store(Arc::new(state.entries.clone()));
         let lease = Lease { registry: Arc::clone(self), name, generation };
         Ok((entry, lease))
     }
@@ -248,9 +271,10 @@ struct Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = locked(&self.registry.state);
+        let mut state = locked(&self.registry.write_state);
         if state.entries.get(&self.name).map(|entry| entry.generation) == Some(self.generation) {
             state.entries.remove(&self.name);
+            self.registry.snapshot.store(Arc::new(state.entries.clone()));
         }
     }
 }
@@ -316,8 +340,9 @@ impl DiscoveryServer {
         Ok(Self {
             listener,
             registry: Arc::new(Registry {
-                state: Mutex::new(RegistryState { next_generation: 1, entries: BTreeMap::new() }),
-                replay: Mutex::new(ReplayCache::new()),
+                snapshot: arc_swap::ArcSwap::from_pointee(BTreeMap::new()),
+                write_state: Mutex::new(RegistryState { next_generation: 1, entries: BTreeMap::new() }),
+                replay: ShardedReplayCache::new(),
                 limit: config.max_registrations,
             }),
             config,
@@ -431,7 +456,7 @@ fn serve_connection(
                 Ok(name) => name,
                 Err(_) => return respond(&mut stream, LOOKUP, Err(Status::InvalidRequest)),
             };
-            let entry = locked(&registry.state).entries.get(name.as_str()).cloned();
+            let entry = registry.snapshot.load().get(name.as_str()).cloned();
             let result = match entry {
                 Some(entry) => { let mut body = Vec::new(); put_entry(&mut body, &entry)?; Ok(body) }
                 None => Err(Status::NotFound),
@@ -444,7 +469,7 @@ fn serve_connection(
                 Ok(limit) if (1..=MAX_LIST_ENTRIES).contains(&limit) => limit,
                 _ => return respond(&mut stream, LIST, Err(Status::InvalidRequest)),
             };
-            let entries: Vec<_> = locked(&registry.state).entries.values().take(limit).cloned().collect();
+            let entries: Vec<_> = registry.snapshot.load().values().take(limit).cloned().collect();
             let mut body = Vec::new();
             body.extend_from_slice(&(entries.len() as u16).to_be_bytes());
             for entry in entries { put_entry(&mut body, &entry)?; }
@@ -641,7 +666,7 @@ fn auth_message(
     msg
 }
 fn verify_request_auth<'a>(
-    operation: u8, flags: u8, payload: &'a [u8], cookie: Option<&Cookie>, replay: &Mutex<ReplayCache>,
+    operation: u8, flags: u8, payload: &'a [u8], cookie: Option<&Cookie>, replay: &ShardedReplayCache,
 ) -> Result<&'a [u8], Status> {
     let has_hmac = (flags & FLAG_AUTH_HMAC) != 0;
     if (flags & !FLAG_AUTH_HMAC) != 0 {
@@ -669,7 +694,7 @@ fn verify_request_auth<'a>(
             if now_unix_ms().abs_diff(ts_ms) > AUTH_MAX_CLOCK_SKEW_MS {
                 return Err(Status::Unauthorized);
             }
-            if !locked(replay).check_and_record(nonce, Instant::now()) {
+            if !replay.check_and_record(nonce, Instant::now()) {
                 return Err(Status::Unauthorized);
             }
             Ok(body)
@@ -927,7 +952,7 @@ mod auth_tests {
     #[test]
     fn discovery_cookie_rejects_replayed_and_expired_signed_frames() {
         let cookie = Cookie::new(b"discovery-replay-secret-2026").unwrap();
-        let replay = Mutex::new(ReplayCache::new());
+        let replay = ShardedReplayCache::new();
         let body = b"";
         let now_ts = now_unix_ms().to_be_bytes();
         let nonce = [0x42u8; AUTH_NONCE_BYTES];

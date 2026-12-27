@@ -10,7 +10,7 @@ use cel_app::VersionedActorRef;
 use cel_runtime::{ActorDecision,ActorRef,Runtime};
 use cel_wire::{WireEnvelope,WireRegistry};
 use crate::read_reactor::{ReadEvent,ReadHandle,TcpReadReactor};
-use crate::wire_ingress::WireIngress;
+use crate::wire_ingress::{ShardedWireIngress,WireIngress};
 use crate::wire_routed::RoutedWire;
 use crate::routed_inbox::RoutedWireInbox;
 use crate::wire_response::WireResponseRegistry;
@@ -62,14 +62,14 @@ enum Target{
  VersionedRouted(VersionedActorRef,Arc<WireRegistry>,Arc<WireResponseRegistry>),
 }
 struct Route{
- ingress:Arc<Mutex<WireIngress>>,
+ ingress:Arc<ShardedWireIngress>,
  notify:RetryHandle,
 }
 pub struct ActorWireServer{
  reader:ActorRef<ReadEvent>,
  reactor:TcpReadReactor,
  retry:WireRetryDriver,
- ingress:Arc<Mutex<WireIngress>>,
+ ingress:Arc<ShardedWireIngress>,
  last_ingress_error:Arc<Mutex<Option<String>>>,
  host_inbox:Option<Arc<RoutedWireInbox>>,
 }
@@ -154,29 +154,24 @@ impl ActorWireServer{
    Target::RoutedInbox(inbox)=>Some(Arc::clone(inbox)),
    _=>None,
   };
-  let published=Arc::new(Mutex::new(None::<Route>));
+  let published=Arc::new(arc_swap::ArcSwapOption::<Route>::empty());
   let capture=Arc::clone(&published);
   let last_ingress_error=Arc::new(Mutex::new(None));
   let diagnostics=Arc::clone(&last_ingress_error);
   let reader=runtime.spawn(limits.read_actor_mailbox,move|event:ReadEvent,_|{
-   let published={
-    let state=lock(&capture);
-    state.as_ref().map(|route|(
-     Arc::clone(&route.ingress),route.notify.clone()
-    ))
-   };
-   let Some((ingress,retry))=published else{
-    // The listening gate must prevent this path, even under a
-    // concurrent connection attempt during initial construction.
+   let route_guard=capture.load();
+   let Some(route)=route_guard.as_ref() else{
     *lock(&diagnostics)=Some("read event before ingress publication".into());
     return ActorDecision::Stop;
    };
-   let (result,should_notify)={
-    let mut guard=lock(&ingress);
-    let result=guard.on_event(event);
-    let should_notify=guard.needs_retry()||guard.next_timeout_delay().is_some();
-    (result,should_notify)
+   let (result,should_notify)=match route.ingress.on_event(event){
+    Ok((adm,notify))=>(Ok(adm),notify),
+    Err(err)=>{
+     let notify=route.ingress.needs_retry()||route.ingress.next_timeout_delay().is_some();
+     (Err(err),notify)
+    }
    };
+   let retry=&route.notify;
    if let Err(error)=result{
     *lock(&diagnostics)=Some(format!("{error:?}"));
    }
@@ -223,11 +218,11 @@ impl ActorWireServer{
   )).and_then(|ingress|ingress.with_handshake_timeout(
    limits.first_frame_timeout
   )).map_err(|error|io::Error::other(format!("cannot create Wire ingress: {error:?}")))?;
-  let ingress=Arc::new(Mutex::new(inbound));
-  let retry=WireRetryDriver::start(
+  let ingress=Arc::new(ShardedWireIngress::from_template(inbound));
+  let retry=WireRetryDriver::start_sharded(
    Arc::clone(&ingress),limits.retry_interval
   ).map_err(|error|io::Error::new(io::ErrorKind::InvalidInput,error))?;
-  *lock(&published)=Some(Route{ingress:Arc::clone(&ingress),notify:retry.handle()});
+  published.store(Some(Arc::new(Route{ingress:Arc::clone(&ingress),notify:retry.handle()})));
   if let Some(inbox)=host_inbox.as_ref(){inbox.bind_retry(retry.handle());}
   let start=reactor.handle().start_accepting_confirmed()
    .map_err(|error|io::Error::other(format!("cannot queue listener activation: {error:?}")))?;
@@ -243,9 +238,9 @@ impl ActorWireServer{
   lock(&self.last_ingress_error).clone()
    .or_else(||self.retry.last_error())
  }
- pub fn connections(&self)->usize{lock(&self.ingress).connections()}
+ pub fn connections(&self)->usize{self.ingress.connections()}
  pub fn ingress_stats(&self)->crate::wire_ingress::IngressStats{
-  lock(&self.ingress).stats()
+  self.ingress.stats()
  }
  /// No blocking cancellation from an Actor handler; invoke on a Host
  /// control thread. Callback/Actor state is owned outside this service.
@@ -257,7 +252,7 @@ impl ActorWireServer{
   self.reader.close();
   self.reactor.shutdown();
   self.retry.shutdown();
-  lock(&self.ingress).clear_after_shutdown();
+  self.ingress.clear_after_shutdown();
  }
 }
 impl Drop for ActorWireServer{

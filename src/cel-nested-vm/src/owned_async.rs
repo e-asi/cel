@@ -1399,7 +1399,7 @@ fn make_machine(code:Arc<CodeImage>,plan:&OwnedPlan,segment:usize,parameters:Vec
  functions.insert(function.name.clone(),Arc::clone(&function));
  Machine::with_output_functions_owned(code,function,Arc::new(functions),parameters).map_err(Error::from)
 }
-fn boundary_bytes<'a>(values:impl IntoIterator<Item=&'a Value>)->Result<usize,Error>{
+pub(crate) fn boundary_bytes<'a>(values:impl IntoIterator<Item=&'a Value>)->Result<usize,Error>{
  let mut bytes=0usize;
  for value in values{
   bytes=bytes.checked_add(crate::eval::logical_value_bytes(value)?)
@@ -1978,7 +1978,7 @@ impl Frame{
  pub(crate) fn try_run_pure_acyclic_jit_direct_in_place(&mut self,state:&mut [Value],args:&[Value],options:&Options,budget:u32,send_host:Option<&dyn DirectSendHost>)->Option<Poll>{
   #[cfg(test)]
   if self.generic_jit_only{return None;}
-  if self.strict_audit||self.trace_terminal||budget<64||state.len()>8{return None;}
+  if self.strict_audit||self.trace_terminal||budget<64{return None;}
   if !self.parents.is_empty()||self.plan.segments().len()!=1||!matches!(self.plan.segments()[0].exit,SegmentExit::Complete){return None;}
   if control(options).is_err(){return None;}
   if self.direct_jit.is_none(){
@@ -2004,6 +2004,73 @@ impl Frame{
   let host_arg=if needs_host{send_host}else{None};
   let quantum_limit=(!side_effectful).then_some(u64::from(budget));
   let outcome=compiled.run_direct_sync_reply(seg_name,state,args,&jit_opts,host_arg,quantum_limit)?;
+  if let Some(err)=outcome.error{
+   if side_effectful{
+    self.stats=crate::eval::Stats{
+     fuel_used:outcome.stats.fuel_used.max(1),
+     steps:outcome.stats.fuel_used,
+     max_depth:outcome.stats.max_depth.max(1),
+     peak_memory_bytes:outcome.stats.peak_memory_bytes,
+     backend:"cranelift-jit",
+     jit_frames:"native-stack",
+     ..Default::default()
+    };
+    let mapped=match err{
+     crate::eval::Error::DepthExceeded=>Error::DepthExceeded,
+     crate::eval::Error::MemoryExceeded=>Error::MemoryExceeded,
+     crate::eval::Error::OutputExceeded=>Error::OutputExceeded,
+     crate::eval::Error::Cancelled=>Error::Cancelled,
+     crate::eval::Error::DeadlineExceeded=>Error::DeadlineExceeded,
+     crate::eval::Error::ShutdownTimeout=>Error::DeadlineExceeded,
+     crate::eval::Error::Runtime(fault)=>Error::Machine(fault),
+     crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
+     crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
+    };
+    return Some(Poll::Failed(mapped));
+   }
+   return None;
+  }
+  if !outcome.output.is_empty(){return None;}
+  self.stats=crate::eval::Stats{
+   fuel_used:outcome.stats.fuel_used.max(1),
+   steps:outcome.stats.fuel_used,
+   max_depth:outcome.stats.max_depth.max(1),
+   peak_memory_bytes:outcome.stats.peak_memory_bytes,
+   backend:"cranelift-jit",
+   jit_frames:"native-stack",
+   ..Default::default()
+  };
+  Some(Poll::Complete(outcome.reply))
+ }
+ pub(crate) fn try_run_pure_acyclic_jit_slim_in_place(&mut self,slim:&mut crate::cranelift_jit::proc_stackless::NativeSlimState,args:&[Value],options:&Options,budget:u32,send_host:Option<&dyn DirectSendHost>)->Option<Poll>{
+  #[cfg(test)]
+  if self.generic_jit_only{return None;}
+  if self.strict_audit||self.trace_terminal||budget<64{return None;}
+  if !self.parents.is_empty()||self.plan.segments().len()!=1||!matches!(self.plan.segments()[0].exit,SegmentExit::Complete){return None;}
+  if control(options).is_err(){return None;}
+  if self.direct_jit.is_none(){
+   let resolved=self.executable.as_ref()
+    .and_then(|exe|exe.helper_jits.get(self.plan.name()))
+    .and_then(|hj|hj.compiled_segment_arc(0))
+    .filter(|(meta,_)|matches!(meta.kind,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded)&&!meta.has_print)
+    .map(|(meta,c)|(meta.kind,c));
+   self.direct_jit=Some(resolved);
+  }
+  let (seg_kind,compiled)=self.direct_jit.as_ref().and_then(|o|o.as_ref()).filter(|(k,_)|matches!(k,HelperKind::Pure|HelperKind::TablePointReadOnly|HelperKind::TablePointBounded))?;
+  let side_effectful=*seg_kind==HelperKind::TablePointBounded;
+  let needs_host=matches!(seg_kind,HelperKind::TablePointReadOnly|HelperKind::TablePointBounded);
+  if needs_host&&send_host.is_none(){return None;}
+  let seg_name=self.plan.segments()[0].function.name.as_str();
+  let jit_opts=crate::eval::Options{
+   max_depth:options.max_depth,
+   max_memory_bytes:options.max_memory_bytes,
+   max_output_bytes:options.max_output_bytes,
+   cancel:None,
+   deadline:options.deadline,
+  };
+  let host_arg=if needs_host{send_host}else{None};
+  let quantum_limit=(!side_effectful).then_some(u64::from(budget));
+  let outcome=compiled.run_direct_slim_sync_reply(seg_name,slim,args,&jit_opts,host_arg,quantum_limit)?;
   if let Some(err)=outcome.error{
    if side_effectful{
     self.stats=crate::eval::Stats{
@@ -2895,6 +2962,48 @@ impl Frame{
   self.native_fiber.as_mut().unwrap().pending_io_reply=crate::cranelift_jit::fiber::FiberIoReply::DirectReadBytes(bytes);
   Ok(())
  }
+ pub(crate) fn resume_direct_io_reply(&mut self,ticket:AwaitTicket,reply:crate::cranelift_jit::fiber::FiberIoReply)->Result<(),Error>{
+  if self.native_fiber.is_none(){
+   return self.resume_inner(ticket,reply.into_fallback_value(),true);
+  }
+  if self.finished{return Err(Error::AlreadyFinished);}
+  if let Err(error)=self.check_control(){self.finished=true;self.clear();return Err(error);}
+  self.deadline_check_countdown=63;
+  if self.fast_proc_wait==Some(ticket){
+   let logical_bytes=reply.logical_boundary_bytes()?;
+   let loading=1+(logical_bytes as u64)/64;
+   if logical_bytes>self.options.max_memory_bytes{
+    self.finished=true;self.clear();return Err(Error::MemoryExceeded);
+   }
+   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(logical_bytes);
+   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+   self.fast_proc_wait=None;
+   self.native_fiber.as_mut().unwrap().pending_io_reply=reply;
+   return Ok(());
+  }
+  let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
+  if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
+  if self.request.is_some(){return Err(Error::RequestNotTaken);}
+  if waiting.table_point || waiting.retry_after_load{
+   return self.resume_inner(ticket,reply.into_fallback_value(),true);
+  }
+  if waiting.fast_tcp_read && !matches!(reply,crate::cranelift_jit::fiber::FiberIoReply::DirectReadBytes(_)|crate::cranelift_jit::fiber::FiberIoReply::DirectBytesRes(_)){
+   return Err(Error::ReplyType("Owned async tcp_read reply mismatch".into()));
+  }
+  if waiting.fast_tcp_write && !matches!(reply,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(_)){
+   return Err(Error::ReplyType("Owned async tcp_write reply mismatch".into()));
+  }
+  let logical_bytes=reply.logical_boundary_bytes()?;
+  let loading=1+(logical_bytes as u64)/64;
+  if logical_bytes>self.options.max_memory_bytes{
+   self.finished=true;self.clear();return Err(Error::MemoryExceeded);
+  }
+  self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(logical_bytes);
+  if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
+  self.waiting=None;
+  self.native_fiber.as_mut().unwrap().pending_io_reply=reply;
+  Ok(())
+ }
  /// Zero-box C1M process wakeup fast path: deliver flattened Cranelift `u64`
  /// ABI slots straight into an active `NativeFiberSession` without allocating
  /// intermediate `Value` / `Box<Value>` wrappers. Returns `false` when the
@@ -2969,7 +3078,7 @@ impl Frame{
    if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
    self.fast_proc_wait=None;
    self.native_fiber.as_mut().unwrap().pending_io_reply=match reply{
-    Some(v)=>crate::cranelift_jit::fiber::FiberIoReply::Value(v),
+    Some(v)=>crate::cranelift_jit::fiber::FiberIoReply::HostPayload(v),
     None=>crate::cranelift_jit::fiber::FiberIoReply::None,
    };
    return Ok(());
@@ -3044,7 +3153,7 @@ impl Frame{
    self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(bytes);
    if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
    self.waiting=None;
-   self.native_fiber.as_mut().unwrap().pending_io_reply=match reply{Some(v)=>crate::cranelift_jit::fiber::FiberIoReply::Value(v),None=>crate::cranelift_jit::fiber::FiberIoReply::None};
+   self.native_fiber.as_mut().unwrap().pending_io_reply=match reply{Some(v)=>crate::cranelift_jit::fiber::FiberIoReply::HostPayload(v),None=>crate::cranelift_jit::fiber::FiberIoReply::None};
    return Ok(());
   }
   if waiting.retry_after_load{

@@ -177,7 +177,7 @@ fn is_string_query(name:&str)->bool{
  matches!(name,"str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty")
 }
 fn is_collection_intrinsic(name:&str)->bool{
- matches!(name,"map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+ matches!(name,"map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
   "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")
 }
 /// Parse-time generic syntax is not sufficient to prove a valid
@@ -591,12 +591,20 @@ impl Context<'_>{
      self.diagnostics.push(err("CollectionMutationReceiver","Map mutation requires a stable local place"));
     }
     for (index,argument) in arguments.iter().enumerate().skip(1){
+     if name=="map_at"&&index==1{
+      self.bound(argument,None,false);
+      continue;
+     }
      let expected=match index{1=>key.as_ref(),2 if name=="map_put"=>value.as_ref(),_=>None};
      self.contextual_value(argument,expected);
     }
     match name{
      "map_put"|"map_clear"=>{self.known.clear();Ty::Unit},"map_has"|"map_is_empty"=>Ty::Bool,
      "map_remove"=>{self.known.clear();Ty::Option(Box::new(value.unwrap_or(Ty::Other("<error>".into()))))},
+     "map_at"=>Ty::Tuple(vec![
+      key.unwrap_or_else(||Ty::Other("<error>".into())),
+      value.unwrap_or_else(||Ty::Other("<error>".into())),
+     ]),
      _=>Ty::Option(Box::new(value.unwrap_or(Ty::Other("<error>".into())))),
     }
    }

@@ -42,6 +42,16 @@ const BASE_TAG_MASK: u32 = 0x3FFF_FFFF;
 const UNBOXED_TAG_BIT: u32 = 0x4000_0000;
 
 #[inline(always)]
+fn opt_slot_meta(inner: &ValueShape, sw: usize) -> (usize, Option<u64>, u64) {
+    if crate::cranelift_jit::has_u64_max_niche(inner) {
+        (1, None, u64::MAX)
+    } else if crate::cranelift_jit::is_niche_bool_option_inner(inner) {
+        (1, None, 2)
+    } else {
+        (1 + sw, Some(1), 0)
+    }
+}
+
 fn take_unboxed_from_env(env: Envelope, expected_unboxed_tag: u32) -> Result<UnboxedProcMsg, Envelope> {
     if env.type_tag_id != expected_unboxed_tag {
         return Err(env);
@@ -98,6 +108,7 @@ enum ProcOpMeta {
         tag32: u32,
         fixed_words: Option<usize>,
         slot_words: usize,
+        opt_meta: (usize, Option<u64>, u64),
         shape: Arc<ValueShape>,
     },
     RecvTake {
@@ -112,6 +123,7 @@ enum ProcOpMeta {
         fixed_words: Option<usize>,
         fast_plan: Option<FastMsgPlan>,
         slot_words: usize,
+        opt_meta: (usize, Option<u64>, u64),
         is_opt: bool,
         wait_op_idx: u32,
         shape: Arc<ValueShape>,
@@ -248,6 +260,7 @@ struct WaitTakeDesc {
     fixed_words: Option<usize>,
     fast_plan: Option<FastMsgPlan>,
     slot_words: usize,
+    opt_meta: (usize, Option<u64>, u64),
     is_opt: bool,
     shape: Arc<ValueShape>,
 }
@@ -381,12 +394,14 @@ impl PreparedProcProgram {
                         let shape = ValueShape::parse_with_defs(inner_ty, &ast.types)
                             .map_err(|e| e.0)?;
                         let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
+                        let opt_meta = opt_slot_meta(&shape, slot_words);
                         op_meta.insert(
                             f.name.clone(),
                             ProcOpMeta::RecvTryPeek {
                                 tag32: shape_tag32(&shape),
                                 fixed_words: fixed_word_len(&shape),
                                 slot_words,
+                                opt_meta,
                                 shape: Arc::new(shape),
                             },
                         );
@@ -416,6 +431,7 @@ impl PreparedProcProgram {
                     let tag32 = shape_tag32(&shape);
                     let fixed_words = fixed_word_len(&shape);
                     let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
+                    let opt_meta = opt_slot_meta(&shape, slot_words);
                     let fast_plan = FastMsgPlan::analyze(&shape);
                     let wait_op_idx = wait_take_ops.len() as u32;
                     wait_take_ops.push(WaitTakeDesc {
@@ -423,6 +439,7 @@ impl PreparedProcProgram {
                         fixed_words,
                         fast_plan,
                         slot_words,
+                        opt_meta,
                         is_opt: false,
                         shape: Arc::clone(&shape),
                     });
@@ -433,6 +450,7 @@ impl PreparedProcProgram {
                             fixed_words,
                             fast_plan,
                             slot_words,
+                            opt_meta,
                             is_opt: false,
                             wait_op_idx,
                             shape,
@@ -452,6 +470,7 @@ impl PreparedProcProgram {
                     let tag32 = shape_tag32(&shape);
                     let fixed_words = fixed_word_len(&shape);
                     let slot_words = crate::cranelift_jit::slot_count(&shape).unwrap_or(0);
+                    let opt_meta = opt_slot_meta(&shape, slot_words);
                     let fast_plan = FastMsgPlan::analyze(&shape);
                     let wait_op_idx = wait_take_ops.len() as u32;
                     wait_take_ops.push(WaitTakeDesc {
@@ -459,6 +478,7 @@ impl PreparedProcProgram {
                         fixed_words,
                         fast_plan,
                         slot_words,
+                        opt_meta,
                         is_opt: true,
                         shape: Arc::clone(&shape),
                     });
@@ -469,6 +489,7 @@ impl PreparedProcProgram {
                             fixed_words,
                             fast_plan,
                             slot_words,
+                            opt_meta,
                             is_opt: true,
                             wait_op_idx,
                             shape,
@@ -2319,9 +2340,13 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         tag32,
                         fixed_words,
                         slot_words,
+                        opt_meta,
                         shape,
-                    } if ret_words.len() == 1 + *slot_words => {
+                    } if ret_words.len() == opt_meta.0 => {
+                        let (_, some_tag, none_w0) = *opt_meta;
+                        let poff = usize::from(some_tag.is_some());
                         ret_words.fill(0);
+                        ret_words[0] = none_w0;
                         match turn.ctx.cursor_peek() {
                             Some(env) if env.kind == (EnvelopeKind::UserInfo as u8) => {
                                 if unpack_typed_envelope_peek_words(
@@ -2330,9 +2355,14 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                     *fixed_words,
                                     shape,
                                     codec,
-                                    &mut ret_words[1..1 + *slot_words],
+                                    &mut ret_words[poff..poff + *slot_words],
                                 )? {
-                                    ret_words[0] = 1;
+                                    if let Some(t) = some_tag {
+                                        ret_words[0] = t;
+                                    }
+                                } else {
+                                    ret_words.fill(0);
+                                    ret_words[0] = none_w0;
                                 }
                                 Ok(ProcWordsOutcome::Ready {
                                     force_safepoint: false,
@@ -2347,12 +2377,15 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 if try_synthesize_signal_words(
                                     env,
                                     shape,
-                                    &mut ret_words[1..1 + *slot_words],
+                                    &mut ret_words[poff..poff + *slot_words],
                                 ) == Some(*slot_words)
                                 {
-                                    ret_words[0] = 1;
+                                    if let Some(t) = some_tag {
+                                        ret_words[0] = t;
+                                    }
                                 } else {
                                     ret_words.fill(0);
+                                    ret_words[0] = none_w0;
                                 }
                                 Ok(ProcWordsOutcome::Ready {
                                     force_safepoint: false,
@@ -2368,13 +2401,16 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                         fixed_words,
                         fast_plan,
                         slot_words,
+                        opt_meta,
                         is_opt,
                         wait_op_idx,
                         shape,
-                    } if (*is_opt && ret_words.len() == 1 + *slot_words)
+                    } if (*is_opt && ret_words.len() == opt_meta.0)
                         || (!*is_opt && ret_words.len() == *slot_words) =>
                     {
                         let sw = *slot_words;
+                        let (_, some_tag, none_w0) = *opt_meta;
+                        let opt_poff = if *is_opt { usize::from(some_tag.is_some()) } else { 0 };
                         *turn.active_mark_ref = None;
                         turn.ctx.cursor_rewind(None);
                         let mut budget_exhausted = false;
@@ -2394,7 +2430,9 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         })?;
                                         ret_words.fill(0);
                                         if *is_opt {
-                                            ret_words[0] = 1;
+                                            if let Some(t) = some_tag {
+                                                ret_words[0] = t;
+                                            }
                                             unpack_typed_envelope_take_words(
                                                 taken,
                                                 *tag32,
@@ -2402,7 +2440,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                                 *fast_plan,
                                                 shape,
                                                 codec,
-                                                &mut ret_words[1..1 + sw],
+                                                &mut ret_words[opt_poff..opt_poff + sw],
                                             )?;
                                         } else {
                                             unpack_typed_envelope_take_words(
@@ -2436,8 +2474,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                         let _ = turn.ctx.cursor_take(None);
                                         ret_words.fill(0);
                                         if *is_opt {
-                                            ret_words[0] = 1;
-                                            ret_words[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                                            if let Some(t) = some_tag {
+                                                ret_words[0] = t;
+                                            }
+                                            ret_words[opt_poff..opt_poff + sw].copy_from_slice(&sig_buf[..sw]);
                                         } else {
                                             ret_words[..sw].copy_from_slice(&sig_buf[..sw]);
                                         }
@@ -2466,6 +2506,9 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 *turn.recv_deadline = None;
                                 turn.ctx.cursor_rewind(None);
                                 ret_words.fill(0);
+                                if *is_opt {
+                                    ret_words[0] = none_w0;
+                                }
                                 return Ok(ProcWordsOutcome::Ready {
                                     force_safepoint: false,
                                 });
@@ -2481,6 +2524,9 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                                 *turn.recv_deadline = None;
                                 turn.ctx.cursor_rewind(None);
                                 ret_words.fill(0);
+                                if *is_opt {
+                                    ret_words[0] = none_w0;
+                                }
                                 return Ok(ProcWordsOutcome::Ready {
                                     force_safepoint: false,
                                 });
@@ -2963,11 +3009,21 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let Some(entry) = table.entry_for_variant(tag) else {
                     return Ok(ProcWordsOutcome::UseValuePath);
                 };
-                let raw_pwords = if entry.uses_general_closure {
+                let cold_pwords_buf: Option<Vec<u64>>;
+                let raw_pwords: &[u64] = if entry.uses_general_closure {
                     if entry.param_words > arg_words.len() {
                         return Ok(ProcWordsOutcome::UseValuePath);
                     }
                     &arg_words[..entry.param_words]
+                } else if entry.param_words > crate::cranelift_jit::ENUM_COLD_VARIANT_SLOT_THRESHOLD && 1 + entry.param_words > arg_words.len() {
+                    if arg_words.len() < 2 {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    let Some(v) = codec.read_cold_enum_payload(arg_words[1], entry.param_words) else {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    };
+                    cold_pwords_buf = Some(v);
+                    cold_pwords_buf.as_deref().unwrap()
                 } else {
                     if 1 + entry.param_words > arg_words.len() {
                         return Ok(ProcWordsOutcome::UseValuePath);
@@ -3043,11 +3099,21 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let Some(entry) = table.entry_for_variant(tag) else {
                     return Ok(ProcWordsOutcome::UseValuePath);
                 };
-                let raw_pwords = if entry.uses_general_closure {
+                let cold_pwords_buf: Option<Vec<u64>>;
+                let raw_pwords: &[u64] = if entry.uses_general_closure {
                     if entry.param_words > closure_words.len() {
                         return Ok(ProcWordsOutcome::UseValuePath);
                     }
                     &closure_words[..entry.param_words]
+                } else if entry.param_words > crate::cranelift_jit::ENUM_COLD_VARIANT_SLOT_THRESHOLD && 1 + entry.param_words > closure_words.len() {
+                    if closure_words.len() < 2 {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    }
+                    let Some(v) = codec.read_cold_enum_payload(closure_words[1], entry.param_words) else {
+                        return Ok(ProcWordsOutcome::UseValuePath);
+                    };
+                    cold_pwords_buf = Some(v);
+                    cold_pwords_buf.as_deref().unwrap()
                 } else {
                     if 1 + entry.param_words > closure_words.len() {
                         return Ok(ProcWordsOutcome::UseValuePath);
@@ -3376,6 +3442,16 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 Ok(ProcWordsOutcome::Parked { ticket })
             }
             ProcFastOp::Hibernate => {
+                {
+                    let mut dict_opt = self.process_dict.borrow_mut();
+                    if let Some(dict) = dict_opt.as_mut() {
+                        if dict.len() == 0 {
+                            *dict_opt = None;
+                        } else {
+                            dict.shrink_for_hibernate();
+                        }
+                    }
+                }
                 let mut turn = self.turn.borrow_mut();
                 *turn.hibernate_requested = true;
                 turn.ctx.hibernate_shrink_now();
@@ -3388,7 +3464,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let mut turn = self.turn.borrow_mut();
                 ret_words.fill(0);
                 if let Some(info) = turn.ctx.process_info(Pid::from_raw(arg_words[0])) {
-                    let mem_bytes = 320u64 + (info.approx_qlen as u64) * 72;
+                    let mem_bytes = 320u64 + (info.approx_qlen as u64) * 72 + (info.heap_bytes as u64);
                     ret_words[0] = 1;
                     ret_words[1] = 1;
                     ret_words[2] = info.approx_qlen as u64;
@@ -4330,6 +4406,16 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 Ok(ProcInlineOutcome::Ready(Some(Value::Bool(alive))))
             }
             ps::PROC_HIBERNATE => {
+                {
+                    let mut dict_opt = self.process_dict.borrow_mut();
+                    if let Some(dict) = dict_opt.as_mut() {
+                        if dict.len() == 0 {
+                            *dict_opt = None;
+                        } else {
+                            dict.shrink_for_hibernate();
+                        }
+                    }
+                }
                 let mut turn = self.turn.borrow_mut();
                 *turn.hibernate_requested = true;
                 turn.ctx.hibernate_shrink_now();
@@ -4340,7 +4426,7 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let info_opt = decode_pid(&args[0]).and_then(|p| turn.ctx.process_info(p));
                 let val = match info_opt {
                     Some(info) => {
-                        let mem_bytes = 320u64 + (info.approx_qlen as u64) * 72;
+                        let mem_bytes = 320u64 + (info.approx_qlen as u64) * 72 + (info.heap_bytes as u64);
                         Value::Some(Box::new(Value::Record(vec![
                             Value::Bool(true),
                             Value::U64(info.approx_qlen as u64),
@@ -5004,10 +5090,11 @@ impl VmProcessState {
                                 let taken = ctx.cursor_take(None).expect("cursor_peek envelope");
                                 if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
                                     let resumed_inline = if desc_is_opt {
+                                        let (tot, some_tag, _) = self.shared.wait_take_ops[wait_op_idx as usize].opt_meta;
                                         let mut opt_w = [0u64; 6];
-                                        opt_w[0] = 1;
-                                        opt_w[1..1 + nw].copy_from_slice(&w.0[..nw]);
-                                        self.frame.resume_inline_words(ticket, &opt_w[..1 + nw])
+                                        let poff = if let Some(t) = some_tag { opt_w[0] = t; 1 } else { 0 };
+                                        opt_w[poff..poff + nw].copy_from_slice(&w.0[..nw]);
+                                        self.frame.resume_inline_words(ticket, &opt_w[..tot])
                                     } else {
                                         self.frame.resume_inline_words(ticket, &w.0[..nw])
                                     };
@@ -5095,9 +5182,11 @@ impl VmProcessState {
                         ctx.cursor_rewind(None);
                         let resumed_inline = desc_fixed_words
                             .filter(|&n| n <= 5)
-                            .is_some_and(|nw| {
-                                let zeros = [0u64; 6];
-                                self.frame.resume_inline_words(ticket, &zeros[..1 + nw])
+                            .is_some_and(|_nw| {
+                                let (tot, _, none_w0) = self.shared.wait_take_ops[wait_op_idx as usize].opt_meta;
+                                let mut none_buf = [0u64; 6];
+                                none_buf[0] = none_w0;
+                                self.frame.resume_inline_words(ticket, &none_buf[..tot])
                             });
                         if !resumed_inline {
                             let _ = self.frame.resume_trusted(ticket, Some(Value::None));
@@ -6620,6 +6709,27 @@ unsafe fn store_pcb_jit_state(
         rare_aux = None;
     }
 
+    let mut accounted_heap = 0usize;
+    if let Some(h) = slim_heap.as_ref() {
+        accounted_heap = accounted_heap
+            .saturating_add(std::mem::size_of::<SlimActorHeap>())
+            .saturating_add(h.heap_bytes());
+    }
+    if let Some(r) = rare_aux.as_ref() {
+        let pdict_bytes = r
+            .process_dict
+            .borrow()
+            .as_ref()
+            .map_or(0, |d| d.approx_heap_bytes());
+        accounted_heap = accounted_heap
+            .saturating_add(std::mem::size_of::<ColdJitRareAux>())
+            .saturating_add(r.scalar_spill.capacity() * std::mem::size_of::<u64>())
+            .saturating_add(pdict_bytes);
+    }
+    if slot.heap_bytes_relaxed() != accounted_heap.div_ceil(16) * 16 {
+        slot.set_heap_bytes_relaxed(accounted_heap);
+    }
+
     fz.spill_frame_ptr = match (slim_heap, rare_aux) {
         (Some(mut h), r_opt) => {
             if let Some(r) = r_opt {
@@ -7301,8 +7411,9 @@ fn step_cold_jit_proc(
             let fast_tag = (desc_tag32 & BASE_TAG_MASK).max(1);
             let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
             let managed_tag = fast_tag | MANAGED_TAG_BIT;
-            let total_rep = if desc_is_opt { 1 + sw } else { sw };
-            let prefix_tag = desc_is_opt.then_some(1u64);
+            let (opt_tot, opt_some_tag, opt_none_w0) = d.opt_meta;
+            let total_rep = if desc_is_opt { opt_tot } else { sw };
+            let prefix_tag = if desc_is_opt { opt_some_tag } else { None };
             let mut resumed = false;
 
             while let Some((env_kind, env_tag)) =
@@ -7336,8 +7447,8 @@ fn step_cold_jit_proc(
                         if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
                             let mut buf = [0u64; 8];
                             if desc_is_opt {
-                                buf[0] = 1;
-                                buf[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                                let poff = if let Some(t) = prefix_tag { buf[0] = t; 1 } else { 0 };
+                                buf[poff..poff + nw].copy_from_slice(&w.0[..nw]);
                             } else {
                                 buf[..nw].copy_from_slice(&w.0[..nw]);
                             }
@@ -7407,8 +7518,8 @@ fn step_cold_jit_proc(
                         if total_rep <= 8 {
                             let mut buf = [0u64; 8];
                             if desc_is_opt {
-                                buf[0] = 1;
-                                buf[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                                let poff = if let Some(t) = prefix_tag { buf[0] = t; 1 } else { 0 };
+                                buf[poff..poff + sw].copy_from_slice(&sig_buf[..sw]);
                             } else {
                                 buf[..sw].copy_from_slice(&sig_buf[..sw]);
                             }
@@ -7419,8 +7530,8 @@ fn step_cold_jit_proc(
                         } else {
                             let mut hv = vec![0u64; total_rep];
                             if desc_is_opt {
-                                hv[0] = 1;
-                                hv[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                                let poff = if let Some(t) = prefix_tag { hv[0] = t; 1 } else { 0 };
+                                hv[poff..poff + sw].copy_from_slice(&sig_buf[..sw]);
                             } else {
                                 hv[..sw].copy_from_slice(&sig_buf[..sw]);
                             }
@@ -7444,12 +7555,16 @@ fn step_cold_jit_proc(
                     cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     ctx.cursor_rewind(None);
                     if total_rep <= 8 {
+                        let mut none_buf = [0u64; 8];
+                        none_buf[0] = opt_none_w0;
                         owned_wakeup = OwnedWakeup::WordsInline {
-                            buf: [0u64; 8],
+                            buf: none_buf,
                             len: total_rep,
                         };
                     } else {
-                        owned_wakeup = OwnedWakeup::WordsHeap(vec![0u64; total_rep]);
+                        let mut none_vec = vec![0u64; total_rep];
+                        none_vec[0] = opt_none_w0;
+                        owned_wakeup = OwnedWakeup::WordsHeap(none_vec);
                     }
                 } else {
                     let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
@@ -7753,9 +7868,11 @@ fn step_cold_jit_proc(
                 }
                 IoPollOutcome::ReadyOptBytes(Ok(None)) => {
                     cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    let mut b = [0u64; 8];
+                    b[1] = u64::MAX;
                     owned_wakeup = OwnedWakeup::WordsInline {
-                        buf: [0u64; 8],
-                        len: 3,
+                        buf: b,
+                        len: 2,
                     };
                 }
                 IoPollOutcome::ReadyOptBytes(Ok(Some(bytes))) => {
@@ -7769,7 +7886,7 @@ fn step_cold_jit_proc(
                     cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     owned_wakeup = OwnedWakeup::IoErr {
                         err_text: e,
-                        total_words: 3,
+                        total_words: 2,
                     };
                 }
                 IoPollOutcome::YieldMore(next_op) => {
@@ -8412,8 +8529,9 @@ unsafe fn step_pcb_cold_jit_proc(
             let fast_tag = (desc_tag32 & BASE_TAG_MASK).max(1);
             let unboxed_tag = fast_tag | UNBOXED_TAG_BIT;
             let managed_tag = fast_tag | MANAGED_TAG_BIT;
-            let total_rep = if desc_is_opt { 1 + sw } else { sw };
-            let prefix_tag = desc_is_opt.then_some(1u64);
+            let (opt_tot, opt_some_tag, opt_none_w0) = d.opt_meta;
+            let total_rep = if desc_is_opt { opt_tot } else { sw };
+            let prefix_tag = if desc_is_opt { opt_some_tag } else { None };
             let mut resumed = false;
 
             while let Some((env_kind, env_tag)) =
@@ -8450,8 +8568,8 @@ unsafe fn step_pcb_cold_jit_proc(
                         if let Ok(w) = taken.try_take_with_tag::<InlineWords40>(fast_tag) {
                             let mut buf = [0u64; 8];
                             if desc_is_opt {
-                                buf[0] = 1;
-                                buf[1..1 + nw].copy_from_slice(&w.0[..nw]);
+                                let poff = if let Some(t) = prefix_tag { buf[0] = t; 1 } else { 0 };
+                                buf[poff..poff + nw].copy_from_slice(&w.0[..nw]);
                             } else {
                                 buf[..nw].copy_from_slice(&w.0[..nw]);
                             }
@@ -8524,8 +8642,8 @@ unsafe fn step_pcb_cold_jit_proc(
                         if total_rep <= 8 {
                             let mut buf = [0u64; 8];
                             if desc_is_opt {
-                                buf[0] = 1;
-                                buf[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                                let poff = if let Some(t) = prefix_tag { buf[0] = t; 1 } else { 0 };
+                                buf[poff..poff + sw].copy_from_slice(&sig_buf[..sw]);
                             } else {
                                 buf[..sw].copy_from_slice(&sig_buf[..sw]);
                             }
@@ -8536,8 +8654,8 @@ unsafe fn step_pcb_cold_jit_proc(
                         } else {
                             let mut hv = vec![0u64; total_rep];
                             if desc_is_opt {
-                                hv[0] = 1;
-                                hv[1..1 + sw].copy_from_slice(&sig_buf[..sw]);
+                                let poff = if let Some(t) = prefix_tag { hv[0] = t; 1 } else { 0 };
+                                hv[poff..poff + sw].copy_from_slice(&sig_buf[..sw]);
                             } else {
                                 hv[..sw].copy_from_slice(&sig_buf[..sw]);
                             }
@@ -8562,12 +8680,16 @@ unsafe fn step_pcb_cold_jit_proc(
                     unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
                     ctx.cursor_rewind(None);
                     if total_rep <= 8 {
+                        let mut none_buf = [0u64; 8];
+                        none_buf[0] = opt_none_w0;
                         owned_wakeup = OwnedWakeup::WordsInline {
-                            buf: [0u64; 8],
+                            buf: none_buf,
                             len: total_rep,
                         };
                     } else {
-                        owned_wakeup = OwnedWakeup::WordsHeap(vec![0u64; total_rep]);
+                        let mut none_vec = vec![0u64; total_rep];
+                        none_vec[0] = opt_none_w0;
+                        owned_wakeup = OwnedWakeup::WordsHeap(none_vec);
                     }
                 } else {
                     let park_ms = if rem_ms == 0 { 1 } else { rem_ms };
@@ -8779,9 +8901,11 @@ unsafe fn step_pcb_cold_jit_proc(
             IoPollOutcome::ReadyOptBytes(Ok(None)) => {
                 wait_deadline_us = WAIT_DEADLINE_INF;
                 unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                let mut b = [0u64; 8];
+                b[1] = u64::MAX;
                 owned_wakeup = OwnedWakeup::WordsInline {
-                    buf: [0u64; 8],
-                    len: 3,
+                    buf: b,
+                    len: 2,
                 };
             }
             IoPollOutcome::ReadyOptBytes(Ok(Some(bytes))) => {
@@ -8797,7 +8921,7 @@ unsafe fn step_pcb_cold_jit_proc(
                 unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
                 owned_wakeup = OwnedWakeup::IoErr {
                     err_text: e,
-                    total_words: 3,
+                    total_words: 2,
                 };
             }
             IoPollOutcome::YieldMore(next_op) => {
@@ -9342,9 +9466,10 @@ unsafe fn step_pcb_cold_jit_proc(
                 None => WAIT_DEADLINE_INF,
             };
 
-            let local_has_state = local_pdict.borrow().is_some()
-                || local_tslot.borrow().is_some()
-                || local_lifetime.get().is_some();
+            let local_has_state = table.uses_pdict_or_tables
+                && (local_pdict.borrow().is_some()
+                    || local_tslot.borrow().is_some()
+                    || local_lifetime.get().is_some());
             if existing_rare.is_some()
                 || local_has_state
                 || !outer_multi_frames.is_empty()
@@ -9510,9 +9635,10 @@ unsafe fn step_pcb_cold_jit_proc(
                 }
             };
 
-            let local_has_state = local_pdict.borrow().is_some()
-                || local_tslot.borrow().is_some()
-                || local_lifetime.get().is_some();
+            let local_has_state = table.uses_pdict_or_tables
+                && (local_pdict.borrow().is_some()
+                    || local_tslot.borrow().is_some()
+                    || local_lifetime.get().is_some());
             if existing_rare.is_some()
                 || local_has_state
                 || !outer_multi_frames.is_empty()

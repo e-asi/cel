@@ -18,14 +18,13 @@ node<T>(value: T, left: Tree<T>, right: Tree<T>): Result<Tree<T>, String> ->
     right_storage: Heap<Tree<T>> = heap_new(right)?,
     Ok(Tree::Node(Branch { value, left: left_storage, right: right_storage })).
 
-/// 拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`。
+/// 拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`（按值解构零冗余克隆）。
 split<T>(tree: Tree<T>): Result<Option<{T, Tree<T>, Tree<T>}>, String> ->
     case tree of
         Tree::Empty -> Ok(None);
-        Tree::Node(branch) ->
-            value = clone(branch.value),
-            left: Tree<T> = heap_unbox(branch.left)?,
-            right: Tree<T> = heap_unbox(branch.right)?,
+        Tree::Node(Branch { value, left: l_box, right: r_box }) ->
+            left: Tree<T> = heap_unbox(l_box)?,
+            right: Tree<T> = heap_unbox(r_box)?,
             Ok(Some({value, left, right}))
     end.
 
@@ -41,9 +40,11 @@ size<T>(tree: Tree<T>): Result<u64, String> ->
 
 /// 中序遍历。依次处理左子树、当前值和右子树，回调接收 `(acc, value)`，堆读取错误向调用方传播。
 fold<T, A>(root: Tree<T>, acc: A, f: Fn<A, T, A>): Result<A, String> ->
-    case split(root)? of
-        None -> Ok(acc);
-        Some({value, left, right}) ->
+    case root of
+        Tree::Empty -> Ok(acc);
+        Tree::Node(Branch { value, left: l_box, right: r_box }) ->
+            left: Tree<T> = heap_unbox(l_box)?,
+            right: Tree<T> = heap_unbox(r_box)?,
             previous = fold(left, acc, f)?,
             next = f(previous, value),
             fold(right, next, f)
@@ -55,9 +56,11 @@ to_list<T>(root: Tree<T>): Result<Vec<T>, String> ->
     collect(root, out).
 
 collect<T>(root: Tree<T>, acc: Vec<T>): Result<Vec<T>, String> ->
-    case split(root)? of
-        None -> Ok(acc);
-        Some({value, left, right}) ->
+    case root of
+        Tree::Empty -> Ok(acc);
+        Tree::Node(Branch { value, left: l_box, right: r_box }) ->
+            left: Tree<T> = heap_unbox(l_box)?,
+            right: Tree<T> = heap_unbox(r_box)?,
             out = collect(left, acc)?,
             vec:push(out, value),
             collect(right, out)

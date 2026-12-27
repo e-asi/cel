@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 actor-profile = []
 native-memory-audit = []
+perf-telemetry = ["celc-mir/perf-telemetry"]
 
 [dependencies]
 glob = "0.3"

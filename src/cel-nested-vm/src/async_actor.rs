@@ -304,15 +304,58 @@ struct HotState{
  deferred_revisions:u64,
  original:Option<Arc<WireValue>>,
  values:Vec<Value>,
+ native:Option<Box<crate::cranelift_jit::proc_stackless::NativeSlimState>>,
+ values_stale:bool,
  previous:Option<Vec<Value>>,
  dirty:bool,
  state_modified:bool,
 }
 impl HotState{
  fn new(revision:u64,original:Arc<WireValue>,values:Vec<Value>,dirty:bool)->Self{
-  Self{revision,deferred_revisions:0,original:Some(original),values,previous:None,dirty,state_modified:dirty}
+  Self{revision,deferred_revisions:0,original:Some(original),values,native:None,values_stale:false,previous:None,dirty,state_modified:dirty}
+ }
+ #[inline]
+ fn materialize_values_if_stale(&mut self){
+  if self.values_stale{
+   if let Some(slim)=self.native.as_ref(){
+    if let Some(decoded)=slim.decode_values(){
+     self.values=decoded;
+    }
+   }
+   self.values_stale=false;
+  }
+ }
+ #[inline]
+ fn sync_for_host_values(&mut self){
+  self.materialize_values_if_stale();
+  self.native=None;
+ }
+ #[inline]
+ fn ensure_native_slim(&mut self,contract:&ActorTypeContract)->Option<&mut crate::cranelift_jit::proc_stackless::NativeSlimState>{
+  if self.native.is_none(){
+   let shapes:Vec<celc_mir::sum_layout::ValueShape>=contract.state.iter().map(|f|f.shape.clone()).collect();
+   let slim=crate::cranelift_jit::proc_stackless::NativeSlimState::from_values(&shapes,&self.values)?;
+   self.native=Some(Box::new(slim));
+   self.values_stale=false;
+  }
+  self.native.as_deref_mut()
+ }
+ fn peek_values_cow(&self)->std::borrow::Cow<'_,[Value]>{
+  if let Some(prev)=self.previous.as_ref(){
+   return std::borrow::Cow::Borrowed(prev.as_slice());
+  }
+  if self.values_stale{
+   if let Some(slim)=self.native.as_ref(){
+    if let Some(decoded)=slim.decode_values(){
+     return std::borrow::Cow::Owned(decoded);
+    }
+   }
+  }
+  std::borrow::Cow::Borrowed(self.values.as_slice())
  }
  fn update(&mut self,values:Vec<Value>){
+  self.materialize_values_if_stale();
+  self.native=None;
   if !self.state_modified&&self.values==values{
    self.dirty=true;
    return;
@@ -396,12 +439,20 @@ impl Actor{
  fn hot_state_eligible(&self)->bool{
   self.plan.hot_state_eligible
  }
+ /// On-demand canonical state publication to `ActorStore` (`#24(ActorStore)`):
+ /// materializes native `SlimActorHeap` slots into `ActorStore` only on snapshots,
+ /// checkpoints, `code_change` / release upgrades, or actor close.
+ #[inline]
+ pub(crate) fn materialize_canonical_state_to_store(&mut self){self.finish_hot_state_inner(false,true,false);}
  /// Explicit publication barrier for snapshots, migrations and close.
- pub(crate) fn flush_hot_state(&mut self){self.finish_hot_state_inner(false,true);}
+ pub(crate) fn flush_hot_state(&mut self){self.materialize_canonical_state_to_store();}
+ /// `ScheduledActor` hot-state retention across turns & idle transitions (`0` per-turn `value_wire`!).
+ pub(crate) fn finish_scheduled_hot_state(&mut self,runnable:bool){self.finish_hot_state_inner(runnable,false,true);}
  /// Keep validated typed state through consecutive runnable slices (and clean
  /// read-only idle transitions) plus reusable burst frames until a publication barrier.
- pub(crate) fn finish_hot_state(&mut self,runnable:bool){self.finish_hot_state_inner(runnable,false);}
- fn finish_hot_state_inner(&mut self,runnable:bool,barrier:bool){
+ #[allow(dead_code)]
+ pub(crate) fn finish_hot_state(&mut self,runnable:bool){self.finish_hot_state_inner(runnable,false,false);}
+ fn finish_hot_state_inner(&mut self,runnable:bool,barrier:bool,scheduled_persist:bool){
   let keep_caches=!barrier&&self.current.is_none()&&self.queued_upgrade.is_none()&&!self.closed&&!self.admission_closed;
   if !keep_caches{
    if let Some(buffers)=self.spare_buffers.take(){(*buffers).recycle();}
@@ -437,19 +488,23 @@ impl Actor{
     }
    }
   }
-  let retain=runnable&&self.plan.hot_state_eligible&&self.current.is_none()
+  let retain=(runnable||scheduled_persist)&&self.plan.hot_state_eligible&&self.current.is_none()
    &&self.queued_upgrade.is_none()&&!self.closed&&!self.admission_closed;
-  if retain&&hot.revision.checked_add(hot.deferred_revisions).is_some_and(|revision|revision<u64::MAX-1)
-   &&(!hot.dirty||self.plan.retain_scalar_state||self.plan.contract.state.iter().zip(&hot.values).all(|(field,value)|{
+  let valid_hot=!hot.dirty
+   ||self.plan.retain_scalar_state
+   ||(hot.native.is_some()&&hot.values_stale)
+   ||self.plan.contract.state.iter().zip(&hot.values).all(|(field,value)|{
     if field.shape.contains_heap(){celc_mir::value_wire::validate_deferred_value(&field.shape,value).is_ok()}
     else{field.shape.validate_inline_wire_value(value).is_ok()}
-   })) {
+   });
+  if retain&&hot.revision.checked_add(hot.deferred_revisions).is_some_and(|revision|revision<u64::MAX-1)&&valid_hot{
    hot.deferred_revisions+=u64::from(hot.dirty);
    hot.dirty=false;
    hot.previous=None;
    self.hot_state=Some(hot);
    return;
   }
+  hot.materialize_values_if_stale();
   let needs_original=self.current.as_ref().is_some_and(|active|active.original.is_none());
   let mut snapshot=hot.original.take().map(|original|(hot.revision,original));
   let revisions=hot.deferred_revisions+u64::from(hot.dirty);
@@ -549,10 +604,10 @@ impl Actor{
   self.plan=next;
  }
  pub fn snapshot(&self)->(u64,WireValue){
-  if let Some(hot)=self.hot_state.as_ref().filter(|hot|hot.deferred_revisions!=0){
-   let values=hot.previous.as_ref().unwrap_or(&hot.values);
+  if let Some(hot)=self.hot_state.as_ref().filter(|hot|hot.deferred_revisions!=0||hot.dirty){
+   let values=hot.peek_values_cow();
    let revision=hot.revision+hot.deferred_revisions+u64::from(hot.dirty&&hot.previous.is_none());
-   if let Ok(fields)=self.plan.contract.state.iter().zip(values).map(|(field,value)|{
+   if let Ok(fields)=self.plan.contract.state.iter().zip(values.iter()).map(|(field,value)|{
     encode_typed(&field.shape,value).map(|value|(field.id,value))
    }).collect::<Result<_,_>>(){return (revision,WireValue::Record(fields));}
   }
@@ -668,7 +723,7 @@ impl Actor{
   }
   let state_fields=&self.plan.contract.state;
   if let Some(hot)=self.hot_state.as_ref(){
-   let values=hot.previous.as_ref().unwrap_or(&hot.values);
+   let values=hot.peek_values_cow();
    return state_fields.iter().zip(values.iter()).take(limit)
     .map(|(f,v)|(f.name.clone(),fmt_val(v,0))).collect();
   }
@@ -1168,6 +1223,7 @@ impl Actor{
     }
     self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
    }
+   self.hot_state.as_mut().unwrap().sync_for_host_values();
    let stats=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,self.options.as_ref())?;
    self.last_stats=stats;
    if *reported_backend{
@@ -1207,12 +1263,27 @@ impl Actor{
    deadline:effective.deadline,
   };
   let state_len=self.plan.contract.state.len();
+  let use_slim=!pj.has_output
+   &&state_len>0
+   &&(!self.plan.retain_scalar_state||state_len>8);
   let can_in_place=!pj.has_output
    &&state_len>0
-   &&state_len<=8
    &&{let hot=self.hot_state.as_ref().unwrap();hot.deferred_revisions==0||hot.dirty};
-  let mut stats=if can_in_place{
+  let mut stats=if use_slim && self.hot_state.as_mut().unwrap().ensure_native_slim(&self.plan.contract).is_some(){
    let hot=self.hot_state.as_mut().unwrap();
+   let slim=hot.native.as_deref_mut().unwrap();
+   let outcome=pj.compiled.run_direct_slim_state(
+    &pj.seg_name,slim,args.as_slice(),
+    &jit_opts,Some(u64::from(budget)),
+   )?;
+   if outcome.error.is_some()||!outcome.output.is_empty(){return None;}
+   hot.values_stale=true;
+   hot.dirty=true;
+   hot.state_modified=true;
+   outcome.stats
+  }else if can_in_place{
+   let hot=self.hot_state.as_mut().unwrap();
+   hot.sync_for_host_values();
    let outcome=pj.compiled.run_direct_state_update(
     &pj.seg_name,&mut hot.values,args.as_slice(),
     &jit_opts,Some(u64::from(budget)),
@@ -1230,6 +1301,7 @@ impl Actor{
    }
    outcome.stats
   }else{
+   self.hot_state.as_mut().unwrap().materialize_values_if_stale();
    let outcome=pj.compiled.run_with_host_split(
     &pj.seg_name,&self.hot_state.as_ref().unwrap().values,args.as_slice(),
     &jit_opts,None,false,Some(u64::from(budget)),
@@ -1277,7 +1349,7 @@ impl Actor{
   let Some(pj)=self.plan.pure_jit(handler_id) else{return Err(first);};
   if pj.has_output||pj.arg_count!=first.desc.arg_hashes.len()||budget<64{return Err(first);}
   let state_len=self.plan.contract.state.len();
-  if state_len==0||state_len>8{return Err(first);}
+  if state_len==0{return Err(first);}
   let effective=self.options.as_ref();
   if effective.shared.is_some()||effective.max_depth==0||effective.max_memory_bytes==0{return Err(first);}
   let jit_opts=crate::eval::Options{
@@ -1322,6 +1394,7 @@ impl Actor{
     if hot.deferred_revisions!=0&&!hot.dirty{return Err(first);}
    }
    let hot=self.hot_state.as_mut().unwrap();
+   hot.sync_for_host_values();
    let done=pj.compiled.run_direct_flat_batch(
     &pj.seg_name,&mut hot.values,first,&jit_opts,Some(u64::from(budget)),256,next_payload,recycle_payload,
    )?;
@@ -1384,6 +1457,7 @@ impl Actor{
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
+  self.hot_state.as_mut().unwrap().sync_for_host_values();
   let stats=if let Some(leaf)=leaf{
    leaf.run_u64(&self.image,self.hot_state.as_mut().unwrap(),arg,budget,self.options.as_ref())?
   }else{
@@ -1436,6 +1510,7 @@ impl Actor{
    let hot=self.hot_state.as_ref().unwrap();
    if hot.deferred_revisions!=0&&!hot.dirty{return Err(first);}
   }
+  self.hot_state.as_mut().unwrap().sync_for_host_values();
   let (processed,stats,leftover)=if let Some(leaf)=leaf{
    leaf.run_u64_batch(&self.image,self.hot_state.as_mut().unwrap(),first,budget,256,self.options.as_ref(),next_u64)?
   }else{
@@ -1490,6 +1565,7 @@ impl Actor{
    }
    self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
   }
+  self.hot_state.as_mut().unwrap().sync_for_host_values();
   let stats=if let Some(leaf)=leaf{
    leaf.run_scalars(self.hot_state.as_mut().unwrap(),scalars,budget,self.options.as_ref())?
   }else{
@@ -1543,6 +1619,7 @@ impl Actor{
   // This also covers the head of the FIFO after host admission folds direct mail.
   if let Some(leaf)=self.plan.leaf(handler_id){
    let effective=options.unwrap_or(self.options.as_ref());
+   self.hot_state.as_mut().unwrap().sync_for_host_values();
    if let Some(stats)=leaf.run(&self.image,self.hot_state.as_mut().unwrap(),args.as_slice(),budget,effective){
     self.last_stats=stats;
     self.record_unreported_stats();
@@ -1552,6 +1629,48 @@ impl Actor{
     return Ok(Poll::Finished{handler_id,committed:true,has_waiter:false});
    }
   }
+  if state_len>0 && (!self.plan.retain_scalar_state||state_len>8){
+   let effective=options.unwrap_or(self.options.as_ref());
+   if effective.shared.is_none() && effective.max_depth>0 && effective.max_memory_bytes>0 && budget>=64{
+    if let Some(pj)=self.plan.pure_jit(handler_id){
+     if !pj.has_output && pj.arg_count==args.len(){
+      let arg_ok=self.plan.signature(handler_id).is_some_and(|sig|{
+       args.as_slice().iter().zip(&sig.arguments).all(|(v,f)|{
+        !celc_mir::owned_boundary::contains_carrier(&f.shape) && validate_local_value(&f.shape,v).is_ok()
+       })
+      });
+      if arg_ok && self.hot_state.as_mut().unwrap().ensure_native_slim(&self.plan.contract).is_some(){
+       let jit_opts=crate::eval::Options{
+        max_depth:effective.max_depth,
+        max_memory_bytes:effective.max_memory_bytes,
+        max_output_bytes:effective.max_output_bytes,
+        cancel:effective.cancel.clone(),
+        deadline:effective.deadline,
+       };
+       let hot=self.hot_state.as_mut().unwrap();
+       let slim=hot.native.as_deref_mut().unwrap();
+       if let Some(outcome)=pj.compiled.run_direct_slim_state(&pj.seg_name,slim,args.as_slice(),&jit_opts,Some(u64::from(budget))){
+        if outcome.error.is_none() && outcome.output.is_empty(){
+         hot.values_stale=true;
+         hot.dirty=true;
+         hot.state_modified=true;
+         let mut stats=outcome.stats;
+         stats.backend="cranelift-jit";
+         stats.jit_frames="native-stack";
+         self.last_stats=stats;
+         self.record_unreported_stats();
+         if let Some((id,j))=&self.events{
+          j.trace.record(*id,"receive",Some(handler_id));j.trace.record(*id,"complete",Some(handler_id));
+         }
+         return Ok(Poll::Finished{handler_id,committed:true,has_waiter:false});
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  self.hot_state.as_mut().unwrap().materialize_values_if_stale();
   let reuse_hit=burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
   let (arguments,has_output)=if reuse_hit{
    let b=burst.as_ref().unwrap();
@@ -1659,6 +1778,7 @@ impl Actor{
   let arguments=call.arguments.len();
   let use_hot=call.reply.is_discard()&&self.hot_state.is_some();
   if !use_hot&&self.hot_state.is_some(){self.flush_hot_state();}
+  else if let Some(hot)=self.hot_state.as_mut(){hot.materialize_values_if_stale();}
   let buffers=self.spare_buffers.take().map(|b|*b).unwrap_or_default();
   let result=(||{
    let plan=self.plan.handlers.get(&call.handler_id).cloned().ok_or_else(||invalid("Handler plan missing"))?;
@@ -1821,6 +1941,7 @@ impl Actor{
      let handler_id=queued.call.handler_id;
      let args=queued.direct_args.as_ref().map_or(queued.call.arguments.as_slice(),|a|a.as_slice());
      let outcome=if let Some(hot)=self.hot_state.as_mut(){
+      hot.sync_for_host_values();
       leaf.eval(&self.image,&mut hot.values,args,budget,&queued.options).inspect(|_res|{hot.dirty=true;hot.state_modified=true;})
      }else{
       self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|
@@ -1924,6 +2045,12 @@ impl Actor{
   if let Err(error)=&result{if active.frame.is_finished(){active.failure=Some(fault(error));}}
   result
  }
+ pub(crate) fn resume_direct_io_reply(&mut self,ticket:AwaitTicket,reply:crate::cranelift_jit::fiber::FiberIoReply)->Result<(),owned_async::Error>{
+  let active=self.current.as_mut().ok_or(owned_async::Error::NotWaiting)?;
+  let result=active.frame.resume_direct_io_reply(ticket,reply);
+  if let Err(error)=&result{if active.frame.is_finished(){active.failure=Some(fault(error));}}
+  result
+ }
  pub fn cancel_current(&mut self)->bool{
   let cancelled=self.abort_current(Fault::Cancelled);
   if cancelled{self.apply_pending_upgrade();}cancelled
@@ -1993,8 +2120,36 @@ impl Actor{
     let has_output=b.has_output;
     let state_len=self.plan.contract.state.len();
     if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
-    if has_output&&state_len<=8{
+    if has_output{
+     let use_slim=state_len>0&&(!self.plan.retain_scalar_state||state_len>8);
+     if use_slim && self.hot_state.as_deref_mut().unwrap().ensure_native_slim(&self.plan.contract).is_some(){
+      let hot=self.hot_state.as_deref_mut().unwrap();
+      let slim=hot.native.as_deref_mut().unwrap();
+      if let Some(step)=b.frame.try_run_pure_acyclic_jit_slim_in_place(slim,arguments,options,budget,send_host){
+       match step{
+        owned_async::Poll::Complete(ret)=>{
+         hot.values_stale=true;
+         hot.dirty=true;
+         hot.state_modified=true;
+         let stats=b.frame.statistics();
+         self.last_stats=stats;
+         self.record_unreported_stats();
+         return Ok(SyncLocalOutcome::Completed(Ok(ret)));
+        }
+        owned_async::Poll::Failed(error)=>{
+         let stats=b.frame.statistics();
+         self.last_stats=stats;
+         self.record_unreported_stats();
+         let fault=fault(&error);
+         self.last_failure=Some(Box::new(fault.clone()));
+         return Ok(SyncLocalOutcome::Completed(Err(fault)));
+        }
+        owned_async::Poll::Yielded|owned_async::Poll::Awaiting(_)=>{}
+       }
+      }
+     }
      let hot=self.hot_state.as_deref_mut().unwrap();
+     hot.sync_for_host_values();
      if hot.values.len()==state_len{
       if state_len>0&&hot.deferred_revisions!=0&&!hot.dirty{
        hot.previous=Some(hot.values.clone());
@@ -2031,7 +2186,7 @@ impl Actor{
    if !eligible{
     return Ok(SyncLocalOutcome::Fallback);
    }
-   let (has_output,arg_shapes_opt)=if fast_hit{
+   let (has_output,mut arg_shapes_opt)=if fast_hit{
     (self.cached_burst.as_ref().unwrap().has_output,None)
    }else{
     let signature=self.plan.signature(handler_id)
@@ -2072,6 +2227,39 @@ impl Actor{
     self.hot_state=Some(Box::new(HotState::new(revision,original,values,false)));
    }
    let reuse_hit=self.cached_burst.as_ref().is_some_and(|b|b.handler_id==handler_id&&b.frame.code_image_is(&self.image));
+   let use_slim_sync=has_output&&state_len>0&&(!self.plan.retain_scalar_state||state_len>8);
+   if reuse_hit && use_slim_sync && self.hot_state.as_deref_mut().unwrap().ensure_native_slim(&self.plan.contract).is_some(){
+    let b=self.cached_burst.as_mut().unwrap();
+    if let Some((_,shapes))=arg_shapes_opt.take(){
+     b.arg_shapes=shapes;
+     b.sync_local_ready=true;
+     b.sync_local_needs_host = !self.plan.sync_local_handlers.contains(&handler_id);
+    }
+    if let Some(h)=send_host{h.set_turn_scope(Some(b.frame.task_lifetime()));}
+    let hot=self.hot_state.as_deref_mut().unwrap();
+    let slim=hot.native.as_deref_mut().unwrap();
+    if let Some(step)=b.frame.try_run_pure_acyclic_jit_slim_in_place(slim,arguments,options,budget,send_host){
+     match step{
+      owned_async::Poll::Complete(ret)=>{
+       hot.values_stale=true;
+       hot.dirty=true;
+       hot.state_modified=true;
+       self.last_stats=b.frame.statistics();
+       self.record_unreported_stats();
+       return Ok(SyncLocalOutcome::Completed(Ok(ret)));
+      }
+      owned_async::Poll::Failed(error)=>{
+       self.last_stats=b.frame.statistics();
+       self.record_unreported_stats();
+       let fault=fault(&error);
+       self.last_failure=Some(Box::new(fault.clone()));
+       return Ok(SyncLocalOutcome::Completed(Err(fault)));
+      }
+      owned_async::Poll::Yielded|owned_async::Poll::Awaiting(_)=>{}
+     }
+    }
+   }
+   self.hot_state.as_mut().unwrap().materialize_values_if_stale();
    let mut direct_step=None;
    if reuse_hit{
     let hot=self.hot_state.as_ref().unwrap();

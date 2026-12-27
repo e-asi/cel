@@ -114,17 +114,27 @@ log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): b
 format(level: u64, tag: String, msg: String): String ->
     string:concat("[", string:concat(level_name(level), string:concat("] [", string:concat(tag, string:concat("] ", msg))))).
 
-/// 格式化带结构化 `key=value` 字段的日志行。
+/// 格式化带结构化 `key=value` 字段的日志行（单趟缓冲拼接，消除循环 4 层 `string:concat` O(N^2)）。
 format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String ->
-    out = format(level, tag, msg),
     n = len(fields),
+    if n == 0 -> return format(level, tag, msg) end,
+    parts: Vec<String> = vec:with_capacity(5 + n * 4),
+    vec:push(parts, "["),
+    vec:push(parts, level_name(level)),
+    vec:push(parts, "] ["),
+    vec:push(parts, tag),
+    vec:push(parts, "] "),
+    vec:push(parts, msg),
     i: u64 = 0,
     while i < n {
         {k, v} = clone(fields[i]),
-        out = string:concat(out, string:concat(" ", string:concat(k, string:concat("=", v)))),
+        vec:push(parts, " "),
+        vec:push(parts, k),
+        vec:push(parts, "="),
+        vec:push(parts, v),
         i += 1
     },
-    out.
+    std::text::join(parts, "").
 
 /// 若 `level >= min_level` 则输出日志并返回 `true`，否则静默返回 `false`。
 log(min_level: u64, level: u64, tag: String, msg: String): bool ->
@@ -244,62 +254,65 @@ emit_raw(level: u64, line: String): Result<bool,String> ->
     },
     Ok(delivered).
 
-/// 将同一条日志连同当前 Actor 元数据写给各个已登记的设备。
+/// 将同一条日志连同当前 Actor 已缓存规范化 JSON 元数据写给各个已登记的设备（零每条重解析/重序列化）。
 emit(level: u64, line: String): Result<bool,String> ->
-    metadata = get_process_metadata()?,
-    if (json:size(metadata) ?? 0) > 0 ->
-        line = string:concat(line,string:concat(" ",json:stringify(metadata)))
+    case process_dict:get(<<0,67,69,76,76,79,71>>)? of
+        Some(data) ->
+            if len(data) > 2 ->
+                meta_str = binary:to_utf8(data)?,
+                line = "${line} ${meta_str}"
+            end;
+        None -> {}
     end,
     emit_raw(level, line).
+
+is_hex_range_nonzero(s: String, start: u64, count: u64): bool ->
+    all_zero: bool = true,
+    end_idx = start + count,
+    i = start,
+    while i < end_idx {
+        b = std::text::byte_at(s, i),
+        is_hex = (b >= 48 andalso b <= 57) orelse (b >= 97 andalso b <= 102) orelse (b >= 65 andalso b <= 70),
+        if not is_hex -> return false end,
+        if b != 48 -> all_zero = false end,
+        i += 1
+    },
+    not all_zero.
 
 /// 校验字符串是否为指定长度的十六进制串且不全为 0。
 is_valid_hex_id(value: String, expected_len: u64): bool ->
     if string:len(value) != expected_len -> return false end,
-    bytes = binary:from_utf8(value),
-    all_zero: bool = true,
-    i: u64 = 0,
-    while i < expected_len {
-        b = bytes[i],
-        is_hex = (b >= 48 andalso b <= 57) orelse (b >= 97 andalso b <= 102) orelse (b >= 65 andalso b <= 70),
-        if not is_hex -> return false end,
-        all_zero = if b != 48 -> false; _ -> all_zero end,
-        i += 1
-    },
-    return all_zero == false
-.
+    is_hex_range_nonzero(value, 0, expected_len).
 
 /// 构造 W3C `traceparent` 头（`00-<32hex>-<16hex>-<01|00>`）。
 traceparent_format(trace_id: String, span_id: String, sampled: bool): Result<String, String> ->
     if not is_valid_hex_id(trace_id, 32) -> return Err("invalid trace_id (expected 32 non-zero hex chars)") end,
     if not is_valid_hex_id(span_id, 16) -> return Err("invalid span_id (expected 16 non-zero hex chars)") end,
     flags = if sampled -> "01"; _ -> "00" end,
-    Ok(string:concat("00-", string:concat(string:lowercase(trace_id), string:concat("-", string:concat(string:lowercase(span_id), string:concat("-", flags)))))).
+    tid = std::text::lower_ascii(trace_id),
+    sid = std::text::lower_ascii(span_id),
+    Ok("00-${tid}-${sid}-${flags}").
 
-/// 解析 W3C `traceparent` 头，返回 `{trace_id, parent_span, sampled}`。
+/// 解析 W3C `traceparent` 头，基于 `byte_at` 原地校验并仅在末尾切取 `trace_id/span_id` 2 段切片。
 traceparent_parse(header: String): Result<{String, String, bool}, String> ->
     trimmed = string:trim(header),
-    raw_bytes = binary:from_utf8(trimmed),
-    if len(raw_bytes) != 55 -> return Err("invalid traceparent length") end,
+    if string:len(trimmed) != 55 -> return Err("invalid traceparent length") end,
     bi: u64 = 0,
     while bi < 55 {
-        if raw_bytes[bi] >= 128 -> return Err("invalid traceparent non-ascii") end,
+        if std::text::byte_at(trimmed, bi) >= 128 -> return Err("invalid traceparent non-ascii") end,
         bi += 1
     },
-    version = string:slice(trimmed, 0, 2),
-    sep1 = string:slice(trimmed, 2, 3),
-    trace_id = string:slice(trimmed, 3, 35),
-    sep2 = string:slice(trimmed, 35, 36),
-    span_id = string:slice(trimmed, 36, 52),
-    sep3 = string:slice(trimmed, 52, 53),
-    flags = string:slice(trimmed, 53, 55),
-    if version != "00" orelse sep1 != "-" orelse sep2 != "-" orelse sep3 != "-" ->
+    if std::text::byte_at(trimmed, 0) != 48
+        orelse std::text::byte_at(trimmed, 1) != 48
+        orelse std::text::byte_at(trimmed, 2) != 45
+        orelse std::text::byte_at(trimmed, 35) != 45
+        orelse std::text::byte_at(trimmed, 52) != 45 ->
         return Err("invalid traceparent syntax or version")
     end,
-    if not is_valid_hex_id(trace_id, 32) -> return Err("invalid trace_id") end,
-    if not is_valid_hex_id(span_id, 16) -> return Err("invalid span_id") end,
-    f_bytes = binary:from_utf8(flags),
-    b0 = f_bytes[0],
-    b1 = f_bytes[1],
+    if not is_hex_range_nonzero(trimmed, 3, 32) -> return Err("invalid trace_id") end,
+    if not is_hex_range_nonzero(trimmed, 36, 16) -> return Err("invalid span_id") end,
+    b0 = std::text::byte_at(trimmed, 53),
+    b1 = std::text::byte_at(trimmed, 54),
     ok0 = (b0 >= 48 andalso b0 <= 57) orelse (b0 >= 97 andalso b0 <= 102) orelse (b0 >= 65 andalso b0 <= 70),
     ok1 = (b1 >= 48 andalso b1 <= 57) orelse (b1 >= 97 andalso b1 <= 102) orelse (b1 >= 65 andalso b1 <= 70),
     if not ok0 orelse not ok1 -> return Err("invalid traceparent flags") end,
@@ -307,7 +320,9 @@ traceparent_parse(header: String): Result<{String, String, bool}, String> ->
                     b1 >= 97 andalso b1 <= 102 -> b1 - 87;
                     _ -> b1 - 55 end,
     sampled = (low_nibble % 2) == 1,
-    Ok({string:lowercase(trace_id), string:lowercase(span_id), sampled}).
+    trace_id = std::text::lower_ascii(string:slice(trimmed, 3, 35)),
+    span_id = std::text::lower_ascii(string:slice(trimmed, 36, 52)),
+    Ok({trace_id, span_id, sampled}).
 
 /// 将跨节点请求关联上下文写入当前 Actor 日志元数据，后续 `emit` 自动携带。
 set_trace_context(req_id: String, trace_id: String, parent_span: String, sampled: bool): Result<bool, String> ->

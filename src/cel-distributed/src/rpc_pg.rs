@@ -26,8 +26,8 @@ fn scope_hash(scope: &str) -> usize {
 
 #[derive(Default)]
 struct Shard {
-    scopes: BTreeMap<String, Published>,
-    history_order: VecDeque<String>,
+    scopes: HashMap<String, Published>,
+    history_order: VecDeque<Arc<str>>,
 }
 
 #[repr(align(64))]
@@ -123,12 +123,16 @@ impl Source {
         // Bound retained change records per scope shard on this node.
         if source.history_order.len() == JOURNAL_PER_SHARD {
             if let Some(oldest) = source.history_order.pop_front() {
-                if let Some(old) = source.scopes.get_mut(&oldest) {
+                if let Some(old) = source.scopes.get_mut(oldest.as_ref()) {
                     old.history.pop_front();
                 }
             }
         }
-        let published = source.scopes.entry(scope.to_owned()).or_default();
+        let published = if let Some(existing) = source.scopes.get_mut(scope) {
+            existing
+        } else {
+            source.scopes.entry(scope.to_owned()).or_default()
+        };
         let key = (group.to_owned(), pid);
         if join {
             let entry = published.rows.entry(key).or_default();
@@ -148,7 +152,7 @@ impl Source {
             join,
             count,
         });
-        source.history_order.push_back(scope.to_owned());
+        source.history_order.push_back(Arc::from(scope));
     }
 
     pub(crate) fn answer_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, Error> {

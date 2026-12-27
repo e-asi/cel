@@ -1,22 +1,26 @@
-//! 轻量级纯 `.cer` YAML 键值配置解析与序列化模块（支持缩进嵌套扁平化与 `#` 注释）。
+//! 轻量级纯 `.cer` YAML 键值配置解析与序列化模块（`byte_at` 零分配扫描 + 单趟构建器）。
 module yaml.
 export [parse_flat/1, stringify_flat/1].
 
 leading_spaces(line: String): u64 ->
     n = len(line),
     i: u64 = 0,
-    while i < n andalso string:slice(line, i, i + 1) == " " {
+    while i < n andalso std::text::byte_at(line, i) == 32 {
         i += 1
     },
     i.
 
 unquote(val: String): String ->
     t = string:trim(val),
-    if len(t) >= 2 andalso ((string:slice(t, 0, 1) == "\"" andalso string:slice(t, len(t) - 1, len(t)) == "\"")
-        orelse (string:slice(t, 0, 1) == "'" andalso string:slice(t, len(t) - 1, len(t)) == "'")) ->
-        string:slice(t, 1, len(t) - 1);
-    _ -> t
-    end.
+    nt = len(t),
+    if nt >= 2 ->
+        b0 = std::text::byte_at(t, 0),
+        b1 = std::text::byte_at(t, nt - 1),
+        if (b0 == 34 andalso b1 == 34) orelse (b0 == 39 andalso b1 == 39) ->
+            return string:slice(t, 1, nt - 1)
+        end
+    end,
+    t.
 
 /// 解析 YAML 映射为扁平 `Map<String, String>`（缩进嵌套 `a:\n  b: 1` 映射为 `a.b => "1"`）。
 parse_flat(text: String): Result<Map<String, String>, String> ->
@@ -24,15 +28,17 @@ parse_flat(text: String): Result<Map<String, String>, String> ->
     prefix_keys: Vec<String> = vec:new(),
     prefix_indents: Vec<u64> = vec:new(),
     lines = string:split(text, "\n", 'all'),
+    nlines = len(lines),
     i: u64 = 0,
-    while i < len(lines) {
-        raw = clone(lines[i]),
-        clean_cr = if len(raw) > 0 andalso string:slice(raw, len(raw) - 1, len(raw)) == "\r" ->
-            string:slice(raw, 0, len(raw) - 1);
-        _ -> raw
+    while i < nlines {
+        nr = string:len(lines[i]),
+        clean_cr = if nr > 0 andalso std::text::byte_at(lines[i], nr - 1) == 13 ->
+            string:slice(lines[i], 0, nr - 1);
+        _ -> string:slice(lines[i], 0, nr)
         end,
-        trimmed = string:trim(clean_cr),
-        if len(trimmed) > 0 andalso string:slice(trimmed, 0, 1) != "#" ->
+        trimmed = string:trim(clone(clean_cr)),
+        nt = len(trimmed),
+        if nt > 0 andalso std::text::byte_at(trimmed, 0) != 35 ->
             indent = leading_spaces(clean_cr),
             while len(prefix_indents) > 0 andalso prefix_indents[len(prefix_indents) - 1] >= indent {
                 _ = vec:pop(prefix_indents),
@@ -42,19 +48,23 @@ parse_flat(text: String): Result<Map<String, String>, String> ->
                 None -> return Err("invalid YAML line (missing ':'): ${trimmed}");
                 Some(pos) ->
                     k = string:trim(string:slice(trimmed, 0, pos)),
-                    rest = string:trim(string:slice(trimmed, pos + 1, len(trimmed))),
+                    rest = string:trim(string:slice(trimmed, pos + 1, nt)),
                     if len(rest) == 0 ->
                         vec:push(prefix_keys, k),
                         vec:push(prefix_indents, indent);
                     _ ->
-                        full_k: String = "",
-                        j: u64 = 0,
-                        while j < len(prefix_keys) {
-                            full_k = string:concat(full_k, prefix_keys[j]),
-                            full_k = string:concat(full_k, "."),
-                            j += 1
-                        },
-                        full_k = string:concat(full_k, k),
+                        np = len(prefix_keys),
+                        full_k = if np == 0 -> k;
+                        _ ->
+                            kparts: Vec<String> = vec:with_capacity(np + 1),
+                            j: u64 = 0,
+                            while j < np {
+                                vec:push(kparts, clone(prefix_keys[j])),
+                                j += 1
+                            },
+                            vec:push(kparts, k),
+                            std::text::join(kparts, ".")
+                        end,
                         maps:put(out, full_k, unquote(rest))
                     end
             end
@@ -63,16 +73,18 @@ parse_flat(text: String): Result<Map<String, String>, String> ->
     },
     Ok(out).
 
-/// 将扁平键值对序列化为 YAML 文本。
+/// 将扁平键值对单趟序列化为 YAML 文本。
 stringify_flat(doc: Map<String, String>): String ->
-    out: String = "",
-    keys = maps:keys(clone(doc)),
+    n = len(doc),
+    if n == 0 -> return "" end,
+    parts: Vec<String> = vec:with_capacity(n * 4),
     i: u64 = 0,
-    while i < len(keys) {
-        k = clone(keys[i]),
-        v = maps:get_or(doc, k, ""),
-        if i > 0 -> out = string:concat(out, "\n") end,
-        out = string:concat(out, "${k}: ${v}"),
+    while i < n {
+        {k, v} = maps:at(doc, i),
+        if i > 0 -> vec:push(parts, "\n") end,
+        vec:push(parts, k),
+        vec:push(parts, ": "),
+        vec:push(parts, v),
         i += 1
     },
-    out.
+    std::text::join(parts, "").

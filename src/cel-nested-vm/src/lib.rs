@@ -1316,3 +1316,6 @@ pub(crate) fn unbox_value(mut boxed: Box<Value>) -> Value {
  });
  inner
 }
+
+#[cfg(test)]
+mod six_gates_audit_tests;

@@ -21,8 +21,11 @@ const TERM_DECODE: &str = "__cel_codec_term_dec_";
 const UCT_ENCODE: &str = "__cel_codec_uct_enc_";
 const UCT_DECODE: &str = "__cel_codec_uct_dec_";
 const UCT_DECODE_DEFAULT: &str = "__cel_codec_uct_dec0_";
+const UCT_TERM_EQ: &str = "__cel_codec_uct_eq_";
+const UCT_IOLIST_SIZE: &str = "__cel_codec_uct_iosz_";
+const UCT_IOLIST_BIN: &str = "__cel_codec_uct_iobin_";
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation { Format, Pack, Unpack, Match, OwnedPack, OwnedUnpack, JsonEncode, JsonDecode, TermEncode, TermDecode, UctEncode, UctDecode, UctDecodeDefault }
+enum Operation { Format, Pack, Unpack, Match, OwnedPack, OwnedUnpack, JsonEncode, JsonDecode, TermEncode, TermDecode, UctEncode, UctDecode, UctDecodeDefault, TermEq, TermIolistSize, TermIolistBytes }
 pub const MAX_SCHEMA: usize = celc_parser::value_limits::DEFAULT_MAX_WIRE_DESCRIPTOR_BYTES;
 #[inline]
 fn max_schema_bytes() -> usize {
@@ -34,6 +37,7 @@ pub fn is_builtin(name: &str) -> bool {
         || name.starts_with(JSON_ENCODE) || name.starts_with(JSON_DECODE)
         || name.starts_with(TERM_ENCODE) || name.starts_with(TERM_DECODE)
         || name.starts_with(UCT_ENCODE) || name.starts_with(UCT_DECODE) || name.starts_with(UCT_DECODE_DEFAULT)
+        || name.starts_with(UCT_TERM_EQ) || name.starts_with(UCT_IOLIST_SIZE) || name.starts_with(UCT_IOLIST_BIN)
 }
 pub fn codec_name(kind: &str, shape: &S) -> Result<String, String> {
     let prefix = match kind {
@@ -44,6 +48,9 @@ pub fn codec_name(kind: &str, shape: &S) -> Result<String, String> {
         "uct_encode" => UCT_ENCODE,
         "uct_decode" => UCT_DECODE,
         "uct_decode_default" => UCT_DECODE_DEFAULT,
+        "term_eq" => UCT_TERM_EQ,
+        "iolist_size" => UCT_IOLIST_SIZE,
+        "iolist_to_binary" => UCT_IOLIST_BIN,
         _ => return Err("unknown codec kind".into()),
     };
     if matches!(kind, "to_json" | "from_json") {
@@ -246,6 +253,12 @@ fn parts(name: &str) -> Result<(Operation, S, Vec<String>), String> {
         (Operation::UctDecode, s)
     } else if let Some(s) = name.strip_prefix(UCT_DECODE_DEFAULT) {
         (Operation::UctDecodeDefault, s)
+    } else if let Some(s) = name.strip_prefix(UCT_TERM_EQ) {
+        (Operation::TermEq, s)
+    } else if let Some(s) = name.strip_prefix(UCT_IOLIST_SIZE) {
+        (Operation::TermIolistSize, s)
+    } else if let Some(s) = name.strip_prefix(UCT_IOLIST_BIN) {
+        (Operation::TermIolistBytes, s)
     } else {
         return Err("unknown heap intrinsic".into());
     };
@@ -882,6 +895,11 @@ impl Prepared {
             ),
             Operation::UctDecodeDefault =>
                 (vec![S::Binary], S::Result(Box::new(shape.clone()), Box::new(S::HeapText))),
+            Operation::TermEq => (vec![shape.clone(), shape.clone()], S::Bool),
+            Operation::TermIolistSize =>
+                (vec![shape.clone()], S::Result(Box::new(S::U64), Box::new(S::HeapText))),
+            Operation::TermIolistBytes =>
+                (vec![shape.clone()], S::Result(Box::new(S::Binary), Box::new(S::HeapText))),
         };
         let shared_shape = shared_shape_for(&digest, &shape);
         Ok(Self { operation, shape, shared_shape, digest, wire, lists, signature: Signature { parameters, result: Some(result) } })
@@ -907,6 +925,9 @@ impl Prepared {
             Operation::UctEncode => 10,
             Operation::UctDecode => 11,
             Operation::UctDecodeDefault => 12,
+            Operation::TermEq => 13,
+            Operation::TermIolistSize => 14,
+            Operation::TermIolistBytes => 15,
         }
     }
     pub fn shape(&self) -> &S { &self.shape }
@@ -941,31 +962,45 @@ impl Prepared {
                 }
             }
         }
+        let unbox_child = |elem: &V| -> Result<TermChild, String> {
+            let V::Record(fields) = elem else {
+                return Err("expected Heap<Term> record".into());
+            };
+            let [field] = fields.as_slice() else {
+                return Err("expected Heap<Term> field".into());
+            };
+            match field {
+                V::Owned(handle) => {
+                    let cell = cell_checked(handle.raw(), CellKind::LazyHeap, &self.digest, "heap node shape mismatch")?;
+                    Ok(TermChild::Lazy(cell))
+                }
+                V::Bytes(bytes) => {
+                    let decoded = value_wire::decode_digested(&self.shape, &self.digest, bytes)
+                        .map_err(|e| e.0)?;
+                    Ok(TermChild::Eager(decoded))
+                }
+                _ => Err("heap node must contain bytes or handle".into()),
+            }
+        };
         match self.operation {
             Operation::UctEncode => {
                 let [value] = args else { return Err("uct_encode expects one Term value".into()); };
-                let res = crate::codecs::term_wire::encode_term_value(value, &|elem| {
-                    let V::Record(fields) = elem else {
-                        return Err("expected Heap<Term> record".into());
-                    };
-                    let [field] = fields.as_slice() else {
-                        return Err("expected Heap<Term> field".into());
-                    };
-                    match field {
-                        V::Owned(handle) => {
-                            let cell = cell_checked(handle.raw(), CellKind::LazyHeap, &self.digest, "heap node shape mismatch")?;
-                            Ok(TermChild::Lazy(cell))
-                        }
-                        V::Bytes(bytes) => {
-                            let decoded = value_wire::decode_digested(&self.shape, &self.digest, bytes)
-                                .map_err(|e| e.0)?;
-                            Ok(TermChild::Eager(decoded))
-                        }
-                        _ => Err("heap node must contain bytes or handle".into()),
-                    }
-                });
+                let res = crate::codecs::term_wire::encode_term_value(value, &unbox_child);
                 Ok(match res {
                     Ok(bytes) => V::Ok(Box::new(V::bytes(bytes))),
+                    Err(e) => V::Err(Box::new(V::Text(e))),
+                })
+            }
+            Operation::TermEq => {
+                let [left, right] = args else { return Err("term_eq expects two Term values".into()); };
+                crate::codecs::term_wire::term_value_eq(left, right, &unbox_child).map(V::Bool)
+            }
+            Operation::TermIolistSize | Operation::TermIolistBytes => {
+                let [value] = args else { return Err("iolist expects one Term value".into()); };
+                let flatten = self.operation == Operation::TermIolistBytes;
+                let res = crate::codecs::term_wire::iolist_term_value(value, flatten, &unbox_child);
+                Ok(match res {
+                    Ok(v) => V::Ok(Box::new(v)),
                     Err(e) => V::Err(Box::new(V::Text(e))),
                 })
             }
@@ -997,7 +1032,7 @@ impl Prepared {
     }
 
     pub fn execute(&self, args: &[&V]) -> Result<V, String> {
-        if matches!(self.operation, Operation::UctEncode | Operation::UctDecode | Operation::UctDecodeDefault) {
+        if matches!(self.operation, Operation::UctEncode | Operation::UctDecode | Operation::UctDecodeDefault | Operation::TermEq | Operation::TermIolistSize | Operation::TermIolistBytes) {
             return self.execute_uct(args, false);
         }
         if matches!(self.operation, Operation::JsonEncode | Operation::JsonDecode | Operation::TermEncode | Operation::TermDecode) {
@@ -1095,7 +1130,7 @@ impl Prepared {
     /// wire bytes on every link. Wire/JSON/checkpoint boundaries materialize
     /// lazily via `materialize_heap_bytes` into bit-identical bytes.
     pub fn execute_lazy(&self, args: &[&V]) -> Result<V, String> {
-        if matches!(self.operation, Operation::UctEncode | Operation::UctDecode | Operation::UctDecodeDefault) {
+        if matches!(self.operation, Operation::UctEncode | Operation::UctDecode | Operation::UctDecodeDefault | Operation::TermEq | Operation::TermIolistSize | Operation::TermIolistBytes) {
             return self.execute_uct(args, true);
         }
         if self.operation.owned()
@@ -1130,7 +1165,7 @@ impl Prepared {
     /// resumable VM: moves payloads into newly allocated cells without cloning,
     /// and unwraps uniquely-owned cells (`refs == 1`) in one slab lock.
     pub fn execute_lazy_owned(&self, value: V) -> Result<V, String> {
-        if matches!(self.operation, Operation::UctEncode | Operation::UctDecode | Operation::UctDecodeDefault) {
+        if matches!(self.operation, Operation::UctEncode | Operation::UctDecode | Operation::UctDecodeDefault | Operation::TermEq | Operation::TermIolistSize | Operation::TermIolistBytes) {
             return self.execute_uct(&[&value], true);
         }
         if matches!(self.operation, Operation::JsonEncode | Operation::JsonDecode | Operation::TermEncode | Operation::TermDecode) {

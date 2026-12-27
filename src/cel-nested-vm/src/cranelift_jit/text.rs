@@ -1,49 +1,126 @@
 //! Managed `String` (`Text` / `HeapText`) arena runtime helpers for Tier 1 Cranelift JIT.
 //!
-//! String handles are `u64`:
-//! - Bit 63 set (`CONST_TEXT_TAG`): immutable index into `CompiledProgram::const_texts` (zero-copy).
-//! - Bit 63 clear: mutable index into `JitContext::texts` (dropped with `JitContext`).
+//! Pillar 8 (#12, P0-8, P1-1):
+//! - Exponential chunked fixed-address pool `chunks: Vec<Box<[CowText]>>` (`size_of::<TextArena>() == 32`):
+//!   allocated chunks never reallocate or move in memory, eliminating dangling raw pointer UAF when
+//!   `ctx.texts` grows while `&str` slices or `text_fast_ptr` are live.
+//! - `CowText::Inline` stores `<= 23`-byte UTF-8 strings inline with zero heap allocation.
+//! - `CowText::Shared { arc, start, end }` supports $O(1)$ zero-copy substring slicing and cloning.
 
 use std::sync::Arc;
 
-enum TextSlot {
+pub(super) const INLINE_TEXT_CAP: usize = 23;
+const FIRST_CHUNK_LEN: usize = 8;
+const FIRST_CHUNK_SHIFT: u32 = 3;
+
+#[derive(Clone)]
+pub enum CowText {
+    Empty,
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_TEXT_CAP],
+    },
     Owned(String),
-    Shared(Arc<String>),
+    Shared {
+        arc: Arc<String>,
+        start: u32,
+        end: u32,
+    },
 }
 
-impl TextSlot {
+impl Default for CowText {
     #[inline]
-    fn as_string(&self) -> &String {
-        match self {
-            TextSlot::Owned(s) => s,
-            TextSlot::Shared(arc) => arc.as_ref(),
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+impl CowText {
+    #[inline]
+    pub(crate) fn from_inline_str(s: &str) -> Self {
+        debug_assert!(s.len() <= INLINE_TEXT_CAP);
+        let mut buf = [0u8; INLINE_TEXT_CAP];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Self::Inline {
+            len: s.len() as u8,
+            buf,
         }
     }
 
     #[inline]
-    fn as_str(&self) -> &str {
-        self.as_string().as_str()
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Inline { len, buf } => unsafe {
+                std::str::from_utf8_unchecked(&buf[..usize::from(*len)])
+            },
+            Self::Owned(s) => s.as_str(),
+            Self::Shared { arc, start, end } => unsafe {
+                arc.as_str().get_unchecked((*start as usize)..(*end as usize))
+            },
+        }
+    }
+
+    #[inline]
+    fn len_and_cap(&self) -> (usize, usize) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::Inline { len, .. } => {
+                let l = usize::from(*len);
+                (l, l)
+            }
+            Self::Owned(s) => (s.len(), s.capacity()),
+            Self::Shared { arc, start, end } => {
+                let l = (*end as usize).saturating_sub(*start as usize);
+                let cap = if *start == 0 && (*end as usize) == arc.len() {
+                    arc.capacity()
+                } else {
+                    l
+                };
+                (l, cap)
+            }
+        }
     }
 
     #[inline]
     fn get_mut_unique(&mut self) -> Option<&mut String> {
         match self {
-            TextSlot::Owned(s) => Some(s),
-            TextSlot::Shared(arc) => Arc::get_mut(arc),
+            Self::Owned(s) => Some(s),
+            Self::Shared { arc, start, end }
+                if *start == 0 && (*end as usize) == arc.len() =>
+            {
+                Arc::get_mut(arc)
+            }
+            _ => None,
         }
     }
 
     #[inline]
     fn unique_capacity(&self) -> usize {
         match self {
-            TextSlot::Owned(s) => s.capacity(),
-            TextSlot::Shared(arc) if Arc::strong_count(arc) == 1 => arc.capacity(),
-            TextSlot::Shared(_) => 0,
+            Self::Empty | Self::Inline { .. } => 0,
+            Self::Owned(s) => s.capacity(),
+            Self::Shared { arc, .. } if Arc::strong_count(arc) == 1 => arc.capacity(),
+            Self::Shared { .. } => 0,
+        }
+    }
+
+    #[inline]
+    fn retained_capacity(&self) -> usize {
+        match self {
+            Self::Empty | Self::Inline { .. } => 0,
+            Self::Owned(s) => s.capacity(),
+            Self::Shared { arc, start, end } => {
+                if *start == 0 && (*end as usize) == arc.len() {
+                    arc.capacity()
+                } else {
+                    (*end as usize).saturating_sub(*start as usize)
+                }
+            }
         }
     }
 
     /// Copy-on-write mutable access with fallible allocation and budget check.
-    /// Returns `(dst, cow_capacity_bytes)` on success or a `FAULT_*` code.
     #[inline]
     fn make_mut_checked(
         &mut self,
@@ -51,67 +128,121 @@ impl TextSlot {
         max_extra_budget: usize,
     ) -> Result<(&mut String, usize), u32> {
         let mut cow_extra = 0usize;
-        if let TextSlot::Shared(arc) = self {
-            if Arc::strong_count(arc) == 1 {
-                match std::mem::replace(self, TextSlot::Owned(String::new())) {
-                    TextSlot::Shared(arc) => match Arc::try_unwrap(arc) {
-                        Ok(owned) => *self = TextSlot::Owned(owned),
-                        Err(arc) => {
-                            *self = TextSlot::Shared(arc);
-                            return Err(FAULT_INVALID_VALUE);
-                        }
-                    },
-                    TextSlot::Owned(s) => *self = TextSlot::Owned(s),
+        match self {
+            Self::Owned(_) => {}
+            Self::Empty => {
+                let mut s = String::new();
+                if extra_cap > 0 {
+                    if extra_cap > max_extra_budget || s.try_reserve(extra_cap).is_err() {
+                        return Err(FAULT_MEMORY);
+                    }
+                    cow_extra = s.capacity();
                 }
-            } else {
-                let needed_cap = arc.len().saturating_add(extra_cap);
+                *self = Self::Owned(s);
+            }
+            Self::Inline { len, buf } => {
+                let cur_len = usize::from(*len);
+                let needed_cap = cur_len.saturating_add(extra_cap);
                 if needed_cap > max_extra_budget {
                     return Err(FAULT_MEMORY);
                 }
                 let target_cap = if extra_cap > 0 {
-                    arc.len()
+                    cur_len
                         .saturating_mul(2)
                         .max(needed_cap)
                         .min(max_extra_budget)
                 } else {
                     needed_cap
                 };
-                let mut cloned = String::new();
-                if target_cap > 0 && cloned.try_reserve(target_cap).is_err() {
+                let mut s = String::new();
+                if target_cap > 0 && s.try_reserve(target_cap).is_err() {
                     return Err(FAULT_MEMORY);
                 }
-                cloned.push_str(arc.as_str());
-                cow_extra = cloned.capacity();
-                *self = TextSlot::Owned(cloned);
+                let slice = unsafe { std::str::from_utf8_unchecked(&buf[..cur_len]) };
+                s.push_str(slice);
+                cow_extra = s.capacity();
+                *self = Self::Owned(s);
+            }
+            Self::Shared { arc, start, end } => {
+                let st = *start as usize;
+                let en = *end as usize;
+                if st == 0 && en == arc.len() && Arc::strong_count(arc) == 1 {
+                    match std::mem::replace(self, Self::Empty) {
+                        Self::Shared { arc, .. } => match Arc::try_unwrap(arc) {
+                            Ok(owned) => *self = Self::Owned(owned),
+                            Err(arc) => {
+                                *self = Self::Shared {
+                                    start: 0,
+                                    end: arc.len() as u32,
+                                    arc,
+                                };
+                                return Err(FAULT_INVALID_VALUE);
+                            }
+                        },
+                        other => *self = other,
+                    }
+                } else {
+                    let cur_len = en - st;
+                    let needed_cap = cur_len.saturating_add(extra_cap);
+                    if needed_cap > max_extra_budget {
+                        return Err(FAULT_MEMORY);
+                    }
+                    let target_cap = if extra_cap > 0 {
+                        cur_len
+                            .saturating_mul(2)
+                            .max(needed_cap)
+                            .min(max_extra_budget)
+                    } else {
+                        needed_cap
+                    };
+                    let mut cloned = String::new();
+                    if target_cap > 0 && cloned.try_reserve(target_cap).is_err() {
+                        return Err(FAULT_MEMORY);
+                    }
+                    cloned.push_str(&arc.as_str()[st..en]);
+                    cow_extra = cloned.capacity();
+                    *self = Self::Owned(cloned);
+                }
             }
         }
         match self {
-            TextSlot::Owned(s) => Ok((s, cow_extra)),
-            TextSlot::Shared(_) => Err(FAULT_INVALID_VALUE),
+            Self::Owned(s) => Ok((s, cow_extra)),
+            _ => Err(FAULT_INVALID_VALUE),
         }
     }
 }
 
-/// Arena of runtime strings for one single-threaded JIT invocation.
-///
-/// Strings start as `Owned(String)` (zero extra heap allocation on creation or
-/// in-place append) and lazily promote to `Shared(Rc<String>)` only when
-/// `clone_slot` is called, with single-allocation copy-on-write on mutation.
+/// Exponentially chunked fixed-address string arena (`size_of::<TextArena>() == 32`).
+/// Chunk `c` holds `8 << c` slots (`8, 16, 32, 64, ...`); once allocated, a chunk's
+/// `Box<[CowText]>` never moves in memory (P0-8).
 #[derive(Default)]
 pub struct TextArena {
-    slots: Vec<TextSlot>,
+    chunks: Vec<Box<[CowText]>>,
     pub(in crate::cranelift_jit) len_cached: usize,
 }
+
+const _: () = assert!(std::mem::size_of::<TextArena>() == 32);
 
 impl TextArena {
     #[inline]
     pub fn new() -> Self {
-        Self { slots: Vec::new(), len_cached: 0 }
+        Self {
+            chunks: Vec::new(),
+            len_cached: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn locate(idx: usize) -> (usize, usize) {
+        let biased = idx + FIRST_CHUNK_LEN;
+        let msb = usize::BITS - 1 - biased.leading_zeros();
+        let chunk = (msb - FIRST_CHUNK_SHIFT) as usize;
+        let offset = biased - (FIRST_CHUNK_LEN << chunk);
+        (chunk, offset)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        debug_assert_eq!(self.len_cached, self.slots.len());
         self.len_cached
     }
 
@@ -122,58 +253,182 @@ impl TextArena {
 
     #[inline]
     pub fn clear(&mut self) {
-        self.slots.clear();
+        if self.len_cached == 0 {
+            return;
+        }
+        let n = self.len_cached;
+        for idx in 0..n {
+            let (c, off) = Self::locate(idx);
+            self.chunks[c][off] = CowText::Empty;
+        }
         self.len_cached = 0;
+        // Retain at most chunk 0 (8 slots) across resets so pooled JitContexts avoid chunk churn.
+        if self.chunks.len() > 1 {
+            self.chunks.truncate(1);
+        }
+    }
+
+    /// Release all trailing unused chunks on Actor `hibernate()`.
+    #[inline]
+    pub fn shrink_unused_chunks(&mut self) {
+        if self.len_cached == 0 {
+            self.chunks.clear();
+            self.chunks.shrink_to_fit();
+            return;
+        }
+        let (last_c, _) = Self::locate(self.len_cached - 1);
+        self.chunks.truncate(last_c + 1);
+        self.chunks.shrink_to_fit();
     }
 
     #[inline]
-    fn reserve_one_compact(&mut self) {
-        let len = self.slots.len();
-        let cap = self.slots.capacity();
-        if len == cap && cap < 4 {
-            let _ = self.slots.try_reserve_exact(cap.max(1));
+    fn push_cow(&mut self, item: CowText) -> u64 {
+        let idx = self.len_cached;
+        let (c, off) = Self::locate(idx);
+        if c == 0 && !self.chunks.is_empty() && off >= self.chunks[0].len() {
+            let old_c0 = std::mem::replace(&mut self.chunks[0], Box::new([]));
+            let mut full: Vec<CowText> = Vec::with_capacity(FIRST_CHUNK_LEN);
+            full.extend(old_c0.into_vec());
+            full.resize_with(FIRST_CHUNK_LEN, || CowText::Empty);
+            self.chunks[0] = full.into_boxed_slice();
         }
+        while self.chunks.len() <= c {
+            let next_c = self.chunks.len();
+            let cap = FIRST_CHUNK_LEN << next_c;
+            let chunk: Box<[CowText]> = (0..cap).map(|_| CowText::Empty).collect();
+            self.chunks.push(chunk);
+        }
+        self.chunks[c][off] = item;
+        self.len_cached = idx + 1;
+        idx as u64
     }
 
     #[inline]
     pub fn push(&mut self, s: String) {
-        self.reserve_one_compact();
-        self.slots.push(TextSlot::Owned(s));
-        self.len_cached = self.slots.len();
+        let _ = self.push_cow(CowText::Owned(s));
+    }
+
+    #[inline]
+    pub fn push_owned_string(&mut self, s: String) -> u64 {
+        if s.len() <= INLINE_TEXT_CAP {
+            self.push_cow(CowText::from_inline_str(&s))
+        } else {
+            self.push_cow(CowText::Owned(s))
+        }
+    }
+
+    /// Push a `&str` using 23-byte `CowText::Inline` SSO when `s.len() <= 23` (0 heap allocs!).
+    #[inline]
+    pub fn push_str_slice(&mut self, s: &str) -> u64 {
+        if s.len() <= INLINE_TEXT_CAP {
+            self.push_cow(CowText::from_inline_str(s))
+        } else {
+            self.push_cow(CowText::Owned(s.to_owned()))
+        }
     }
 
     #[inline]
     pub(super) fn push_shared(&mut self, arc: Arc<String>) {
-        self.reserve_one_compact();
-        self.slots.push(TextSlot::Shared(arc));
-        self.len_cached = self.slots.len();
+        let len = arc.len() as u32;
+        let _ = self.push_cow(CowText::Shared {
+            arc,
+            start: 0,
+            end: len,
+        });
+    }
+
+    #[inline]
+    pub(super) fn push_shared_slice(&mut self, arc: Arc<String>, start: u32, end: u32) -> u64 {
+        self.push_cow(CowText::Shared { arc, start, end })
+    }
+
+    #[inline]
+    fn slot_ref(&self, idx: usize) -> Option<&CowText> {
+        if idx >= self.len_cached {
+            return None;
+        }
+        let (c, off) = Self::locate(idx);
+        Some(&self.chunks[c][off])
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: usize) -> Option<&mut CowText> {
+        if idx >= self.len_cached {
+            return None;
+        }
+        let (c, off) = Self::locate(idx);
+        Some(&mut self.chunks[c][off])
+    }
+
+    /// Promote slot `idx` into a shareable `(Arc<String>, base_start, base_end)` for zero-copy slicing.
+    #[inline]
+    pub(super) fn share_backing(&mut self, idx: usize) -> Option<(Arc<String>, u32, u32)> {
+        let slot = self.slot_mut(idx)?;
+        match slot {
+            CowText::Shared { arc, start, end } => Some((Arc::clone(arc), *start, *end)),
+            CowText::Owned(s) => {
+                if s.len() > u32::MAX as usize {
+                    return None;
+                }
+                let owned = std::mem::take(s);
+                let len = owned.len() as u32;
+                let arc = Arc::new(owned);
+                let cloned = Arc::clone(&arc);
+                *slot = CowText::Shared {
+                    arc,
+                    start: 0,
+                    end: len,
+                };
+                Some((cloned, 0, len))
+            }
+            CowText::Inline { .. } | CowText::Empty => None,
+        }
     }
 
     #[inline]
     pub(super) fn share_slot(&mut self, idx: usize) -> Option<Arc<String>> {
-        let slot = self.slots.get_mut(idx)?;
+        let slot = self.slot_mut(idx)?;
         Some(match slot {
-            TextSlot::Shared(arc) => Arc::clone(arc),
-            TextSlot::Owned(s) => {
+            CowText::Shared { arc, start, end } => {
+                if *start == 0 && (*end as usize) == arc.len() {
+                    Arc::clone(arc)
+                } else {
+                    Arc::new(arc.as_str()[(*start as usize)..(*end as usize)].to_owned())
+                }
+            }
+            CowText::Owned(s) => {
                 let owned = std::mem::take(s);
+                let len = owned.len() as u32;
                 let arc = Arc::new(owned);
                 let cloned = Arc::clone(&arc);
-                *slot = TextSlot::Shared(arc);
+                *slot = CowText::Shared {
+                    arc,
+                    start: 0,
+                    end: len,
+                };
                 cloned
             }
+            CowText::Inline { len, buf } => {
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) };
+                Arc::new(s.to_owned())
+            }
+            CowText::Empty => Arc::new(String::new()),
         })
     }
 
     #[inline]
-    pub fn get(&self, idx: usize) -> Option<&String> {
-        self.slots.get(idx).map(TextSlot::as_string)
+    pub fn get(&self, idx: usize) -> Option<&str> {
+        self.slot_ref(idx).map(CowText::as_str)
     }
 
-    /// Returns `&mut String` only when uniquely owned (used by `sync_text_fast`
-    /// and `text_fast_ptr` setup, which require exclusive ownership).
+    #[inline]
+    pub fn get_len_and_cap(&self, idx: usize) -> Option<(usize, usize)> {
+        self.slot_ref(idx).map(CowText::len_and_cap)
+    }
+
     #[inline]
     pub fn get_mut_unique(&mut self, idx: usize) -> Option<&mut String> {
-        self.slots.get_mut(idx).and_then(TextSlot::get_mut_unique)
+        self.slot_mut(idx).and_then(CowText::get_mut_unique)
     }
 
     #[inline]
@@ -183,7 +438,7 @@ impl TextArena {
         extra_cap: usize,
         max_extra_budget: usize,
     ) -> Result<(&mut String, usize), u32> {
-        let Some(slot) = self.slots.get_mut(idx) else {
+        let Some(slot) = self.slot_mut(idx) else {
             return Err(FAULT_INVALID_VALUE);
         };
         slot.make_mut_checked(extra_cap, max_extra_budget)
@@ -196,141 +451,202 @@ impl TextArena {
         src_idx: usize,
         max_extra_budget: usize,
     ) -> Result<(&mut String, &str, usize), u32> {
-        if dst_idx == src_idx {
+        if dst_idx == src_idx || dst_idx >= self.len_cached || src_idx >= self.len_cached {
             return Err(FAULT_INVALID_VALUE);
         }
-        let Ok([dst_slot, src_slot]) = self.slots.get_disjoint_mut([dst_idx, src_idx]) else {
-            return Err(FAULT_INVALID_VALUE);
-        };
-        let suffix_len = src_slot.as_str().len();
-        let (dst, cow_extra) = dst_slot.make_mut_checked(suffix_len, max_extra_budget)?;
-        Ok((dst, src_slot.as_str(), cow_extra))
+        let (dc, doff) = Self::locate(dst_idx);
+        let (sc, soff) = Self::locate(src_idx);
+        if dc == sc {
+            let Ok([dst_slot, src_slot]) = self.chunks[dc].get_disjoint_mut([doff, soff]) else {
+                return Err(FAULT_INVALID_VALUE);
+            };
+            let suffix_len = src_slot.as_str().len();
+            let (dst, cow_extra) = dst_slot.make_mut_checked(suffix_len, max_extra_budget)?;
+            Ok((dst, src_slot.as_str(), cow_extra))
+        } else {
+            let Ok([d_chunk, s_chunk]) = self.chunks.get_disjoint_mut([dc, sc]) else {
+                return Err(FAULT_INVALID_VALUE);
+            };
+            let dst_slot = &mut d_chunk[doff];
+            let src_slot = &s_chunk[soff];
+            let suffix_len = src_slot.as_str().len();
+            let (dst, cow_extra) = dst_slot.make_mut_checked(suffix_len, max_extra_budget)?;
+            Ok((dst, src_slot.as_str(), cow_extra))
+        }
     }
 
-    /// O(1) lazy shared clone of an existing slot.
+    /// O(1) lazy shared or inline clone of an existing slot.
     #[inline]
     pub fn clone_slot(&mut self, idx: usize) -> Option<u64> {
-        let slot = self.slots.get_mut(idx)?;
-        let arc = match slot {
-            TextSlot::Shared(arc) => Arc::clone(arc),
-            TextSlot::Owned(s) => {
+        let slot = self.slot_mut(idx)?;
+        let cloned = match slot {
+            CowText::Empty => CowText::Empty,
+            CowText::Inline { len, buf } => CowText::Inline {
+                len: *len,
+                buf: *buf,
+            },
+            CowText::Shared { arc, start, end } => CowText::Shared {
+                arc: Arc::clone(arc),
+                start: *start,
+                end: *end,
+            },
+            CowText::Owned(s) => {
                 let owned = std::mem::take(s);
+                let len = owned.len() as u32;
                 let arc = Arc::new(owned);
-                let cloned = Arc::clone(&arc);
-                *slot = TextSlot::Shared(arc);
-                cloned
+                let c = Arc::clone(&arc);
+                *slot = CowText::Shared {
+                    arc,
+                    start: 0,
+                    end: len,
+                };
+                CowText::Shared {
+                    arc: c,
+                    start: 0,
+                    end: len,
+                }
             }
         };
-        let id = self.slots.len() as u64;
-        self.reserve_one_compact();
-        self.slots.push(TextSlot::Shared(arc));
-        self.len_cached = self.slots.len();
-        Some(id)
+        Some(self.push_cow(cloned))
     }
 
     /// Truncate back to `new_len`, returning the total heap capacity of uniquely
     /// owned string buffers freed by this rewind.
     #[inline]
     pub fn truncate_reclaiming_bytes(&mut self, new_len: usize) -> usize {
-        if new_len >= self.slots.len() {
+        if new_len >= self.len_cached {
             return 0;
         }
         let mut freed = 0usize;
-        for slot in &self.slots[new_len..] {
-            freed = freed.saturating_add(slot.unique_capacity());
+        for idx in new_len..self.len_cached {
+            let (c, off) = Self::locate(idx);
+            let old = std::mem::replace(&mut self.chunks[c][off], CowText::Empty);
+            freed = freed.saturating_add(old.unique_capacity());
         }
-        self.slots.truncate(new_len);
         self.len_cached = new_len;
         freed
     }
 
-    /// Compact `self.slots` according to `remap[old_idx] -> new_idx` (`u32::MAX` = dead),
-    /// shrinking excess vector capacity when `shrink` is requested and returning surviving string bytes.
+    /// Compact slots according to `remap[old_idx] -> new_idx` (`u32::MAX` = dead),
+    /// releasing trailing unused chunks when `shrink` is requested and returning surviving string bytes.
     pub(super) fn compact_keep(&mut self, remap: &[u32], new_len: usize, shrink: bool) -> usize {
-        debug_assert_eq!(remap.len(), self.slots.len());
+        debug_assert_eq!(remap.len(), self.len_cached);
         if new_len == 0 {
-            self.slots.clear();
+            let old_len = self.len_cached;
+            for idx in 0..old_len {
+                let (c, off) = Self::locate(idx);
+                self.chunks[c][off] = CowText::Empty;
+            }
             self.len_cached = 0;
-            if shrink || self.slots.capacity() > 64 {
-                self.slots.shrink_to(0);
+            if shrink || self.chunks.len() > 2 {
+                self.chunks.clear();
+                if shrink {
+                    self.chunks.shrink_to_fit();
+                }
             }
             return 0;
         }
-        let max_keep_cap = (new_len.saturating_mul(4)).max(64);
-        if !shrink && self.slots.capacity() <= max_keep_cap {
-            if new_len == self.slots.len()
-                && remap.iter().enumerate().all(|(i, &d)| d as usize == i)
-            {
-                return self
-                    .slots
-                    .iter()
-                    .map(|s| s.as_string().capacity())
-                    .sum();
+        if !shrink
+            && new_len == self.len_cached
+            && remap.iter().enumerate().all(|(i, &d)| d as usize == i)
+        {
+            let mut bytes = 0usize;
+            for idx in 0..new_len {
+                let (c, off) = Self::locate(idx);
+                bytes = bytes.saturating_add(self.chunks[c][off].retained_capacity());
             }
-            let mut monotonic = true;
-            let mut expected_dst = 0u32;
-            for &d in remap {
-                if d != u32::MAX {
-                    if d != expected_dst {
-                        monotonic = false;
-                        break;
-                    }
-                    expected_dst += 1;
-                }
+            return bytes;
+        }
+
+        let mut next: Vec<CowText> = (0..new_len).map(|_| CowText::Empty).collect();
+        let old_len = self.len_cached;
+        for old_idx in 0..old_len {
+            let (c, off) = Self::locate(old_idx);
+            let slot = std::mem::replace(&mut self.chunks[c][off], CowText::Empty);
+            let dst = remap[old_idx];
+            if dst != u32::MAX {
+                next[dst as usize] = slot;
             }
-            if monotonic && expected_dst as usize == new_len {
-                let mut read_idx = 0usize;
+        }
+        self.len_cached = 0;
+        if shrink {
+            self.chunks.clear();
+            if new_len <= FIRST_CHUNK_LEN {
                 let mut bytes = 0usize;
-                self.slots.retain(|slot| {
-                    let keep = remap[read_idx] != u32::MAX;
-                    read_idx += 1;
-                    if keep {
-                        bytes = bytes.saturating_add(slot.as_string().capacity());
+                for slot in &mut next {
+                    if let Some(s) = slot.get_mut_unique() {
+                        s.shrink_to_fit();
                     }
-                    keep
-                });
-                self.len_cached = self.slots.len();
+                    bytes = bytes.saturating_add(slot.retained_capacity());
+                }
+                self.chunks = Vec::with_capacity(1);
+                self.chunks.push(next.into_boxed_slice());
+                self.len_cached = new_len;
                 return bytes;
             }
         }
-        let cap = if shrink {
-            new_len
-        } else {
-            self.slots
-                .capacity()
-                .clamp(new_len.next_power_of_two(), max_keep_cap)
-        };
-        let mut next: Vec<Option<TextSlot>> = (0..new_len).map(|_| None).collect();
-        for (old_idx, slot) in self.slots.drain(..).enumerate() {
-            let dst = remap[old_idx];
-            if dst != u32::MAX {
-                next[dst as usize] = Some(slot);
-            }
-        }
-        let mut out = Vec::with_capacity(cap);
         let mut bytes = 0usize;
-        for item in next {
-            let mut slot = item.expect("mapped live text slot");
+        for mut slot in next {
             if shrink {
                 if let Some(s) = slot.get_mut_unique() {
                     s.shrink_to_fit();
                 }
             }
-            bytes = bytes.saturating_add(slot.as_string().capacity());
-            out.push(slot);
+            bytes = bytes.saturating_add(slot.retained_capacity());
+            let _ = self.push_cow(slot);
         }
-        self.slots = out;
-        self.len_cached = self.slots.len();
+        if shrink {
+            self.shrink_unused_chunks();
+            self.chunks.shrink_to_fit();
+        } else if self.chunks.len() > Self::locate(new_len - 1).0 + 2 {
+            self.chunks.truncate(Self::locate(new_len - 1).0 + 2);
+        }
         bytes
     }
 }
 
+impl std::fmt::Debug for CowText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::ops::Deref for CowText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for CowText {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CowText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CowText {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
 impl std::ops::Index<usize> for TextArena {
-    type Output = String;
+    type Output = CowText;
 
     #[inline]
     fn index(&self, idx: usize) -> &Self::Output {
-        self.slots[idx].as_string()
+        self.slot_ref(idx).expect("TextArena index out of bounds")
     }
 }
 
@@ -369,7 +685,15 @@ pub(super) fn resolve_str<'a>(ctx: &'a JitContext, handle: u64) -> Option<&'a st
     if (handle & BORROWED_TEXT_TAG) != 0 {
         return resolve_borrowed(ctx, handle);
     }
-    resolve_string(ctx, handle).map(String::as_str)
+    if (handle & CONST_TEXT_TAG) != 0 {
+        let idx = (handle & !CONST_TEXT_TAG) as usize;
+        if ctx.const_texts.is_null() {
+            return None;
+        }
+        let pool = unsafe { &*ctx.const_texts };
+        return pool.get(idx).map(String::as_str);
+    }
+    ctx.texts.get(handle as usize)
 }
 
 pub(super) fn resolve_len_and_cap(ctx: &JitContext<'_>, handle: u64) -> Option<(usize, usize)> {
@@ -381,12 +705,24 @@ pub(super) fn resolve_len_and_cap(ctx: &JitContext<'_>, handle: u64) -> Option<(
         let len = ctx.borrowed_texts.get(..ctx.borrowed_texts_len)?.get(idx)?.len;
         return Some((len, len));
     }
-    resolve_string(ctx, handle).map(|s| (s.len(), s.capacity()))
+    if (handle & CONST_TEXT_TAG) != 0 {
+        let idx = (handle & !CONST_TEXT_TAG) as usize;
+        if ctx.const_texts.is_null() {
+            return None;
+        }
+        let pool = unsafe { &*ctx.const_texts };
+        return pool.get(idx).map(|s| (s.len(), s.capacity()));
+    }
+    ctx.texts.get_len_and_cap(handle as usize)
 }
 
 pub(super) fn export_shared_arc(ctx: &mut JitContext<'_>, handle: u64) -> Option<Arc<String>> {
     if handle == ctx.text_fast_handle {
         ctx.sync_text_fast();
+        ctx.text_fast_handle = u64::MAX;
+        ctx.text_fast_ptr = std::ptr::null_mut();
+        ctx.text_fast_len = 0;
+        ctx.text_fast_cap = 0;
     }
     if (handle & CONST_TEXT_TAG) != 0 {
         let idx = (handle & !CONST_TEXT_TAG) as usize;
@@ -396,7 +732,7 @@ pub(super) fn export_shared_arc(ctx: &mut JitContext<'_>, handle: u64) -> Option
                 return Some(Arc::clone(arc));
             }
         }
-        return resolve_string(ctx, handle).map(|s| Arc::new(s.clone()));
+        return resolve_str(ctx, handle).map(|s| Arc::new(s.to_owned()));
     }
     if (handle & BORROWED_TEXT_TAG) != 0 {
         return resolve_borrowed(ctx, handle).map(|s| Arc::new(s.to_owned()));
@@ -404,17 +740,76 @@ pub(super) fn export_shared_arc(ctx: &mut JitContext<'_>, handle: u64) -> Option
     ctx.texts.share_slot(handle as usize)
 }
 
-fn resolve_string<'a>(ctx: &'a JitContext<'_>, handle: u64) -> Option<&'a String> {
-    if (handle & CONST_TEXT_TAG) != 0 {
-        let idx = (handle & !CONST_TEXT_TAG) as usize;
-        if ctx.const_texts.is_null() {
-            return None;
-        }
-        let pool = unsafe { &*ctx.const_texts };
-        pool.get(idx)
-    } else {
-        ctx.texts.get(handle as usize)
+/// Zero-copy substring handle creator:
+/// - `<= 23` bytes -> `CowText::Inline` (0 heap allocations)
+/// - `> 23` bytes from `CONST_TEXT_TAG` (with `const_text_arcs`) or `TextArena` `Owned`/`Shared`
+///   -> `CowText::Shared { arc, start, end }` ($O(1)$ `Arc::clone`, 0 byte copies!).
+pub(super) fn slice_handle_checked(
+    ctx: &mut JitContext<'_>,
+    handle: u64,
+    start: usize,
+    end: usize,
+) -> Option<u64> {
+    if handle == ctx.text_fast_handle {
+        ctx.sync_text_fast();
     }
+    let slice_len = {
+        let s = resolve_str(ctx, handle)?;
+        let sub = s.get(start..end)?;
+        if sub.len() <= INLINE_TEXT_CAP {
+            let inline = CowText::from_inline_str(sub);
+            if !check_mem(ctx, std::mem::size_of::<CowText>()) {
+                return None;
+            }
+            return Some(ctx.texts.push_cow(inline));
+        }
+        sub.len()
+    };
+
+    if end <= u32::MAX as usize {
+        if (handle & CONST_TEXT_TAG) != 0 && !ctx.const_text_arcs.is_null() {
+            let idx = (handle & !CONST_TEXT_TAG) as usize;
+            let arcs = unsafe { &*ctx.const_text_arcs };
+            if let Some(arc) = arcs.get(idx) {
+                if !check_mem(ctx, std::mem::size_of::<CowText>()) {
+                    return None;
+                }
+                return Some(ctx.texts.push_shared_slice(
+                    Arc::clone(arc),
+                    start as u32,
+                    end as u32,
+                ));
+            }
+        } else if (handle & IMMUTABLE_TEXT_TAGS) == 0 {
+            if let Some((arc, base_start, _base_end)) = ctx.texts.share_backing(handle as usize) {
+                let abs_start = (base_start as usize).checked_add(start)?;
+                let abs_end = (base_start as usize).checked_add(end)?;
+                if abs_end <= u32::MAX as usize {
+                    if !check_mem(ctx, std::mem::size_of::<CowText>()) {
+                        return None;
+                    }
+                    return Some(ctx.texts.push_shared_slice(
+                        arc,
+                        abs_start as u32,
+                        abs_end as u32,
+                    ));
+                }
+            }
+        }
+    }
+
+    if !precheck_mem(ctx, slice_len) {
+        return None;
+    }
+    let mut out = try_alloc_string(ctx, slice_len)?;
+    let src_slice = resolve_str(ctx, handle)?.get(start..end)?;
+    out.push_str(src_slice);
+    if !check_mem(ctx, out.capacity()) {
+        return None;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(out);
+    Some(id)
 }
 
 #[inline]
@@ -489,13 +884,16 @@ pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u6
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
-    if !check_mem(ctx, std::mem::size_of::<TextSlot>()) {
+    if !check_mem(ctx, std::mem::size_of::<CowText>()) {
         return 0;
     }
     let Some(id) = ctx.texts.clone_slot(handle as usize) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some(ord) = ctx.get_cached_text_map_ord(handle as usize) {
+        ctx.set_cached_text_map_ord(id as usize, ord);
+    }
     id
 }
 
@@ -523,7 +921,9 @@ pub(super) extern "C" fn jit_text_eq(ctx: *mut JitContext, left: u64, right: u64
         return 0;
     }
     match (resolve_str(ctx, left), resolve_str(ctx, right)) {
-        (Some(a), Some(b)) => u8::from(a == b),
+        (Some(a), Some(b)) => {
+            u8::from(a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a.as_bytes() == b.as_bytes()))
+        }
         _ => {
             ctx.fault = FAULT_INVALID_VALUE;
             0
@@ -540,11 +940,15 @@ pub(super) extern "C" fn jit_text_concat(
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
     ctx.sync_text_fast();
-    let limit = if is_inline_text != 0 { MAX_TEXT_BYTES } else { max_heap_bytes() };
+    let limit = if is_inline_text != 0 {
+        MAX_TEXT_BYTES
+    } else {
+        max_heap_bytes()
+    };
     if moved != 0 && left & IMMUTABLE_TEXT_TAGS == 0 && left != right {
         let idx = left as usize;
         let (Some(dst_len), Some(suffix_len)) = (
-            ctx.texts.get(idx).map(String::len),
+            ctx.texts.get(idx).map(str::len),
             resolve_str(ctx, right).map(str::len),
         ) else {
             ctx.fault = FAULT_INVALID_VALUE;
@@ -557,7 +961,10 @@ pub(super) extern "C" fn jit_text_concat(
         let avail_budget = available_mem_budget(ctx);
         let pair: Result<(&mut String, &str, usize), u32> = if right & CONST_TEXT_TAG != 0 {
             let pool = unsafe { ctx.const_texts.as_ref() };
-            match pool.and_then(|p| p.get((right & !CONST_TEXT_TAG) as usize)).map(String::as_str) {
+            match pool
+                .and_then(|p| p.get((right & !CONST_TEXT_TAG) as usize))
+                .map(String::as_str)
+            {
                 Some(suffix) => ctx
                     .texts
                     .make_mut_checked(idx, suffix.len(), avail_budget)
@@ -566,9 +973,20 @@ pub(super) extern "C" fn jit_text_concat(
             }
         } else if right & BORROWED_TEXT_TAG != 0 {
             let bidx = (right & !BORROWED_TEXT_TAG) as usize;
-            let borrowed = ctx.borrowed_texts.get(..ctx.borrowed_texts_len).and_then(|s| s.get(bidx)).copied().map(|bt| {
-                if bt.len == 0 { "" } else { unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bt.ptr, bt.len)) } }
-            });
+            let borrowed = ctx
+                .borrowed_texts
+                .get(..ctx.borrowed_texts_len)
+                .and_then(|s| s.get(bidx))
+                .copied()
+                .map(|bt| {
+                    if bt.len == 0 {
+                        ""
+                    } else {
+                        unsafe {
+                            std::str::from_utf8_unchecked(std::slice::from_raw_parts(bt.ptr, bt.len))
+                        }
+                    }
+                });
             match borrowed {
                 Some(suffix) => ctx
                     .texts
@@ -577,7 +995,8 @@ pub(super) extern "C" fn jit_text_concat(
                 None => Err(FAULT_INVALID_VALUE),
             }
         } else {
-            ctx.texts.make_mut_and_str_checked(idx, right as usize, avail_budget)
+            ctx.texts
+                .make_mut_and_str_checked(idx, right as usize, avail_budget)
         };
         let (dst, suffix, cow_extra) = match pair {
             Ok(v) => v,
@@ -589,7 +1008,10 @@ pub(super) extern "C" fn jit_text_concat(
         let old_cap = dst.capacity();
         let needed_grow = (dst.len() + suffix.len()).saturating_sub(old_cap);
         if needed_grow > 0 && ctx.max_memory_bytes != usize::MAX {
-            let projected = ctx.heap_bytes.saturating_add(cow_extra).saturating_add(needed_grow);
+            let projected = ctx
+                .heap_bytes
+                .saturating_add(cow_extra)
+                .saturating_add(needed_grow);
             if projected > ctx.max_memory_bytes {
                 ctx.fault = FAULT_MEMORY;
                 return 0;
@@ -601,11 +1023,16 @@ pub(super) extern "C" fn jit_text_concat(
         }
         dst.push_str(suffix);
         let extra = cow_extra.saturating_add(dst.capacity() - old_cap);
-        ctx.string_key_cache[idx % super::map::KEY_CACHE_SIZE] = None;
-        if extra != 0 && !check_mem(ctx, extra) { return 0; }
+        ctx.invalidate_text_map_ord(idx);
+        if extra != 0 && !check_mem(ctx, extra) {
+            return 0;
+        }
         return left;
     }
-    let (Some(l_len), Some(r_len)) = (resolve_str(ctx, left).map(str::len), resolve_str(ctx, right).map(str::len)) else {
+    let (Some(l_len), Some(r_len)) = (
+        resolve_str(ctx, left).map(str::len),
+        resolve_str(ctx, right).map(str::len),
+    ) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
@@ -613,6 +1040,22 @@ pub(super) extern "C" fn jit_text_concat(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if total <= INLINE_TEXT_CAP {
+        let mut buf = [0u8; INLINE_TEXT_CAP];
+        if let Some(l) = resolve_str(ctx, left) {
+            buf[..l.len()].copy_from_slice(l.as_bytes());
+        }
+        if let Some(r) = resolve_str(ctx, right) {
+            buf[l_len..l_len + r.len()].copy_from_slice(r.as_bytes());
+        }
+        if !check_mem(ctx, std::mem::size_of::<CowText>()) {
+            return 0;
+        }
+        return ctx.texts.push_cow(CowText::Inline {
+            len: total as u8,
+            buf,
+        });
+    }
     if !precheck_mem(ctx, total) {
         return 0;
     }
@@ -622,7 +1065,9 @@ pub(super) extern "C" fn jit_text_concat(
         .min(limit)
         .min(avail)
         .max(total);
-    let Some(mut out) = try_alloc_string(ctx, alloc_cap) else { return 0; };
+    let Some(mut out) = try_alloc_string(ctx, alloc_cap) else {
+        return 0;
+    };
     if let Some(l) = resolve_str(ctx, left) {
         out.push_str(l);
     }
@@ -637,10 +1082,12 @@ pub(super) extern "C" fn jit_text_concat(
     id
 }
 
-/// Append a UTF-8 literal embedded by the compiler in one machine word.
-/// # Safety
-/// The low `count` bytes in little-endian order must be a complete UTF-8 string.
-pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left: u64, word: u64, count: u8) -> u64 {
+pub(super) unsafe extern "C" fn jit_text_append_word(
+    raw: *mut JitContext,
+    left: u64,
+    word: u64,
+    count: u8,
+) -> u64 {
     let ctx = unsafe { &mut *raw };
     ctx.sync_text_fast();
     let bytes = word.to_le_bytes();
@@ -650,14 +1097,27 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
     };
     let suffix = unsafe { std::str::from_utf8_unchecked(prefix) };
     if left & IMMUTABLE_TEXT_TAGS != 0 {
-        let Some(src_len) = resolve_str(ctx, left).map(str::len) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+        let Some(src_len) = resolve_str(ctx, left).map(str::len) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
         let len = src_len + suffix.len();
-        if len > max_heap_bytes() { ctx.fault = FAULT_INVALID_VALUE; return 0; }
-        let Some(mut text) = try_alloc_string(ctx, len) else { return 0; };
-        let Some(src) = resolve_str(ctx, left) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
+        if len > max_heap_bytes() {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        }
+        let Some(mut text) = try_alloc_string(ctx, len.max(16)) else {
+            return 0;
+        };
+        let Some(src) = resolve_str(ctx, left) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
         text.push_str(src);
         text.push_str(suffix);
-        if !check_mem(ctx, text.capacity()) { return 0; }
+        if !check_mem(ctx, text.capacity()) {
+            return 0;
+        }
         let handle = ctx.texts.len() as u64;
         ctx.texts.push(text);
         if let Some(dst) = ctx.texts.get_mut_unique(handle as usize) {
@@ -669,13 +1129,17 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
         return handle;
     }
     let index = left as usize;
-    let Some(len) = ctx.texts.get(index).map(String::len) else {
+    let Some(len) = ctx.texts.get(index).map(str::len) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
     let new_len = len + suffix.len();
-    if new_len > max_heap_bytes() { ctx.fault = FAULT_INVALID_VALUE; return 0; }
+    if new_len > max_heap_bytes() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
     let avail_budget = available_mem_budget(ctx);
+    ctx.invalidate_text_map_ord(index);
     let (dst, cow_extra) = match ctx.texts.make_mut_checked(index, bytes.len(), avail_budget) {
         Ok(v) => v,
         Err(fault) => {
@@ -683,11 +1147,8 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
             return 0;
         }
     };
-    ctx.string_key_cache[index % super::map::KEY_CACHE_SIZE] = None;
     let capacity = dst.capacity();
     let grow_extra = if capacity - len >= bytes.len() {
-        // The spare allocation holds the full word. Only the literal's valid
-        // prefix becomes part of the string; subsequent appends overwrite the rest.
         unsafe {
             let buffer = dst.as_mut_vec();
             buffer.as_mut_ptr().add(len).cast::<[u8; 8]>().write(bytes);
@@ -703,7 +1164,9 @@ pub(super) unsafe extern "C" fn jit_text_append_word(raw: *mut JitContext, left:
         dst.capacity() - capacity
     };
     let total_extra = cow_extra.saturating_add(grow_extra);
-    if total_extra != 0 && !check_mem(ctx, total_extra) { return 0; }
+    if total_extra != 0 && !check_mem(ctx, total_extra) {
+        return 0;
+    }
     if let Some(dst) = ctx.texts.get_mut_unique(index) {
         ctx.text_fast_handle = left;
         ctx.text_fast_ptr = unsafe { dst.as_mut_vec().as_mut_ptr() };
@@ -730,28 +1193,12 @@ pub(super) extern "C" fn jit_text_slice(
     ) else {
         return 0;
     };
-    let Some(slice_len) = resolve_str(ctx, handle).and_then(|s| s.get(start..end)).map(str::len)
-    else {
+    let valid = resolve_str(ctx, handle).is_some_and(|s| s.get(start..end).is_some());
+    if !valid {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
-    };
-    if !precheck_mem(ctx, slice_len) {
-        return 0;
     }
-    let Some(mut sliced) = try_alloc_string(ctx, slice_len) else {
-        return 0;
-    };
-    let Some(src_slice) = resolve_str(ctx, handle).and_then(|s| s.get(start..end)) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    sliced.push_str(src_slice);
-    if !check_mem(ctx, sliced.capacity()) {
-        return 0;
-    }
-    let id = ctx.texts.len() as u64;
-    ctx.texts.push(sliced);
-    id
+    slice_handle_checked(ctx, handle, start, end).unwrap_or(0)
 }
 
 pub(super) extern "C" fn jit_text_splice(
@@ -822,32 +1269,14 @@ pub(super) extern "C" fn jit_text_truncate(
     let Some(req_len) = parse_index(ctx, len_raw, is_signed) else {
         return 0;
     };
-    let Some(src) = resolve_str(ctx, handle) else {
+    let Some(actual) = resolve_str(ctx, handle).and_then(|s| {
+        let a = req_len.min(s.len());
+        s.get(..a).map(|_| a)
+    }) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    let actual = req_len.min(src.len());
-    if src.get(..actual).is_none() {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    }
-    if !precheck_mem(ctx, actual) {
-        return 0;
-    }
-    let Some(mut prefix) = try_alloc_string(ctx, actual) else {
-        return 0;
-    };
-    let Some(src_prefix) = resolve_str(ctx, handle).and_then(|s| s.get(..actual)) else {
-        ctx.fault = FAULT_INVALID_VALUE;
-        return 0;
-    };
-    prefix.push_str(src_prefix);
-    if !check_mem(ctx, prefix.capacity()) {
-        return 0;
-    }
-    let id = ctx.texts.len() as u64;
-    ctx.texts.push(prefix);
-    id
+    slice_handle_checked(ctx, handle, 0, actual).unwrap_or(0)
 }
 
 pub(super) fn rewind_texts(ctx: &mut JitContext, saved_text_len: usize) {
@@ -865,6 +1294,9 @@ pub(super) fn rewind_texts(ctx: &mut JitContext, saved_text_len: usize) {
     ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
     let freed = ctx.texts.truncate_reclaiming_bytes(saved_text_len);
     ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed);
+    if saved_text_len < ctx.text_map_ords.len() {
+        ctx.text_map_ords.truncate(saved_text_len);
+    }
     for slot in &mut ctx.string_key_cache {
         if let Some((h, _)) = *slot {
             if (h & IMMUTABLE_TEXT_TAGS) == 0 && (h as usize) >= saved_text_len {
@@ -884,7 +1316,6 @@ pub(super) extern "C" fn jit_text_rewind(ctx: *mut JitContext, saved_text_len: u
     rewind_texts(ctx, saved_text_len as usize);
 }
 
-/// `query`: 0 = Contains, 1 = StartsWith, 2 = EndsWith, 3 = Find (writes index to `ctx.wide_tmp[0]`).
 pub(super) extern "C" fn jit_text_query(
     ctx: *mut JitContext,
     handle: u64,

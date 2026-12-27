@@ -1,0 +1,357 @@
+//! Waves 1–6 正交回归测试：
+//! 1. 验证被 `actor` 消息处理器直接引用的 35+ 个本次修改过的标准库模块（含 `http1`、`fs`、`glock` 索引桶路径、
+//!    `ets` 分页 `foldl`/`foldr`/`match_object`、`gb_trees` 16B 位打包 SoA 非 Copy `String` 值列旋转/删除/迭代器、
+//!    `bigint` 多肢 Knuth D 除法、`decimal`、`sets`/`maps`/`lists`/`vec`/`proplists`/`ordsets`/`queue`/`tree`/
+//!    `gen_statem`/`logger`/`rand`/`utTc`/`toml`/`yaml`/`xml`/`template`/`zip`/`csv`/`uri_string`/`term` 等）
+//!    100% 通过 Actor HIR Inline Copy Profile 与 `celc-ownership` 静态所有权校验；
+//! 2. 验证 `> 8` 字段 Actor（`SlimActorHeap`）在跨 `await` 分段内分配临时 `Binary` / `String` / `Term` / `List`
+//!    并返回 `> 4` 槽位纯标量冷 `Enum` 变体时，不会被 `jit_binary_rewind` 误回卷 `ctx.vecs`。
+
+struct ScalarSix {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64
+}
+
+enum ColdOutcome {
+    Fast(u64),
+    Full(ScalarSix)
+}
+
+glock_batch_5(tab: u64, _snap: Vec<Option<Binary>>): Result<glock::Txn<u64>, String> ->
+    writes: Vec<glock::LockWrite> = vec:with_capacity(5),
+    k: u64 = 0,
+    while k < 5 {
+        kb = std::binary::pack_u64(k, false),
+        vb = std::binary::pack_u64(k + 100, false),
+        vec:push(writes, glock::LockWrite { target: glock:table_key(tab, kb), value: Some(vb) }),
+        k += 1
+    },
+    Ok(glock::Txn::Write({5, writes})).
+
+glock_unauth_6(tab: u64, _snap: Vec<Option<Binary>>): Result<glock::Txn<u64>, String> ->
+    writes: Vec<glock::LockWrite> = vec:with_capacity(5),
+    k: u64 = 0,
+    while k < 4 {
+        kb = std::binary::pack_u64(k, false),
+        vec:push(writes, glock::LockWrite { target: glock:table_key(tab, kb), value: Some(<<1>>) }),
+        k += 1
+    },
+    // 第 5 个写入键 (k = 99) 未被锁定，在 nw*nr = 25 > 16 的哈希桶路径上必须被拒绝
+    bad_kb = std::binary::pack_u64(99, false),
+    vec:push(writes, glock::LockWrite { target: glock:table_key(tab, bad_kb), value: Some(<<1>>) }),
+    Ok(glock::Txn::Write({5, writes})).
+
+actor StdlibOrthogonalActor {
+    state {
+        f0: u64 = 1,
+        f1: u64 = 2,
+        f2: u64 = 3,
+        f3: u64 = 4,
+        f4: u64 = 5,
+        f5: u64 = 6,
+        f6: u64 = 7,
+        f7: u64 = 8,
+        f8: u64 = 9,
+        runs: u64 = 0
+    }
+
+    // 编译期全链路校验 std::http1 与 std::fs 在 Actor Inline Copy Profile 及 celc-ownership 下的合法性
+    CheckHttp1AndFsProfile(run_io: bool, sock: u64): Result<u64, String> ->
+        if not run_io ->
+            return Ok(state.f0 + state.f8)
+        end,
+        _ex = fs:exists("tmp_nonexistent")?,
+        _rm = fs:remove_dir_all("tmp_nonexistent")?,
+        _req = http1:recv_request(sock, 4096, 100)?,
+        _resp = http1:recv_response(sock, "GET", 4096, 100)?,
+        _sent = http1:send_response(sock, 200, json:null(), <<79, 75>>, 100)?,
+        return Ok(1)
+    .
+
+    // 跨 await 分段 + 全量修改模块非 Copy 泛型验证 + >4 槽位纯标量冷 Enum 返回
+    RunOrthogonalSuite(seed: u64): Result<ColdOutcome, String> ->
+        // 1. 第一异步分段前分配临时 Binary 与 URI 解析/规范化映射
+        b0 = std::binary::pack_u64(seed + 10, false),
+        u_map = uri_string:parse("https://cel.dev:8443/docs/perf?wave=6#ok"),
+        recomposed = uri_string:recompose(u_map),
+        _norm = uri_string:normalize("HTTP://CEL.DEV/a/b/../c")?,
+        enc_q = uri_string:compose_query(vec_from([{"k", "v 1"}])),
+        dec_q = uri_string:dissect_query(enc_q)?,
+
+        // 触发跨段挂起与恢复（生成 >4 槽位 __cel_async_control_packet 冷枚举分段边界）
+        timer:sleep(1),
+
+        // 2. 恢复后在循环内触发临时 Binary / Term (含 eq & iolist) 操作
+        acc: u64 = std::binary::unpack_u64(b0, false),
+        i: u64 = 0,
+        while i < 4 {
+            tmp_bin = binary:concat(<<13, 10>>, std::binary::pack_u64(i + seed, false))?,
+            acc += len(tmp_bin),
+            t0 = term:empty_tuple(),
+            t1 = term:tuple_push(t0, term:uint(i))?,
+            t_row = term:tuple_push(t1, term:str("ok"))?,
+            if not term:eq(clone(t_row), clone(t_row)) ->
+                return Err("term:eq reflexivity failed")
+            end,
+            case term:at(t_row, 0)? of
+                Some(cell) -> acc += (term:as_uint(cell) ?? 0);
+                None -> acc += 0
+            end,
+            i += 1
+        },
+        io_list = term:push(term:push(term:empty_list(), term:bin(<<65, 66>>))?, term:uint(67))?,
+        if term:iolist_size(clone(io_list))? != 3 orelse len(term:iolist_to_binary(io_list)?) != 3 ->
+            return Err("term iolist mismatch")
+        end,
+
+        // 3. 多肢 BigInt (Knuth Algorithm D m >= 2) 与 Decimal 单趟格式化
+        bi_big_a = bigint:parse("123456789012345678901234567890")?,
+        bi_big_b = bigint:parse("9876543210987654321")?,
+        {bi_big_q, bi_big_r} = bigint:divmod(clone(bi_big_a), clone(bi_big_b))?,
+        bi_reconstructed = bigint:add(bigint:multiply(bi_big_q, bi_big_b), bi_big_r),
+        if bigint:compare(bi_reconstructed, bi_big_a) != 0 ->
+            return Err("multi-limb Knuth D bigint divmod mismatch")
+        end,
+        bi_sum = bigint:add(bigint:from_u64(123456789), bigint:parse("-100")?),
+        bi_s = bigint:format(bi_sum)?,
+        dec1 = decimal:add(decimal:parse("12.34")?, decimal:parse("0.660")?),
+        dec2 = decimal:subtract(dec1, decimal:parse("3.0")?),
+        dec3 = decimal:divide(dec2, decimal:parse("4")?, 2)?,
+        dec_s = decimal:format(dec3)?,
+
+        // 4. 非 Copy (String) 容器与高阶算法全覆盖
+        str_set_a = sets:from_list(vec_from(["alpha", "beta", "delta"])),
+        str_set_b = sets:from_list(vec_from(["beta", "gamma"])),
+        str_inter = sets:intersection(clone(str_set_a), clone(str_set_b)),
+        str_union = sets:union(clone(str_set_a), clone(str_set_b)),
+        str_sub = sets:subtract(str_union, str_set_b),
+        str_filt = sets:filter(str_sub, fn(x: String): bool -> len(x) >= 5 end),
+        str_fold_n = sets:fold(str_filt, 0, fn(n: u64, x: String): u64 -> n + len(x) end),
+
+        m_str1: Map<String, i64> = maps:from_list(vec_from([{"k1", 10}, {"k2", 4}])),
+        m_str2: Map<String, i64> = maps:update(m_str1, "k1", 20)?,
+        m_str2b: Map<String, i64> = maps:update_with(m_str2, "k1", fn(v: i64): i64 -> v + 1 end)?,
+        m_str3: Map<String, i64> = maps:merge_with(
+            m_str2b,
+            maps:from_list(vec_from([{"k1", 4}, {"k3", 7}])),
+            fn(_k: String, lv: i64, rv: i64): i64 -> lv + rv end
+        ),
+        m_it0 = maps:iterator(clone(m_str3)),
+        m_it_cnt: u64 = 0,
+        m_it = m_it0,
+        while true {
+            case maps:next(m_it) of
+                Some({_mk, _mv, next_it}) ->
+                    m_it_cnt += 1,
+                    m_it = next_it;
+                None -> break
+            end
+        },
+        _non_copy_ok = sets:size(str_inter) == 1
+            andalso str_fold_n == 10
+            andalso (maps:get(m_str3, "k1") ?? 0) == 25
+            andalso m_it_cnt == 3,
+
+        // 5. gb_trees 16B 位打包 SoA：测试 u64 及非 Copy String 值列的插入旋转、update、双子节点 delete 与 iterator
+        gt0: gb_trees::Tree<u64, u64> = gb_trees:empty(),
+        gt1 = gb_trees:enter(gt0, 1, 100),
+        gt2 = gb_trees:enter(gt1, 2, 200),
+        gt_sum = (gb_trees:lookup(clone(gt2), 1) ?? 0) + (gb_trees:lookup(gt2, 2) ?? 0),
+
+        gts: gb_trees::Tree<u64, String> = gb_trees:empty(),
+        sk_list: Vec<u64> = vec_from([4, 2, 6, 1, 3, 5, 7]),
+        for sk in sk_list {
+            gts = gb_trees:enter(gts, sk, "val_${sk}")
+        },
+        gts = gb_trees:update(gts, 4, "updated_4"),
+        gts = gb_trees:delete(gts, 4)?,
+        git = gb_trees:iterator(clone(gts)),
+        git_cnt: u64 = 0,
+        while true {
+            case gb_trees:next(git) of
+                Some({_gk, _gv, next_git}) ->
+                    git_cnt += 1,
+                    git = next_git;
+                None -> break
+            end
+        },
+        if gb_trees:size(gts) != 6 orelse git_cnt != 6 ->
+            return Err("gb_trees String value SoA delete/iterator mismatch")
+        end,
+
+        // 6. list / lists / vec / proplists / ordsets / queue / tree 非 Copy String 覆盖
+        xs: list::List<u64> = list:cons(10, list:cons(20, list:cons(30, list:new())?)?)?,
+        vxs: Vec<i64> = vec_from([10, 20, 30]),
+        xs_len = list:length(xs)? + ((lists:sum(vxs) as? u64) ?? 0),
+        kv_list = list:cons({"a", "1"}, list:cons({"b", "2"}, list:cons({"c", "3"}, list:new())?)?)?,
+        if option:is_none(list:keyfind(kv_list, "c")?) ->
+            return Err("list:keyfind String tail failed")
+        end,
+        u_strs = lists:uniq(vec_from(["x", "y", "x", "z"])),
+        d_strs = vec:dedup(vec_from(["x", "y", "x", "z"])),
+        pl_strs = vec_from([{"k1", "v1"}, {"k2", "v2"}, {"k1", "v3"}]),
+        pl_keys = proplists:get_keys(clone(pl_strs)),
+        pl_map = proplists:to_map(pl_strs),
+        os_in_a: Vec<u64> = vec_from([3, 1, 2, 1]),
+        os_in_b: Vec<u64> = vec_from([2, 4]),
+        os_a = ordsets:from_list(os_in_a),
+        os_b = ordsets:from_list(os_in_b),
+        os_u = ordsets:union(os_a, os_b),
+        qs0: queue::Queue<String> = queue:new(),
+        qs1 = queue:push(queue:push(qs0, "hello"), "world"),
+        {qs2, _popped_s} = queue:pop(qs1),
+        qs3 = queue:push(qs2, "!"),
+        q_total = queue:fold(qs3, 0, fn(a: u64, s: String): u64 -> a + len(s) end),
+        tr_leaf = tree:node("mid", tree:new(), tree:new())?,
+        tr_root = tree:node("top", tr_leaf, tree:new())?,
+        tr_cnt = tree:fold(tr_root, 0, fn(a: u64, s: String): u64 -> a + len(s) end)?,
+
+        // 7. glock 哈希桶路径 (nw * nr = 25 > 16) + holders + ets 分页 foldl/foldr/match_object
+        g_pool = glock:new(8)?,
+        g_tab = table:new()?,
+        g_reads: Vec<glock::LockRead> = vec:with_capacity(5),
+        g_keys: Vec<Binary> = vec:with_capacity(5),
+        gi: u64 = 0,
+        while gi < 5 {
+            gkb = std::binary::pack_u64(gi, false),
+            vec:push(g_keys, clone(gkb)),
+            vec:push(g_reads, glock::LockRead { target: glock:table_key(g_tab, gkb), fallback: None }),
+            gi += 1
+        },
+        _holders = glock:holders(clone(g_pool), g_keys)?,
+        g_bad = glock:txn(clone(g_pool), clone(g_reads), fn_ref(glock_unauth_6, g_tab), 1000),
+        if result:is_ok(g_bad) ->
+            _ = table:close(g_tab),
+            _ = glock:close(g_pool),
+            return Err("glock indexed unauthorized write must fail")
+        end,
+        g_written = glock:txn(clone(g_pool), g_reads, fn_ref(glock_batch_5, g_tab), 1000)?,
+        _ = table:close(g_tab)?,
+        _ = glock:close(g_pool)?,
+
+        e_tab = ets:new("set", "u64,u64", 0)?,
+        ei: u64 = 0,
+        while ei < 70 {
+            row_t = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(ei))?, term:uint(ei))?,
+            _ = ets:insert(e_tab, row_t)?,
+            ei += 1
+        },
+        ets_sum_l = ets:foldl(e_tab, 0, fn(a: u64, r: Term): u64 ->
+            case term:at(r, 1) of
+                Ok(Some(v)) -> a + (term:as_uint(v) ?? 0);
+                _ -> a
+            end
+        end)?,
+        ets_sum_r = ets:foldr(e_tab, 0, fn(a: u64, r: Term): u64 ->
+            case term:at(r, 1) of
+                Ok(Some(v)) -> a + (term:as_uint(v) ?? 0);
+                _ -> a
+            end
+        end)?,
+        pat_same = term:tuple_push(term:tuple_push(term:empty_tuple(), term:atom('$0'))?, term:atom('$0'))?,
+        matched_rows = ets:match_object(e_tab, pat_same)?,
+        _ = ets:close(e_tab)?,
+        if g_written != 5 orelse ets_sum_l != 2415 orelse ets_sum_r != 2415 orelse len(matched_rows) != 70 ->
+            return Err("glock or ets multi-page fold/match mismatch")
+        end,
+
+        // 8. gen_statem / logger / rand / utTc / string / csv / toml / yaml / xml / template / zip / re / calendar
+        gsm0: gen_statem::Machine<String, String> = gen_statem:new("idle"),
+        gsm1 = gen_statem:postpone("ev1", gsm0),
+        gsm2 = gen_statem:next_state("active", gsm1),
+        {gsm_ev, _gsm3} = gen_statem:next_event(gsm2),
+        log_line = logger:format_kv(20, "perf", "ok", vec_from([{"k", "v"}])),
+        tp_hdr = logger:traceparent_format("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7", true)?,
+        {_tp_t, _tp_s, tp_sampled} = logger:traceparent_parse(tp_hdr)?,
+        {shuffled, _rng2} = rand:shuffle(vec_from(["a", "b", "c"]), rand:seed(7)),
+        ut_stats = utTc:summarize(vec_from([100, 200, 150]), 450)?,
+        str_joined = string:join(vec_from([string:repeat("a", 2), "b"]), ":"),
+        b_colon = string:byte_at(str_joined, 2),
+
+        s0: sets::Set<u64> = sets:new(),
+        s1 = sets:add_element(s0, 7),
+        os0: Vec<u64> = ordsets:new(),
+        os1 = ordsets:add_element(os0, 7),
+        q0: queue::Queue<u64> = queue:new(),
+        q1 = queue:push(q0, 9),
+        {_q2, _qv} = queue:pop(q1),
+
+        csv_rows = csv:parse(csv:stringify(vec_from([vec_from(["a,\"b\"", "c"]), vec_from(["1", "2"])]))),
+        b64 = base64:decode(base64:encode(<<1, 2, 3>>))?,
+        fn_join = filename:join_list(vec_from(["/var/lib", "cel", "meta.dets"])),
+        tm = toml:parse(toml:stringify(toml:parse("[sec]\nk = \"v\"")?))?,
+        ym = yaml:parse_flat(yaml:stringify_flat(yaml:parse_flat("sec:\n  k: \"v\"")?))?,
+        xm = xml:element_with_attrs("tag", vec_from([{"id", "1&2"}]), xml:escape("a<b")),
+        tp = template:render_strict("hi {{sec.k}}", ym)?,
+        z_bin = zip:create(vec_from([{"a.txt", <<65, 66>>}]))?,
+        z_single = zip:extract_file(clone(z_bin), "a.txt")?,
+        z_out = zip:extract(z_bin)?,
+        pl_v = proplists:get_value(vec_from([{'k', 7}]), 'k', 0),
+        re_pat = re:compile("hi")?,
+        re_ok = re:is_match(clone(tp), "hi")? andalso option:is_some(re:run(tp, re_pat, 0)?),
+        extra_ok = calendar:valid_date(2026, 12, 26)
+            andalso len(calendar:unix_seconds_to_rfc3339(0)) == 20
+            andalso re_ok
+            andalso maps:size(tm) == 1
+            andalso len(xm) > 0
+            andalso len(z_out) == 1
+            andalso option:is_some(z_single)
+            andalso pl_v == 7
+            andalso len(u_strs) == 3
+            andalso len(d_strs) == 3
+            andalso len(pl_keys) == 2
+            andalso maps:size(pl_map) == 2
+            andalso len(os_u) == 4
+            andalso q_total == 6
+            andalso tr_cnt == 6
+            andalso option:is_some(gsm_ev)
+            andalso len(log_line) > 5
+            andalso tp_sampled
+            andalso len(shuffled) == 3
+            andalso ut_stats.count == 3
+            andalso b_colon == 58,
+
+        state.runs += 1,
+        c_val: u64 = if sets:is_element(s1, 7) andalso ordsets:is_element(os1, 7) andalso extra_ok andalso _non_copy_ok ->
+            len(csv_rows) + len(b64) + len(dec_q)
+        ; _ -> 0 end,
+        d_val: u64 = len(bi_s) + len(dec_s) + len(recomposed) + len(fn_join),
+
+        return Ok(ColdOutcome::Full(ScalarSix {
+            a: acc,
+            b: gt_sum,
+            c: xs_len,
+            d: c_val,
+            e: d_val,
+            f: state.runs + state.f0 + state.f8
+        }))
+    .
+}
+
+test_actor_stdlib_profile_and_cold_enum_across_await(): Result<bool, String> ->
+    worker = spawn(StdlibOrthogonalActor),
+    defer { stop(worker, StdlibOrthogonalActor) },
+
+    chk = call(clone(worker), StdlibOrthogonalActor::CheckHttp1AndFsProfile(false, 0))?,
+    _ = test:assert_eq_u64(chk, 10, "http1 & fs actor profile check")?,
+
+    r1 = call(clone(worker), StdlibOrthogonalActor::RunOrthogonalSuite(5))?,
+    r2 = call(clone(worker), StdlibOrthogonalActor::RunOrthogonalSuite(5))?,
+    case {r1, r2} of
+        {ColdOutcome::Full(s1), ColdOutcome::Full(s2)} ->
+            // acc = (5+10) + 4*10 + (0+1+2+3) = 15 + 40 + 6 = 61
+            _ = test:assert_eq_u64(s1.a, 61, "acc after await & binary rewind")?,
+            _ = test:assert_eq_u64(s1.b, 300, "gb_trees sum")?,
+            _ = test:assert_eq_u64(s1.c, 63, "list length + lists sum")?,
+            _ = test:assert_eq_u64(s1.d, 6, "csv + base64 + query len")?,
+            _ = test:assert_true(s1.e > 50, "formatted string lengths")?,
+            _ = test:assert_eq_u64(s1.f, 11, "first run state counter")?,
+            _ = test:assert_eq_u64(s2.f, 12, "second run SlimActorHeap state persisted")?,
+            Ok(true);
+        _ ->
+            Err("expected ColdOutcome::Full on both actor calls")
+    end.

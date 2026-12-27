@@ -464,9 +464,12 @@ impl Owner{
   let id=self.directory.alloc_id().ok_or_else(||Error::Actor(invalid("scheduled actor identity exhausted")))?;
   core.track_events(id,Arc::clone(&self.events));
   let mailbox_quota=core.mailbox_quota();
+  let init_obs_name=core.observer_name();
+  let init_obs_ver=core.code_image().version;
   core.track_output(self.env.local.get().cloned());
   Ok(Arc::new_cyclic(|weak|ScheduledActor{id,owner:self.this.clone(),this:weak.clone(),env:Arc::clone(&self.env),
    mailbox_quota,direct_inbox:crate::mpsc_inbox::MpscInbox::new(0),flat_recycle:crate::cranelift_jit::flat_msg::FlatRecycle::new(),direct_refs:std::sync::OnceLock::new(),last_direct_ref_bytes:AtomicUsize::new(0),direct_read_token:std::sync::atomic::AtomicU64::new(0),direct_read_ready:std::sync::atomic::AtomicU8::new(DIRECT_READ_WAIT),cancel_pending:AtomicBool::new(false),scheduled_atomic:AtomicBool::new(false),closed_atomic:AtomicBool::new(false),has_lifecycle:AtomicBool::new(false),has_pg:AtomicBool::new(false),used_io:AtomicBool::new(false),suspended:AtomicBool::new(false),traced:AtomicBool::new(false),published_to_directory:AtomicBool::new(false),
+   obs_name:init_obs_name,obs_version:std::sync::atomic::AtomicU64::new(init_obs_ver),obs_peak_memory_bytes:AtomicUsize::new(0),obs_fuel_used:std::sync::atomic::AtomicU64::new(0),obs_steps:std::sync::atomic::AtomicU64::new(0),obs_max_depth:AtomicUsize::new(0),
    state:CachePadded(Mutex::new(State{core,deferred_host:None,owns_resources:false,flat_pending:Default::default(),process_dict:None,cached_table:None,cached_direct_tcp:None,owned_direct_sockets:None,op_cache:None,staged_batch:None,scheduled:false,wait:None,direct_receive:None,direct_tcp_read:None,last_direct_ref:None,effect:None,partial_write:None,closed:false,stopping:false,exit:None,ready:true,exit_context:None})),actor_type,fail_stop,isolated}))
  }
  pub(crate) fn spawn_managed(&self,plan:Arc<Plan>,image:Arc<CodeImage>,capacity:usize,fail_stop:bool,isolated:bool)->Result<Arc<ScheduledActor>,Error>{
@@ -936,23 +939,26 @@ fn tcp_opt_binary_result_shape()->Arc<celc_mir::sum_layout::ValueShape>{
   Box::new(celc_mir::sum_layout::ValueShape::HeapText),
  ))))
 }
-fn direct_mode_ok_value(mode:&cel_net::sockets::DirectReadMode,opt:Option<Vec<u8>>)->Value{
+fn direct_mode_ok_reply(mode:&cel_net::sockets::DirectReadMode,opt:Option<Vec<u8>>)->crate::cranelift_jit::fiber::FiberIoReply{
  match mode{
   cel_net::sockets::DirectReadMode::Exact=>{
    let bytes=opt.unwrap_or_default();
-   Value::Ok(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes))))
+   crate::cranelift_jit::fiber::FiberIoReply::DirectBytesRes(Ok(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))
   }
   cel_net::sockets::DirectReadMode::Line|cel_net::sockets::DirectReadMode::Until(_)=>{
-   let inner=match opt{
-    Some(bytes)=>Value::Some(Box::new(Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(bytes)))),
-    None=>Value::None,
-   };
-   Value::Ok(Box::new(inner))
+   crate::cranelift_jit::fiber::FiberIoReply::DirectOptBytes(Ok(opt.map(celc_mir::sum_layout::SharedBytes::from_vec)))
   }
  }
 }
-fn direct_mode_err_value(err:std::io::Error)->Value{
- Value::Err(Box::new(Value::Text(err.to_string().chars().take(1024).collect())))
+fn direct_mode_err_msg(err:std::io::Error)->String{
+ err.to_string().chars().take(1024).collect()
+}
+fn direct_mode_err_reply(mode:&cel_net::sockets::DirectReadMode,err:std::io::Error)->crate::cranelift_jit::fiber::FiberIoReply{
+ let msg=direct_mode_err_msg(err);
+ match mode{
+  cel_net::sockets::DirectReadMode::Exact=>crate::cranelift_jit::fiber::FiberIoReply::DirectBytesRes(Err(msg)),
+  cel_net::sockets::DirectReadMode::Line|cel_net::sockets::DirectReadMode::Until(_)=>crate::cranelift_jit::fiber::FiberIoReply::DirectOptBytes(Err(msg)),
+ }
 }
 struct DirectTcpModeWait{
  direct:Arc<cel_net::sockets::DirectTcp>,
@@ -1026,7 +1032,7 @@ struct DirectTcpReadWait{
  kind:DirectTcpReadKind,
 }
 #[allow(clippy::box_collection)]
-struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,owned_direct_sockets:Option<Box<Vec<u64>>>,op_cache:Option<Box<InlineOpCache>>,staged_batch:Option<Box<StagedDirectBatch>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<DirectTcpReadWait>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
+struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,owned_direct_sockets:Option<Box<Vec<u64>>>,op_cache:Option<Box<InlineOpCache>>,staged_batch:Option<Box<StagedDirectBatch>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<Box<DirectTcpReadWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 fn adaptive_shards() -> usize {
  let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
  if cores <= 1 { 1 } else { cores.saturating_mul(2).next_power_of_two().clamp(2, 256) }
@@ -1193,9 +1199,18 @@ pub struct ScheduledActor{
  suspended:AtomicBool,
  traced:AtomicBool,
  published_to_directory:AtomicBool,
+ pub(crate) obs_name:Arc<str>,
+ pub(crate) obs_version:std::sync::atomic::AtomicU64,
+ pub(crate) obs_peak_memory_bytes:AtomicUsize,
+ pub(crate) obs_fuel_used:std::sync::atomic::AtomicU64,
+ pub(crate) obs_steps:std::sync::atomic::AtomicU64,
+ pub(crate) obs_max_depth:AtomicUsize,
+ pub(crate) actor_type:u128,
+ fail_stop:bool,
+ isolated:bool,
  state:CachePadded<Mutex<State>>,
- pub(crate) actor_type:u128,fail_stop:bool,isolated:bool,
 }
+const _: () = assert!(std::mem::size_of::<ScheduledActor>() <= 1024);
 #[doc(hidden)]
 pub struct LocalCall{
  invocation:crate::async_actor::LocalInvocation,cancel:Arc<AtomicBool>,actor:Weak<ScheduledActor>,
@@ -1331,6 +1346,17 @@ impl ScheduledActor{
   ((domain&0xFFFF_FFFF)<<32)|(self.id&0xFFFF_FFFF)
  }
  pub fn snapshot(&self)->(u64,WireValue){let mut state=lock(&self.state);state.core.flush_hot_state();state.core.snapshot()}
+ #[inline]
+ fn sync_obs_telemetry(&self,core:&Actor){
+  let st=core.statistics();
+  self.obs_peak_memory_bytes.store(st.peak_memory_bytes,Ordering::Relaxed);
+  self.obs_fuel_used.store(st.fuel_used,Ordering::Relaxed);
+  self.obs_steps.store(st.steps,Ordering::Relaxed);
+  self.obs_max_depth.store(st.max_depth,Ordering::Relaxed);
+  self.obs_version.store(core.code_image().version,Ordering::Relaxed);
+ }
+ #[cfg(test)]
+ pub(crate) fn with_locked_state_for_observer_test<R>(&self,f:impl FnOnce()->R)->R{let _g=lock(&self.state);f()}
  pub fn pending(&self)->usize{
   if self.closed_atomic.load(Ordering::Acquire){return 0;}
   if let Some(quota)=&self.mailbox_quota{return quota.count();}
@@ -1421,6 +1447,7 @@ impl ScheduledActor{
        {
         if let Ok(_res)=quota.reserve_values(&arguments){
          if let Some(invocation)=state.core.try_inline_scalar_wire_reply(handler,&arguments,defaults){
+          self.sync_obs_telemetry(&state.core);
           self.env.trace.record(self.id,"admit",Some(handler));
           self.env.trace.record(self.id,"complete",Some(handler));
           return Ok(Call{invocation,cancel:None,actor:Weak::new(),isolated:self.isolated,scope:None,control:false});
@@ -1428,6 +1455,7 @@ impl ScheduledActor{
          if state.core.is_sync_local_handler(handler){
           match state.core.try_inline_local_sync_wire_reply(handler,&arguments,defaults,4096,None){
            Ok(Some((invocation,failed,yielded)))=>{
+            self.sync_obs_telemetry(&state.core);
             self.env.trace.record(self.id,"admit",Some(handler));
             if failed{self.close_failed_turn(&mut state);}
             let (cancel,actor)=if yielded{
@@ -1516,12 +1544,14 @@ impl ScheduledActor{
      &&unsafe{self.direct_inbox.is_empty_consumer()}
     {
      if let Some((reply,_))=state.core.try_inline_scalar_reply(handler,&arguments,defaults){
+      self.sync_obs_telemetry(&state.core);
       self.env.trace.record(self.id,"admit",Some(handler));
       self.env.trace.record(self.id,"complete",Some(handler));
       return Ok(Some(reply));
      }
      if state.core.is_sync_local_handler(handler){
       if let Ok(crate::async_actor::SyncLocalOutcome::Completed(res))=state.core.try_run_local_sync_with_host(handler,&arguments,defaults,4096,None){
+       self.sync_obs_telemetry(&state.core);
        self.env.trace.record(self.id,"admit",Some(handler));
        if res.is_err(){self.close_failed_turn(&mut state);}
        else{self.env.trace.record(self.id,"complete",Some(handler));}
@@ -2083,6 +2113,7 @@ impl ScheduledActor{
   if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){
    match state.core.try_run_local_sync(handler,arguments.values(),options,256)?{
     crate::async_actor::SyncLocalOutcome::Completed(res)=>{
+     self.sync_obs_telemetry(&state.core);
      if res.is_err(){self.close_failed_turn(&mut state);}
      return Ok(LocalRequestResult::Completed(res));
     }
@@ -2129,6 +2160,7 @@ impl ScheduledActor{
   if state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none(){
    match state.core.try_run_local_sync(handler,arguments.values(),options,256)?{
     crate::async_actor::SyncLocalOutcome::Completed(res)=>{
+     self.sync_obs_telemetry(&state.core);
      if res.is_err(){self.close_failed_turn(&mut state);}
      return Ok(LocalRequestResult::Completed(res));
     }
@@ -2674,12 +2706,12 @@ impl ScheduledActor{
          cel_net::sockets::DirectReadArmWith::Armed=>{
           let direct=Arc::clone(&state.cached_direct_tcp.as_ref().unwrap().1);
           self.mark_used_io();
-          state.direct_tcp_read=Some(DirectTcpReadWait{
+          state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
            await_ticket:request.ticket,
            handle,
            deadline:armed_deadline,
            kind:DirectTcpReadKind::Raw{direct,limit},
-          });
+          }));
           return Ok(());
          }
          cel_net::sockets::DirectReadArmWith::Fallback=>{
@@ -2727,33 +2759,33 @@ impl ScheduledActor{
         cel_net::sockets::DirectModeReadArm::Complete(opt)=>{
          self.clear_direct_read_ticket();
          self.mark_used_io();
-         return state.core.resume(request.ticket,Some(direct_mode_ok_value(&mode,opt))).map_err(|e|crate::async_actor::fault(&e));
+         return state.core.resume_direct_io_reply(request.ticket,direct_mode_ok_reply(&mode,opt)).map_err(|e|crate::async_actor::fault(&e));
         }
         cel_net::sockets::DirectModeReadArm::Armed=>{
          self.mark_used_io();
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle,
           deadline:Some(deadline),
           kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{direct,mode,limit,bytes})),
-         });
+         }));
          return Ok(());
         }
         cel_net::sockets::DirectModeReadArm::More=>{
          self.mark_used_io();
          self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle,
           deadline:Some(deadline),
           kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{direct,mode,limit,bytes})),
-         });
+         }));
          return Ok(());
         }
         cel_net::sockets::DirectModeReadArm::Err(err)=>{
          self.clear_direct_read_ticket();
          self.mark_used_io();
-         return state.core.resume(request.ticket,Some(direct_mode_err_value(err))).map_err(|e|crate::async_actor::fault(&e));
+         return state.core.resume_direct_io_reply(request.ticket,direct_mode_err_reply(&mode,err)).map_err(|e|crate::async_actor::fault(&e));
         }
         cel_net::sockets::DirectModeReadArm::Fallback=>{
          self.clear_direct_read_ticket();
@@ -2815,12 +2847,12 @@ impl ScheduledActor{
         cel_net::sockets::DirectWriteArm::Armed{written}=>{
          let direct=Arc::clone(&state.cached_direct_tcp.as_ref().unwrap().1);
          self.mark_used_io();
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle,
           deadline:armed_deadline,
           kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{direct,bytes:bytes.clone(),offset:written,max_bytes})),
-         });
+         }));
          return Ok(());
         }
         cel_net::sockets::DirectWriteArm::More{written}=>{
@@ -2830,12 +2862,12 @@ impl ScheduledActor{
          self.mark_used_io();
          self.arm_direct_read_ticket(write_ticket);
          self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle,
           deadline,
           kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{direct,bytes:bytes.clone(),offset:written,max_bytes})),
-         });
+         }));
          return Ok(());
         }
         cel_net::sockets::DirectWriteArm::Fallback{written}=>{
@@ -2954,7 +2986,7 @@ impl ScheduledActor{
       if let Some(listener)=io.lookup_direct_listener(handle){
        if observes_shutdown&&self.env.process.requested(){
         self.mark_used_io();
-        return state.core.resume(request.ticket,Some(Value::Err(Box::new(Value::Text("service is shutting down".into()))))).map_err(|e|crate::async_actor::fault(&e));
+        return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err("service is shutting down".into()))).map_err(|e|crate::async_actor::fault(&e));
        }
        let control_turn=state.core.current_options().and_then(|options|options.shared).is_some_and(|budget|budget.is_control());
        let service_accept=observes_shutdown&&control_turn;
@@ -2976,24 +3008,24 @@ impl ScheduledActor{
           let (new_handle,new_direct)=io.register_direct_accepted(stream,slot,&actor_arc,state.core.current_options());
           Self::push_owned_direct_socket_in(state,new_handle);
           state.cached_direct_tcp=Some((new_handle,new_direct));
-          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Ok(new_handle))).map_err(|e|crate::async_actor::fault(&e));
          }
          return Err(Fault::Cancelled);
         }
         cel_net::sockets::DirectAcceptArm::Armed=>{
          self.mark_used_io();
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle,
           deadline,
           kind:DirectTcpReadKind::Accept(Box::new(DirectTcpAcceptWait{listener,observes_shutdown})),
-         });
+         }));
          return Ok(());
         }
         cel_net::sockets::DirectAcceptArm::Err(err)=>{
          self.clear_direct_read_ticket();
          self.mark_used_io();
-         return state.core.resume(request.ticket,Some(direct_mode_err_value(err))).map_err(|e|crate::async_actor::fault(&e));
+         return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err(direct_mode_err_msg(err)))).map_err(|e|crate::async_actor::fault(&e));
         }
         cel_net::sockets::DirectAcceptArm::Fallback=>{
          self.clear_direct_read_ticket();
@@ -3023,25 +3055,25 @@ impl ScheduledActor{
           io.finish_direct_connect_owner(new_handle,&actor_arc,state.core.current_options());
           Self::push_owned_direct_socket_in(state,new_handle);
           state.cached_direct_tcp=Some((new_handle,direct));
-          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Ok(new_handle))).map_err(|e|crate::async_actor::fault(&e));
          }
          io.abort_direct_connect(new_handle,&direct);
          return Err(Fault::Cancelled);
         }
         Ok(crate::std_io::DirectConnectStart::Armed(new_handle,direct))=>{
          self.mark_used_io();
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle:new_handle,
           deadline:Some(deadline),
           kind:DirectTcpReadKind::Connect(direct),
-         });
+         }));
          return Ok(());
         }
         Err(err)=>{
          self.clear_direct_read_ticket();
          self.mark_used_io();
-         return state.core.resume(request.ticket,Some(direct_mode_err_value(err))).map_err(|e|crate::async_actor::fault(&e));
+         return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err(direct_mode_err_msg(err)))).map_err(|e|crate::async_actor::fault(&e));
         }
        }
       }
@@ -3075,25 +3107,25 @@ impl ScheduledActor{
           io.finish_direct_connect_owner(new_handle,&actor_arc,state.core.current_options());
           Self::push_owned_direct_socket_in(state,new_handle);
           state.cached_direct_tcp=Some((new_handle,direct));
-          return state.core.resume(request.ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))).map_err(|e|crate::async_actor::fault(&e));
+          return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Ok(new_handle))).map_err(|e|crate::async_actor::fault(&e));
          }
          io.abort_direct_connect(new_handle,&direct);
          return Err(Fault::Cancelled);
         }
         Ok(crate::std_io::DirectConnectStart::Armed(new_handle,direct))=>{
          self.mark_used_io();
-         state.direct_tcp_read=Some(DirectTcpReadWait{
+         state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
           await_ticket:request.ticket,
           handle:new_handle,
           deadline:Some(deadline),
           kind:DirectTcpReadKind::Connect(direct),
-         });
+         }));
          return Ok(());
         }
         Err(err)=>{
          self.clear_direct_read_ticket();
          self.mark_used_io();
-         return state.core.resume(request.ticket,Some(direct_mode_err_value(err))).map_err(|e|crate::async_actor::fault(&e));
+         return state.core.resume_direct_io_reply(request.ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err(direct_mode_err_msg(err)))).map_err(|e|crate::async_actor::fault(&e));
         }
        }
       }
@@ -3198,12 +3230,12 @@ impl ScheduledActor{
            }
            cel_net::sockets::DirectUdpRecvArm::Armed=>{
             self.mark_used_io();
-            state.direct_tcp_read=Some(DirectTcpReadWait{
+            state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
              await_ticket:request.ticket,
              handle:*handle,
              deadline:armed_deadline,
              kind:DirectTcpReadKind::UdpRecv(Box::new(DirectUdpRecvWait{udp,limit,requested:*requested})),
-            });
+            }));
             return Ok(());
            }
            cel_net::sockets::DirectUdpRecvArm::Fallback=>{
@@ -3290,12 +3322,12 @@ impl ScheduledActor{
          }
          cel_net::sockets::DirectFdArm::Armed=>{
           self.mark_used_io();
-          state.direct_tcp_read=Some(DirectTcpReadWait{
+          state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
            await_ticket:request.ticket,
            handle:*handle,
            deadline:armed_deadline,
            kind:DirectTcpReadKind::WsRecv(Box::new(DirectWsRecvWait{session})),
-          });
+          }));
           return Ok(());
          }
          cel_net::sockets::DirectFdArm::Fallback=>{
@@ -3373,12 +3405,12 @@ impl ScheduledActor{
       }
       crate::std_io::ProtocolInlineOutcome::Parked(slot)=>{
        self.mark_used_io();
-       state.direct_tcp_read=Some(DirectTcpReadWait{
+       state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
         await_ticket:request.ticket,
         handle:0,
         deadline,
         kind:DirectTcpReadKind::Protocol(slot),
-       });
+       }));
        return Ok(());
       }
       crate::std_io::ProtocolInlineOutcome::Fallback=>{
@@ -3467,7 +3499,7 @@ impl ScheduledActor{
   if state.direct_tcp_read.is_some(){
    let ready=self.direct_read_ready.load(Ordering::Acquire);
    if ready==DIRECT_READ_WAIT{return false;}
-   let slot=state.direct_tcp_read.take().unwrap();
+   let slot=*state.direct_tcp_read.take().unwrap();
    self.clear_direct_read_ticket();
    match slot.kind{
     DirectTcpReadKind::Raw{direct,limit}=>{
@@ -3501,7 +3533,7 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectReadArmWith::Armed=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Raw{direct,limit},..slot});
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{kind:DirectTcpReadKind::Raw{direct,limit},..slot}));
         return false;
        }
        cel_net::sockets::DirectReadArmWith::Fallback=>{
@@ -3541,7 +3573,7 @@ impl ScheduledActor{
       ){
        cel_net::sockets::DirectModeReadArm::Complete(opt)=>{
         self.clear_direct_read_ticket();
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_ok_value(&mode,opt))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,direct_mode_ok_reply(&mode,opt)){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3553,17 +3585,17 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectModeReadArm::Armed=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{direct,mode,limit,bytes})),..slot});
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{direct,mode,limit,bytes})),..slot}));
         return false;
        }
        cel_net::sockets::DirectModeReadArm::More=>{
         self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
-        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{direct,mode,limit,bytes})),..slot});
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{kind:DirectTcpReadKind::Mode(Box::new(DirectTcpModeWait{direct,mode,limit,bytes})),..slot}));
         return false;
        }
        cel_net::sockets::DirectModeReadArm::Err(err)=>{
         self.clear_direct_read_ticket();
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,direct_mode_err_reply(&mode,err)){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3582,7 +3614,7 @@ impl ScheduledActor{
      if !bytes.is_empty(){
       direct.poison_and_close_write();
       let err=std::io::Error::new(std::io::ErrorKind::BrokenPipe,"socket closed");
-      if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
+      if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,direct_mode_err_reply(&mode,err)){
        let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
         crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
         crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3639,7 +3671,7 @@ impl ScheduledActor{
       ){
        cel_net::sockets::DirectWriteArm::Complete(written)=>{
         if ticket_armed{self.clear_direct_read_ticket();}
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::U64(written))))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Ok(written))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3651,19 +3683,19 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectWriteArm::Armed{written}=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
          kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{direct,bytes,offset:written,max_bytes})),
          ..slot
-        });
+        }));
         return false;
        }
        cel_net::sockets::DirectWriteArm::More{written}=>{
         if !ticket_armed{self.arm_direct_read_ticket(ticket);}
         self.direct_read_ready.store(DIRECT_READ_READABLE,Ordering::Release);
-        state.direct_tcp_read=Some(DirectTcpReadWait{
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
          kind:DirectTcpReadKind::Write(Box::new(DirectTcpWriteWait{direct,bytes,offset:written,max_bytes})),
          ..slot
-        });
+        }));
         return false;
        }
        cel_net::sockets::DirectWriteArm::Fallback{written}=>{
@@ -3708,7 +3740,7 @@ impl ScheduledActor{
          io.finish_direct_connect_owner(slot.handle,&actor_arc,state.core.current_options());
          Self::push_owned_direct_socket_in(state,slot.handle);
          state.cached_direct_tcp=Some((slot.handle,direct));
-         if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::U64(slot.handle))))){
+         if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Ok(slot.handle))){
           Self::remove_owned_direct_socket_in(state,slot.handle);
           if state.cached_direct_tcp.as_ref().is_some_and(|(h,_)|*h==slot.handle){state.cached_direct_tcp=None;}
           let _=io.try_direct_close(slot.handle);
@@ -3727,13 +3759,13 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectConnectResume::Armed=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Connect(direct),..slot});
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{kind:DirectTcpReadKind::Connect(direct),..slot}));
         return false;
        }
        cel_net::sockets::DirectConnectResume::Err(err)=>{
         self.clear_direct_read_ticket();
         io.abort_direct_connect(slot.handle,&direct);
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err(direct_mode_err_msg(err)))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3748,7 +3780,7 @@ impl ScheduledActor{
      }
      io.abort_direct_connect(slot.handle,&direct);
      let err=std::io::Error::new(std::io::ErrorKind::Interrupted,"socket closed or operation cancelled");
-     if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
+     if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err(direct_mode_err_msg(err)))){
       let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
        crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
        crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3766,7 +3798,7 @@ impl ScheduledActor{
       return true;
      }
      if observes_shutdown&&self.env.process.requested(){
-      if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Err(Box::new(Value::Text("service is shutting down".into()))))){
+      if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err("service is shutting down".into()))){
        let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
         crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
         crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3787,7 +3819,7 @@ impl ScheduledActor{
          let (new_handle,new_direct)=io.register_direct_accepted(stream,s_slot,&actor_arc,state.core.current_options());
          Self::push_owned_direct_socket_in(state,new_handle);
          state.cached_direct_tcp=Some((new_handle,new_direct));
-         if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Ok(crate::box_value(Value::U64(new_handle))))){
+         if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Ok(new_handle))){
           Self::remove_owned_direct_socket_in(state,new_handle);
           if state.cached_direct_tcp.as_ref().is_some_and(|(h,_)|*h==new_handle){state.cached_direct_tcp=None;}
           let _=io.try_direct_close(new_handle);
@@ -3805,12 +3837,12 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectAcceptArm::Armed=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{kind:DirectTcpReadKind::Accept(Box::new(DirectTcpAcceptWait{listener,observes_shutdown})),..slot});
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{kind:DirectTcpReadKind::Accept(Box::new(DirectTcpAcceptWait{listener,observes_shutdown})),..slot}));
         return false;
        }
        cel_net::sockets::DirectAcceptArm::Err(err)=>{
         self.clear_direct_read_ticket();
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(direct_mode_err_value(err))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectU64(Err(direct_mode_err_msg(err)))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3880,12 +3912,12 @@ impl ScheduledActor{
       ){
        cel_net::sockets::DirectUdpRecvArm::Immediate{from,bytes}=>{
         if ticket_armed{self.clear_direct_read_ticket();}
-        let val=Value::Ok(Box::new(Value::Record(vec![
-         Value::Text(from.ip().to_string()),
-         Value::U64(from.port().into()),
-         Value::Bytes(bytes),
-        ])));
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){
+        let rep=crate::cranelift_jit::fiber::FiberIoReply::DirectUdpPacket(Ok((
+         from.ip().to_string(),
+         from.port().into(),
+         bytes,
+        )));
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,rep){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3898,7 +3930,7 @@ impl ScheduledActor{
        }
        cel_net::sockets::DirectUdpRecvArm::Err(msg)=>{
         if ticket_armed{self.clear_direct_read_ticket();}
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Err(Box::new(Value::Text(msg))))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectUdpPacket(Err(msg))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3910,10 +3942,10 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectUdpRecvArm::Armed=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
          kind:DirectTcpReadKind::UdpRecv(Box::new(DirectUdpRecvWait{udp,limit,requested})),
          ..slot
-        });
+        }));
         return false;
        }
        cel_net::sockets::DirectUdpRecvArm::Fallback=>{
@@ -3954,11 +3986,11 @@ impl ScheduledActor{
         if opcode==8{
          if let Some(io)=self.env.io.as_ref(){io.close_protocol_handle(slot.handle,"ws",self.id);}
         }
-        let val=Value::Ok(Box::new(Value::Vector{
-         elements:vec![Value::Bytes(vec![opcode].into()),Value::Bytes(body)].into(),
-         capacity:2,
-        }));
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(val)){
+        let rep=crate::cranelift_jit::fiber::FiberIoReply::DirectVecBytes(Ok(vec![
+         vec![opcode].into(),
+         body,
+        ]));
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,rep){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3972,7 +4004,7 @@ impl ScheduledActor{
        cel_net::sockets::DirectFdArm::Immediate(Err(msg))=>{
         if ticket_armed{self.clear_direct_read_ticket();}
         if let Some(io)=self.env.io.as_ref(){io.close_protocol_handle(slot.handle,"ws",self.id);}
-        if let Err(error)=state.core.resume(slot.await_ticket,Some(Value::Err(Box::new(Value::Text(msg))))){
+        if let Err(error)=state.core.resume_direct_io_reply(slot.await_ticket,crate::cranelift_jit::fiber::FiberIoReply::DirectVecBytes(Err(msg))){
          let fault=match error{crate::owned_async::Error::Cancelled=>Fault::Cancelled,
           crate::owned_async::Error::DeadlineExceeded=>Fault::DeadlineExceeded,
           crate::owned_async::Error::DepthExceeded=>Fault::DepthExceeded,
@@ -3984,10 +4016,10 @@ impl ScheduledActor{
         return true;
        }
        cel_net::sockets::DirectFdArm::Armed=>{
-        state.direct_tcp_read=Some(DirectTcpReadWait{
+        state.direct_tcp_read=Some(Box::new(DirectTcpReadWait{
          kind:DirectTcpReadKind::WsRecv(Box::new(DirectWsRecvWait{session})),
          ..slot
-        });
+        }));
         return false;
        }
        cel_net::sockets::DirectFdArm::Fallback=>{
@@ -5185,6 +5217,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
    };
    match state.core.try_run_local_sync(handler,args.as_slice(),call_opts,256)?{
     crate::async_actor::SyncLocalOutcome::Completed(res)=>{
+     target.sync_obs_telemetry(&state.core);
      if res.is_err(){target.close_failed_turn(&mut state);}
      return match res{
       Ok(val)=>Ok(InlineOpOutcome::Done(val)),
@@ -5920,7 +5953,7 @@ impl ScheduledActor{
    if let Some(next)=handoff{next.enqueue_or_drop();}
    return Err(());
   }
-  state.core.finish_hot_state(false);
+  state.core.finish_scheduled_hot_state(false);
   state.scheduled=false;
   self.scheduled_atomic.swap(false,Ordering::SeqCst);
   if (!unsafe{self.direct_inbox.is_empty_consumer()}||self.cancel_pending.load(Ordering::Acquire))
@@ -5955,7 +5988,14 @@ impl ScheduledActor{
    if rearm{state.scheduled=true;}
    return (rearm,false,None);
   }
+  self.sync_obs_telemetry(&state.core);
   if !self.consume(state){
+   let st=state.core.statistics();
+   self.obs_peak_memory_bytes.store(st.peak_memory_bytes,Ordering::Relaxed);
+   self.obs_fuel_used.store(st.fuel_used,Ordering::Relaxed);
+   self.obs_steps.store(st.steps,Ordering::Relaxed);
+   self.obs_max_depth.store(st.max_depth,Ordering::Relaxed);
+   self.obs_version.store(state.core.code_image().version,Ordering::Relaxed);
    state.scheduled=false;
    self.scheduled_atomic.swap(false,Ordering::SeqCst);
    // A direct reply or lock-free I/O readiness edge can arrive between consume() and clearing the token.
@@ -6201,7 +6241,7 @@ impl ScheduledActor{
       if let Some(ctx)=&send_ctx{
        if let Some(pending)=ctx.pending_direct_tcp_read.borrow_mut().take(){
         self.mark_used_io();
-        state.direct_tcp_read=Some(pending);
+        state.direct_tcp_read=Some(Box::new(pending));
         if ctx.created_resources.get(){state.owns_resources=true;}
         if let Some(last)=ctx.take_last_ref(){state.last_direct_ref=Some(last);}
         state.process_dict=ctx.take_process_dict();
@@ -6249,7 +6289,7 @@ impl ScheduledActor{
   let inbox_empty=unsafe{self.direct_inbox.is_empty_consumer()};
   if popped_direct>0||inbox_empty{unsafe{self.direct_inbox.note_popped_unbounded(popped_direct,inbox_empty);}}
   let again=state.wait.is_none()&&state.direct_receive.is_none()&&state.direct_tcp_read.is_none()&&(state.core.pending()>0||!inbox_empty);
-  state.core.finish_hot_state(again);
+  state.core.finish_scheduled_hot_state(again);
   if self.close_failed_turn(state){return (false,true,None);}
   let mut handoff=None;
   if !again{

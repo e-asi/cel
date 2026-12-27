@@ -73,7 +73,7 @@ impl State{
   if let Expr::Call{callee,arguments}=e{
    if let Expr::Variable(name)=callee.as_ref(){
     if let Some(value)=self.sequence_pattern_expr(name,arguments,locals,expected)?{return Ok(Some(value));}
-    if matches!(name.as_str(), "__cel_codec_to_json" | "__cel_codec_to_term" | "__cel_codec_uct_encode") {
+    if matches!(name.as_str(), "__cel_codec_to_json" | "__cel_codec_to_term" | "__cel_codec_uct_encode" | "__cel_codec_iolist_size" | "__cel_codec_iolist_to_binary") {
      let [arg] = arguments.as_slice() else { return fail("codec encode expects 1 argument"); };
      let value = self.expr(arg, locals, None)?;
      let ty = self.infer(&value, locals).and_then(|n| concrete(&n).ok())
@@ -81,6 +81,18 @@ impl State{
      return Ok(Some(Expr::Typed {
       ty,
       expression: Box::new(Expr::Call { callee: callee.clone(), arguments: vec![value] }),
+     }));
+    }
+    if name == "__cel_codec_term_eq" {
+     let [lhs, rhs] = arguments.as_slice() else { return fail("term_eq expects 2 arguments"); };
+     let lv = self.expr(lhs, locals, None)?;
+     let ty_name = self.infer(&lv, locals)
+      .ok_or_else(|| Error("term_eq requires a concrete Term argument type".into()))?;
+     let ty = concrete(&ty_name).map_err(|e| Error(e.0))?;
+     let rv = self.expr(rhs, locals, Some(&ty_name))?;
+     return Ok(Some(Expr::Typed {
+      ty,
+      expression: Box::new(Expr::Call { callee: callee.clone(), arguments: vec![lv, rv] }),
      }));
     }
     if matches!(name.as_str(), "__cel_codec_uct_decode" | "__cel_codec_uct_decode_default") {

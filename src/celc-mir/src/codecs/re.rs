@@ -211,20 +211,121 @@ fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result
     Ok(out)
 }
 
+struct IdTable {
+    by_id: Vec<regex::Regex>,
+    by_pat: HashMap<String, u64, FastBuildHasher>,
+}
+
+fn id_table() -> &'static RwLock<IdTable> {
+    static TABLE: OnceLock<RwLock<IdTable>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        RwLock::new(IdTable {
+            by_id: Vec::new(),
+            by_pat: HashMap::with_hasher(FastBuildHasher::default()),
+        })
+    })
+}
+
+thread_local! {
+    static TLS_ID_SLOTS: RefCell<Vec<Option<regex::Regex>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Compile and register a pattern, returning a 1-based O(1) `cache_id` (0 if the ID table is full,
+/// in which case execution falls back seamlessly to `with_compiled(&pattern)`).
+pub fn compile_id(pattern: &str) -> Result<u64> {
+    let re = with_compiled(pattern, |r| r.clone())?;
+    {
+        let rguard = id_table().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = rguard.by_pat.get(pattern) {
+            return Ok(id);
+        }
+        if rguard.by_id.len() >= GLOBAL_TOTAL_CAP {
+            return Ok(0);
+        }
+    }
+    let mut wguard = id_table().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&id) = wguard.by_pat.get(pattern) {
+        return Ok(id);
+    }
+    if wguard.by_id.len() >= GLOBAL_TOTAL_CAP {
+        return Ok(0);
+    }
+    let id = (wguard.by_id.len() + 1) as u64;
+    wguard.by_id.push(re.clone());
+    wguard.by_pat.insert(pattern.to_owned(), id);
+    drop(wguard);
+    TLS_ID_SLOTS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let idx = id as usize;
+        if slots.len() <= idx {
+            slots.resize(idx + 1, None);
+        }
+        slots[idx] = Some(re);
+    });
+    Ok(id)
+}
+
+#[inline]
+pub fn with_compiled_id<T>(cache_id: u64, fallback_pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result<T> {
+    if cache_id > 0 && (cache_id as usize) <= GLOBAL_TOTAL_CAP {
+        let idx = cache_id as usize;
+        let mut f_opt = Some(f);
+        let tls_hit = TLS_ID_SLOTS.with(|cell| {
+            let slots = cell.borrow();
+            slots.get(idx).and_then(|opt| opt.as_ref()).map(|re| (f_opt.take().unwrap())(re))
+        });
+        if let Some(res) = tls_hit {
+            return Ok(res);
+        }
+        let cloned = {
+            let rguard = id_table().read().unwrap_or_else(|e| e.into_inner());
+            rguard.by_id.get(idx - 1).cloned()
+        };
+        if let Some(re) = cloned {
+            let res = (f_opt.take().unwrap())(&re);
+            TLS_ID_SLOTS.with(|cell| {
+                let mut slots = cell.borrow_mut();
+                if slots.len() <= idx {
+                    slots.resize(idx + 1, None);
+                }
+                slots[idx] = Some(re);
+            });
+            return Ok(res);
+        }
+        return with_compiled(fallback_pattern, f_opt.take().unwrap());
+    }
+    with_compiled(fallback_pattern, f)
+}
+
 /// Compiled programs are immutable. The bounded cache can evict a program;
 /// a Cel pattern retains its source and remains usable across runs and VMs.
 pub(super) fn prepare(pattern: &str) -> Result<regex::Regex> {
     with_compiled(pattern, |re| re.clone())
 }
 
+pub fn run_raw(subject: &str, pattern: &str) -> Result<Option<(u64, u64)>> {
+    with_compiled(pattern, |re| Ok(re.find(subject).map(|m| (m.start() as u64, m.len() as u64))))?
+}
+
 /// Match first occurrence, returning `Option<{byte_offset, byte_length}>` (like Erlang `re:run/2`).
 pub fn run(subject: &str, pattern: &str) -> Result<Value> {
-    with_compiled(pattern, |re| {
-        let found = re.find(subject).map(|m| {
-            Value::Record(vec![Value::U64(m.start() as u64), Value::U64(m.len() as u64)])
-        });
-        found.map(|v| Value::Some(Box::new(v))).unwrap_or(Value::None)
+    Ok(match run_raw(subject, pattern)? {
+        Some((start, len)) => Value::Some(Box::new(Value::Record(vec![Value::U64(start), Value::U64(len)]))),
+        None => Value::None,
     })
+}
+
+pub fn find_all_ranges(subject: &str, pattern: &str) -> Result<Vec<(usize, usize)>> {
+    with_compiled(pattern, |re| {
+        let mut out = Vec::new();
+        for m in re.find_iter(subject) {
+            if out.len() >= crate::sum_layout::max_container_items() {
+                return Err("too many regex matches".into());
+            }
+            out.push((m.start(), m.end()));
+        }
+        Ok(out)
+    })?
 }
 
 /// Find all non-overlapping matches as `Vec<String>`.
@@ -266,6 +367,21 @@ pub fn replace(subject: &str, pattern: &str, replacement: &str, global: bool) ->
     })
 }
 
+pub fn split_ranges(subject: &str, pattern: &str) -> Result<Vec<(usize, usize)>> {
+    with_compiled(pattern, |re| {
+        let mut out = Vec::new();
+        let base = subject.as_ptr() as usize;
+        for s in re.split(subject) {
+            if out.len() >= crate::sum_layout::max_container_items() {
+                return Err("too many regex split fragments".into());
+            }
+            let start = (s.as_ptr() as usize) - base;
+            out.push((start, start + s.len()));
+        }
+        Ok(out)
+    })?
+}
+
 /// Split `subject` by regex matches (like Erlang `re:split/2`).
 pub fn split(subject: &str, pattern: &str) -> Result<Value> {
     with_compiled(pattern, |re| {
@@ -274,24 +390,38 @@ pub fn split(subject: &str, pattern: &str) -> Result<Value> {
     })
 }
 
-pub(super) fn captures(subject: &str, pattern: &str, offset: u64) -> Result<Value> {
+pub fn captures_raw_id(
+    subject: &str,
+    cache_id: u64,
+    pattern: &str,
+    offset: u64,
+) -> Result<Option<Vec<Option<(u64, u64)>>>> {
     let offset = usize::try_from(offset)
         .ok()
         .filter(|i| subject.is_char_boundary(*i))
         .ok_or("invalid UTF-8 byte offset")?;
-    with_compiled(pattern, |re| {
-        super::some(re.captures_at(subject, offset).map(|captures| {
-            let elements = captures
+    with_compiled_id(cache_id, pattern, |re| {
+        re.captures_at(subject, offset).map(|captures| {
+            captures
                 .iter()
-                .map(|m| {
-                    super::some(m.map(|m| {
-                        Value::Record(vec![Value::U64(m.start() as u64), Value::U64(m.len() as u64)])
-                    }))
-                })
-                .collect::<Vec<_>>();
-            Value::Vector { capacity: elements.len(), elements: elements.into() }
-        }))
+                .map(|m| m.map(|m| (m.start() as u64, m.len() as u64)))
+                .collect::<Vec<_>>()
+        })
     })
+}
+
+pub(super) fn captures_with_id(subject: &str, cache_id: u64, pattern: &str, offset: u64) -> Result<Value> {
+    Ok(super::some(captures_raw_id(subject, cache_id, pattern, offset)?.map(|groups| {
+        let elements = groups
+            .into_iter()
+            .map(|g| super::some(g.map(|(s, l)| Value::Record(vec![Value::U64(s), Value::U64(l)]))))
+            .collect::<Vec<_>>();
+        Value::Vector { capacity: elements.len(), elements: elements.into() }
+    })))
+}
+
+pub(super) fn captures(subject: &str, pattern: &str, offset: u64) -> Result<Value> {
+    captures_with_id(subject, 0, pattern, offset)
 }
 
 #[cfg(test)]

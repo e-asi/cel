@@ -5,7 +5,7 @@ use std::sync::{Arc,Mutex,Condvar};
 use std::sync::atomic::{AtomicU64,Ordering};
 use std::thread::{self,JoinHandle};
 use std::time::Duration;
-use crate::wire_ingress::WireIngress;
+use crate::wire_ingress::{ShardedWireIngress,WireIngress};
 
 fn lock<T>(mutex:&Mutex<T>)->std::sync::MutexGuard<'_,T>{
  mutex.lock().unwrap_or_else(|e|e.into_inner())
@@ -50,6 +50,74 @@ pub struct WireRetryDriver{
 impl WireRetryDriver{
  /// Own one fixed retry worker per ingress, NOT per connection. When no
  /// session needs a retry it sleeps indefinitely until notify().
+
+ pub fn start_sharded(
+  ingress:Arc<ShardedWireIngress>,retry_interval:Duration
+ )->Result<Self,&'static str>{
+  if retry_interval.is_zero(){return Err("retry interval must be positive");}
+  let control=Arc::new(Control{
+   notification:Mutex::new(Wake{pending:true,stopping:false}),
+   changed:Condvar::new(),
+  });
+  let counters=Arc::new(Counters::default());
+  let last_error=Arc::new(Mutex::new(None));
+  let worker_control=Arc::clone(&control);
+  let worker_counters=Arc::clone(&counters);
+  let worker_error=Arc::clone(&last_error);
+  let worker=thread::spawn(move||{
+   loop{
+    let mut wake=lock(&worker_control.notification);
+    while !wake.pending&&!wake.stopping{
+     wake=worker_control.changed.wait(wake)
+      .unwrap_or_else(|e|e.into_inner());
+    }
+    if wake.stopping{break;}
+    wake.pending=false;
+    drop(wake);
+    loop{
+     let needs_retry=ingress.needs_retry();
+     let deadline_delay=ingress.next_timeout_delay();
+     if !needs_retry&&deadline_delay.is_none(){break;}
+     if needs_retry||deadline_delay.is_some_and(|d|d.is_zero()){
+      worker_counters.attempts.fetch_add(1,Ordering::Relaxed);
+      match ingress.retry_all(){
+       Ok(blocked)=>{
+        if blocked>0{worker_counters.blocked.fetch_add(1,Ordering::Relaxed);}
+       }
+       Err(error)=>{
+        worker_counters.errors.fetch_add(1,Ordering::Relaxed);
+        *lock(&worker_error)=Some(format!("{error:?}"));
+       }
+      }
+     }
+     let after_retry=ingress.needs_retry();
+     let after_deadline=ingress.next_timeout_delay();
+     if !after_retry&&after_deadline.is_none(){break;}
+     let sleep_for=match (after_retry,after_deadline){
+      (true,Some(d))=>retry_interval.min(d),
+      (true,None)=>retry_interval,
+      (false,Some(d))=>d,
+      (false,None)=>break,
+     };
+     let mut wake=lock(&worker_control.notification);
+     if wake.stopping{break;}
+     if !wake.pending&&!sleep_for.is_zero(){
+      let (next,_)=worker_control.changed
+       .wait_timeout(wake,sleep_for)
+       .unwrap_or_else(|e|e.into_inner());
+      wake=next;
+     }
+     if wake.stopping{break;}
+     wake.pending=false;
+    }
+   }
+  });
+  Ok(Self{
+   handle:RetryHandle{control},
+   counters,last_error,worker:Some(worker),
+  })
+ }
+
  pub fn start(
   ingress:Arc<Mutex<WireIngress>>,retry_interval:Duration
  )->Result<Self,&'static str>{

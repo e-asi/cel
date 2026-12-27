@@ -19,6 +19,11 @@ fn tree_get<'a>(tree: &'a Tree, key: &[u8]) -> Option<&'a Row> {
 }
 
 #[inline(always)]
+fn tree_contains_key(tree: &Tree, key: &[u8]) -> bool {
+    tree.contains_key(key)
+}
+
+#[inline(always)]
 fn tree_remove_entry(tree: &mut Tree, key: &[u8]) -> Option<(SmallBytes, Row)> {
     tree.remove_entry(key)
 }
@@ -238,6 +243,18 @@ impl OrderedSetTable {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        if !self.has_split.load(Ordering::Acquire) {
+            let pt = read(&self.root.state.0);
+            return tree_contains_key(&pt.tree, key);
+        }
+        let idx = read(&self.index);
+        let p = &idx[partition(&idx, key)];
+        let pt = read(&p.state.0);
+        tree_contains_key(&pt.tree, key)
     }
     pub fn used_bytes(&self) -> usize {
         if !self.has_split.load(Ordering::Acquire) {

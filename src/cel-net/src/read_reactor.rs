@@ -462,7 +462,7 @@ fn run(
  credit_controlled:bool,start_paused:bool,max_per_ip:usize
 ){
  let mut events=Events::with_capacity(EVENT_BATCH);
- let mut scratch=vec![0u8;max_chunk];
+ let read_pool=cel_memory::BufferPool::new(max_chunk,max_chunk.saturating_mul(64).max(64*1024));
  let mut sessions=HashMap::<u64,Connection>::new();
  let mut peer_counts=HashMap::<IpAddr,usize>::new();
  let mut token_owner=HashMap::<Token,u64>::new();
@@ -650,7 +650,8 @@ fn run(
    if conn.pending.is_some()||conn.closing||conn.paused{continue;}
    let mut used=0usize;
    loop{
-    match conn.stream.read(&mut scratch){
+    let mut lease=read_pool.checkout_for_overwrite(max_chunk);
+    match conn.stream.read(lease.as_mut_slice()){
      Ok(0)=>{
       let closed_now=Instant::now();
       conn.closing=true;
@@ -661,7 +662,13 @@ fn run(
       break;
      }
      Ok(n)=>{
-      let data=scratch[..n].to_vec();
+      let data=if n>=max_chunk/2{
+       let mut owned=lease.into_owned().into_vec();
+       owned.truncate(n);
+       owned
+      }else{
+       lease.as_slice()[..n].to_vec()
+      };
       conn.pending=Some(ReadEvent::Data{connection:id,bytes:data});
       used+=n;
       match deliver_pending(&poll,&actor,conn){

@@ -219,8 +219,13 @@ impl FunctionAliasFacts {
         let mut elidable_read_sources: Vec<Vec<Reg>> = vec![Vec::new(); n];
         let mut self_aliased = vec![false; n];
 
+        let is_async_segment = function.name.starts_with("__cel_owned_async__segment");
         for (idx, &param_reg) in function.parameters.iter().enumerate() {
-            if param_reg.0 < n && is_non_copy[param_reg.0] && function.is_param_borrowed(idx) {
+            if !is_async_segment
+                && param_reg.0 < n
+                && is_non_copy[param_reg.0]
+                && function.is_param_borrowed(idx)
+            {
                 param_aliased[param_reg.0] = true;
             }
         }
@@ -247,6 +252,7 @@ impl FunctionAliasFacts {
                         field_origin[dest.0] = Some((*source, *index));
                     }
                     Op::Index { dest, source, .. }
+                    | Op::MapGet { dest, source, .. }
                     | Op::Clone { dest, source }
                     | Op::VecClone { dest, source }
                     | Op::TextClone { dest, source }
@@ -318,6 +324,7 @@ impl FunctionAliasFacts {
                         // 2a. Elidable read/clone hops: do not share handles when un-elided,
                         //     but track transitive `elidable_read_sources` for call-site refinement.
                         Op::Index { dest, source, .. }
+                        | Op::MapGet { dest, source, .. }
                         | Op::Clone { dest, source }
                         | Op::VecClone { dest, source }
                         | Op::TextClone { dest, source } => {
@@ -365,7 +372,6 @@ impl FunctionAliasFacts {
                         | Op::VecPop { .. }
                         | Op::VecRemove { .. }
                         | Op::WithIndex { .. }
-                        | Op::MapGet { .. }
                         | Op::Call { .. } => {}
 
                         // 3. Control-flow SSA join:

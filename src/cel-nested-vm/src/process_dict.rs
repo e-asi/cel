@@ -357,6 +357,40 @@ impl Dictionary {
     }
 
     #[inline]
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        self.fast.bytes
+            + self.u64_slots_owner.len() * std::mem::size_of::<(u64, u64)>()
+            + self.entries.capacity() * 48
+    }
+
+    pub(crate) fn shrink_for_hibernate(&mut self) {
+        let live = self.slots_live_len();
+        if live == 0 {
+            if !self.u64_slots_owner.is_empty() {
+                self.u64_slots_owner = Vec::new().into_boxed_slice();
+                self.fast.slots = std::ptr::null_mut();
+                self.fast.mask = 0;
+                self.fast.used = 0;
+            }
+        } else {
+            let target_cap = (live * 2).next_power_of_two().max(64);
+            if target_cap < self.u64_slots_owner.len() {
+                self.resize_u64(target_cap);
+            }
+        }
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries = HashTable::new();
+            }
+        } else {
+            let hasher = self.hasher;
+            let len = self.entries.len();
+            self.entries
+                .shrink_to(len, |(k, _)| hasher.hash_bytes(k.as_slice()));
+        }
+    }
+
+    #[inline]
     fn maybe_shrink_general_after_erase(&mut self) {
         let cap = self.entries.capacity();
         if cap >= 1024 && self.entries.len() <= cap / 16 {

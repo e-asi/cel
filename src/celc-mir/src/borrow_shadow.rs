@@ -306,6 +306,7 @@ fn is_readonly_callee(name: &str) -> bool {
                 | "clone"
                 | "map_get"
                 | "map_has"
+                | "map_at"
                 | "map_is_empty"
                 | "map_keys"
                 | "map_values"

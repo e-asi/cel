@@ -18,19 +18,39 @@ const MAX_HEIGHT: usize = 16;
 const NONE: u32 = u32::MAX;
 
 #[inline(always)]
-pub(crate) fn key_prefix(k: &[u8]) -> u64 {
-    if k.len() >= 8 {
-        u64::from_be_bytes(k[..8].try_into().unwrap())
+pub(crate) fn key_prefix_at(k: &[u8], skip: usize) -> u64 {
+    let rem = if skip < k.len() { &k[skip..] } else { &[] };
+    if rem.len() >= 8 {
+        u64::from_be_bytes(rem[..8].try_into().unwrap())
     } else {
         let mut buf = [0u8; 8];
-        buf[..k.len()].copy_from_slice(k);
+        buf[..rem.len()].copy_from_slice(rem);
         u64::from_be_bytes(buf)
     }
+}
+
+#[inline(always)]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let wa = u64::from_be_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_be_bytes(b[i..i + 8].try_into().unwrap());
+        if wa != wb {
+            return i + ((wa ^ wb).leading_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 struct LeafNode {
     prefixes: [u64; LEAF_CAP],
     len: u16,
+    lcp_len: u16,
     next: u32,
     prev: u32,
     keys: [MaybeUninit<SmallBytes>; LEAF_CAP],
@@ -56,10 +76,101 @@ impl LeafNode {
         Self {
             prefixes: [0u64; LEAF_CAP],
             len: 0,
+            lcp_len: 0,
             next: NONE,
             prev: NONE,
             keys: [const { MaybeUninit::uninit() }; LEAF_CAP],
             vals: [const { MaybeUninit::uninit() }; LEAF_CAP],
+        }
+    }
+
+    #[inline]
+    fn recompute_all_prefixes(&mut self) {
+        let len = self.len as usize;
+        if len == 0 {
+            self.lcp_len = 0;
+            return;
+        }
+        let lcp = if len == 1 {
+            0
+        } else {
+            common_prefix_len(self.key(0).as_slice(), self.key(len - 1).as_slice())
+                .min(u16::MAX as usize)
+        };
+        self.lcp_len = lcp as u16;
+        for i in 0..len {
+            self.prefixes[i] = key_prefix_at(self.key(i).as_slice(), lcp);
+        }
+    }
+
+    #[inline]
+    fn refresh_after_insert(&mut self, pos: usize) {
+        let len = self.len as usize;
+        if len == 1 {
+            self.lcp_len = 0;
+            self.prefixes[0] = key_prefix_at(self.key(0).as_slice(), 0);
+            return;
+        }
+        if len == 2 || pos == 0 || pos == len - 1 {
+            let new_lcp = common_prefix_len(self.key(0).as_slice(), self.key(len - 1).as_slice())
+                .min(u16::MAX as usize) as u16;
+            if new_lcp != self.lcp_len {
+                self.lcp_len = new_lcp;
+                let skip = new_lcp as usize;
+                for i in 0..len {
+                    self.prefixes[i] = key_prefix_at(self.key(i).as_slice(), skip);
+                }
+                return;
+            }
+        }
+        self.prefixes[pos] = key_prefix_at(self.key(pos).as_slice(), self.lcp_len as usize);
+    }
+
+    #[inline]
+    fn refresh_after_remove(&mut self, pos: usize) {
+        let len = self.len as usize;
+        if len == 0 {
+            self.lcp_len = 0;
+            return;
+        }
+        if len == 1 {
+            if self.lcp_len != 0 {
+                self.lcp_len = 0;
+                self.prefixes[0] = key_prefix_at(self.key(0).as_slice(), 0);
+            }
+            return;
+        }
+        if pos == 0 || pos == len {
+            let new_lcp = common_prefix_len(self.key(0).as_slice(), self.key(len - 1).as_slice())
+                .min(u16::MAX as usize) as u16;
+            if new_lcp != self.lcp_len {
+                self.lcp_len = new_lcp;
+                let skip = new_lcp as usize;
+                for i in 0..len {
+                    self.prefixes[i] = key_prefix_at(self.key(i).as_slice(), skip);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn key_gt(&self, idx: usize, bound: &[u8]) -> bool {
+        let lcp = self.lcp_len as usize;
+        if lcp > 0 {
+            let anchor = &self.key(0).as_slice()[..lcp];
+            let b_head = &bound[..bound.len().min(lcp)];
+            match b_head.cmp(anchor) {
+                Ordering::Less => return true,
+                Ordering::Greater => return false,
+                Ordering::Equal => {}
+            }
+        }
+        let bp = key_prefix_at(bound, lcp);
+        let p = self.prefixes[idx];
+        if p != bp {
+            p > bp
+        } else {
+            self.key(idx).cmp_slice(bound) == Ordering::Greater
         }
     }
 
@@ -84,12 +195,28 @@ impl LeafNode {
         unsafe { self.vals[idx].assume_init_mut() }
     }
 
+    /// P0-7: Three-way anchor prefix pre-check against `keys[0][..lcp_len]` followed by
+    /// `prefixes` binary search on `[lcp_len..lcp_len+8]`.
     #[inline(always)]
-    fn search(&self, key: &[u8], kp: u64) -> Result<usize, usize> {
+    fn search(&self, key: &[u8]) -> Result<usize, usize> {
         let len = self.len as usize;
+        if len == 0 {
+            return Err(0);
+        }
+        let lcp = self.lcp_len as usize;
+        if lcp > 0 {
+            let anchor = &self.key(0).as_slice()[..lcp];
+            let q_head = &key[..key.len().min(lcp)];
+            match q_head.cmp(anchor) {
+                Ordering::Less => return Err(0),
+                Ordering::Greater => return Err(len),
+                Ordering::Equal => {}
+            }
+        }
+        let kp = key_prefix_at(key, lcp);
         let mut lo = 0usize;
         let mut hi = len;
-        // Branchless lower_bound on contiguous u64 prefixes.
+        // Branchless lower_bound on contiguous u64 post-LCP prefixes.
         while lo < hi {
             let mid = (lo + hi) >> 1;
             if self.prefixes[mid] < kp {
@@ -108,9 +235,9 @@ impl LeafNode {
         Err(lo)
     }
 
-    /// Insert `(kp, key, row)` at `pos` when `self.len < LEAF_CAP`.
+    /// Insert `(key, row)` at `pos` when `self.len < LEAF_CAP`.
     #[inline]
-    fn insert_at(&mut self, pos: usize, kp: u64, key: SmallBytes, row: Row) {
+    fn insert_at(&mut self, pos: usize, key: SmallBytes, row: Row) {
         let len = self.len as usize;
         debug_assert!(len < LEAF_CAP && pos <= len);
         let tail = len - pos;
@@ -134,10 +261,10 @@ impl LeafNode {
                 );
             }
         }
-        self.prefixes[pos] = kp;
         self.keys[pos].write(key);
         self.vals[pos].write(row);
         self.len = (len + 1) as u16;
+        self.refresh_after_insert(pos);
     }
 
     /// Remove and return entry at `pos`.
@@ -146,7 +273,7 @@ impl LeafNode {
         let len = self.len as usize;
         debug_assert!(pos < len);
         // SAFETY: `pos < len` is initialized; shifted slots replace it and `len` is decremented.
-        unsafe {
+        let out = unsafe {
             let k = self.keys[pos].assume_init_read();
             let v = self.vals[pos].assume_init_read();
             let tail = len - 1 - pos;
@@ -169,13 +296,16 @@ impl LeafNode {
             }
             self.len = (len - 1) as u16;
             (k, v)
-        }
+        };
+        self.refresh_after_remove(pos);
+        out
     }
 }
 
 struct InternalNode {
     prefixes: [u64; INTERNAL_CAP],
     len: u16,
+    lcp_len: u16,
     children: [u32; INTERNAL_CAP + 1],
     keys: [MaybeUninit<SmallBytes>; INTERNAL_CAP],
 }
@@ -198,6 +328,7 @@ impl InternalNode {
         Self {
             prefixes: [0u64; INTERNAL_CAP],
             len: 0,
+            lcp_len: 0,
             children: [NONE; INTERNAL_CAP + 1],
             keys: [const { MaybeUninit::uninit() }; INTERNAL_CAP],
         }
@@ -210,11 +341,94 @@ impl InternalNode {
         unsafe { self.keys[idx].assume_init_ref() }
     }
 
+    #[inline]
+    fn recompute_all_prefixes(&mut self) {
+        let len = self.len as usize;
+        if len == 0 {
+            self.lcp_len = 0;
+            return;
+        }
+        let lcp = if len == 1 {
+            0
+        } else {
+            common_prefix_len(self.key(0).as_slice(), self.key(len - 1).as_slice())
+                .min(u16::MAX as usize)
+        };
+        self.lcp_len = lcp as u16;
+        for i in 0..len {
+            self.prefixes[i] = key_prefix_at(self.key(i).as_slice(), lcp);
+        }
+    }
+
+    #[inline]
+    fn refresh_after_insert(&mut self, pos: usize) {
+        let len = self.len as usize;
+        if len == 1 {
+            self.lcp_len = 0;
+            self.prefixes[0] = key_prefix_at(self.key(0).as_slice(), 0);
+            return;
+        }
+        if len == 2 || pos == 0 || pos == len - 1 {
+            let new_lcp = common_prefix_len(self.key(0).as_slice(), self.key(len - 1).as_slice())
+                .min(u16::MAX as usize) as u16;
+            if new_lcp != self.lcp_len {
+                self.lcp_len = new_lcp;
+                let skip = new_lcp as usize;
+                for i in 0..len {
+                    self.prefixes[i] = key_prefix_at(self.key(i).as_slice(), skip);
+                }
+                return;
+            }
+        }
+        self.prefixes[pos] = key_prefix_at(self.key(pos).as_slice(), self.lcp_len as usize);
+    }
+
+    #[inline]
+    fn refresh_after_remove(&mut self, pos: usize) {
+        let len = self.len as usize;
+        if len == 0 {
+            self.lcp_len = 0;
+            return;
+        }
+        if len == 1 {
+            if self.lcp_len != 0 {
+                self.lcp_len = 0;
+                self.prefixes[0] = key_prefix_at(self.key(0).as_slice(), 0);
+            }
+            return;
+        }
+        if pos == 0 || pos == len {
+            let new_lcp = common_prefix_len(self.key(0).as_slice(), self.key(len - 1).as_slice())
+                .min(u16::MAX as usize) as u16;
+            if new_lcp != self.lcp_len {
+                self.lcp_len = new_lcp;
+                let skip = new_lcp as usize;
+                for i in 0..len {
+                    self.prefixes[i] = key_prefix_at(self.key(i).as_slice(), skip);
+                }
+            }
+        }
+    }
+
     /// Returns child index `c` in `0..=self.len` such that all keys `< keys[c]`
     /// and `>= keys[c - 1]` route to `children[c]`.
     #[inline(always)]
-    fn search_child(&self, key: &[u8], kp: u64) -> usize {
+    fn search_child(&self, key: &[u8]) -> usize {
         let len = self.len as usize;
+        if len == 0 {
+            return 0;
+        }
+        let lcp = self.lcp_len as usize;
+        if lcp > 0 {
+            let anchor = &self.key(0).as_slice()[..lcp];
+            let q_head = &key[..key.len().min(lcp)];
+            match q_head.cmp(anchor) {
+                Ordering::Less => return 0,
+                Ordering::Greater => return len,
+                Ordering::Equal => {}
+            }
+        }
+        let kp = key_prefix_at(key, lcp);
         let mut lo = 0usize;
         let mut hi = len;
         while lo < hi {
@@ -234,10 +448,10 @@ impl InternalNode {
         lo
     }
 
-    /// Insert separator `(kp, key)` at `pos` and `right_child` at `pos + 1`
+    /// Insert separator `key` at `pos` and `right_child` at `pos + 1`
     /// when `self.len < INTERNAL_CAP`.
     #[inline]
-    fn insert_at(&mut self, pos: usize, kp: u64, key: SmallBytes, right_child: u32) {
+    fn insert_at(&mut self, pos: usize, key: SmallBytes, right_child: u32) {
         let len = self.len as usize;
         debug_assert!(len < INTERNAL_CAP && pos <= len);
         let tail = len - pos;
@@ -261,10 +475,10 @@ impl InternalNode {
                 );
             }
         }
-        self.prefixes[pos] = kp;
         self.keys[pos].write(key);
         self.children[pos + 1] = right_child;
         self.len = (len + 1) as u16;
+        self.refresh_after_insert(pos);
     }
 
     /// Remove child at `child_pos` when `self.len > 0` (at least 2 children).
@@ -300,6 +514,7 @@ impl InternalNode {
             self.children[len] = NONE;
             self.len = (len - 1) as u16;
         }
+        self.refresh_after_remove(key_pos);
     }
 }
 
@@ -339,7 +554,6 @@ impl<'a> OccupiedEntry<'a> {
 
 pub(crate) struct VacantEntry<'a> {
     tree: &'a mut BPlusTree,
-    kp: u64,
     leaf_idx: u32,
     pos: usize,
     path: [(u32, u8); MAX_HEIGHT],
@@ -350,7 +564,6 @@ impl<'a> VacantEntry<'a> {
     #[inline]
     pub(crate) fn insert(self, key: SmallBytes, row: Row) {
         self.tree.insert_at_vacant(
-            self.kp,
             key,
             row,
             self.leaf_idx,
@@ -390,6 +603,7 @@ impl BPlusTree {
         if let Some(idx) = self.free_leaves.pop() {
             let leaf = &mut self.leaves[idx as usize];
             debug_assert_eq!(leaf.len, 0);
+            leaf.lcp_len = 0;
             leaf.next = NONE;
             leaf.prev = NONE;
             idx
@@ -405,6 +619,7 @@ impl BPlusTree {
         if let Some(idx) = self.free_internals.pop() {
             let node = &mut self.internals[idx as usize];
             debug_assert_eq!(node.len, 0);
+            node.lcp_len = 0;
             idx
         } else {
             let idx = self.internals.len() as u32;
@@ -414,12 +629,12 @@ impl BPlusTree {
     }
 
     #[inline(always)]
-    fn find_leaf(&self, key: &[u8], kp: u64) -> u32 {
+    fn find_leaf(&self, key: &[u8]) -> u32 {
         let mut cur = self.root;
         let mut level = self.height;
         while level > 1 {
             let node = &self.internals[cur as usize];
-            let child_pos = node.search_child(key, kp);
+            let child_pos = node.search_child(key);
             cur = node.children[child_pos];
             level -= 1;
         }
@@ -430,7 +645,6 @@ impl BPlusTree {
     fn find_leaf_with_path(
         &self,
         key: &[u8],
-        kp: u64,
         path: &mut [(u32, u8); MAX_HEIGHT],
     ) -> (u32, usize) {
         let mut cur = self.root;
@@ -438,7 +652,7 @@ impl BPlusTree {
         let mut depth = 0usize;
         while level > 1 {
             let node = &self.internals[cur as usize];
-            let child_pos = node.search_child(key, kp);
+            let child_pos = node.search_child(key);
             path[depth] = (cur, child_pos as u8);
             depth += 1;
             cur = node.children[child_pos];
@@ -448,14 +662,22 @@ impl BPlusTree {
     }
 
     #[inline]
+    pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
+        if self.height == 0 {
+            return false;
+        }
+        let leaf_idx = self.find_leaf(key);
+        self.leaves[leaf_idx as usize].search(key).is_ok()
+    }
+
+    #[inline]
     pub(crate) fn get(&self, key: &[u8]) -> Option<&Row> {
         if self.height == 0 {
             return None;
         }
-        let kp = key_prefix(key);
-        let leaf_idx = self.find_leaf(key, kp);
+        let leaf_idx = self.find_leaf(key);
         let leaf = &self.leaves[leaf_idx as usize];
-        match leaf.search(key, kp) {
+        match leaf.search(key) {
             Ok(pos) => Some(leaf.val(pos)),
             Err(_) => None,
         }
@@ -466,10 +688,9 @@ impl BPlusTree {
         if self.height == 0 {
             return None;
         }
-        let kp = key_prefix(key);
-        let leaf_idx = self.find_leaf(key, kp);
+        let leaf_idx = self.find_leaf(key);
         let leaf = &mut self.leaves[leaf_idx as usize];
-        match leaf.search(key, kp) {
+        match leaf.search(key) {
             Ok(pos) => Some(leaf.val_mut(pos)),
             Err(_) => None,
         }
@@ -479,11 +700,9 @@ impl BPlusTree {
     /// insertion (`Vacant`). Never constructs a `SmallBytes` key on lookup/update.
     #[inline]
     pub(crate) fn entry<'a>(&'a mut self, key: &[u8]) -> Entry<'a> {
-        let kp = key_prefix(key);
         if self.height == 0 {
             return Entry::Vacant(VacantEntry {
                 tree: self,
-                kp,
                 leaf_idx: NONE,
                 pos: 0,
                 path: [(0, 0); MAX_HEIGHT],
@@ -491,14 +710,13 @@ impl BPlusTree {
             });
         }
         let mut path = [(0u32, 0u8); MAX_HEIGHT];
-        let (leaf_idx, path_len) = self.find_leaf_with_path(key, kp, &mut path);
-        match self.leaves[leaf_idx as usize].search(key, kp) {
+        let (leaf_idx, path_len) = self.find_leaf_with_path(key, &mut path);
+        match self.leaves[leaf_idx as usize].search(key) {
             Ok(pos) => Entry::Occupied(OccupiedEntry {
                 row: self.leaves[leaf_idx as usize].val_mut(pos),
             }),
             Err(pos) => Entry::Vacant(VacantEntry {
                 tree: self,
-                kp,
                 leaf_idx,
                 pos,
                 path,
@@ -509,7 +727,6 @@ impl BPlusTree {
 
     fn insert_at_vacant(
         &mut self,
-        kp: u64,
         key: SmallBytes,
         row: Row,
         leaf_idx: u32,
@@ -519,7 +736,8 @@ impl BPlusTree {
         if leaf_idx == NONE {
             let idx = self.alloc_leaf();
             let leaf = &mut self.leaves[idx as usize];
-            leaf.prefixes[0] = kp;
+            leaf.lcp_len = 0;
+            leaf.prefixes[0] = key_prefix_at(key.as_slice(), 0);
             leaf.keys[0].write(key);
             leaf.vals[0].write(row);
             leaf.len = 1;
@@ -531,7 +749,7 @@ impl BPlusTree {
             return;
         }
         if (self.leaves[leaf_idx as usize].len as usize) < LEAF_CAP {
-            self.leaves[leaf_idx as usize].insert_at(pos, kp, key, row);
+            self.leaves[leaf_idx as usize].insert_at(pos, key, row);
             self.len += 1;
             return;
         }
@@ -575,12 +793,13 @@ impl BPlusTree {
         right.prev = leaf_idx;
         right.next = old_next;
         left.next = right_idx;
+        left.recompute_all_prefixes();
+        right.recompute_all_prefixes();
         if !right_edge_append && pos <= mid {
-            left.insert_at(pos, kp, key, row);
+            left.insert_at(pos, key, row);
         } else {
-            right.insert_at(pos - mid, kp, key, row);
+            right.insert_at(pos - mid, key, row);
         }
-        let mut promo_p = right.prefixes[0];
         let mut promo_k = right.key(0).clone();
         if old_next != NONE {
             self.leaves[old_next as usize].prev = right_idx;
@@ -597,33 +816,25 @@ impl BPlusTree {
             let (parent_idx, child_pos) = path[depth];
             let ins_pos = child_pos as usize;
             if (self.internals[parent_idx as usize].len as usize) < INTERNAL_CAP {
-                self.internals[parent_idx as usize].insert_at(ins_pos, promo_p, promo_k, new_right);
+                self.internals[parent_idx as usize].insert_at(ins_pos, promo_k, new_right);
                 return;
             }
             // Split full internal node (32 + 1 = 33 keys -> 16 left + 1 promoted + 16 right)
             let right_int_idx = self.alloc_internal();
-            let mut tmp_p = [0u64; INTERNAL_CAP + 1];
             let mut tmp_k = [const { MaybeUninit::<SmallBytes>::uninit() }; INTERNAL_CAP + 1];
             let mut tmp_c = [NONE; INTERNAL_CAP + 2];
             // SAFETY: all `0..INTERNAL_CAP` keys of `left` are moved out into `tmp_k`, then
             // partitioned cleanly into `left` (`0..split_mid`), `promo_k` (`split_mid`),
-            // and `right` (`split_mid+1..=INTERNAL_CAP`).
+            // and `right` (`split_mid+1..=INTERNAL_CAP`), with LCP & prefixes recomputed per node.
             unsafe {
                 {
                     let left = &mut self.internals[parent_idx as usize];
                     if ins_pos > 0 {
-                        ptr::copy_nonoverlapping(left.prefixes.as_ptr(), tmp_p.as_mut_ptr(), ins_pos);
                         ptr::copy_nonoverlapping(left.keys.as_ptr(), tmp_k.as_mut_ptr(), ins_pos);
                     }
-                    tmp_p[ins_pos] = promo_p;
                     tmp_k[ins_pos].write(promo_k);
                     let rem = INTERNAL_CAP - ins_pos;
                     if rem > 0 {
-                        ptr::copy_nonoverlapping(
-                            left.prefixes.as_ptr().add(ins_pos),
-                            tmp_p.as_mut_ptr().add(ins_pos + 1),
-                            rem,
-                        );
                         ptr::copy_nonoverlapping(
                             left.keys.as_ptr().add(ins_pos),
                             tmp_k.as_mut_ptr().add(ins_pos + 1),
@@ -638,25 +849,20 @@ impl BPlusTree {
                         INTERNAL_CAP - ins_pos,
                     );
                     left.len = 0;
+                    left.lcp_len = 0;
                 }
                 let split_mid = INTERNAL_CAP / 2; // 16
                 {
                     let left = &mut self.internals[parent_idx as usize];
-                    ptr::copy_nonoverlapping(tmp_p.as_ptr(), left.prefixes.as_mut_ptr(), split_mid);
                     ptr::copy_nonoverlapping(tmp_k.as_ptr(), left.keys.as_mut_ptr(), split_mid);
                     ptr::copy_nonoverlapping(tmp_c.as_ptr(), left.children.as_mut_ptr(), split_mid + 1);
                     left.len = split_mid as u16;
+                    left.recompute_all_prefixes();
                 }
-                promo_p = tmp_p[split_mid];
                 promo_k = tmp_k[split_mid].assume_init_read();
                 let right_keys = INTERNAL_CAP - split_mid; // 16
                 {
                     let right = &mut self.internals[right_int_idx as usize];
-                    ptr::copy_nonoverlapping(
-                        tmp_p.as_ptr().add(split_mid + 1),
-                        right.prefixes.as_mut_ptr(),
-                        right_keys,
-                    );
                     ptr::copy_nonoverlapping(
                         tmp_k.as_ptr().add(split_mid + 1),
                         right.keys.as_mut_ptr(),
@@ -668,6 +874,7 @@ impl BPlusTree {
                         right_keys + 1,
                     );
                     right.len = right_keys as u16;
+                    right.recompute_all_prefixes();
                 }
             }
             new_right = right_int_idx;
@@ -677,7 +884,8 @@ impl BPlusTree {
         let new_root = self.alloc_internal();
         let old_root = self.root;
         let root_node = &mut self.internals[new_root as usize];
-        root_node.prefixes[0] = promo_p;
+        root_node.lcp_len = 0;
+        root_node.prefixes[0] = key_prefix_at(promo_k.as_slice(), 0);
         root_node.keys[0].write(promo_k);
         root_node.children[0] = old_root;
         root_node.children[1] = new_right;
@@ -690,10 +898,9 @@ impl BPlusTree {
         if self.height == 0 {
             return None;
         }
-        let kp = key_prefix(key);
         let mut path = [(0u32, 0u8); MAX_HEIGHT];
-        let (leaf_idx, path_len) = self.find_leaf_with_path(key, kp, &mut path);
-        let pos = self.leaves[leaf_idx as usize].search(key, kp).ok()?;
+        let (leaf_idx, path_len) = self.find_leaf_with_path(key, &mut path);
+        let pos = self.leaves[leaf_idx as usize].search(key).ok()?;
         let removed = self.leaves[leaf_idx as usize].remove_at(pos);
         self.len -= 1;
 
@@ -745,6 +952,8 @@ impl BPlusTree {
                     );
                     dst.len = (cur_len + right_len) as u16;
                     src.len = 0;
+                    src.lcp_len = 0;
+                    dst.recompute_all_prefixes();
                 }
                 path[last] = (parent_idx, child_pos + 1);
                 self.unlink_empty_leaf(right_idx, path);
@@ -781,6 +990,8 @@ impl BPlusTree {
                     );
                     dst.len = (left_len + cur_len) as u16;
                     src.len = 0;
+                    src.lcp_len = 0;
+                    dst.recompute_all_prefixes();
                 }
                 self.unlink_empty_leaf(leaf_idx, path);
             }
@@ -871,10 +1082,9 @@ impl BPlusTree {
         if self.height == 0 {
             return Iter { tree: self, leaf: NONE, pos: 0 };
         }
-        let kp = key_prefix(key);
-        let leaf_idx = self.find_leaf(key, kp);
+        let leaf_idx = self.find_leaf(key);
         let leaf = &self.leaves[leaf_idx as usize];
-        let pos = match leaf.search(key, kp) {
+        let pos = match leaf.search(key) {
             Ok(i) => i + 1,
             Err(i) => i,
         };
@@ -891,10 +1101,9 @@ impl BPlusTree {
         if self.height == 0 {
             return RevIter { tree: self, leaf: NONE, pos: 0 };
         }
-        let kp = key_prefix(key);
-        let leaf_idx = self.find_leaf(key, kp);
+        let leaf_idx = self.find_leaf(key);
         let leaf = &self.leaves[leaf_idx as usize];
-        let idx = match leaf.search(key, kp) {
+        let idx = match leaf.search(key) {
             Ok(i) | Err(i) => i,
         };
         if idx > 0 {
@@ -914,10 +1123,9 @@ impl BPlusTree {
         if self.height == 0 {
             return Iter { tree: self, leaf: NONE, pos: 0 };
         }
-        let kp = key_prefix(start);
-        let leaf_idx = self.find_leaf(start, kp);
+        let leaf_idx = self.find_leaf(start);
         let leaf = &self.leaves[leaf_idx as usize];
-        let pos = match leaf.search(start, kp) {
+        let pos = match leaf.search(start) {
             Ok(i) | Err(i) => i,
         };
         if pos < leaf.len as usize {
@@ -934,13 +1142,11 @@ impl BPlusTree {
             return RangeIter {
                 inner: Iter { tree: self, leaf: NONE, pos: 0 },
                 end,
-                end_prefix: 0,
             };
         }
         RangeIter {
             inner: self.range_from(start),
             end,
-            end_prefix: key_prefix(end),
         }
     }
 
@@ -1040,16 +1246,16 @@ impl BPlusTree {
             self.height = 0;
             return;
         }
-        let mut level_nodes: Vec<(u64, SmallBytes, u32)> = Vec::new();
+        let mut level_nodes: Vec<(SmallBytes, u32)> = Vec::new();
         let mut cur = self.head_leaf;
         while cur != NONE {
             let leaf = &self.leaves[cur as usize];
             debug_assert!(leaf.len > 0);
-            level_nodes.push((leaf.prefixes[0], leaf.key(0).clone(), cur));
+            level_nodes.push((leaf.key(0).clone(), cur));
             cur = leaf.next;
         }
         if level_nodes.len() == 1 {
-            self.root = level_nodes[0].2;
+            self.root = level_nodes[0].1;
             self.height = 1;
             return;
         }
@@ -1057,7 +1263,7 @@ impl BPlusTree {
         let max_children = INTERNAL_CAP + 1;
         while level_nodes.len() > 1 {
             height += 1;
-            let mut next_level: Vec<(u64, SmallBytes, u32)> = Vec::new();
+            let mut next_level: Vec<(SmallBytes, u32)> = Vec::new();
             let total = level_nodes.len();
             let mut i = 0usize;
             while i < total {
@@ -1071,22 +1277,21 @@ impl BPlusTree {
                 };
                 let int_idx = self.internals.len() as u32;
                 let mut node = InternalNode::new();
-                let first_p = level_nodes[i].0;
-                let first_k = level_nodes[i].1.clone();
-                node.children[0] = level_nodes[i].2;
+                let first_k = level_nodes[i].0.clone();
+                node.children[0] = level_nodes[i].1;
                 for j in 1..take {
-                    node.prefixes[j - 1] = level_nodes[i + j].0;
-                    node.keys[j - 1].write(level_nodes[i + j].1.clone());
-                    node.children[j] = level_nodes[i + j].2;
+                    node.keys[j - 1].write(level_nodes[i + j].0.clone());
+                    node.children[j] = level_nodes[i + j].1;
                 }
                 node.len = (take - 1) as u16;
+                node.recompute_all_prefixes();
                 self.internals.push(node);
-                next_level.push((first_p, first_k, int_idx));
+                next_level.push((first_k, int_idx));
                 i += take;
             }
             level_nodes = next_level;
         }
-        self.root = level_nodes[0].2;
+        self.root = level_nodes[0].1;
         self.height = height;
     }
 
@@ -1095,9 +1300,7 @@ impl BPlusTree {
         if self.height == 0 || start > end {
             return (Vec::new(), 0);
         }
-        let start_p = key_prefix(start);
-        let end_p = key_prefix(end);
-        let mut cur = self.find_leaf(start, start_p);
+        let mut cur = self.find_leaf(start);
         let mut removed = Vec::new();
         let mut removed_bytes = 0usize;
         let mut any_leaf_emptied = false;
@@ -1105,7 +1308,7 @@ impl BPlusTree {
             let next = self.leaves[cur as usize].next;
             let leaf = &mut self.leaves[cur as usize];
             let len = leaf.len as usize;
-            let lo = match leaf.search(start, start_p) {
+            let lo = match leaf.search(start) {
                 Ok(i) | Err(i) => i,
             };
             if lo >= len {
@@ -1115,15 +1318,7 @@ impl BPlusTree {
             let mut hi = lo;
             let mut hit_end = false;
             while hi < len {
-                let p = leaf.prefixes[hi];
-                let past_end = if p > end_p {
-                    true
-                } else if p < end_p {
-                    false
-                } else {
-                    leaf.key(hi).cmp_slice(end) == Ordering::Greater
-                };
-                if past_end {
+                if leaf.key_gt(hi, end) {
                     hit_end = true;
                     break;
                 }
@@ -1162,6 +1357,7 @@ impl BPlusTree {
                 leaf.len = (len - count) as u16;
                 self.len -= count;
                 if leaf.len == 0 {
+                    leaf.lcp_len = 0;
                     let prev = leaf.prev;
                     let nxt = leaf.next;
                     leaf.prev = NONE;
@@ -1178,6 +1374,8 @@ impl BPlusTree {
                     }
                     self.free_leaves.push(cur);
                     any_leaf_emptied = true;
+                } else if lo == 0 || hi == len || leaf.len <= 1 {
+                    leaf.recompute_all_prefixes();
                 }
             }
             if hit_end {
@@ -1249,7 +1447,6 @@ impl<'a> Iterator for RevIter<'a> {
 pub(crate) struct RangeIter<'a> {
     inner: Iter<'a>,
     end: &'a [u8],
-    end_prefix: u64,
 }
 
 impl<'a> Iterator for RangeIter<'a> {
@@ -1261,10 +1458,7 @@ impl<'a> Iterator for RangeIter<'a> {
             return None;
         }
         let leaf = &self.inner.tree.leaves[self.inner.leaf as usize];
-        let p = leaf.prefixes[self.inner.pos];
-        if p > self.end_prefix
-            || (p == self.end_prefix && leaf.key(self.inner.pos).cmp_slice(self.end) == Ordering::Greater)
-        {
+        if leaf.key_gt(self.inner.pos, self.end) {
             self.inner.leaf = NONE;
             return None;
         }
@@ -1578,6 +1772,66 @@ mod tests {
         let fwd2: Vec<(Vec<u8>, u64)> = tree.iter().map(|(k, r)| (k.as_slice().to_vec(), r.version)).collect();
         let exp2: Vec<(Vec<u8>, u64)> = oracle.iter().map(|(k, &v)| (k.clone(), v)).collect();
         assert_eq!(fwd2, exp2);
+    }
+
+
+    #[test]
+    fn uct_shared_prefix_and_short_cross_prefix_routing_p0_7() {
+        let mut tree = BPlusTree::new();
+        let mut ref_map: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        // Insert 2,000 keys all sharing a 24-byte `UCT\x01tenant/account/item/` prefix
+        for i in 0..2_000u64 {
+            let k = format!("UCT\x01tenant/account/item/{:08}", i * 3).into_bytes();
+            let row = Row { version: i + 1, bytes: SmallBytes::from_slice(&i.to_be_bytes()) };
+            match tree.entry(&k) {
+                Entry::Occupied(mut o) => *o.get_mut() = row,
+                Entry::Vacant(v) => v.insert(SmallBytes::from_slice(&k), row),
+            }
+            ref_map.insert(k, i);
+        }
+        // Probe short keys (`""`, `"A"`, `"UCT"`, `"UCT\x01tenant"`), greater keys (`"ZZZ"`), and interleaved misses
+        for probe in [
+            &b""[..],
+            &b"A"[..],
+            &b"UCT"[..],
+            &b"UCT\x01"[..],
+            &b"UCT\x01tenant"[..],
+            &b"UCT\x01tenant/account/item/00000001"[..],
+            &b"UCT\x01tenant/account/item/99999999"[..],
+            &b"UCT\x02"[..],
+            &b"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"[..],
+        ] {
+            assert_eq!(tree.contains_key(probe), ref_map.contains_key(probe));
+            assert_eq!(tree.get(probe).is_some(), ref_map.contains_key(probe));
+        }
+        // Now inject cross-prefix keys at head and tail boundaries to trigger lcp_len shrinkage & prefix refresh
+        for extra in [
+            b"000_head".to_vec(),
+            b"UCT\x00_before".to_vec(),
+            b"UCT\x01tenant/other/01".to_vec(),
+            b"zzz_tail".to_vec(),
+        ] {
+            let row = Row { version: 9999, bytes: SmallBytes::from_slice(&9999u64.to_be_bytes()) };
+            if let Entry::Vacant(v) = tree.entry(&extra) {
+                v.insert(SmallBytes::from_slice(&extra), row);
+            }
+            ref_map.insert(extra, 9999);
+        }
+        assert_eq!(tree.len(), ref_map.len());
+        for (k, &v) in &ref_map {
+            assert!(tree.contains_key(k));
+            let got = tree.get(k).expect("key must exist after LCP boundary shift");
+            assert_eq!(got.bytes.as_slice(), &v.to_be_bytes());
+        }
+        let range_got: Vec<Vec<u8>> = tree
+            .range_inclusive(b"UCT\x01tenant/account/item/00000030", b"UCT\x01tenant/account/item/00000120")
+            .map(|(k, _)| k.as_slice().to_vec())
+            .collect();
+        let range_exp: Vec<Vec<u8>> = ref_map
+            .range(b"UCT\x01tenant/account/item/00000030".to_vec()..=b"UCT\x01tenant/account/item/00000120".to_vec())
+            .map(|(k, _)| k.clone())
+            .collect();
+        assert_eq!(range_got, range_exp);
     }
 
 }

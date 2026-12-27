@@ -306,6 +306,29 @@ fn skip_json_value(bytes:&[u8],mut i:usize)->Option<usize>{
  }
 }
 
+pub fn json_at_raw<'a>(raw:&'a str,target:usize)->Option<&'a str>{
+ let bytes=raw.as_bytes();
+ let mut i=0usize;
+ while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+ if bytes.get(i)!=Some(&b'['){return None;}
+ i+=1;
+ let mut idx=0usize;
+ loop{
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  if bytes.get(i)==Some(&b']'){return None;}
+  let v_start=i;
+  let v_end=skip_json_value(bytes,i)?;
+  if idx==target{return Some(&raw[v_start..v_end]);}
+  idx+=1;
+  i=v_end;
+  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
+  match bytes.get(i){
+   Some(b',')=>{i+=1;}
+   _=>return None,
+  }
+ }
+}
+
 pub fn json_get_raw<'a>(raw:&'a str,key:&str)->Option<&'a str>{
  let bytes=raw.as_bytes();
  let mut i=0usize;
@@ -357,6 +380,23 @@ pub fn json_as_bool_raw(raw:&str)->Option<bool>{
 }
 #[inline]
 pub fn json_is_null_raw(raw:&str)->bool{raw=="null"}
+#[inline]
+pub fn json_escape_str(s:&str)->Result<String>{
+ serde_json::to_string(s).map_err(|e|e.to_string())
+}
+#[inline]
+pub fn json_unescape_str(raw:&str)->Result<String>{
+ serde_json::from_str::<String>(raw).map_err(|e|e.to_string())
+}
+#[inline]
+pub fn json_format_f64(bits:u64)->Result<String>{
+ let num=serde_json::Number::from_f64(f64::from_bits(bits)).ok_or_else(||"JSON needs a finite number".to_string())?;
+ Ok(num.to_string())
+}
+#[inline]
+pub fn json_as_f64_raw(raw:&str)->Option<f64>{
+ serde_json::from_str::<Json>(raw).ok().and_then(|v|v.as_f64()).filter(|x|x.is_finite())
+}
 #[inline]
 pub fn json_as_str_raw(raw:&str)->Option<std::borrow::Cow<'_,str>>{
  let b=raw.as_bytes();
@@ -586,6 +626,8 @@ pub fn execute_text_codec(op: ValueBuiltin, input: &str) -> Result<Value> {
         ValueBuiltin::TextTrim => Ok(Value::Text(input.trim().into())),
         ValueBuiltin::TextLowerAscii => Ok(Value::Text(input.to_ascii_lowercase())),
         ValueBuiltin::TextUpperAscii => Ok(Value::Text(input.to_ascii_uppercase())),
+        ValueBuiltin::UriPercentEncode => text_ops::percent_encode_str(input).map(Value::Text),
+        ValueBuiltin::UriPercentDecode => Ok(success(text_ops::percent_decode_bytes(input.as_bytes()).map(Value::Text))),
         ValueBuiltin::JsonParse => Ok(success(parse_canonical(input).map(|s| Value::Record(vec![Value::Text(s)])))),
         _ => Err("expected unary text codec".into()),
     }
@@ -603,6 +645,21 @@ pub fn execute_binary_codec(op: ValueBuiltin, input: &[u8]) -> Result<Value> {
     match op {
         ValueBuiltin::BinaryHexEncode => hex_encode(input),
         ValueBuiltin::BinaryBase64Encode => base64_encode::<Base64>(input),
+        ValueBuiltin::BinaryBase64EncodeBytes => {
+            let out_len = Base64::encoded_len(input);
+            if out_len > max_codec_bytes() {
+                return Err("Base64 output exceeds codec byte limit".into());
+            }
+            let mut buf = vec![0u8; out_len];
+            Base64::encode(input, &mut buf).map_err(|_| "Base64 encode failed".to_string())?;
+            Ok(Value::bytes(buf))
+        }
+        ValueBuiltin::BinaryBase64DecodeBytes => {
+            let res = std::str::from_utf8(input)
+                .map_err(|_| "invalid Base64".to_string())
+                .and_then(|s| Base64::decode_vec(s).map_err(|_| "invalid Base64".to_string()));
+            Ok(success(res.map(Value::bytes)))
+        }
         ValueBuiltin::BinaryBase64UrlEncode => base64_encode::<Base64UrlUnpadded>(input),
         ValueBuiltin::HttpEncodeChunked => Ok(success(crate::http::encode_chunked(input).map(Value::bytes))),
         ValueBuiltin::ZlibCompress => Ok(success(zlib::zlib_compress(input).map(Value::bytes))),
@@ -662,6 +719,79 @@ fn binary_matches(subject: &[u8], pattern: &[u8]) -> Result<Value> {
         pos = abs + pattern.len();
     }
     Ok(Value::Vector { capacity: out.len(), elements: out.into() })
+}
+
+pub fn binary_split_ranges(subject: &[u8], pattern: &[u8], global: bool) -> Result<Vec<(usize, usize)>> {
+    if subject.len() > max_codec_bytes() || pattern.len() > max_codec_bytes() {
+        return Err("binary exceeds codec byte limit".into());
+    }
+    if pattern.is_empty() {
+        return Ok(vec![(0, subject.len())]);
+    }
+    let finder = memchr::memmem::Finder::new(pattern);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos <= subject.len() {
+        let Some(rel) = finder.find(&subject[pos..]) else { break; };
+        let abs = pos + rel;
+        if out.len() >= crate::sum_layout::max_container_items() {
+            return Err("too many binary split fragments".into());
+        }
+        out.push((pos, abs));
+        pos = abs + pattern.len();
+        if !global {
+            break;
+        }
+    }
+    if out.len() >= crate::sum_layout::max_container_items() {
+        return Err("too many binary split fragments".into());
+    }
+    out.push((pos, subject.len()));
+    Ok(out)
+}
+
+pub fn text_split_ranges(s: &str, pat: &str, mode: &str) -> Result<Vec<(usize, usize)>> {
+    text_ops::split_ranges(s, pat, mode)
+}
+
+pub fn text_replace_str(s: &str, pat: &str, repl: &str, mode: &str) -> Result<String> {
+    text_ops::replace_str(s, pat, repl, mode)
+}
+
+pub fn uri_percent_encode_into(input: &[u8], out: &mut String) -> Result<()> {
+    text_ops::percent_encode_into(input, out)
+}
+
+pub fn uri_dissect_query_pairs(query: &str) -> Result<Vec<(String, String)>> {
+    text_ops::dissect_query_pairs(query)
+}
+
+pub fn re_compile_id(pattern: &str) -> Result<u64> {
+    re::compile_id(pattern)
+}
+
+pub fn re_run_raw(subject: &str, pattern: &str) -> Result<Option<(u64, u64)>> {
+    re::run_raw(subject, pattern)
+}
+
+pub fn re_find_all_ranges(subject: &str, pattern: &str) -> Result<Vec<(usize, usize)>> {
+    re::find_all_ranges(subject, pattern)
+}
+
+pub fn re_replace_str(subject: &str, pattern: &str, replacement: &str, global: bool) -> Result<String> {
+    re::replace(subject, pattern, replacement, global)
+}
+
+pub fn re_split_ranges(subject: &str, pattern: &str) -> Result<Vec<(usize, usize)>> {
+    re::split_ranges(subject, pattern)
+}
+
+pub fn re_captures_raw_id(subject: &str, cache_id: u64, pattern: &str, offset: u64) -> Result<Option<Vec<Option<(u64, u64)>>>> {
+    re::captures_raw_id(subject, cache_id, pattern, offset)
+}
+
+pub fn zip_extract_file_bytes(archive: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
+    zip::extract_file_bytes(archive, name)
 }
 
 fn binary_split(subject: &[u8], pattern: &[u8], global: bool) -> Result<Value> {
@@ -819,9 +949,11 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::TermEncodeTokens,[Value::Vector{elements,..}])=>Ok(success(term_wire::encode(elements).map(Value::bytes))),
   (ValueBuiltin::TermDecodeTokens,[Value::Bytes(bytes),Value::Vector{elements,..}])=>Ok(success(term_wire::decode(bytes,elements))),
   (ValueBuiltin::TextEncodeUtf8 | ValueBuiltin::BinaryHexDecode | ValueBuiltin::BinaryBase64Decode | ValueBuiltin::BinaryBase64UrlDecode |
-   ValueBuiltin::TextTrim | ValueBuiltin::TextLowerAscii | ValueBuiltin::TextUpperAscii | ValueBuiltin::JsonParse,[value]) =>
+   ValueBuiltin::TextTrim | ValueBuiltin::TextLowerAscii | ValueBuiltin::TextUpperAscii |
+   ValueBuiltin::UriPercentEncode | ValueBuiltin::UriPercentDecode | ValueBuiltin::JsonParse,[value]) =>
       execute_text_codec(builtin, text(value)?),
   (ValueBuiltin::TextDecodeUtf8 | ValueBuiltin::BinaryHexEncode | ValueBuiltin::BinaryBase64Encode |
+   ValueBuiltin::BinaryBase64EncodeBytes | ValueBuiltin::BinaryBase64DecodeBytes |
    ValueBuiltin::BinaryBase64UrlEncode | ValueBuiltin::HttpEncodeChunked |
    ValueBuiltin::ZlibCompress | ValueBuiltin::ZlibUncompress | ValueBuiltin::ZlibGzip |
    ValueBuiltin::ZlibGunzip | ValueBuiltin::ZlibZip | ValueBuiltin::ZlibUnzip,[value]) =>
@@ -987,7 +1119,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::JsonArray,[Value::Vector{elements,..}])=>{if elements.len()>max_codec_nodes(){return Err("JSON node limit".into());}json(Json::Array(elements.iter().map(document).collect::<Result<_>>()?))},
   (ValueBuiltin::JsonObject,[Value::Map(entries)])=>{let mut out=serde_json::Map::new();for(key,value)in entries{let key=text(key)?;if out.insert(key.into(),document(value)?).is_some(){return Err("duplicate JSON object key".into());}}json(Json::Object(out))},
   (ValueBuiltin::JsonGet,[value,key])=>{let raw=raw_json(value)?;let k=text(key)?;Ok(some(json_get_raw(raw,k).map(|s|Value::Record(vec![Value::Text(s.to_owned())]))))},
-  (ValueBuiltin::JsonAt,[value,Value::U64(index)])=>{let value=document(value)?;let found=usize::try_from(*index).ok().and_then(|index|value.get(index)).cloned();Ok(some(found.map(json).transpose()?))},
+  (ValueBuiltin::JsonAt,[value,Value::U64(index)])=>{let raw=raw_json(value)?;let found=usize::try_from(*index).ok().and_then(|idx|json_at_raw(raw,idx));Ok(some(found.map(|s|Value::Record(vec![Value::Text(s.to_owned())]))))},
   (ValueBuiltin::JsonAsString,[value])=>Ok(some(json_as_str_raw(raw_json(value)?).map(|s|Value::Text(s.into_owned())))),
   (ValueBuiltin::JsonAsI64,[value])=>Ok(some(json_as_i64_raw(raw_json(value)?).map(Value::I64))),
   (ValueBuiltin::JsonAsU64,[value])=>Ok(some(json_as_u64_raw(raw_json(value)?).map(Value::U64))),
@@ -1036,6 +1168,56 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::HttpHeader,[value,name])=>{let value=document(value)?;Ok(some(crate::http::header(&value,text(name)?).map(Value::Text)))},
   (ValueBuiltin::HttpChunkSize,[value])=>Ok(success(crate::http::chunk_size(bytes(value)?).map(Value::U64))),
   (ValueBuiltin::HttpDecodeChunked,[value,Value::U64(max)])=>Ok(success(crate::http::decode_chunked(bytes(value)?,*max).map(Value::bytes))),
+  (ValueBuiltin::TextByteAt,[s,Value::U64(idx)])=>{
+   let raw=text(s)?.as_bytes();
+   let b=usize::try_from(*idx).ok().and_then(|i|raw.get(i).copied()).ok_or_else(||"string:byte_at index out of bounds".to_string())?;
+   Ok(Value::U64(u64::from(b)))
+  }
+  (ValueBuiltin::TextJoin,[Value::Vector{elements,..},sep])=>{
+   let sep_s=text(sep)?;
+   if elements.is_empty(){return Ok(Value::Text(String::new()));}
+   let mut total=0usize;
+   for (i,el) in elements.iter().enumerate(){
+    if i>0{total=total.checked_add(sep_s.len()).ok_or("joined string overflows")?;}
+    total=total.checked_add(text(el)?.len()).ok_or("joined string overflows")?;
+   }
+   let max_str=crate::sum_layout::max_heap_bytes().max(max_codec_bytes());
+   if total>max_str{return Err("joined string exceeds limit".into());}
+   let mut out=String::with_capacity(total);
+   for (i,el) in elements.iter().enumerate(){
+    if i>0{out.push_str(sep_s);}
+    out.push_str(text(el)?);
+   }
+   Ok(Value::Text(out))
+  }
+  (ValueBuiltin::UriComposeQuery,[Value::Vector{elements,..}])=>{
+   if elements.is_empty(){return Ok(Value::Text(String::new()));}
+   let mut out=String::with_capacity(elements.len()*16);
+   for (i,el) in elements.iter().enumerate(){
+    if i>0{
+     if out.len()+1>max_codec_bytes(){return Err("URI query exceeds codec byte limit".into());}
+     out.push('&');
+    }
+    let Value::Record(fields)=el else{return Err("compose_query expects {String, String} tuples".into());};
+    let [k,v]=fields.as_slice() else{return Err("compose_query expects {String, String} tuples".into());};
+    text_ops::percent_encode_into(text(k)?.as_bytes(),&mut out)?;
+    if out.len()+1>max_codec_bytes(){return Err("URI query exceeds codec byte limit".into());}
+    out.push('=');
+    text_ops::percent_encode_into(text(v)?.as_bytes(),&mut out)?;
+   }
+   Ok(Value::Text(out))
+  }
+  (ValueBuiltin::UriDissectQuery,[q])=>{
+   let res=text_ops::dissect_query_pairs(text(q)?).map(|pairs|{
+    let cap=pairs.len();
+    let elems=pairs.into_iter().map(|(k,v)|Value::Record(vec![Value::Text(k),Value::Text(v)])).collect::<Vec<_>>();
+    Value::Vector{capacity:cap,elements:elems.into()}
+   });
+   Ok(success(res))
+  }
+  (ValueBuiltin::ReCompileId,[p])=>Ok(success(re::compile_id(text(p)?).map(Value::U64))),
+  (ValueBuiltin::ReCapturesId,[s,Value::U64(cid),p,Value::U64(off)])=>Ok(success(re::captures_with_id(text(s)?,*cid,text(p)?,*off))),
+  (ValueBuiltin::ZipExtractFile,[arch,name])=>Ok(success(zip::extract_file_bytes(bytes(arch)?,text(name)?).map(|opt|some(opt.map(Value::bytes))))),
   _=>Err("unknown value intrinsic or incompatible arguments".into()),
  }
 }

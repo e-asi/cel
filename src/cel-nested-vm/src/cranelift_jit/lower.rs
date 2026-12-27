@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block, BlockCall, FuncRef, InstBuilder, JumpTableData, MemFlags, StackSlotData, StackSlotKind, Signature, Value as ClifVal,
+    types, AbiParam, Block, FuncRef, InstBuilder, MemFlags, StackSlotData, StackSlotKind, Signature, Value as ClifVal,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::Context;
@@ -48,6 +48,8 @@ pub(super) struct RuntimeHelperIds {
     binary_new: Option<FuncId>,
     binary_clone: Option<FuncId>,
     binary_push: Option<FuncId>,
+    binary_push_wide: Option<FuncId>,
+    binary_push_float: Option<FuncId>,
     binary_push_pair: Option<FuncId>,
     binary_from_u64: Option<FuncId>,
     binary_from_u64_concat: Option<FuncId>,
@@ -65,6 +67,7 @@ pub(super) struct RuntimeHelperIds {
     fill_ephemeral_blob: Option<FuncId>,
     binary_pack_u64_scratch: Option<FuncId>,
     vec_new: Option<FuncId>,
+    vec_new_splat: Option<FuncId>,
     vec_clone: Option<FuncId>,
     vec_len: Option<FuncId>,
     vec_cap: Option<FuncId>,
@@ -77,11 +80,17 @@ pub(super) struct RuntimeHelperIds {
     vec_insert1: Option<FuncId>,
     vec_insert_tmp: Option<FuncId>,
     vec_eq: Option<FuncId>,
+    json_eq: Option<FuncId>,
     vec_slice: Option<FuncId>,
+    slice_from_vec: Option<FuncId>,
+    slice_eq: Option<FuncId>,
     vec_from: Option<FuncId>,
+    vec_from_slice: Option<FuncId>,
+    vec_from_inline_tmp: Option<FuncId>,
     vec_clear: Option<FuncId>,
     vec_reserve: Option<FuncId>,
     vec_extend: Option<FuncId>,
+    vec_extend_slice: Option<FuncId>,
     vec_truncate: Option<FuncId>,
     vec_reverse: Option<FuncId>,
     vec_swap: Option<FuncId>,
@@ -144,7 +153,10 @@ pub(super) struct RuntimeHelperIds {
     ets_member_u64: Option<FuncId>,
     ets_delete_u64: Option<FuncId>,
     pterm_get_bytes: Option<FuncId>,
+    pterm_get_len_bytes: Option<FuncId>,
     pterm_get_u64_bytes: Option<FuncId>,
+    term_box_fast: Option<FuncId>,
+    term_unbox_fast: Option<FuncId>,
     pterm_put_bytes: Option<FuncId>,
     pterm_erase_bytes: Option<FuncId>,
     atomic_array_u64: Option<FuncId>,
@@ -165,6 +177,9 @@ pub(super) struct RuntimeHelperIds {
     deep_clone: Option<FuncId>,
     codec: Option<FuncId>,
     value_codec: Option<FuncId>,
+    vec_ensure_owned_inplace: Option<FuncId>,
+    loop_arena_mark8: Option<FuncId>,
+    loop_arena_rewind8: Option<FuncId>,
 }
 
 #[allow(dead_code)]
@@ -181,6 +196,8 @@ impl RuntimeHelperIds {
             binary_new: None,
             binary_clone: None,
             binary_push: None,
+            binary_push_wide: None,
+            binary_push_float: None,
             binary_push_pair: None,
             binary_from_u64: None,
             binary_from_u64_concat: None,
@@ -198,6 +215,7 @@ impl RuntimeHelperIds {
             fill_ephemeral_blob: None,
             binary_pack_u64_scratch: None,
             vec_new: None,
+            vec_new_splat: None,
             vec_clone: None,
             vec_len: None,
             vec_cap: None,
@@ -210,11 +228,17 @@ impl RuntimeHelperIds {
             vec_insert1: None,
             vec_insert_tmp: None,
             vec_eq: None,
+            json_eq: None,
             vec_slice: None,
+            slice_from_vec: None,
+            slice_eq: None,
             vec_from: None,
+            vec_from_slice: None,
+            vec_from_inline_tmp: None,
             vec_clear: None,
             vec_reserve: None,
             vec_extend: None,
+            vec_extend_slice: None,
             vec_truncate: None,
             vec_reverse: None,
             vec_swap: None,
@@ -277,7 +301,10 @@ impl RuntimeHelperIds {
             ets_member_u64: None,
             ets_delete_u64: None,
             pterm_get_bytes: None,
+            pterm_get_len_bytes: None,
             pterm_get_u64_bytes: None,
+            term_box_fast: None,
+            term_unbox_fast: None,
             pterm_put_bytes: None,
             pterm_erase_bytes: None,
             atomic_array_u64: None,
@@ -298,6 +325,9 @@ impl RuntimeHelperIds {
             deep_clone: None,
             codec: None,
             value_codec: None,
+            vec_ensure_owned_inplace: None,
+            loop_arena_mark8: None,
+            loop_arena_rewind8: None,
         }
     }
     fn id_safepoint(&mut self, module: &mut JITModule) -> FuncId {
@@ -333,6 +363,14 @@ impl RuntimeHelperIds {
     fn id_binary_push(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.binary_push.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_push", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_binary_push_wide(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_push_wide.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_push_wide", &[ptr_ty, types::I64, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_binary_push_float(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_push_float.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_push_float", &[ptr_ty, types::I64, types::I64, types::I8, types::I8], &[types::I64]))
     }
     fn id_binary_push_pair(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -402,6 +440,10 @@ impl RuntimeHelperIds {
         let ptr_ty = self.ptr_ty;
         *self.vec_new.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_new", &[ptr_ty, types::I32, types::I64, types::I64, types::I8, types::I32], &[types::I64]))
     }
+    fn id_vec_new_splat(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_new_splat.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_new_splat", &[ptr_ty, types::I32, types::I64, types::I64, types::I32], &[types::I64]))
+    }
     fn id_vec_clone(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.vec_clone.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_clone", &[ptr_ty, types::I64], &[types::I64]))
@@ -448,15 +490,35 @@ impl RuntimeHelperIds {
     }
     fn id_vec_eq(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.vec_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+        *self.vec_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_eq", &[ptr_ty, types::I64, types::I64, types::I32], &[types::I8]))
+    }
+    fn id_json_eq(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.json_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_json_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
     }
     fn id_vec_slice(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.vec_slice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_slice", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I32], &[types::I64]))
     }
+    fn id_slice_from_vec(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.slice_from_vec.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_slice_from_vec", &[ptr_ty, types::I64, types::I64, types::I8, types::I64, types::I8, types::I32, types::I8], &[types::I64]))
+    }
+    fn id_slice_eq(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.slice_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_slice_eq", &[ptr_ty, types::I64, types::I64, types::I64, types::I64, types::I32], &[types::I8]))
+    }
     fn id_vec_from(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.vec_from.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_from", &[ptr_ty, types::I64, types::I64, types::I32], &[types::I64]))
+    }
+    fn id_vec_from_slice(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_from_slice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_from_slice", &[ptr_ty, types::I64, types::I64, types::I64, types::I32, types::I32], &[types::I64]))
+    }
+    fn id_vec_from_inline_tmp(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_from_inline_tmp.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_from_inline_tmp", &[ptr_ty, types::I32, types::I64, types::I64, types::I32, types::I8], &[types::I64]))
     }
     fn id_vec_clear(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -469,6 +531,10 @@ impl RuntimeHelperIds {
     fn id_vec_extend(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.vec_extend.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_extend", &[ptr_ty, types::I64, types::I64, types::I8, types::I32], &[types::I64]))
+    }
+    fn id_vec_extend_slice(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_extend_slice.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_extend_slice", &[ptr_ty, types::I64, types::I64, types::I64, types::I8, types::I32], &[types::I64]))
     }
     fn id_vec_truncate(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -568,7 +634,7 @@ impl RuntimeHelperIds {
     }
     fn id_map_eq(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.map_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_eq", &[ptr_ty, types::I64, types::I64], &[types::I8]))
+        *self.map_eq.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_map_eq", &[ptr_ty, types::I64, types::I64, types::I32], &[types::I8]))
     }
     fn id_text_clone(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -641,6 +707,18 @@ impl RuntimeHelperIds {
     fn id_loop_arena_rewind(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.loop_arena_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_loop_arena_rewind", &[ptr_ty, types::I64, types::I64, types::I64], &[]))
+    }
+    fn id_vec_ensure_owned_inplace(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.vec_ensure_owned_inplace.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_vec_ensure_owned_inplace", &[ptr_ty, types::I64], &[]))
+    }
+    fn id_loop_arena_mark8(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.loop_arena_mark8.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_loop_arena_mark8", &[ptr_ty, ptr_ty], &[]))
+    }
+    fn id_loop_arena_rewind8(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.loop_arena_rewind8.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_loop_arena_rewind8", &[ptr_ty, ptr_ty], &[]))
     }
     fn id_host_heap(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -717,6 +795,18 @@ impl RuntimeHelperIds {
     fn id_pterm_get_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.pterm_get_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pterm_get_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_pterm_get_len_bytes(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.pterm_get_len_bytes.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_pterm_get_len_bytes", &[ptr_ty, ptr_ty, ptr_ty], &[types::I8]))
+    }
+    fn id_term_box_fast(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.term_box_fast.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_term_box_fast", &[ptr_ty, types::I32, types::I64, types::I64, types::I64], &[types::I64]))
+    }
+    fn id_term_unbox_fast(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.term_unbox_fast.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_term_unbox_fast", &[ptr_ty, types::I32, types::I64, types::I8], &[types::I8]))
     }
     fn id_pterm_get_u64_bytes(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -821,6 +911,8 @@ pub(super) struct RuntimeHelperRefs<'a> {
     binary_new: Option<FuncRef>,
     binary_clone: Option<FuncRef>,
     binary_push: Option<FuncRef>,
+    binary_push_wide: Option<FuncRef>,
+    binary_push_float: Option<FuncRef>,
     binary_push_pair: Option<FuncRef>,
     binary_from_u64: Option<FuncRef>,
     binary_from_u64_concat: Option<FuncRef>,
@@ -838,6 +930,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     fill_ephemeral_blob: Option<FuncRef>,
     binary_pack_u64_scratch: Option<FuncRef>,
     vec_new: Option<FuncRef>,
+    vec_new_splat: Option<FuncRef>,
     vec_clone: Option<FuncRef>,
     vec_len: Option<FuncRef>,
     vec_cap: Option<FuncRef>,
@@ -850,11 +943,17 @@ pub(super) struct RuntimeHelperRefs<'a> {
     vec_insert1: Option<FuncRef>,
     vec_insert_tmp: Option<FuncRef>,
     vec_eq: Option<FuncRef>,
+    json_eq: Option<FuncRef>,
     vec_slice: Option<FuncRef>,
+    slice_from_vec: Option<FuncRef>,
+    slice_eq: Option<FuncRef>,
     vec_from: Option<FuncRef>,
+    vec_from_slice: Option<FuncRef>,
+    vec_from_inline_tmp: Option<FuncRef>,
     vec_clear: Option<FuncRef>,
     vec_reserve: Option<FuncRef>,
     vec_extend: Option<FuncRef>,
+    vec_extend_slice: Option<FuncRef>,
     vec_truncate: Option<FuncRef>,
     vec_reverse: Option<FuncRef>,
     vec_swap: Option<FuncRef>,
@@ -917,7 +1016,10 @@ pub(super) struct RuntimeHelperRefs<'a> {
     ets_member_u64: Option<FuncRef>,
     ets_delete_u64: Option<FuncRef>,
     pterm_get_bytes: Option<FuncRef>,
+    pterm_get_len_bytes: Option<FuncRef>,
     pterm_get_u64_bytes: Option<FuncRef>,
+    term_box_fast: Option<FuncRef>,
+    term_unbox_fast: Option<FuncRef>,
     pterm_put_bytes: Option<FuncRef>,
     pterm_erase_bytes: Option<FuncRef>,
     atomic_array_u64: Option<FuncRef>,
@@ -938,6 +1040,9 @@ pub(super) struct RuntimeHelperRefs<'a> {
     deep_clone: Option<FuncRef>,
     codec: Option<FuncRef>,
     value_codec: Option<FuncRef>,
+    vec_ensure_owned_inplace: Option<FuncRef>,
+    loop_arena_mark8: Option<FuncRef>,
+    loop_arena_rewind8: Option<FuncRef>,
 }
 
 #[allow(dead_code)]
@@ -954,6 +1059,8 @@ impl<'a> RuntimeHelperRefs<'a> {
             binary_new: None,
             binary_clone: None,
             binary_push: None,
+            binary_push_wide: None,
+            binary_push_float: None,
             binary_push_pair: None,
             binary_from_u64: None,
             binary_from_u64_concat: None,
@@ -971,6 +1078,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             fill_ephemeral_blob: None,
             binary_pack_u64_scratch: None,
             vec_new: None,
+            vec_new_splat: None,
             vec_clone: None,
             vec_len: None,
             vec_cap: None,
@@ -983,11 +1091,17 @@ impl<'a> RuntimeHelperRefs<'a> {
             vec_insert1: None,
             vec_insert_tmp: None,
             vec_eq: None,
+            json_eq: None,
             vec_slice: None,
+            slice_from_vec: None,
+            slice_eq: None,
             vec_from: None,
+            vec_from_slice: None,
+            vec_from_inline_tmp: None,
             vec_clear: None,
             vec_reserve: None,
             vec_extend: None,
+            vec_extend_slice: None,
             vec_truncate: None,
             vec_reverse: None,
             vec_swap: None,
@@ -1050,7 +1164,10 @@ impl<'a> RuntimeHelperRefs<'a> {
             ets_member_u64: None,
             ets_delete_u64: None,
             pterm_get_bytes: None,
+            pterm_get_len_bytes: None,
             pterm_get_u64_bytes: None,
+            term_box_fast: None,
+            term_unbox_fast: None,
             pterm_put_bytes: None,
             pterm_erase_bytes: None,
             atomic_array_u64: None,
@@ -1071,6 +1188,9 @@ impl<'a> RuntimeHelperRefs<'a> {
             deep_clone: None,
             codec: None,
             value_codec: None,
+            vec_ensure_owned_inplace: None,
+            loop_arena_mark8: None,
+            loop_arena_rewind8: None,
         }
     }
     #[inline] pub(super) fn frem_f32(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -1148,6 +1268,28 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_binary_push(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.binary_push(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_push_wide(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_push_wide { return r; }
+        let id = self.ids.id_binary_push_wide(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_push_wide = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_push_wide(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_push_wide(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_push_float(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_push_float { return r; }
+        let id = self.ids.id_binary_push_float(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_push_float = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_push_float(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_push_float(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn binary_push_pair(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -1337,6 +1479,17 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.vec_new(builder.func);
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn vec_new_splat(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_new_splat { return r; }
+        let id = self.ids.id_vec_new_splat(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_new_splat = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_new_splat(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_new_splat(builder.func);
+        builder.ins().call(fref, args)
+    }
     #[inline] pub(super) fn vec_clone(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.vec_clone { return r; }
         let id = self.ids.id_vec_clone(self.module);
@@ -1469,6 +1622,17 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.vec_eq(builder.func);
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn json_eq(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.json_eq { return r; }
+        let id = self.ids.id_json_eq(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.json_eq = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_json_eq(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.json_eq(builder.func);
+        builder.ins().call(fref, args)
+    }
     #[inline] pub(super) fn vec_slice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.vec_slice { return r; }
         let id = self.ids.id_vec_slice(self.module);
@@ -1480,6 +1644,28 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.vec_slice(builder.func);
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn slice_from_vec(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.slice_from_vec { return r; }
+        let id = self.ids.id_slice_from_vec(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.slice_from_vec = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_slice_from_vec(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.slice_from_vec(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn slice_eq(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.slice_eq { return r; }
+        let id = self.ids.id_slice_eq(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.slice_eq = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_slice_eq(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.slice_eq(builder.func);
+        builder.ins().call(fref, args)
+    }
     #[inline] pub(super) fn vec_from(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.vec_from { return r; }
         let id = self.ids.id_vec_from(self.module);
@@ -1489,6 +1675,39 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_vec_from(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.vec_from(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_from_slice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_from_slice { return r; }
+        let id = self.ids.id_vec_from_slice(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_from_slice = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_from_slice(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_from_slice(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_extend_slice(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_extend_slice { return r; }
+        let id = self.ids.id_vec_extend_slice(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_extend_slice = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_extend_slice(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_extend_slice(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn vec_from_inline_tmp(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.vec_from_inline_tmp { return r; }
+        let id = self.ids.id_vec_from_inline_tmp(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.vec_from_inline_tmp = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_vec_from_inline_tmp(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.vec_from_inline_tmp(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn vec_clear(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -1997,6 +2216,42 @@ impl<'a> RuntimeHelperRefs<'a> {
         let fref = self.loop_arena_rewind(builder.func);
         builder.ins().call(fref, args)
     }
+    #[inline] pub(super) fn call_vec_ensure_owned_inplace(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let r = match self.vec_ensure_owned_inplace {
+            Some(r) => r,
+            None => {
+                let id = self.ids.id_vec_ensure_owned_inplace(self.module);
+                let r = self.module.declare_func_in_func(id, builder.func);
+                self.vec_ensure_owned_inplace = Some(r);
+                r
+            }
+        };
+        builder.ins().call(r, args)
+    }
+    #[inline] pub(super) fn call_loop_arena_mark8(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let r = match self.loop_arena_mark8 {
+            Some(r) => r,
+            None => {
+                let id = self.ids.id_loop_arena_mark8(self.module);
+                let r = self.module.declare_func_in_func(id, builder.func);
+                self.loop_arena_mark8 = Some(r);
+                r
+            }
+        };
+        builder.ins().call(r, args)
+    }
+    #[inline] pub(super) fn call_loop_arena_rewind8(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let r = match self.loop_arena_rewind8 {
+            Some(r) => r,
+            None => {
+                let id = self.ids.id_loop_arena_rewind8(self.module);
+                let r = self.module.declare_func_in_func(id, builder.func);
+                self.loop_arena_rewind8 = Some(r);
+                r
+            }
+        };
+        builder.ins().call(r, args)
+    }
     #[inline] pub(super) fn host_heap(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.host_heap { return r; }
         let id = self.ids.id_host_heap(self.module);
@@ -2200,6 +2455,33 @@ impl<'a> RuntimeHelperRefs<'a> {
             let id = self.ids.id_pterm_get_bytes(self.module);
             let r = self.module.declare_func_in_func(id, builder.func);
             self.pterm_get_bytes = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_pterm_get_len_bytes(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.pterm_get_len_bytes { r } else {
+            let id = self.ids.id_pterm_get_len_bytes(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.pterm_get_len_bytes = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_term_box_fast(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.term_box_fast { r } else {
+            let id = self.ids.id_term_box_fast(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.term_box_fast = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_term_unbox_fast(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.term_unbox_fast { r } else {
+            let id = self.ids.id_term_unbox_fast(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.term_unbox_fast = Some(r);
             r
         };
         builder.ins().call(fref, args)
@@ -2783,7 +3065,7 @@ pub(crate) fn is_pure_copy_leaf(f: &Function) -> bool {
         || !f.captures.is_empty()
         || f.signature.result.is_none()
         || f.blocks.len() > 16
-        || !f.kinds.iter().all(|s| s.is_copy_value())
+        || !f.kinds.iter().all(|s| s.is_copy_value() && !super::needs_deep_clone(s))
         || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 64
     {
         return false;
@@ -2829,7 +3111,7 @@ fn inline_match_leaf(f: &Function) -> bool {
         || f.signature.result.is_none()
         || f.blocks.len() > 32
         || !f.kinds.iter().all(|s| {
-            s.is_copy_value()
+            (s.is_copy_value() && !super::needs_deep_clone(s))
                 || matches!(s, ValueShape::Text | ValueShape::HeapText | ValueShape::Binary)
         })
         || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 128
@@ -3048,10 +3330,15 @@ fn inline_binary_loop_leaf(f: &Function, functions: &HashMap<&str, &Function>) -
 
 fn leaf_is_alloc_free(leaf: &Function, functions: &HashMap<&str, &Function>) -> bool {
     leaf.blocks.iter().flat_map(|b| &b.operations).all(|lop| match lop {
-        Op::Const { .. } | Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
-        | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. } | Op::Make { .. }
+        Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
+        | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. }
         | Op::Test { .. } | Op::Extract { .. } | Op::Len { .. } => true,
-        Op::Clone { source, .. } => leaf.kinds[source.0].is_copy_value(),
+        Op::Const { dest, .. } | Op::Make { dest, .. } => {
+            !super::has_indirect_enum_variant(&leaf.kinds[dest.0])
+        }
+        Op::Clone { source, .. } => {
+            leaf.kinds[source.0].is_copy_value() && !super::needs_deep_clone(&leaf.kinds[source.0])
+        }
         Op::Index { source, .. } => match &leaf.kinds[source.0] {
             ValueShape::Binary => true,
             ValueShape::Vector(e) | ValueShape::Array(e, _) | ValueShape::Slice(e) => e.is_copy_value(),
@@ -3104,11 +3391,16 @@ fn can_cache_inline_frames(
     for (b_idx, block) in func.blocks.iter().enumerate() {
         for (op_idx, op) in block.operations.iter().enumerate() {
             let alloc_free = match op {
-                Op::Const { .. } | Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
-                | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. } | Op::Make { .. }
+                Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
+                | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. }
                 | Op::Test { .. } | Op::Extract { .. } | Op::Len { .. } => true,
+                Op::Const { dest, .. } | Op::Make { dest, .. } => {
+                    !super::has_indirect_enum_variant(&func.kinds[dest.0])
+                }
                 Op::Clone { dest, source } => {
-                    func.kinds[source.0].is_copy_value() || elided_clones.contains(dest)
+                    (func.kinds[source.0].is_copy_value()
+                        && !super::needs_deep_clone(&func.kinds[source.0]))
+                        || elided_clones.contains(dest)
                 }
                 Op::Index { source, .. } => match &func.kinds[source.0] {
                     ValueShape::Binary => true,
@@ -4783,7 +5075,7 @@ fn find_local_scratch_vec(
                 let ValueShape::Vector(elem) = &func.kinds[dest.0] else {
                     continue;
                 };
-                if super::needs_deep_clone(elem) {
+                if super::needs_deep_clone(elem) || super::packed_stride_info(elem).is_some() {
                     continue;
                 }
                 let elem_slots = ShapeLayout::of(elem)?.slots.len() as u32;
@@ -4928,7 +5220,7 @@ fn find_extra_cached_vecs(
             let ValueShape::Vector(elem) = &func.kinds[dest.0] else {
                 continue;
             };
-            if super::needs_deep_clone(elem) {
+            if super::needs_deep_clone(elem) || super::packed_stride_info(elem).is_some() {
                 continue;
             }
             let Some(layout) = ShapeLayout::of(elem) else { continue };
@@ -5054,7 +5346,51 @@ fn list_fn_name(name: &str) -> Option<&str> {
         .or_else(|| base_name.strip_prefix("__cel_mod_3_std_4_list__"))
 }
 
+#[inline]
+pub(super) fn strip_std_term_fn(fname: &str) -> Option<&str> {
+    let b = fname.strip_prefix("__cel_mono_").unwrap_or(fname);
+    let tf = b
+        .strip_prefix("std::term::")
+        .or_else(|| b.strip_prefix("term::"))
+        .or_else(|| b.strip_prefix("std_term::"))
+        .or_else(|| b.strip_prefix("std_term__"))
+        .or_else(|| b.strip_prefix("__cel_mod_3_std_4_term__"))
+        .or_else(|| b.strip_prefix("__cel_mod_4_term__"))?;
+    Some(tf.strip_prefix("__cel_mono_").unwrap_or(tf))
+}
+
+#[inline]
+fn is_copy_or_heap_handle(shape: &ValueShape) -> bool {
+    if !super::needs_deep_clone(shape) && shape.is_copy_value() {
+        return true;
+    }
+    if let ValueShape::Struct { name, fields } = shape {
+        if name.starts_with("__cel_heap_")
+            && fields.len() == 1
+            && fields[0].0 == "__cel_heap_bytes"
+            && fields[0].1 == ValueShape::Binary
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+pub(super) fn is_std_term_unbox_fn(fname: &str) -> bool {
+    strip_std_term_fn(fname).is_some_and(|tf| tf == "unbox_term" || tf.starts_with("unbox_term__"))
+}
+
 fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
+    is_readonly_param_depth(func, None, param_idx, 0)
+}
+
+fn is_readonly_param_depth(
+    func: &Function,
+    functions: Option<&HashMap<&str, &Function>>,
+    param_idx: usize,
+    depth: u8,
+) -> bool {
     let Some(&param_reg) = func.parameters.get(param_idx) else {
         return false;
     };
@@ -5071,8 +5407,25 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
             for op in &block.operations {
                 match op {
                     Op::Field { dest, source, .. }
+                    | Op::Extract { dest, source, .. }
+                    | Op::Index { dest, source, .. }
+                    | Op::MapGet { dest, source, .. }
                     | Op::Clone { dest, source }
+                    | Op::VecClone { dest, source }
                         if tainted.contains(source) && !func.kinds[dest.0].is_copy_value() =>
+                    {
+                        if tainted.insert(*dest) {
+                            changed = true;
+                        }
+                    }
+                    Op::Call { dest, name, args }
+                        if args.len() == 1
+                            && tainted.contains(&args[0])
+                            && !func.kinds[dest.0].is_copy_value()
+                            && (matches!(
+                                super::heap_cells::classify_heap_intrinsic(name),
+                                Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
+                            ) || is_std_term_unbox_fn(name)) =>
                     {
                         if tainted.insert(*dest) {
                             changed = true;
@@ -5081,9 +5434,10 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
                     Op::Phi { dest, sources }
                         if !func.kinds[dest.0].is_copy_value()
                             && sources.iter().any(|(_, s)| tainted.contains(s))
-                        && tainted.insert(*dest) => {
-                            changed = true;
-                        }
+                        && tainted.insert(*dest) =>
+                    {
+                        changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -5092,7 +5446,12 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
     for block in &func.blocks {
         for op in &block.operations {
             match op {
-                Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => {}
+                Op::Field { .. }
+                | Op::Extract { .. }
+                | Op::Phi { .. }
+                | Op::Clone { .. }
+                | Op::TextClone { .. }
+                | Op::VecClone { .. } => {}
                 Op::Len { .. }
                 | Op::Capacity { .. }
                 | Op::Equal { .. }
@@ -5100,14 +5459,35 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
                 | Op::TextQuery { .. }
                 | Op::MapGet { .. }
                 | Op::Index { .. } => {}
-                Op::Call { dest, name, .. }
-                    if (matches!(super::codecs::operation(name), Some(super::codecs::Codec::Value(_)))
-                        && func.kinds[dest.0].is_copy_value())
-                        || super::host_call::direct_table_op(name).is_some() => {}
-                Op::Extract { dest, .. } => {
-                    if !func.kinds[dest.0].is_copy_value()
-                        && celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r))
-                    {
+                Op::MapRemove { source, .. } if !tainted.contains(source) => {}
+                Op::MapPut { source, value, .. }
+                    if !tainted.contains(source) && !tainted.contains(value) => {}
+                Op::Call { dest, name, args } => {
+                    let ok = (matches!(
+                        super::codecs::operation(name),
+                        Some(super::codecs::Codec::Value(_))
+                    ) && func.kinds[dest.0].is_copy_value())
+                        || super::host_call::direct_table_op(name).is_some()
+                        || matches!(
+                            super::heap_cells::classify_heap_intrinsic(name),
+                            Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
+                        )
+                        || is_std_term_unbox_fn(name)
+                        || (depth > 0
+                            && functions
+                                .and_then(|fns| fns.get(name.as_str()))
+                                .is_some_and(|callee| {
+                                    args.iter().enumerate().all(|(idx, a)| {
+                                        !tainted.contains(a)
+                                            || is_readonly_param_depth(
+                                                callee,
+                                                functions,
+                                                idx,
+                                                depth - 1,
+                                            )
+                                    })
+                                }));
+                    if !ok && celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r)) {
                         return false;
                     }
                 }
@@ -5129,6 +5509,95 @@ fn is_readonly_param(func: &Function, param_idx: usize) -> bool {
         }
     }
     true
+}
+
+
+pub(super) fn emit_inline_term_unbox(
+    builder: &mut FunctionBuilder,
+    helpers: &mut RuntimeHelperRefs<'_>,
+    ctx_ptr: ClifVal,
+    fault_block: Block,
+    op_id: u32,
+    shape_id: u32,
+    h_raw: ClifVal,
+    elide: bool,
+    dest_slots: &[cranelift_codegen::ir::Type],
+) -> Vec<ClifVal> {
+    let h_ty = builder.func.dfg.value_type(h_raw);
+    let h = pack_slot_to_i64(builder, h_raw, h_ty);
+    let top2 = builder.ins().ushr_imm(h, 62);
+    let is_arena = builder.ins().icmp_imm(IntCC::Equal, top2, 1);
+
+    let check_bounds_blk = builder.create_block();
+    let check_shape_blk = builder.create_block();
+    let fast_blk = builder.create_block();
+    let slow_blk = builder.create_block();
+    builder.set_cold_block(slow_blk);
+    let done_blk = builder.create_block();
+    for &ty in dest_slots {
+        builder.append_block_param(done_blk, ty);
+    }
+
+    builder.ins().brif(is_arena, check_bounds_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_bounds_blk);
+    let idx = builder.ins().band_imm(h, !(super::term_arena::TERM_ARENA_BIT as i64));
+    let word_off = builder.ins().ishl_imm(idx, 2);
+    let tn_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, super::OFF_TERM_NODES_LEN);
+    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, word_off, tn_len);
+    builder.ins().brif(in_bounds, check_shape_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_shape_blk);
+    let ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+    let tn_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_TERM_NODES_PTR);
+    let byte_off = builder.ins().ishl_imm(word_off, 3);
+    let node_ptr = builder.ins().iadd(tn_ptr, byte_off);
+    let stored_sid = builder.ins().load(types::I64, MemFlags::trusted(), node_ptr, 0);
+    let sid_ok = builder.ins().icmp_imm(IntCC::Equal, stored_sid, i64::from(shape_id));
+    let tag = builder.ins().load(types::I64, MemFlags::trusted(), node_ptr, 8);
+    let can_inline = if elide {
+        sid_ok
+    } else {
+        // Scalar Term variants (`tag < 6 || tag > 10`) need zero container handle cloning!
+        let tag_minus_6 = builder.ins().iadd_imm(tag, -6);
+        let is_scalar = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, tag_minus_6, 4);
+        builder.ins().band(sid_ok, is_scalar)
+    };
+    builder.ins().brif(can_inline, fast_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(fast_blk);
+    let w0 = builder.ins().load(types::I64, MemFlags::trusted(), node_ptr, 16);
+    let w1 = builder.ins().load(types::I64, MemFlags::trusted(), node_ptr, 24);
+    let z0 = builder.ins().iconst(types::I64, 0);
+    let f0 = unpack_slot_from_i64(builder, z0, dest_slots[0]);
+    let f1 = unpack_slot_from_i64(builder, tag, dest_slots[1]);
+    let f2 = unpack_slot_from_i64(builder, w0, dest_slots[2]);
+    let f3 = unpack_slot_from_i64(builder, w1, dest_slots[3]);
+    builder.ins().jump(done_blk, &[f0, f1, f2, f3]);
+
+    builder.switch_to_block(slow_blk);
+    let oid = builder.ins().iconst(types::I32, i64::from(op_id));
+    let eflag = builder.ins().iconst(types::I8, i64::from(elide));
+    let call = helpers.call_term_unbox_fast(builder, &[ctx_ptr, oid, h, eflag]);
+    let st_raw = builder.inst_results(call)[0];
+    let st = call_fault(builder, st_raw);
+    let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+    let slow_ok = builder.create_block();
+    builder.set_cold_block(slow_ok);
+    builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+    builder.switch_to_block(slow_ok);
+    let rtag = load_slot(builder, ctx_ptr, OFF_RET_SLOTS, 0);
+    let t0 = load_slot(builder, ctx_ptr, OFF_RET_SLOTS, 8);
+    let t1 = load_slot(builder, ctx_ptr, OFF_RET_SLOTS, 16);
+    let t2 = load_slot(builder, ctx_ptr, OFF_RET_SLOTS, 24);
+    let s0 = unpack_slot_from_i64(builder, rtag, dest_slots[0]);
+    let s1 = unpack_slot_from_i64(builder, t0, dest_slots[1]);
+    let s2 = unpack_slot_from_i64(builder, t1, dest_slots[2]);
+    let s3 = unpack_slot_from_i64(builder, t2, dest_slots[3]);
+    builder.ins().jump(done_blk, &[s0, s1, s2, s3]);
+
+    builder.switch_to_block(done_blk);
+    builder.block_params(done_blk).to_vec()
 }
 
 pub(super) fn find_elided_clones(
@@ -5174,7 +5643,11 @@ pub(super) fn find_elided_clones(
     let readonly_cache = std::cell::RefCell::new(std::collections::HashMap::<(usize, usize), bool>::new());
     let op_is_readonly_on = |op: &Op, set: &std::collections::HashSet<Reg>| -> bool {
         match op {
-            Op::Field { .. } | Op::Phi { .. } | Op::Clone { .. } => true,
+            Op::Field { .. }
+            | Op::Phi { .. }
+            | Op::Clone { .. }
+            | Op::TextClone { .. }
+            | Op::VecClone { .. } => true,
             Op::Len { .. }
             | Op::Capacity { .. }
             | Op::Equal { .. }
@@ -5182,10 +5655,22 @@ pub(super) fn find_elided_clones(
             | Op::TextQuery { .. }
             | Op::MapGet { .. }
             | Op::Index { .. } => true,
-            Op::Extract { dest, .. } => func.kinds[dest.0].is_copy_value(),
+            Op::MapRemove { source, .. } => !set.contains(source),
+            Op::MapPut { source, value, .. } => !set.contains(source) && !set.contains(value),
+            Op::WithIndex { source, value, .. }
+                if matches!(func.kinds[source.0], ValueShape::Map(_)) =>
+            {
+                !set.contains(source) && !set.contains(value)
+            }
+            Op::Extract { .. } => true,
             Op::Call { dest, name, args } => {
                 if (matches!(super::codecs::operation(name), Some(super::codecs::Codec::Value(_))) && func.kinds[dest.0].is_copy_value())
                     || super::host_call::direct_table_op(name).is_some()
+                    || matches!(
+                        super::heap_cells::classify_heap_intrinsic(name),
+                        Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
+                    )
+                    || is_std_term_unbox_fn(name)
                 {
                     true
                 } else if let Some(callee) = functions.get(name.as_str()) {
@@ -5197,7 +5682,7 @@ pub(super) fn find_elided_clones(
                         if let Some(&cached) = readonly_cache.borrow().get(&(callee_key, idx)) {
                             return cached;
                         }
-                        let ro = is_readonly_param(callee, idx);
+                        let ro = is_readonly_param_depth(callee, Some(functions), idx, 2);
                         readonly_cache.borrow_mut().insert((callee_key, idx), ro);
                         ro
                     })
@@ -5209,23 +5694,56 @@ pub(super) fn find_elided_clones(
         }
     };
 
+    let is_term_unbox_fn = is_std_term_unbox_fn;
+
     let mut elided = std::collections::HashSet::new();
-    for (def_b, block) in func.blocks.iter().enumerate() {
+    for pass in 0..2u8 {
+      for (def_b, block) in func.blocks.iter().enumerate() {
         for (def_oi, op) in block.operations.iter().enumerate() {
-            let (dest, source) = match op {
-                Op::Clone { dest, source } if !func.kinds[source.0].is_copy_value() => (dest, source),
-                Op::Index { dest, source, .. }
-                    if matches!(
-                        func.kinds[source.0],
-                        ValueShape::Vector(_)
-                            | ValueShape::Array(_, _)
-                            | ValueShape::Slice(_)
-                            | ValueShape::Map(_)
-                    ) && !func.kinds[dest.0].is_copy_value() =>
-                {
-                    (dest, source)
+            let mut is_immutable_heap_unbox = false;
+            let (dest, source) = if pass == 0 {
+                match op {
+                    Op::Clone { dest, source }
+                    | Op::TextClone { dest, source }
+                    | Op::VecClone { dest, source }
+                        if !func.kinds[source.0].is_copy_value() =>
+                    {
+                        (dest, source)
+                    }
+                    _ => continue,
                 }
-                _ => continue,
+            } else {
+                match op {
+                    Op::Index { dest, source, .. }
+                        if matches!(
+                            func.kinds[source.0],
+                            ValueShape::Vector(_)
+                                | ValueShape::Array(_, _)
+                                | ValueShape::Slice(_)
+                                | ValueShape::Map(_)
+                        ) && !func.kinds[dest.0].is_copy_value() =>
+                    {
+                        (dest, source)
+                    }
+                    Op::MapGet { dest, source, .. }
+                        if matches!(func.kinds[source.0], ValueShape::Map(_))
+                            && !func.kinds[dest.0].is_copy_value() =>
+                    {
+                        (dest, source)
+                    }
+                    Op::Call { dest, name, args }
+                        if args.len() == 1
+                            && !func.kinds[dest.0].is_copy_value()
+                            && (matches!(
+                                super::heap_cells::classify_heap_intrinsic(name),
+                                Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
+                            ) || is_term_unbox_fn(name)) =>
+                    {
+                        is_immutable_heap_unbox = true;
+                        (dest, &args[0])
+                    }
+                    _ => continue,
+                }
             };
             // 1. Collect all non-copy registers derived from `dest` (including transitive Index borrows).
             let mut tainted = std::collections::HashSet::new();
@@ -5236,17 +5754,42 @@ pub(super) fn find_elided_clones(
                 for blk in &func.blocks {
                     for o in &blk.operations {
                         match o {
+                            Op::Extract { dest: d, source: s, variant }
+                                if tainted.contains(s)
+                                    && !is_copy_or_heap_handle(&func.kinds[d.0])
+                                    && !(is_immutable_heap_unbox
+                                        && matches!(func.kinds[s.0], ValueShape::Result(_, _))
+                                        && matches!(
+                                            variant,
+                                            celc_mir::sum_layout::SumVariant::Err
+                                        )) =>
+                            {
+                                if tainted.insert(*d) {
+                                    changed = true;
+                                }
+                            }
                             Op::Field { dest: d, source: s, .. }
+                            | Op::MapGet { dest: d, source: s, .. }
                             | Op::Index { dest: d, source: s, .. }
-                            | Op::Clone { dest: d, source: s }
-                                if tainted.contains(s) && !func.kinds[d.0].is_copy_value() =>
+                                if tainted.contains(s) && !is_copy_or_heap_handle(&func.kinds[d.0]) =>
+                            {
+                                if tainted.insert(*d) {
+                                    changed = true;
+                                }
+                            }
+                            Op::Clone { dest: d, source: s }
+                            | Op::TextClone { dest: d, source: s }
+                            | Op::VecClone { dest: d, source: s }
+                                if (pass == 0 || elided.contains(d))
+                                    && tainted.contains(s)
+                                    && !is_copy_or_heap_handle(&func.kinds[d.0]) =>
                             {
                                 if tainted.insert(*d) {
                                     changed = true;
                                 }
                             }
                             Op::Phi { dest: d, sources }
-                                if !func.kinds[d.0].is_copy_value()
+                                if !is_copy_or_heap_handle(&func.kinds[d.0])
                                     && sources.iter().any(|(_, s)| tainted.contains(s))
                                 && tainted.insert(*d) => {
                                     changed = true;
@@ -5256,7 +5799,9 @@ pub(super) fn find_elided_clones(
                     }
                 }
             }
-            if tainted.iter().any(|r| def_counts.get(r.0).copied().unwrap_or(0) != 1) {
+            if !is_immutable_heap_unbox
+                && tainted.iter().any(|r| def_counts.get(r.0).copied().unwrap_or(0) != 1)
+            {
                 continue;
             }
 
@@ -5295,6 +5840,12 @@ pub(super) fn find_elided_clones(
                 }
             }
             if !ro_ok || !any_use {
+                continue;
+            }
+            if is_immutable_heap_unbox {
+                // Backing `Heap<T>` cells (`FastHostCell` / `TermArena`) are immutable forever once allocated,
+                // so no container mutation can ever overwrite `source`'s payload while `tainted` is read-only.
+                elided.insert(*dest);
                 continue;
             }
 
@@ -5368,7 +5919,11 @@ pub(super) fn find_elided_clones(
                 for blk in &func.blocks {
                     for o in &blk.operations {
                         match o {
-                            Op::Clone { dest: d, source: s } if elided.contains(d) => {
+                            Op::Clone { dest: d, source: s }
+                            | Op::TextClone { dest: d, source: s }
+                            | Op::VecClone { dest: d, source: s }
+                                if elided.contains(d) =>
+                            {
                                 if src_aliases.contains(s)
                                     && !tainted.contains(d)
                                     && !func.kinds[d.0].is_copy_value()
@@ -5400,7 +5955,9 @@ pub(super) fn find_elided_clones(
                                     schanged = true;
                                 }
                             }
-                            Op::Index { dest: d, source: s, .. } => {
+                            Op::Index { dest: d, source: s, .. }
+                            | Op::MapGet { dest: d, source: s, .. }
+                            | Op::Extract { dest: d, source: s, .. } => {
                                 if src_aliases.contains(d)
                                     && !tainted.contains(s)
                                     && !func.kinds[s.0].is_copy_value()
@@ -5468,7 +6025,86 @@ pub(super) fn find_elided_clones(
                 elided.insert(*dest);
             }
         }
+      }
     }
+
+    // Pass 3: Same-block single-use owned producer (`Op::Index` / `Op::MapGet` that was NOT borrow-elided)
+    // feeding `Op::Clone { dest: d2, source: d1 }` transfers ownership directly without double-cloning.
+    let mut use_counts = vec![0usize; func.kinds.len()];
+    for blk in &func.blocks {
+        for o in &blk.operations {
+            match o {
+                Op::Phi { sources, .. } => {
+                    for &(_, r) in sources {
+                        if r.0 < use_counts.len() {
+                            use_counts[r.0] += 1;
+                        }
+                    }
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(o) {
+                        if r.0 < use_counts.len() {
+                            use_counts[r.0] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        match &blk.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if r.0 < use_counts.len() {
+                    use_counts[r.0] += 1;
+                }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < use_counts.len() {
+                        use_counts[r.0] += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for blk in &func.blocks {
+        let mut owned_fresh: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+        for o in &blk.operations {
+            match o {
+                Op::Index { dest: d1, source: s1, .. }
+                    if matches!(
+                        func.kinds[s1.0],
+                        ValueShape::Vector(_)
+                            | ValueShape::Array(_, _)
+                            | ValueShape::Slice(_)
+                            | ValueShape::Map(_)
+                    ) && !func.kinds[d1.0].is_copy_value()
+                        && !elided.contains(d1)
+                        && def_counts.get(d1.0).copied() == Some(1)
+                        && use_counts.get(d1.0).copied() == Some(1) =>
+                {
+                    owned_fresh.insert(*d1);
+                }
+                Op::MapGet { dest: d1, source: s1, .. }
+                    if matches!(func.kinds[s1.0], ValueShape::Map(_))
+                        && !func.kinds[d1.0].is_copy_value()
+                        && !elided.contains(d1)
+                        && def_counts.get(d1.0).copied() == Some(1)
+                        && use_counts.get(d1.0).copied() == Some(1) =>
+                {
+                    owned_fresh.insert(*d1);
+                }
+                Op::Clone { dest: d2, source: s }
+                | Op::TextClone { dest: d2, source: s }
+                | Op::VecClone { dest: d2, source: s }
+                    if owned_fresh.remove(s) =>
+                {
+                    elided.insert(*d2);
+                }
+                _ => {}
+            }
+        }
+    }
+
     elided
 }
 
@@ -5477,6 +6113,10 @@ fn is_readonly_list_scan(func: &Function) -> bool {
     for block in &func.blocks {
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
+                if classify_heap_intrinsic(name) == Some(HeapIntrinsic::HeapUnpack) {
+                    has_pattern_tail = true;
+                    continue;
+                }
                 if let Some(lf) = list_fn_name(name) {
                     if lf == "pattern_tail"
                         || lf.starts_with("pattern_tail<")
@@ -5744,9 +6384,12 @@ fn shape_forbids_binary_rewind(shape: &ValueShape) -> bool {
                 || name.starts_with("__cel_heap_")
                 || fields.iter().any(|(_, f)| shape_forbids_binary_rewind(f))
         }
-        ValueShape::Enum { variants, .. } => variants
-            .iter()
-            .any(|(_, v)| v.as_ref().is_some_and(shape_forbids_binary_rewind)),
+        ValueShape::Enum { variants, .. } => {
+            super::has_indirect_enum_variant(shape)
+                || variants
+                    .iter()
+                    .any(|(_, v)| v.as_ref().is_some_and(shape_forbids_binary_rewind))
+        }
         _ => true,
     }
 }
@@ -5925,6 +6568,369 @@ fn can_rewind_texts(
     allocates_texts
 }
 
+/// P0-5 (1): Detect in-block Take-Modify-Put chained lvalue updates `r0 = vec[idx]; ...; vec2 = WithIndex(moved, vec, idx, r_end)`
+/// where `r0` is linearly modified in-place and stored straight back into `(vec, idx)` without escaping.
+fn compute_in_block_lens_indices(
+    func: &Function,
+    vector_plan: Option<&VectorPlan>,
+    elided_clones: &std::collections::HashSet<Reg>,
+) -> std::collections::HashSet<(usize, usize)> {
+    let mut result = std::collections::HashSet::new();
+    let Some(vplan) = vector_plan else {
+        return result;
+    };
+    let mut total_uses = vec![0u32; func.kinds.len()];
+    for blk in &func.blocks {
+        for op in &blk.operations {
+            for r in celc_mir::nested::operand_iter(op) {
+                total_uses[r.0] = total_uses[r.0].saturating_add(1);
+            }
+        }
+        match &blk.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                total_uses[r.0] = total_uses[r.0].saturating_add(1);
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                if let Some(r) = reply {
+                    total_uses[r.0] = total_uses[r.0].saturating_add(1);
+                }
+                for r in values {
+                    total_uses[r.0] = total_uses[r.0].saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let ops = &blk.operations;
+        for (oi, op) in ops.iter().enumerate() {
+            let Op::Index { dest: r0, source: vec_r, index: idx_r } = op else {
+                continue;
+            };
+            if elided_clones.contains(r0) {
+                continue;
+            }
+            let ValueShape::Vector(elem) = &func.kinds[vec_r.0] else {
+                continue;
+            };
+            if !super::needs_deep_clone(elem) {
+                continue;
+            }
+            // Find matching moved `Op::WithIndex { source: vec_r, index: idx_r, value: r_end }` in same block.
+            let mut match_wi = None;
+            for (wi, wop) in ops.iter().enumerate().skip(oi + 1) {
+                if let Op::WithIndex { source, index, value, .. } = wop {
+                    if source == vec_r && index == idx_r && vplan.moves_update_source(bi, wi) {
+                        match_wi = Some((wi, *value));
+                        break;
+                    }
+                }
+                if celc_mir::nested::operand_iter(wop).any(|r| r == *vec_r || r == *idx_r) {
+                    // `idx_r` may be read by arithmetic/scalar checks, only veto if `vec_r` is touched!
+                    if celc_mir::nested::operand_iter(wop).any(|r| r == *vec_r) {
+                        break;
+                    }
+                }
+            }
+            let Some((wi, r_end)) = match_wi else {
+                continue;
+            };
+            // Verify every non-copy register derived from `r0` inside `(oi+1)..=wi` is strictly
+            // consumed inside `(oi+1)..=wi` along moved linear updates culminating at `r_end`!
+            let mut owned_set = std::collections::HashSet::new();
+            owned_set.insert(*r0);
+            let mut internal_uses: std::collections::HashMap<Reg, u32> = std::collections::HashMap::new();
+            let mut ok = true;
+            for (ki, kop) in ops.iter().enumerate().take(wi + 1).skip(oi + 1) {
+                let touches: Vec<Reg> = celc_mir::nested::operand_iter(kop)
+                    .filter(|r| owned_set.contains(r))
+                    .collect();
+                if touches.is_empty() {
+                    continue;
+                }
+                for &tr in &touches {
+                    *internal_uses.entry(tr).or_insert(0) += 1;
+                }
+                if ki == wi {
+                    if touches.as_slice() != [r_end] {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                match kop {
+                    Op::Field { dest: d, source: s, .. }
+                    | Op::Index { dest: d, source: s, .. }
+                    | Op::MapGet { dest: d, source: s, .. }
+                        if owned_set.contains(s) =>
+                    {
+                        if !func.kinds[d.0].is_copy_value() {
+                            owned_set.insert(*d);
+                        }
+                    }
+                    Op::WithField { dest: d, source: s, value: v, .. } if owned_set.contains(s) => {
+                        // Both `s` and `v` (if derived from `s.field`) flow into `d`.
+                        owned_set.insert(*d);
+                        let _ = v;
+                    }
+                    Op::WithIndex { dest: d, source: s, value: v, .. }
+                    | Op::VecInsert { dest: d, source: s, value: v, .. }
+                    | Op::VecPush { dest: d, source: s, value: v }
+                        if owned_set.contains(s) && !owned_set.contains(v) && vplan.moves_update_source(bi, ki) =>
+                    {
+                        owned_set.insert(*d);
+                    }
+                    Op::MapPut { dest: d, source: s, key: k, value: v }
+                        if owned_set.contains(s)
+                            && !owned_set.contains(k)
+                            && !owned_set.contains(v)
+                            && vplan.moves_update_source(bi, ki) =>
+                    {
+                        owned_set.insert(*d);
+                    }
+                    Op::Len { .. } | Op::Capacity { .. } | Op::Test { .. } => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || !owned_set.contains(&r_end) {
+                continue;
+            }
+            // Every register in `owned_set` must have ZERO uses outside `(oi+1)..=wi`!
+            if owned_set.iter().all(|r| total_uses[r.0] == internal_uses.get(r).copied().unwrap_or(0)) {
+                result.insert((bi, oi));
+            }
+        }
+    }
+    result
+}
+
+/// P0-6: Check the 5 escape barriers on natural loop `h` to determine whether all 8 arenas
+/// (`binaries, texts, vecs, maps, term_nodes, jsons, map_strings, heap_cells/host_cells`) and
+/// `ctx.heap_bytes` can be safely rewound at the loop back-edges of `h`.
+#[allow(clippy::too_many_arguments)]
+fn loop_qualifies_for_arena8_rewind(
+    func: &Function,
+    h: usize,
+    rpo_pos: &[usize],
+    all_preds: &[Vec<usize>],
+    block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
+    vector_plan: Option<&VectorPlan>,
+    functions: &HashMap<&str, &Function>,
+    scratch_vec_blocks: &[usize],
+) -> bool {
+    // 1. Reconstruct natural loop body from all back-edges `bi -> h` (`rpo_pos[bi] >= rpo_pos[h]`).
+    let mut loop_blocks = std::collections::HashSet::new();
+    loop_blocks.insert(h);
+    let mut stack = Vec::new();
+    for &p in &all_preds[h] {
+        if rpo_pos[p] != usize::MAX && rpo_pos[p] >= rpo_pos[h] && loop_blocks.insert(p) {
+            stack.push(p);
+        }
+    }
+    if stack.is_empty() {
+        return false;
+    }
+    while let Some(cur) = stack.pop() {
+        for &p in &all_preds[cur] {
+            if rpo_pos[p] != usize::MAX && loop_blocks.insert(p) {
+                stack.push(p);
+            }
+        }
+    }
+    // Verify `h` dominates every block `b != h` in `loop_blocks`.
+    for &b in &loop_blocks {
+        if b == h {
+            continue;
+        }
+        if all_preds[b].iter().any(|&p| rpo_pos[p] != usize::MAX && !loop_blocks.contains(&p)) {
+            return false;
+        }
+    }
+    if scratch_vec_blocks.iter().any(|b| loop_blocks.contains(b)) {
+        return false;
+    }
+
+    // Barrier 1: Loop header Phis carrying arena handles must be strictly loop-invariant.
+    let phis_safe = block_phis[h].iter().all(|(d, srcs)| {
+        is_pure_scalar_loop_shape(&func.kinds[d.0])
+            || srcs.iter().all(|&(pred, src)| !loop_blocks.contains(&pred.0) || src == *d)
+    });
+    if !phis_safe {
+        return false;
+    }
+
+    // Collect `outer_derived`: all registers defined outside `loop_blocks` (plus invariant Phis of `h`),
+    // closed under projections/aliases so Barrier 2 catches any mutation of an outer container or child handle!
+    let mut outer_derived = std::collections::HashSet::new();
+    for &p in &func.parameters {
+        if !is_pure_scalar_loop_shape(&func.kinds[p.0]) {
+            outer_derived.insert(p);
+        }
+    }
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        if !loop_blocks.contains(&bi) {
+            for op in &blk.operations {
+                for d in celc_mir::nested::defined_register_iter(op) {
+                    if !is_pure_scalar_loop_shape(&func.kinds[d.0]) {
+                        outer_derived.insert(d);
+                    }
+                }
+            }
+        }
+    }
+    for (d, _) in &block_phis[h] {
+        if !is_pure_scalar_loop_shape(&func.kinds[d.0]) {
+            outer_derived.insert(*d);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &loop_blocks {
+            for op in &func.blocks[b].operations {
+                match op {
+                    Op::Phi { dest, sources }
+                        if !is_pure_scalar_loop_shape(&func.kinds[dest.0])
+                            && sources.iter().any(|(_, s)| outer_derived.contains(s)) =>
+                    {
+                        if outer_derived.insert(*dest) {
+                            changed = true;
+                        }
+                    }
+                    Op::Field { dest, source, .. }
+                    | Op::Extract { dest, source, .. }
+                    | Op::Index { dest, source, .. }
+                    | Op::MapGet { dest, source, .. }
+                    | Op::Slice { dest, source, .. }
+                        if !is_pure_scalar_loop_shape(&func.kinds[dest.0])
+                            && outer_derived.contains(source) =>
+                    {
+                        if outer_derived.insert(*dest) {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Also verify no value defined INSIDE `loop_blocks` carrying an arena handle is used OUTSIDE `loop_blocks`
+    // ONLY on paths that survived a back-edge? Wait: an exit edge `b_in -> b_out` does NOT run `rewind8`
+    // (because `rewind8` runs strictly on back-edges `bi -> h`!), AND `h` dominates `loop_blocks`, so any SSA
+    // register defined inside `loop_blocks` used on `b_out` was defined in the FINAL iteration (after the last back-edge)!
+    // Wait: what if `b_in` defines `r_inner` BEFORE an inner nested loop or branch, and `r_inner` is live across `bi -> h`?
+    // By SSA dominance, `bi -> h` enters `h`, and `h` dominates `b_in`, so `r_inner` CANNOT dominate `h` unless `r_inner`
+    // is a `Phi` of `h` (already checked by Barrier 1!).
+
+    let mut has_arena_alloc = false;
+    for &b in &loop_blocks {
+        for (oi, op) in func.blocks[b].operations.iter().enumerate() {
+            match op {
+                // Barrier 2: No mutating op on any `outer_derived` container!
+                Op::VecPush { source, .. }
+                | Op::WithIndex { source, .. }
+                | Op::VecInsert { source, .. }
+                | Op::VecRemove { source, .. }
+                | Op::VecPop { source, .. }
+                | Op::VecClear { source, .. }
+                | Op::VecReverse { source, .. }
+                | Op::VecExtend { source, .. }
+                | Op::VecReserve { source, .. }
+                | Op::VecTruncate { source, .. }
+                | Op::VecSwap { source, .. }
+                | Op::MapPut { source, .. }
+                | Op::MapRemove { source, .. }
+                | Op::TextSplice { source, .. }
+                | Op::TextTruncate { source, .. }
+                | Op::BinaryPush { source, .. } => {
+                    if outer_derived.contains(source) {
+                        return false;
+                    }
+                    has_arena_alloc = true;
+                }
+                Op::BinaryConcat { left, .. } => {
+                    if outer_derived.contains(left) && vector_plan.is_some_and(|p| p.moves_update_source(b, oi)) {
+                        return false;
+                    }
+                    has_arena_alloc = true;
+                }
+                Op::TextConcat { left, .. } => {
+                    if outer_derived.contains(left) && vector_plan.is_some_and(|p| p.moves_update_source(b, oi)) {
+                        return false;
+                    }
+                    has_arena_alloc = true;
+                }
+                Op::VecNew { .. }
+                | Op::VecFrom { .. }
+                | Op::VecClone { .. }
+                | Op::MapNew { .. }
+                | Op::BinaryNew { .. }
+                | Op::TextClone { .. }
+                | Op::Array { .. }
+                | Op::Slice { .. } => {
+                    has_arena_alloc = true;
+                }
+                Op::Clone { dest, .. } if !is_pure_scalar_loop_shape(&func.kinds[dest.0]) => {
+                    has_arena_alloc = true;
+                }
+                // Barriers 3, 4, 5: Calls inside loop body
+                Op::Call { name, args, dest } => {
+                    if super::codecs::operation(name).is_some()
+                        || matches!(super::heap_cells::classify_heap_intrinsic(name), Some(super::heap_cells::HeapIntrinsic::HeapPack | super::heap_cells::HeapIntrinsic::HeapUnpack))
+                        || super::host_call::direct_table_op(name).is_some()
+                    {
+                        if !is_pure_scalar_loop_shape(&func.kinds[dest.0]) {
+                            has_arena_alloc = true;
+                        }
+                    } else if let Some(callee) = functions.get(name.as_str()) {
+                        if !callee.captures.is_empty() {
+                            return false;
+                        }
+                        // Ensure callee does not mutate any `outer_derived` argument or invoke unknown host calls.
+                        for (idx, a) in args.iter().enumerate() {
+                            if outer_derived.contains(a) && !is_readonly_param(callee, idx) {
+                                return false;
+                            }
+                        }
+                        let callee_clean = callee.blocks.iter().all(|cb| {
+                            cb.operations.iter().all(|cop| match cop {
+                                Op::Call { name: cn, .. } | Op::CallUnit { name: cn, .. } => {
+                                    super::codecs::operation(cn).is_some()
+                                        || matches!(super::heap_cells::classify_heap_intrinsic(cn), Some(super::heap_cells::HeapIntrinsic::HeapPack | super::heap_cells::HeapIntrinsic::HeapUnpack))
+                                        || super::host_call::direct_table_op(cn).is_some()
+                                }
+                                _ => true,
+                            })
+                        });
+                        if !callee_clean {
+                            return false;
+                        }
+                        has_arena_alloc = true;
+                    } else {
+                        return false;
+                    }
+                }
+                Op::CallUnit { name, .. } => {
+                    if super::codecs::operation(name).is_some()
+                        || super::host_call::direct_table_op(name).is_some()
+                    {
+                        // byte/print ops never hold arena indices
+                    } else {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    has_arena_alloc
+}
+
 fn is_pure_scalar_loop_shape(shape: &ValueShape) -> bool {
     matches!(
         shape,
@@ -5994,7 +7000,7 @@ fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) 
 /// Detects `PdictGet` / `TableGet` calls whose `Result<Option<Binary>, String>` flows
 /// exclusively through `Ok -> opt -> Some -> bin -> BinaryUnpackU64(bin, little_const)`.
 /// Returns `(get_dest_reg -> (bin_reg, little_u8), unpack_dest_reg -> bin_reg)`.
-fn find_fused_get_len(
+pub(super) fn find_fused_get_len(
     func: &Function,
 ) -> (
     std::collections::HashSet<usize>,
@@ -6015,13 +7021,32 @@ fn find_fused_get_len(
             if let Op::Call { dest, name, .. } = op {
                 if matches!(
                     super::host_call::direct_table_op(name),
-                    Some(DirectTableOp::TableGet { .. })
+                    Some(DirectTableOp::TableGet { .. } | DirectTableOp::PtermGet)
                 ) {
                     get_sites.push(dest.0);
                 }
             }
             match op {
                 Op::Test { .. } => {}
+                Op::Call { name, args, .. }
+                    if args.len() == 1 && {
+                        let b = name.strip_prefix("__cel_mono_").unwrap_or(name);
+                        b.strip_prefix("std_option::")
+                            .or_else(|| b.strip_prefix("std_option__"))
+                            .or_else(|| b.strip_prefix("__cel_mod_3_std_6_option__"))
+                            .is_some_and(|of| {
+                                of == "is_some"
+                                    || of.starts_with("is_some<")
+                                    || of.starts_with("is_some__")
+                                    || of == "is_none"
+                                    || of.starts_with("is_none<")
+                                    || of.starts_with("is_none__")
+                            })
+                    } =>
+                {
+                    ok_extract_bad[args[0].0] = true;
+                    bin_bad[args[0].0] = true;
+                }
                 Op::Extract { dest, source, variant } => {
                     let is_ok = matches!(variant, celc_mir::sum_layout::SumVariant::Ok);
                     let is_err = matches!(variant, celc_mir::sum_layout::SumVariant::Err);
@@ -6077,10 +7102,17 @@ fn find_fused_get_len(
         if ok_extract_bad[res_r] { continue; }
         let Some(opt_r) = ok_extract[res_r] else { continue };
         if some_extract_bad[opt_r] { continue; }
-        let Some(bin_r) = some_extract[opt_r] else { continue };
-        if bin_bad[bin_r] || !bin_has_len[bin_r] { continue; }
-        get_set.insert(res_r);
-        bin_set.insert(bin_r);
+        match some_extract[opt_r] {
+            None => {
+                // Only tested for Some/None existence (e.g. `option:is_some(get(...)?)`).
+                get_set.insert(res_r);
+            }
+            Some(bin_r) => {
+                if bin_bad[bin_r] || !bin_has_len[bin_r] { continue; }
+                get_set.insert(res_r);
+                bin_set.insert(bin_r);
+            }
+        }
     }
     (get_set, bin_set)
 }
@@ -6806,10 +7838,14 @@ fn inline_match_leaf_packed_safe(f: &Function) -> bool {
         return false;
     }
     for block in &f.blocks {
-        if let Some(Exit::Return(r)) = block.exit {
-            if f.kinds[r.0] == ValueShape::Binary {
+        match &block.exit {
+            Some(Exit::Return(r)) if f.kinds[r.0] == ValueShape::Binary => return false,
+            Some(Exit::ReturnCaptured { reply, values })
+                if reply.iter().chain(values).any(|r| f.kinds[r.0] == ValueShape::Binary) =>
+            {
                 return false;
             }
+            _ => {}
         }
         for op in &block.operations {
             match op {
@@ -7110,7 +8146,16 @@ fn find_ephemeral_pack_u64(func: &Function) -> std::collections::HashMap<usize, 
     out
 }
 
+#[inline]
 fn emit_pdict_hash_u64_swapped(
+    builder: &mut FunctionBuilder,
+    k_ne: ClifVal,
+    k_swapped: Option<ClifVal>,
+) -> ClifVal {
+    super::shared_fast_ops::emit_pdict_hash_u64_swapped(builder, k_ne, k_swapped)
+}
+#[allow(dead_code)]
+fn _old_emit_pdict_hash_u64_swapped(
     builder: &mut FunctionBuilder,
     k_ne: ClifVal,
     k_swapped: Option<ClifVal>,
@@ -7836,6 +8881,7 @@ pub(super) fn compile_function(
     dispatch_tables: &mut Vec<Box<super::branches::DispatchTable>>,
     clone_shapes: &mut Vec<ValueShape>,
     mut host_heap_ops: Option<&mut super::host_heap::Operations>,
+    host_escaping_carriers: Option<&std::collections::HashSet<String>>,
     host_calls: &mut super::host_call::Calls,
     guarded_safe_ops: Option<&std::collections::HashSet<Reg>>,
 ) -> Result<usize, String> {
@@ -8036,6 +9082,7 @@ pub(super) fn compile_function(
     let fused_walk = find_fused_ordered_walk_u64(func);
     let (fused_get_len_sites, fused_get_len_bins) = find_fused_get_len(func);
     let mut fused_get_actual_len: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
+    let mut fused_get_unpacked_val: std::collections::HashMap<usize, ClifVal> = std::collections::HashMap::new();
     let (skip_div_rems, div_cmps) = find_divisibility_rems(func);
     let ephemeral_pack_u64 = find_ephemeral_pack_u64(func);
     let (fused_const_bin_concats, fused_const_bin_skips, ephemeral_blobs) = find_fused_const_binary_concats(func, &ephemeral_pack_u64, const_bytes);
@@ -8167,8 +9214,14 @@ pub(super) fn compile_function(
             (b0, op0, slots, max_len, sv_handle_slot, v_ptr, v_len, v_cap, aliases)
         })
         .collect();
+    let shape_uses_host_heap = |s: &ValueShape, has_ops: bool| -> bool {
+        has_ops && host_escaping_carriers.is_none_or(|set| super::shape_mentions_any_carrier(s, set))
+    };
+    let func_uses_host_carrier = host_heap_ops.is_some()
+        && host_escaping_carriers
+            .is_none_or(|set| func.kinds.iter().any(|k| super::shape_mentions_any_carrier(k, set)));
     let readonly_list = is_readonly_list_scan(func);
-    let hoisted_heap_view = (host_heap_ops.is_none() && readonly_list).then(|| {
+    let hoisted_heap_view = (!func_uses_host_carrier && readonly_list).then(|| {
         let pure_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_PURE_PREFIX);
         let data_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_INLINE_PTR);
         let cons_bytes_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN);
@@ -8177,7 +9230,7 @@ pub(super) fn compile_function(
         let cons_ptr_biased = builder.ins().iadd(cons_ptr, cons_bit);
         (pure_len, data_ptr, cons_bytes_len, cons_ptr_biased, cons_bit)
     });
-    let hoisted_host_heap_view = (host_heap_ops.is_some() && readonly_list).then(|| {
+    let hoisted_host_heap_view = (func_uses_host_carrier && readonly_list).then(|| {
         let cur_len = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
         let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
         (cur_len, cells_ptr)
@@ -8281,12 +9334,12 @@ pub(super) fn compile_function(
             }
         }
     }
-    let has_vec_param = func.parameters.iter().any(|r| {
-        matches!(
-            func.kinds[r.0],
-            ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
-        )
-    });
+    let is_heap_seq = |s: &ValueShape| match s {
+        ValueShape::Vector(_) | ValueShape::Slice(_) => true,
+        ValueShape::Array(e, n) => !super::is_inline_array(e, *n),
+        _ => false,
+    };
+    let has_vec_param = func.parameters.iter().any(|r| is_heap_seq(&func.kinds[r.0]));
     let readonly_vecs = has_vec_param
         && func.blocks.iter().all(|b| {
             b.operations.iter().all(|op| match op {
@@ -8294,7 +9347,6 @@ pub(super) fn compile_function(
                 | Op::VecFrom { .. }
                 | Op::VecPush { .. }
                 | Op::VecPop { .. }
-                | Op::VecClone { .. }
                 | Op::VecClear { .. }
                 | Op::VecReverse { .. }
                 | Op::VecExtend { .. }
@@ -8303,15 +9355,13 @@ pub(super) fn compile_function(
                 | Op::VecSwap { .. }
                 | Op::VecInsert { .. }
                 | Op::VecRemove { .. }
-                | Op::WithIndex { .. }
-                | Op::Array { .. }
                 | Op::Slice { .. }
                 | Op::CallUnit { .. } => false,
-                Op::Const { dest, .. } => !matches!(
-                    func.kinds[dest.0],
-                    ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
-                ),
-                Op::Clone { dest, .. } => {
+                Op::WithIndex { dest, .. } | Op::Array { dest, .. } => {
+                    matches!(&func.kinds[dest.0], ValueShape::Array(e, n) if super::is_inline_array(e, *n))
+                }
+                Op::Const { dest, .. } => !is_heap_seq(&func.kinds[dest.0]),
+                Op::Clone { dest, .. } | Op::VecClone { dest, .. } => {
                     func.kinds[dest.0].is_copy_value() || elided_clones.contains(dest)
                 }
                 Op::Index { dest, .. } => {
@@ -8328,10 +9378,16 @@ pub(super) fn compile_function(
     if readonly_vecs {
         let pty = builder.func.dfg.value_type(ctx_ptr);
         for &param_reg in &func.parameters {
-            if matches!(
-                func.kinds[param_reg.0],
-                ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_)
-            ) {
+            if let ValueShape::Slice(elem) = &func.kinds[param_reg.0] {
+                let (p, l) = super::ops::load_slice_view_guarded(
+                    &mut builder,
+                    ctx_ptr,
+                    elem,
+                    regs[param_reg.0][0],
+                    regs[param_reg.0][1],
+                )?;
+                entry_vec_hdrs.insert(param_reg, (p, l));
+            } else if is_heap_seq(&func.kinds[param_reg.0]) {
                 let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[param_reg.0][0], super::OFF_VEC_HEADERS_PTR);
                 let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
                 let l = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
@@ -8374,9 +9430,14 @@ pub(super) fn compile_function(
                     reg_total_uses[r.0] = reg_total_uses[r.0].saturating_add(1);
                 }
             }
-            match b.exit {
+            match &b.exit {
                 Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
                     reg_total_uses[r.0] = reg_total_uses[r.0].saturating_add(1);
+                }
+                Some(Exit::ReturnCaptured { reply, values }) => {
+                    for r in reply.iter().chain(values) {
+                        reg_total_uses[r.0] = reg_total_uses[r.0].saturating_add(1);
+                    }
                 }
                 _ => {}
             }
@@ -8435,7 +9496,7 @@ pub(super) fn compile_function(
     if let Some(gs) = guarded_safe_ops {
         safe_midpoint_ops.extend(gs.iter().copied());
     }
-    let reverse_cons_loop = if host_heap_ops.is_none() {
+    let reverse_cons_loop = if !func_uses_host_carrier {
         local_scratch_vec.as_ref().and_then(|sv| {
             find_reverse_cons_loop(func, &block_phis, &predecessors, &costs, &sv.8)
         })
@@ -8782,6 +9843,7 @@ pub(super) fn compile_function(
                     return None;
                 }
                 let is_vec = match &func.kinds[seq_inv.0] {
+                    ValueShape::Array(e, n) if super::is_inline_array(e, *n) => return None,
                     ValueShape::Vector(_) | ValueShape::Array(_, _) | ValueShape::Slice(_) => true,
                     ValueShape::Binary => false,
                     _ => return None,
@@ -11022,9 +12084,16 @@ pub(super) fn compile_function(
             _ => false,
         })
     });
-    let mut loop_arena_headers: HashMap<usize, (usize, Variable, Variable, Variable)> = HashMap::new();
-    let mut loop_arena_preheaders: HashMap<usize, Vec<(Variable, Variable, Variable)>> = HashMap::new();
-    if !func_has_outer_containers && func_allocates_bin_or_text {
+    let _ = (func_has_outer_containers, func_allocates_bin_or_text);
+    let lens_in_place_ops = compute_in_block_lens_indices(func, vector_plan.as_ref(), &elided_clones);
+    let scratch_vec_blocks: Vec<usize> = local_scratch_vec
+        .iter()
+        .map(|sv| sv.0)
+        .chain(extra_cached_vecs.iter().map(|sv| sv.0))
+        .collect();
+    let mut loop_arena_headers: HashMap<usize, (usize, cranelift_codegen::ir::StackSlot)> = HashMap::new();
+    let mut loop_arena_preheaders: HashMap<usize, Vec<cranelift_codegen::ir::StackSlot>> = HashMap::new();
+    {
         let mut fwd_preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
         let mut has_back_edge: Vec<bool> = vec![false; func.blocks.len()];
         for (bi, blk) in func.blocks.iter().enumerate() {
@@ -11051,24 +12120,25 @@ pub(super) fn compile_function(
             if !matches!(func.blocks[pre].exit, Some(Exit::Jump(t)) if t.0 == h) {
                 continue;
             }
-            let phis_safe = block_phis[h].iter().all(|(d, srcs)| {
-                is_pure_scalar_loop_shape(&func.kinds[d.0])
-                    || srcs.iter().all(|&(pred, src)| rpo_pos[pred.0] < rpo_pos[h] || src == *d)
-            });
-            if !phis_safe {
+            if !loop_qualifies_for_arena8_rewind(
+                func,
+                h,
+                &rpo_pos,
+                &all_preds,
+                &block_phis,
+                vector_plan.as_ref(),
+                functions,
+                &scratch_vec_blocks,
+            ) {
                 continue;
             }
-            let v_bin = Variable::from_u32(next_inline_var);
-            next_inline_var += 1;
-            let v_text = Variable::from_u32(next_inline_var);
-            next_inline_var += 1;
-            let v_heap = Variable::from_u32(next_inline_var);
-            next_inline_var += 1;
-            builder.declare_var(v_bin, types::I64);
-            builder.declare_var(v_text, types::I64);
-            builder.declare_var(v_heap, types::I64);
-            loop_arena_headers.insert(h, (pre, v_bin, v_text, v_heap));
-            loop_arena_preheaders.entry(pre).or_default().push((v_bin, v_text, v_heap));
+            let ss = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                std::mem::size_of::<super::binary::LoopArenaMark8>() as u32,
+                3,
+            ));
+            loop_arena_headers.insert(h, (pre, ss));
+            loop_arena_preheaders.entry(pre).or_default().push(ss);
         }
     }
     let mut saved_inv_regs: Option<(std::collections::HashSet<usize>, Vec<(Reg, Vec<ClifVal>, Vec<ClifVal>)>)> = None;
@@ -11097,6 +12167,21 @@ pub(super) fn compile_function(
                 entry_params.extend_from_slice(&regs[inv.0]);
             }
             if let (Some(uc), Some(plan)) = (info.unroll_check, info.unroll_plan.as_ref()) {
+                let mut preloaded_slice_views: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
+                for &(src_reg, is_vec) in &plan.indexed_sources {
+                    if is_vec && !entry_vec_hdrs.contains_key(&src_reg) {
+                        if let ValueShape::Slice(elem) = &func.kinds[src_reg.0] {
+                            let view = super::ops::load_slice_view_guarded(
+                                &mut builder,
+                                ctx_ptr,
+                                elem,
+                                regs[src_reg.0][0],
+                                regs[src_reg.0][1],
+                            )?;
+                            preloaded_slice_views.insert(src_reg, view);
+                        }
+                    }
+                }
                 builder.ins().jump(uc, &entry_params);
 
                 let unroll_body = builder.create_block();
@@ -11128,6 +12213,8 @@ pub(super) fn compile_function(
                     for &(src_reg, is_vec) in &plan.indexed_sources {
                         let (dp, sl) = if is_vec {
                             if let Some(&pair) = entry_vec_hdrs.get(&src_reg) {
+                                pair
+                            } else if let Some(&pair) = preloaded_slice_views.get(&src_reg) {
                                 pair
                             } else if let Some((_, _, _, _, _, sv_ptr, sv_len, _, _)) = local_scratch_vec
                                 .iter()
@@ -11899,6 +12986,8 @@ pub(super) fn compile_function(
                 builder.ins().brif(keep_going, bp_body, &body_next_params, bp_exit, &[]);
 
                 builder.switch_to_block(bp_exit);
+                let bdirty_u = builder.ins().iconst(types::I8, 1);
+                builder.ins().store(MemFlags::trusted(), bdirty_u, ctx_ptr, super::OFF_BINS_LEN_DIRTY);
                 let ehdrs = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_BINARY_HEADERS_PTR);
                 let ehoff = builder.ins().ishl_imm(n_bh, 4);
                 let ehdr = builder.ins().iadd(ehdrs, ehoff);
@@ -12182,6 +13271,8 @@ pub(super) fn compile_function(
                         }
                     }
                     builder.ins().store(MemFlags::trusted(), next_len, hdr, 8);
+                    let bdirty_c = builder.ins().iconst(types::I8, 1);
+                    builder.ins().store(MemFlags::trusted(), bdirty_c, ctx_ptr, super::OFF_BINS_LEN_DIRTY);
                     builder.ins().jump(done_blk, &[h]);
 
                     builder.switch_to_block(slow_blk);
@@ -12347,11 +13438,19 @@ pub(super) fn compile_function(
             }
             if let Some(cached) = cached_inline_frame {
                 let op_alloc_free = match op {
-                    Op::Const { .. } | Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
-                    | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. } | Op::Make { .. }
+                    Op::Phi { .. } | Op::Binary { .. } | Op::Unary { .. }
+                    | Op::Equal { .. } | Op::Record { .. } | Op::Field { .. }
                     | Op::Test { .. } | Op::Extract { .. } | Op::Len { .. } => true,
+                    Op::Const { dest, .. } | Op::Make { dest, .. } => {
+                        !super::has_indirect_enum_variant(&func.kinds[dest.0])
+                    }
+                    Op::Array { dest, .. } | Op::WithIndex { dest, .. } => {
+                        matches!(&func.kinds[dest.0], ValueShape::Array(e, n) if super::is_inline_array(e, *n))
+                    }
                     Op::Clone { dest, source } => {
-                        func.kinds[source.0].is_copy_value() || elided_clones.contains(dest)
+                        (func.kinds[source.0].is_copy_value()
+                            && !super::needs_deep_clone(&func.kinds[source.0]))
+                            || elided_clones.contains(dest)
                     }
                     Op::Index { source, .. } => match &func.kinds[source.0] {
                         ValueShape::Binary => true,
@@ -12406,7 +13505,11 @@ pub(super) fn compile_function(
                         continue;
                     }
                 }
-                Op::Extract { dest, source, variant } if const_tags[source.0].is_some() => {
+                Op::Extract { dest, source, variant }
+                    if const_tags[source.0].is_some()
+                        && !super::is_niche_option(&func.kinds[source.0])
+                        && !super::has_indirect_enum_variant(&func.kinds[source.0]) =>
+                {
                     if let Some((tag, Some(p_shape))) = ShapeLayout::variant_info(&func.kinds[source.0], *variant) {
                         if const_tags[source.0] == Some(u64::from(tag)) {
                             if let Some(p_layout) = ShapeLayout::of(p_shape) {
@@ -12589,6 +13692,8 @@ pub(super) fn compile_function(
                     }
                     let next_len = builder.ins().iadd_imm(len, 1);
                     builder.ins().istore32(MemFlags::trusted(), next_len, hdr, 8);
+                    let vdirty_l = builder.ins().iconst(types::I8, 1);
+                    builder.ins().store(MemFlags::trusted(), vdirty_l, ctx_ptr, super::OFF_VECS_LEN_DIRTY);
                     builder.ins().jump(done_blk, &[next_len]);
                     builder.switch_to_block(slow_blk);
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
@@ -12712,6 +13817,8 @@ pub(super) fn compile_function(
                     let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
                     let zero = builder.ins().iconst(types::I64, 0);
                     builder.ins().istore32(MemFlags::trusted(), zero, hdr, 8);
+                    let vdirty_s1 = builder.ins().iconst(types::I8, 1);
+                    builder.ins().store(MemFlags::trusted(), vdirty_s1, ctx_ptr, super::OFF_VECS_LEN_DIRTY);
                     let cap_v = builder.ins().uload32(MemFlags::trusted(), hdr, 12);
                     builder.ins().stack_store(h, *sv_handle, 0);
                     builder.def_var(*sv_ptr, data_p);
@@ -12774,6 +13881,8 @@ pub(super) fn compile_function(
                     let hdr = builder.ins().iadd(hdrs, hdr_off);
                     let data_p = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
                     let zero = builder.ins().iconst(types::I64, 0);
+                    let vdirty_s2 = builder.ins().iconst(types::I8, 1);
+                    builder.ins().store(MemFlags::trusted(), vdirty_s2, ctx_ptr, super::OFF_VECS_LEN_DIRTY);
                     if use_scratch2 {
                         builder.ins().istore32(MemFlags::trusted(), zero, hdr, 8);
                     }
@@ -13078,7 +14187,8 @@ pub(super) fn compile_function(
 
                                 builder.switch_to_block(ret_none_blk);
                                 let z_none = builder.ins().iconst(types::I64, 0);
-                                builder.ins().jump(done_blk, &[z_none, z_none, z_none, z_none]);
+                                let neg1_none = builder.ins().iconst(types::I64, -1);
+                                builder.ins().jump(done_blk, &[z_none, neg1_none, z_none, z_none]);
 
                                 builder.switch_to_block(hit_blk);
                                 let ev = builder.block_params(hit_blk)[0];
@@ -13088,9 +14198,8 @@ pub(super) fn compile_function(
                                     builder.ins().bswap(ev)
                                 };
                                 let c0 = builder.ins().iconst(types::I64, 0);
-                                let c1 = builder.ins().iconst(types::I64, 1);
                                 let c8 = builder.ins().iconst(types::I64, 8);
-                                builder.ins().jump(done_blk, &[c0, c1, unpacked, c8]);
+                                builder.ins().jump(done_blk, &[c0, c0, unpacked, c8]);
 
                                 builder.switch_to_block(slow_blk);
                                 let lflag = builder.ins().iconst(types::I8, i64::from(little));
@@ -13123,6 +14232,7 @@ pub(super) fn compile_function(
                                 let next_f = builder.ins().iadd_imm(cur_f, -2);
                                 fuel.set(&mut builder, next_f);
                                 let d_params = builder.block_params(done_blk).to_vec();
+                                fused_get_unpacked_val.insert(bin_r, d_params[2]);
                                 fused_get_actual_len.insert(bin_r, d_params[3]);
                                 let layout = ShapeLayout::of(&func.kinds[dest_r.0]).ok_or("unsupported host result")?;
                                 regs[dest_r.0] = layout.slots.into_iter().enumerate().map(|(i, ty)| {
@@ -13210,7 +14320,8 @@ pub(super) fn compile_function(
                             let target_ow = builder.block_params(ow_blk)[0];
                             builder.ins().store(MemFlags::trusted(), v_ne, target_ow, 8);
                             let z0 = builder.ins().iconst(types::I64, 0);
-                            builder.ins().jump(done_blk, &[z0, z0]);
+                            let neg1_0 = builder.ins().iconst(types::I64, -1);
+                            builder.ins().jump(done_blk, &[z0, neg1_0]);
 
                             builder.switch_to_block(check_01_ins_blk);
                             let emp0 = builder.ins().icmp_imm(IntCC::Equal, ek0, 0);
@@ -13278,7 +14389,8 @@ pub(super) fn compile_function(
                             let next_bytes = builder.ins().iadd_imm(cur_bytes, 16);
                             builder.ins().store(MemFlags::trusted(), next_bytes, hdr, crate::process_dict::OFF_PDICT_BYTES);
                             let z1 = builder.ins().iconst(types::I64, 0);
-                            builder.ins().jump(done_blk, &[z1, z1]);
+                            let neg1_1 = builder.ins().iconst(types::I64, -1);
+                            builder.ins().jump(done_blk, &[z1, neg1_1]);
 
                             builder.switch_to_block(slow_blk);
                             let call = helpers.call_pdict_put_k8_v8_discard(&mut builder, &[ctx_ptr, k_ne, v_ne]);
@@ -13423,7 +14535,8 @@ pub(super) fn compile_function(
 
                             builder.switch_to_block(noop_blk);
                             let z_n = builder.ins().iconst(types::I64, 0);
-                            builder.ins().jump(done_blk, &[z_n, z_n]);
+                            let neg1_n = builder.ins().iconst(types::I64, -1);
+                            builder.ins().jump(done_blk, &[z_n, neg1_n]);
 
                             builder.switch_to_block(del_blk);
                             let d_idx64 = builder.block_params(del_blk)[0];
@@ -13458,7 +14571,8 @@ pub(super) fn compile_function(
                             let cur_bytes = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, crate::process_dict::OFF_PDICT_BYTES);
                             let next_bytes = builder.ins().iadd_imm(cur_bytes, -16);
                             builder.ins().store(MemFlags::trusted(), next_bytes, hdr, crate::process_dict::OFF_PDICT_BYTES);
-                            builder.ins().jump(done_blk, &[z_st, z_st]);
+                            let neg1_d = builder.ins().iconst(types::I64, -1);
+                            builder.ins().jump(done_blk, &[z_st, neg1_d]);
 
                             builder.switch_to_block(slow_blk);
                             let call = helpers.call_pdict_erase_k8_discard(&mut builder, &[ctx_ptr, k_ne]);
@@ -13557,6 +14671,8 @@ pub(super) fn compile_function(
                                 if let Some(&(_, little)) = dest.and_then(|d| fused_get_map.get(&d.0)) {
                                     let lflag = builder.ins().iconst(types::I8, i64::from(little));
                                     (helpers.call_pterm_get_u64_bytes(&mut builder, &[ctx_ptr, kp, kl, lflag]), 2i64)
+                                } else if dest.is_some_and(|d| fused_get_len_sites.contains(&d.0)) {
+                                    (helpers.call_pterm_get_len_bytes(&mut builder, &[ctx_ptr, kp, kl]), 2i64)
                                 } else {
                                     (helpers.call_pterm_get_bytes(&mut builder, &[ctx_ptr, kp, kl]), 2i64)
                                 }
@@ -13789,7 +14905,9 @@ pub(super) fn compile_function(
                         builder.switch_to_block(next);
                         if let Some(dest) = dest {
                             if let Some(&(bin_r, _)) = fused_get_map.get(&dest.0) {
+                                let unpacked_val = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 16);
                                 let actual_len = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 24);
+                                fused_get_unpacked_val.insert(bin_r, unpacked_val);
                                 fused_get_actual_len.insert(bin_r, actual_len);
                             }
                             if let Some(&(group_idx, _)) = fused_walk.call_map.get(&dest.0) {
@@ -13986,13 +15104,91 @@ pub(super) fn compile_function(
                         regs[dest.0] = vec![builder.block_params(done)[0]];
                         continue;
                     }
+                    // Inline std_term::box_term / unbox_term directly to TermArena C-ABI fast paths.
+                    if args.len() == 1 {
+                        let term_fn = strip_std_term_fn(name);
+                        if let Some(tf) = term_fn {
+                            let is_box = tf == "box_term" || tf.starts_with("box_term__");
+                            let is_unbox = tf == "unbox_term" || tf.starts_with("unbox_term__");
+                            if (is_box || is_unbox) && host_heap_ops.is_some() {
+                                let term_op_info = functions.get(name.as_str()).and_then(|callee_fn| {
+                                    callee_fn.blocks.iter().flat_map(|b| &b.operations).find_map(|cop| {
+                                        if let Op::Call { name: cname, .. } = cop {
+                                            if classify_heap_intrinsic(cname.as_str()).is_some() {
+                                                return super::host_heap::intern_std_term_op(
+                                                    host_heap_ops.as_deref_mut().unwrap(),
+                                                    cname.as_str(),
+                                                );
+                                            }
+                                        }
+                                        None
+                                    })
+                                });
+                                if let Some((op_id, shape_id, true)) = term_op_info.filter(|_| is_box) {
+                                    let _ = op_id;
+                                    let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                        .ok_or("unsupported term box_term dest shape")?;
+                                    if regs[args[0].0].len() == 3 && dest_layout.slots.len() >= 2 {
+                                        let arg_vals = &regs[args[0].0];
+                                        let ty0 = builder.func.dfg.value_type(arg_vals[0]); let tag = pack_slot_to_i64(&mut builder, arg_vals[0], ty0);
+                                        let ty1 = builder.func.dfg.value_type(arg_vals[1]); let w0 = pack_slot_to_i64(&mut builder, arg_vals[1], ty1);
+                                        let ty2 = builder.func.dfg.value_type(arg_vals[2]); let w1 = pack_slot_to_i64(&mut builder, arg_vals[2], ty2);
+                                        let sid = builder.ins().iconst(types::I32, i64::from(shape_id));
+                                        let call = helpers.call_term_box_fast(&mut builder, &[ctx_ptr, sid, tag, w0, w1]);
+                                        let h = builder.inst_results(call)[0];
+                                        let failed = builder.ins().icmp_imm(IntCC::Equal, h, -1);
+                                        let fault_tramp = builder.create_block();
+                                        builder.set_cold_block(fault_tramp);
+                                        let ok_blk = builder.create_block();
+                                        builder.ins().brif(failed, fault_tramp, &[], ok_blk, &[]);
+                                        builder.switch_to_block(fault_tramp);
+                                        let raw_f = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                        let f8 = builder.ins().ireduce(types::I8, raw_f);
+                                        builder.ins().jump(fault_block, &[f8]);
+                                        builder.switch_to_block(ok_blk);
+                                        let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
+                                        let z0 = builder.ins().iconst(types::I64, 0); res_vals.push(unpack_slot_from_i64(&mut builder, z0, dest_layout.slots[0]));
+                                        res_vals.push(unpack_slot_from_i64(&mut builder, h, dest_layout.slots[1]));
+                                        for &ty in &dest_layout.slots[2..] {
+                                            let zpad = builder.ins().iconst(types::I64, 0); res_vals.push(unpack_slot_from_i64(&mut builder, zpad, ty));
+                                        }
+                                        regs[dest.0] = res_vals;
+                                        const_tags[dest.0] = Some(0);
+                                        continue;
+                                    }
+                                }
+                                if let Some((op_id, shape_id, false)) = term_op_info.filter(|_| is_unbox) {
+                                    let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                        .ok_or("unsupported term unbox_term dest shape")?;
+                                    if regs[args[0].0].len() == 1 && dest_layout.slots.len() == 4 {
+                                        let elide = dead_ok_results[dest.0] || elided_clones.contains(dest);
+                                        regs[dest.0] = emit_inline_term_unbox(
+                                            &mut builder,
+                                            &mut helpers,
+                                            ctx_ptr,
+                                            fault_block,
+                                            op_id,
+                                            shape_id,
+                                            regs[args[0].0][0],
+                                            elide,
+                                            &dest_layout.slots,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Inline std_list fast-path helpers for both heap_cells and host_heap modes.
                     {
                         let base_name = name.strip_prefix("__cel_mono_").unwrap_or(name);
                         let list_fn = base_name
-                            .strip_prefix("std_list::")
+                            .strip_prefix("std::list::")
+                            .or_else(|| base_name.strip_prefix("list::"))
+                            .or_else(|| base_name.strip_prefix("std_list::"))
                             .or_else(|| base_name.strip_prefix("std_list__"))
-                            .or_else(|| base_name.strip_prefix("__cel_mod_3_std_4_list__"));
+                            .or_else(|| base_name.strip_prefix("__cel_mod_3_std_4_list__"))
+                            .or_else(|| base_name.strip_prefix("__cel_mod_4_list__"));
                         if let Some(lf) = list_fn {
                             if lf.starts_with("pattern_is_cons") && args.len() == 1 {
                                 let tag = regs[args[0].0][0];
@@ -14046,7 +15242,8 @@ pub(super) fn compile_function(
                                     for &ty in &dest_layout.slots {
                                         builder.append_block_param(done_blk, ty);
                                     }
-                                    if let Some(ops) = host_heap_ops.as_deref_mut() {
+                                    let dest_uses_host = shape_uses_host_heap(&func.kinds[dest.0], host_heap_ops.is_some());
+                                    if let Some(ops) = host_heap_ops.as_deref_mut().filter(|_| dest_uses_host) {
                                         let check_meta = builder.create_block();
                                         let compact_tag = super::host_heap::is_compact_tag_shape(&func.kinds[dest.0]);
                                         let shape_id = super::host_heap::intern_shape_id(ops, &func.kinds[dest.0]);
@@ -14211,7 +15408,8 @@ pub(super) fn compile_function(
                                     && dest_layout.slots[0] == types::I8
                                     && dest_layout.slots[1] == types::I64
                                 {
-                                    if let Some(ops) = host_heap_ops.as_deref_mut() {
+                                    let dest_uses_host = shape_uses_host_heap(&func.kinds[dest.0], host_heap_ops.is_some());
+                                    if let Some(ops) = host_heap_ops.as_deref_mut().filter(|_| dest_uses_host) {
                                         let pack_info = functions.get(name.as_str()).and_then(|callee_fn| {
                                             callee_fn.blocks.iter().flat_map(|b| &b.operations).find_map(|op| {
                                                 if let Op::Call { name: cname, .. } = op {
@@ -14404,7 +15602,7 @@ pub(super) fn compile_function(
                         }
                     }
                     let heap_kind = classify_heap_intrinsic(name);
-                    if let Some(kind) = heap_kind.filter(|_| host_heap_ops.is_none()) {
+                    if let Some(kind) = heap_kind.filter(|_| !func_uses_host_carrier) {
                         let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                             .ok_or("unsupported heap intrinsic dest shape")?;
                         match kind {
@@ -14493,8 +15691,10 @@ pub(super) fn compile_function(
                             HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack => {
                                 let handle = regs[args[0].0][0];
                                 let expect_owned_imm = i64::from(kind == HeapIntrinsic::OwnedUnpack);
+                                let elide_hc = kind == HeapIntrinsic::HeapUnpack
+                                    && (dead_ok_results[dest.0] || elided_clones.contains(dest));
                                 let clone_id = match &func.kinds[dest.0] {
-                                    ValueShape::Result(ok, _) if needs_deep_clone(ok) => {
+                                    ValueShape::Result(ok, _) if !elide_hc && needs_deep_clone(ok) => {
                                         intern_clone_shape(clone_shapes, ok)
                                     }
                                     _ => u32::MAX,
@@ -14575,6 +15775,143 @@ pub(super) fn compile_function(
                         }
                         continue;
                     }
+                    if let (Some(hk), Some(ops)) = (heap_kind, host_heap_ops.as_deref_mut()) {
+                        if args.len() == 1 {
+                            if let Some((op_id, shape_id, is_pack)) = super::host_heap::intern_std_term_op(ops, name) {
+                                let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                    .ok_or("unsupported std term heap op dest shape")?;
+                                if is_pack && regs[args[0].0].len() == 3 && dest_layout.slots.len() >= 2 {
+                                    let arg_vals = &regs[args[0].0];
+                                    let ty0 = builder.func.dfg.value_type(arg_vals[0]); let tag = pack_slot_to_i64(&mut builder, arg_vals[0], ty0);
+                                    let ty1 = builder.func.dfg.value_type(arg_vals[1]); let w0 = pack_slot_to_i64(&mut builder, arg_vals[1], ty1);
+                                    let ty2 = builder.func.dfg.value_type(arg_vals[2]); let w1 = pack_slot_to_i64(&mut builder, arg_vals[2], ty2);
+                                    let sid = builder.ins().iconst(types::I32, i64::from(shape_id));
+                                    let call = helpers.call_term_box_fast(&mut builder, &[ctx_ptr, sid, tag, w0, w1]);
+                                    let h = builder.inst_results(call)[0];
+                                    let failed = builder.ins().icmp_imm(IntCC::Equal, h, -1);
+                                    let fault_tramp = builder.create_block();
+                                    builder.set_cold_block(fault_tramp);
+                                    let ok_blk = builder.create_block();
+                                    builder.ins().brif(failed, fault_tramp, &[], ok_blk, &[]);
+                                    builder.switch_to_block(fault_tramp);
+                                    let raw_f = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
+                                    let f8 = builder.ins().ireduce(types::I8, raw_f);
+                                    builder.ins().jump(fault_block, &[f8]);
+                                    builder.switch_to_block(ok_blk);
+                                    let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
+                                    let z0 = builder.ins().iconst(types::I64, 0); res_vals.push(unpack_slot_from_i64(&mut builder, z0, dest_layout.slots[0]));
+                                    res_vals.push(unpack_slot_from_i64(&mut builder, h, dest_layout.slots[1]));
+                                    for &ty in &dest_layout.slots[2..] {
+                                        let zpad = builder.ins().iconst(types::I64, 0); res_vals.push(unpack_slot_from_i64(&mut builder, zpad, ty));
+                                    }
+                                    regs[dest.0] = res_vals;
+                                    const_tags[dest.0] = Some(0);
+                                    continue;
+                                } else if !is_pack && regs[args[0].0].len() == 1 && dest_layout.slots.len() == 4 {
+                                    let elide = dead_ok_results[dest.0] || elided_clones.contains(dest);
+                                    regs[dest.0] = emit_inline_term_unbox(
+                                        &mut builder,
+                                        &mut helpers,
+                                        ctx_ptr,
+                                        fault_block,
+                                        op_id,
+                                        shape_id,
+                                        regs[args[0].0][0],
+                                        elide,
+                                        &dest_layout.slots,
+                                    );
+                                    continue;
+                                }
+                            }
+                            if hk == HeapIntrinsic::HeapUnpack {
+                                if let Some((op_id, shape_id, fast_len, compact_tag, needs_clone)) =
+                                    super::host_heap::intern_fast_unpack_any(ops, name)
+                                {
+                                    let elide = !needs_clone || dead_ok_results[dest.0] || elided_clones.contains(dest);
+                                    let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
+                                        .ok_or("unsupported fast host unpack dest shape")?;
+                                    let n_payload = fast_len as usize;
+                                    if elide && regs[args[0].0].len() == 1 && dest_layout.slots.len() == 1 + n_payload {
+                                        let h_raw = regs[args[0].0][0];
+                                        let h_ty = builder.func.dfg.value_type(h_raw); let handle = pack_slot_to_i64(&mut builder, h_raw, h_ty);
+                                        let expected_low = super::host_heap::expected_meta_low(shape_id, false, compact_tag) as i64;
+                                        let (cur_len, cells_ptr_hoisted) = match hoisted_host_heap_view {
+                                            Some((l, p)) => (l, Some(p)),
+                                            None => (
+                                                builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN),
+                                                None,
+                                            ),
+                                        };
+                                        let check_meta = builder.create_block();
+                                        let fast_blk = builder.create_block();
+                                        let slow_blk = builder.create_block();
+                                        builder.set_cold_block(slow_blk);
+                                        let done_blk = builder.create_block();
+                                        for &ty in &dest_layout.slots {
+                                            builder.append_block_param(done_blk, ty);
+                                        }
+                                        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, handle, cur_len);
+                                        builder.ins().brif(in_bounds, check_meta, &[], slow_blk, &[]);
+
+                                        builder.switch_to_block(check_meta);
+                                        let cells_ptr = cells_ptr_hoisted.unwrap_or_else(|| {
+                                            builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR)
+                                        });
+                                        let byte_off = builder.ins().ishl_imm(handle, 5);
+                                        let cell_ptr = builder.ins().iadd(cells_ptr, byte_off);
+                                        let low = builder.ins().uload32(MemFlags::trusted(), cell_ptr, 0);
+                                        let meta_key = if compact_tag {
+                                            builder.ins().band_imm(low, 0x00FF_FFFF)
+                                        } else {
+                                            low
+                                        };
+                                        let is_fast = builder.ins().icmp_imm(IntCC::Equal, meta_key, expected_low);
+                                        builder.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
+
+                                        builder.switch_to_block(fast_blk);
+                                        let mut fast_vals = Vec::with_capacity(dest_layout.slots.len());
+                                        let zero64 = builder.ins().iconst(types::I64, 0);
+                                        fast_vals.push(unpack_slot_from_i64(&mut builder, zero64, dest_layout.slots[0]));
+                                        if compact_tag {
+                                            let tag_raw = builder.ins().ushr_imm(low, 24);
+                                            fast_vals.push(unpack_slot_from_i64(&mut builder, tag_raw, dest_layout.slots[1]));
+                                            for (i, &ty) in dest_layout.slots[2..].iter().enumerate() {
+                                                let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8 + (i as i32) * 8);
+                                                fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                        } else {
+                                            for (i, &ty) in dest_layout.slots[1..].iter().enumerate() {
+                                                let raw = builder.ins().load(types::I64, MemFlags::trusted(), cell_ptr, 8 + (i as i32) * 8);
+                                                fast_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                            }
+                                        }
+                                        builder.ins().jump(done_blk, &fast_vals);
+
+                                        builder.switch_to_block(slow_blk);
+                                        store_slot(&mut builder, ctx_ptr, OFF_ARG_SLOTS, 0, handle);
+                                        let op_c = builder.ins().iconst(types::I32, i64::from(op_id));
+                                        let call = helpers.call_host_heap(&mut builder, &[ctx_ptr, op_c]);
+                                        let st_raw = builder.inst_results(call)[0]; let st = call_fault(&mut builder, st_raw);
+                                        let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
+                                        let slow_ok = builder.create_block();
+                                        builder.set_cold_block(slow_ok);
+                                        builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                        builder.switch_to_block(slow_ok);
+                                        let mut slow_vals = Vec::with_capacity(dest_layout.slots.len());
+                                        for (i, &ty) in dest_layout.slots.iter().enumerate() {
+                                            let raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, (i as i32) * 8);
+                                            slow_vals.push(unpack_slot_from_i64(&mut builder, raw, ty));
+                                        }
+                                        builder.ins().jump(done_blk, &slow_vals);
+
+                                        builder.switch_to_block(done_blk);
+                                        regs[dest.0] = builder.block_params(done_blk).to_vec();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let host_op = if let (Some(_), Some(ops)) = (heap_kind, host_heap_ops.as_deref_mut()) {
                         let id = super::host_heap::intern(ops, name)?;
                         Some(super::codecs::Codec::HostHeap(id))
@@ -14631,7 +15968,9 @@ pub(super) fn compile_function(
                                 if let Some(&actual_len) = fused_get_actual_len.get(&bin_r) {
                                     let not_8 = builder.ins().icmp_imm(IntCC::NotEqual, actual_len, 8);
                                     super::ops::trap_if(&mut builder, not_8, fault_block, super::FAULT_INVALID_VALUE);
-                                    let val = regs[args[0].0][0];
+                                    let val = *fused_get_unpacked_val
+                                        .get(&bin_r)
+                                        .unwrap_or(&regs[args[0].0][0]);
                                     regs[dest.0] = vec![val];
                                     continue;
                                 }
@@ -14790,6 +16129,11 @@ pub(super) fn compile_function(
                     if let Some(&pair) = entry_bin_hdrs.get(source) {
                         entry_bin_hdrs.insert(*dest, pair);
                     }
+                }
+                Op::TextClone { dest, source } | Op::VecClone { dest, source }
+                    if elided_clones.contains(dest) =>
+                {
+                    regs[dest.0] = regs[source.0].clone();
                 }
                 other => {
                     if let Op::Const { dest, value } = other {
@@ -14972,12 +16316,14 @@ pub(super) fn compile_function(
                                         None
                                     }
                                 });
+                            let is_lens = lens_in_place_ops.contains(&(b_idx, op_idx));
                             super::ops::IndexRead {
-                                view: hoisted_view,
+                                view: if is_lens { None } else { hoisted_view },
                                 guarded: guarded_indices.contains_key(dest)
                                     || guarded_safe_ops.is_some_and(|gs| gs.contains(dest)),
                                 same_elem_base: None,
                                 elide_clone: elided_clones.contains(dest),
+                                lens_in_place: is_lens,
                                 concat_key_pair: None,
                             }
                         }
@@ -14987,9 +16333,11 @@ pub(super) fn compile_function(
                                 || guarded_safe_ops.is_some_and(|gs| gs.contains(dest)),
                             same_elem_base: loaded_elem.get(&(*source, *index)).copied(),
                             elide_clone: false,
+                            lens_in_place: false,
                             concat_key_pair: None,
                         },
-                        Op::MapGet { key, .. } => super::ops::IndexRead {
+                        Op::MapGet { dest, key, .. } => super::ops::IndexRead {
+                            elide_clone: elided_clones.contains(dest),
                             concat_key_pair: ephemeral_concat_map_keys
                                 .get(key)
                                 .map(|&(lr, rr)| (regs[lr.0][0], regs[rr.0][0])),
@@ -15133,7 +16481,12 @@ pub(super) fn compile_function(
                         Op::Index { dest, source, index }
                             if matches!(func.kinds[source.0], ValueShape::Vector(_) | ValueShape::Array(_, _)) =>
                         {
-                            loaded_elem.insert((*source, *index), *dest);
+                            let did_not_clone = !super::needs_deep_clone(&func.kinds[dest.0])
+                                || elided_clones.contains(dest)
+                                || lens_in_place_ops.contains(&(b_idx, op_idx));
+                            if did_not_clone {
+                                loaded_elem.insert((*source, *index), *dest);
+                            }
                         }
                         _ => {
                             if let Some(mutated) = celc_mir::vector_liveness::updated_source(other) {
@@ -15143,13 +16496,24 @@ pub(super) fn compile_function(
                     }
                     if let Op::Len { dest, source } = other {
                         if view_lengths.contains(dest) {
-                            let offset = if func.kinds[source.0] == ValueShape::Binary {
-                                super::OFF_BINARY_HEADERS_PTR
-                            } else { super::OFF_VEC_HEADERS_PTR };
-                            let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[source.0][0], offset);
-                            let pointer_type = builder.func.dfg.value_type(ctx_ptr);
-                            let data = builder.ins().load(pointer_type, MemFlags::trusted(), hdr, 0);
-                            view_data.insert(*dest, data);
+                            if let ValueShape::Slice(elem) = &func.kinds[source.0] {
+                                let (data, _) = super::ops::load_slice_view_guarded(
+                                    &mut builder,
+                                    ctx_ptr,
+                                    elem,
+                                    regs[source.0][0],
+                                    regs[source.0][1],
+                                )?;
+                                view_data.insert(*dest, data);
+                            } else {
+                                let offset = if func.kinds[source.0] == ValueShape::Binary {
+                                    super::OFF_BINARY_HEADERS_PTR
+                                } else { super::OFF_VEC_HEADERS_PTR };
+                                let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[source.0][0], offset);
+                                let pointer_type = builder.func.dfg.value_type(ctx_ptr);
+                                let data = builder.ins().load(pointer_type, MemFlags::trusted(), hdr, 0);
+                                view_data.insert(*dest, data);
+                            }
                         }
                     }
                 }
@@ -15353,42 +16717,15 @@ pub(super) fn compile_function(
                 }
                 let mut args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
                 if let Some(marks) = loop_arena_preheaders.get(&b_idx) {
-                    for &(v_bin, v_text, v_heap) in marks {
-                        let call_bin = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
-                        let saved_bin = builder.inst_results(call_bin)[0];
-                        builder.def_var(v_bin, saved_bin);
-                        let call_text = helpers.call_text_mark(&mut builder, &[ctx_ptr]);
-                        let saved_text = builder.inst_results(call_text)[0];
-                        builder.def_var(v_text, saved_text);
-                        let saved_heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
-                        builder.def_var(v_heap, saved_heap);
+                    for &ss in marks {
+                        let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
+                        helpers.call_loop_arena_mark8(&mut builder, &[ctx_ptr, mark_addr]);
                     }
                 }
                 if rpo_pos[b_idx] >= rpo_pos[target.0] {
-                    if let Some(&(_, v_bin, v_text, v_heap)) = loop_arena_headers.get(&target.0) {
-                        let saved_bin = builder.use_var(v_bin);
-                        let saved_text = builder.use_var(v_text);
-                        let saved_heap = builder.use_var(v_heap);
-                        let saved_bin_len = builder.ins().ushr_imm(saved_bin, 20);
-                        let cur_bin_raw = builder.ins().load(mod_ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_BINARIES_LEN);
-                        let cur_bin_len = if mod_ptr_ty == types::I64 { cur_bin_raw } else { builder.ins().uextend(types::I64, cur_bin_raw) };
-                        let cur_text_raw = builder.ins().load(mod_ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_TEXTS_LEN);
-                        let cur_text_len = if mod_ptr_ty == types::I64 { cur_text_raw } else { builder.ins().uextend(types::I64, cur_text_raw) };
-                        let bin_diff = builder.ins().isub(cur_bin_len, saved_bin_len);
-                        let text_diff = builder.ins().isub(cur_text_len, saved_text);
-                        let has_bin_mark = builder.ins().icmp_imm(IntCC::NotEqual, saved_bin, -1);
-                        let bin_over = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, bin_diff, 32);
-                        let bin_need = builder.ins().band(has_bin_mark, bin_over);
-                        let text_need = builder.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, text_diff, 32);
-                        let need_rewind = builder.ins().bor(bin_need, text_need);
-                        let rewind_blk = builder.create_block();
-                        builder.set_cold_block(rewind_blk);
-                        let after_rewind_blk = builder.create_block();
-                        builder.ins().brif(need_rewind, rewind_blk, &[], after_rewind_blk, &[]);
-                        builder.switch_to_block(rewind_blk);
-                        helpers.call_loop_arena_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_text, saved_heap]);
-                        builder.ins().jump(after_rewind_blk, &[]);
-                        builder.switch_to_block(after_rewind_blk);
+                    if let Some(&(_, ss)) = loop_arena_headers.get(&target.0) {
+                        let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
+                        helpers.call_loop_arena_rewind8(&mut builder, &[ctx_ptr, mark_addr]);
                     }
                 }
                 if let Some(info) = split_loops.get(&target.0) {
@@ -15412,48 +16749,17 @@ pub(super) fn compile_function(
             }
             Some(Exit::Branch { .. }) if dispatch_plan.is_some() => {
                 let plan = dispatch_plan.unwrap();
-                if let Some(pf) = &plan.param_fold {
-                    let table = super::branches::DispatchTable::new_param(&pf.param_entries);
-                    let table_ptr_val = (&*table as *const super::branches::DispatchTable) as usize as i64;
-                    dispatch_tables.push(table);
-                    let ptr_ty = mod_ptr_ty;
-                    let tbl_ptr = builder.ins().iconst(ptr_ty, table_ptr_val);
-                    let ss = dispatch_param_slots[&b_idx];
-                    let out_ptr = builder.ins().stack_addr(ptr_ty, ss, 0);
-                    let call = helpers.call_dispatch_lookup_params(&mut builder,
-                        &[tbl_ptr, regs[plan.scrutinee.0][0], out_ptr],
-                    );
-                    let hit = builder.inst_results(call)[0];
-                    builder.ins().brif(
-                        hit,
-                        mir_blocks[pf.template_block.0],
-                        &[],
-                        mir_blocks[plan.default_block.0],
-                        &[],
-                    );
-                    continue;
-                }
-                let mut key_to_idx: Vec<(u64, u32)> = Vec::with_capacity(plan.entries.len());
-                let mut target_calls: Vec<BlockCall> = Vec::with_capacity(plan.entries.len());
-                for (i, &(k, tgt)) in plan.entries.iter().enumerate() {
-                    key_to_idx.push((k, i as u32));
-                    target_calls.push(BlockCall::new(mir_blocks[tgt.0], &[], &mut builder.func.dfg.value_lists));
-                }
-                let default_idx = plan.entries.len() as u32;
-                let table = super::branches::DispatchTable::new(&key_to_idx, default_idx);
-                let table_ptr_val = (&*table as *const super::branches::DispatchTable) as usize as i64;
-                dispatch_tables.push(table);
-                let ptr_ty = mod_ptr_ty;
-                let tbl_ptr = builder.ins().iconst(ptr_ty, table_ptr_val);
-                let call = helpers.call_dispatch_lookup(&mut builder, &[tbl_ptr, regs[plan.scrutinee.0][0]]);
-                let idx = builder.inst_results(call)[0];
-                let default_call = BlockCall::new(
-                    mir_blocks[plan.default_block.0],
-                    &[],
-                    &mut builder.func.dfg.value_lists,
+                super::shared_fast_ops::lower_int_dispatch_br_table(
+                    &mut builder,
+                    plan,
+                    regs[plan.scrutinee.0][0],
+                    b_idx,
+                    &mir_blocks,
+                    &dispatch_param_slots,
+                    dispatch_tables,
+                    &mut helpers,
+                    mod_ptr_ty,
                 );
-                let jt = builder.create_jump_table(JumpTableData::new(default_call, &target_calls));
-                builder.ins().br_table(idx, jt);
                 continue;
             }
             Some(Exit::Branch { condition, yes, no }) => {
@@ -16085,6 +17391,74 @@ pub(super) fn compile_function(
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
                 let ok = builder.ins().iconst(types::I8, 0);
                 builder.ins().return_(&[ok]);
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
+                    let saved = builder.use_var(saved_var);
+                    let saved_cons = builder.use_var(saved_cons_var);
+                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
+                }
+                if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
+                    let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
+                    let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE);
+                    builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS);
+                }
+                if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = extra_cached_vecs.first() {
+                    let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
+                    let valid = builder.ins().icmp_imm(IntCC::NotEqual, h, -1);
+                    let save_blk = builder.create_block();
+                    let cont_blk = builder.create_block();
+                    builder.ins().brif(valid, save_blk, &[], cont_blk, &[]);
+                    builder.switch_to_block(save_blk);
+                    let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
+                    builder.ins().store(MemFlags::trusted(), h, ctx_ptr, OFF_SCRATCH_VEC_HANDLE2);
+                    builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
+                    builder.ins().jump(cont_blk, &[]);
+                    builder.switch_to_block(cont_blk);
+                }
+                if let Some(saved_text_var) = text_rewind_var {
+                    let saved_text = builder.use_var(saved_text_var);
+                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
+                }
+                if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
+                    let saved_bin = builder.use_var(saved_bin_var);
+                    let saved_vm = builder.use_var(saved_vm_var);
+                    let saved_heap = builder.use_var(saved_heap_var);
+                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
+                }
+                if !values.is_empty() {
+                    let cap_ptr_ty = builder.func.dfg.value_type(ctx_ptr);
+                    let cap_ptr = builder.ins().load(cap_ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_CAPTURED_SLOTS_PTR);
+                    let mut byte_off: i32 = 0;
+                    for (cap_idx, vreg) in values.iter().enumerate() {
+                        let cap_shape = &func.captures[cap_idx];
+                        let cap_layout = ShapeLayout::of(cap_shape).ok_or_else(|| "unsupported capture layout".to_owned())?;
+                        for (&val_clif, &ty) in regs[vreg.0].iter().zip(&cap_layout.slots) {
+                            let raw = pack_slot_to_i64(&mut builder, val_clif, ty);
+                            builder.ins().store(MemFlags::trusted(), raw, cap_ptr, byte_off);
+                            byte_off += 8;
+                        }
+                    }
+                }
+                fuel.write_abi(&mut builder, ctx_ptr);
+                if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
+                let ok = builder.ins().iconst(types::I8, 0);
+                if let Some(reg) = reply {
+                    match return_abi {
+                        ReturnAbi::Word => { builder.ins().return_(&[ok, regs[reg.0][0]]); }
+                        ReturnAbi::ByteAndWord => {
+                            let byte = builder.ins().uextend(types::I16, regs[reg.0][0]);
+                            builder.ins().return_(&[byte, regs[reg.0][1]]);
+                        }
+                        ReturnAbi::Scratch => {
+                            store_slots(&mut builder, ctx_ptr, OFF_RET_SLOTS, &regs[reg.0], &result_slots);
+                            builder.ins().return_(&[ok]);
+                        }
+                    }
+                } else {
+                    builder.ins().return_(&[ok]);
+                }
             }
             Some(Exit::Trap) => {
                 let code = builder.ins().iconst(types::I8, i64::from(FAULT_TRAP));

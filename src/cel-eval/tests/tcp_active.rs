@@ -142,3 +142,102 @@ fn active_rejects_invalid_packet_and_zero_limit_at_admission() {
         assert!(format!("{error:?}").contains("invalid socket arguments or byte limits"));
     }
 }
+
+#[test]
+fn actor_http1_chunked_with_trailers_and_invalid_crlf_rejection() {
+    // 1. Valid multi-chunk HTTP/1.1 request with trailer headers decoded inside an Actor
+    //    (verifies both Actor HIR inline Copy profile compatibility of `std::http1` and
+    //    scalar CRLF/trailer framing logic).
+    let peer_ok = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_ok = peer_ok.local_addr().unwrap().to_string();
+    let writer_ok = std::thread::spawn(move || {
+        let (mut socket, _) = peer_ok.accept().unwrap();
+        let raw = concat!(
+            "POST /upload HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "5\r\nhello\r\n",
+            "7\r\n world!\r\n",
+            "0\r\n",
+            "X-Checksum: ok\r\n",
+            "\r\n"
+        );
+        socket.write_all(raw.as_bytes()).unwrap();
+    });
+
+    let source_ok = r#"
+import std.http1.
+import std.string.
+import std.tcp.
+
+actor ChunkedReader {
+    ReadBody(addr: String): Result<String, String> ->
+        sock = tcp:connect(addr)?,
+        defer { _ = tcp:close(sock) },
+        msg = http1:recv_request(sock, 4096, 2000)?,
+        case msg of
+            Some(m) -> string:from_binary(m.body);
+            None -> Err("unexpected eof")
+        end.
+}
+
+main(): Result<String, String> ->
+    w = spawn(ChunkedReader),
+    defer { stop(w, ChunkedReader) },
+    call(w, ChunkedReader::ReadBody("ADDR"))
+."#.replace("ADDR", &addr_ok);
+
+    let runtime = cel_eval::Runtime {
+        io: Some(Default::default()),
+        ..Default::default()
+    };
+    let res_ok = cel_eval::evaluate_with_runtime(
+        &source_ok,
+        cel_eval::Mode::Program,
+        Default::default(),
+        runtime,
+    )
+    .unwrap();
+    assert_eq!(res_ok.outcome.error, None, "{:?}", res_ok.outcome);
+    assert_eq!(
+        res_ok.outcome.reply,
+        Some(Value::Ok(Box::new(Value::Text("hello world!".into()))))
+    );
+    writer_ok.join().unwrap();
+
+    // 2. Malformed chunk terminator (`\rX` instead of `\r\n`) must be rejected cleanly.
+    let peer_bad = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_bad = peer_bad.local_addr().unwrap().to_string();
+    let writer_bad = std::thread::spawn(move || {
+        let (mut socket, _) = peer_bad.accept().unwrap();
+        let raw = concat!(
+            "POST /upload HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "5\r\nhello\rX",
+            "0\r\n\r\n"
+        );
+        let _ = socket.write_all(raw.as_bytes());
+    });
+
+    let source_bad = source_ok.replace(&addr_ok, &addr_bad);
+    let runtime_bad = cel_eval::Runtime {
+        io: Some(Default::default()),
+        ..Default::default()
+    };
+    let res_bad = cel_eval::evaluate_with_runtime(
+        &source_bad,
+        cel_eval::Mode::Program,
+        Default::default(),
+        runtime_bad,
+    )
+    .unwrap();
+    assert_eq!(res_bad.outcome.error, None, "{:?}", res_bad.outcome);
+    assert_eq!(
+        res_bad.outcome.reply,
+        Some(Value::Err(Box::new(Value::Text("invalid chunk terminator".into()))))
+    );
+    writer_bad.join().unwrap();
+}

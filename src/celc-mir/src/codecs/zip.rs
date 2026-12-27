@@ -274,6 +274,35 @@ pub fn extract(archive: &[u8]) -> Result<Value> {
     Ok(Value::Vector { capacity: elements.len(), elements: elements.into() })
 }
 
+/// Extract a single named entry directly from the ZIP Central Directory without inflating other files.
+pub fn extract_file_bytes(archive: &[u8], target: &str) -> Result<Option<Vec<u8>>> {
+    let entries = parse_entries(archive)?;
+    for e in entries {
+        if e.name != target {
+            continue;
+        }
+        if e.method == 0 && e.comp_size != e.uncomp_size {
+            return Err(format!("zip stored entry '{}' size mismatch", e.name));
+        }
+        if e.uncomp_size > max_codec_bytes() {
+            return Err("zip extracted output exceeds codec byte limit".into());
+        }
+        let body = match e.method {
+            0 => e.data.to_vec(),
+            8 => zlib::inflate_raw(e.data)?,
+            m => return Err(format!("unsupported zip compression method {m}")),
+        };
+        if body.len() != e.uncomp_size {
+            return Err(format!("zip entry '{}' size mismatch", e.name));
+        }
+        if zlib::crc32(&body) != e.crc {
+            return Err(format!("zip entry '{}' crc32 mismatch", e.name));
+        }
+        return Ok(Some(body));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod zip_security_tests {
     use super::*;

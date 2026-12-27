@@ -38,7 +38,8 @@ struct Session{
  credit_outstanding:bool,
  closed:bool,
 }
-enum Sink{
+#[derive(Clone)]
+pub(crate) enum Sink{
  Mailbox(ActorRef<WireEnvelope>),
  Versioned(VersionedActorRef,Arc<WireRegistry>),
  Routed(ActorRef<RoutedWire>,ReadHandle),
@@ -113,6 +114,133 @@ pub struct IngressStats{
  pub expired_partial_frames:u64,
  pub expired_handshakes:u64,
 }
+pub(crate) struct SharedIngressQuota{
+ pub sessions:std::sync::atomic::AtomicUsize,
+ pub queued_bytes:std::sync::atomic::AtomicUsize,
+ pub incomplete_bytes:std::sync::atomic::AtomicUsize,
+}
+
+#[repr(align(64))]
+pub(crate) struct AlignedIngressShard(pub std::sync::Mutex<WireIngress>);
+
+/// 16-way `CachePadded` sharded WireIngress (#37): eliminates the single `Arc<Mutex<WireIngress>>`
+/// bottleneck across connections while enforcing exact global session and byte budgets atomically.
+pub struct ShardedWireIngress{
+ shards:Box<[AlignedIngressShard]>,
+ quota:Arc<SharedIngressQuota>,
+ max_total_bytes:usize,
+ max_incomplete_bytes:usize,
+}
+
+impl ShardedWireIngress{
+ const SHARDS:usize=16;
+
+ pub(crate) fn from_template(template:WireIngress)->Self{
+  let quota=Arc::new(SharedIngressQuota{
+   sessions:std::sync::atomic::AtomicUsize::new(0),
+   queued_bytes:std::sync::atomic::AtomicUsize::new(0),
+   incomplete_bytes:std::sync::atomic::AtomicUsize::new(0),
+  });
+  let max_total_bytes=template.max_total_bytes;
+  let max_incomplete_bytes=template.max_incomplete_bytes;
+  let shards=(0..Self::SHARDS).map(|_|{
+   let mut w=WireIngress{
+    handle:template.handle.clone(),
+    downstream:template.downstream.clone(),
+    sessions:HashMap::new(),
+    close_pending:HashSet::new(),
+    max_sessions:template.max_sessions,
+    max_pending:template.max_pending,
+    max_connection_bytes:template.max_connection_bytes,
+    max_total_bytes:template.max_total_bytes,
+    queued_bytes:0,
+    max_incomplete_bytes:template.max_incomplete_bytes,
+    incomplete_bytes:0,
+    partial_timeout:template.partial_timeout,
+    handshake_timeout:template.handshake_timeout,
+    expired_frames:0,
+    expired_handshakes:0,
+    shared_quota:Some(Arc::clone(&quota)),
+   };
+   let _=&mut w;
+   AlignedIngressShard(std::sync::Mutex::new(w))
+  }).collect::<Vec<_>>().into_boxed_slice();
+  Self{shards,quota,max_total_bytes,max_incomplete_bytes}
+ }
+
+ #[inline(always)]
+ fn shard_for(&self,conn:u64)->&std::sync::Mutex<WireIngress>{
+  &self.shards[(conn as usize)&(Self::SHARDS-1)].0
+ }
+
+ pub fn on_event(&self,event:ReadEvent)->Result<(Admission,bool),Error>{
+  let conn=match &event{
+   ReadEvent::Accepted{connection,..}|ReadEvent::Data{connection,..}|ReadEvent::Closed{connection,..}=>*connection,
+  };
+  let mut guard=self.shard_for(conn).lock().unwrap_or_else(|e|e.into_inner());
+  let res=guard.on_event(event)?;
+  let notify=guard.needs_retry()||guard.next_timeout_delay().is_some();
+  Ok((res,notify))
+ }
+
+ pub fn needs_retry(&self)->bool{
+  self.shards.iter().any(|s|s.0.lock().unwrap_or_else(|e|e.into_inner()).needs_retry())
+ }
+
+ pub fn next_timeout_delay(&self)->Option<Duration>{
+  self.shards.iter().filter_map(|s|{
+   s.0.lock().unwrap_or_else(|e|e.into_inner()).next_timeout_delay()
+  }).min()
+ }
+
+ pub fn retry_all(&self)->Result<usize,Error>{
+  let mut total_blocked=0usize;
+  let mut first_err=None;
+  for s in self.shards.iter(){
+   match s.0.lock().unwrap_or_else(|e|e.into_inner()).retry_all(){
+    Ok(b)=>total_blocked+=b,
+    Err(e)=>{if first_err.is_none(){first_err=Some(e);}}
+   }
+  }
+  if let Some(e)=first_err{Err(e)}else{Ok(total_blocked)}
+ }
+
+ pub fn connections(&self)->usize{
+  self.quota.sessions.load(std::sync::atomic::Ordering::Acquire)
+ }
+
+ pub fn stats(&self)->IngressStats{
+  let mut out=IngressStats{
+   connections:0,
+   pending_closes:0,
+   pending_frames:0,
+   pending_decoded_bytes:0,
+   incomplete_frame_bytes:0,
+   max_pending_decoded_bytes:self.max_total_bytes,
+   max_incomplete_frame_bytes:self.max_incomplete_bytes,
+   expired_partial_frames:0,
+   expired_handshakes:0,
+  };
+  for s in self.shards.iter(){
+   let st=s.0.lock().unwrap_or_else(|e|e.into_inner()).stats();
+   out.connections+=st.connections;
+   out.pending_closes+=st.pending_closes;
+   out.pending_frames+=st.pending_frames;
+   out.pending_decoded_bytes+=st.pending_decoded_bytes;
+   out.incomplete_frame_bytes+=st.incomplete_frame_bytes;
+   out.expired_partial_frames=out.expired_partial_frames.saturating_add(st.expired_partial_frames);
+   out.expired_handshakes=out.expired_handshakes.saturating_add(st.expired_handshakes);
+  }
+  out
+ }
+
+ pub fn clear_after_shutdown(&self){
+  for s in self.shards.iter(){
+   s.0.lock().unwrap_or_else(|e|e.into_inner()).clear_after_shutdown();
+  }
+ }
+}
+
 pub struct WireIngress{
  handle:ReadHandle,
  downstream:Sink,
@@ -129,6 +257,7 @@ pub struct WireIngress{
  handshake_timeout:Duration,
  expired_frames:u64,
  expired_handshakes:u64,
+ shared_quota:Option<Arc<SharedIngressQuota>>,
 }
 impl WireIngress{
  pub fn new(
@@ -146,7 +275,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
-   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,shared_quota:None,
   })
  }
  /// Direct path into a versioned hot-upgradable Actor. The captured
@@ -167,7 +296,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
-   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,shared_quota:None,
   })
  }
  /// Route bounded Wire requests together with a reply capability for
@@ -185,7 +314,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
-   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,shared_quota:None,
   })
  }
  /// Push decoded same-connection requests into a bounded Host inbox,
@@ -204,7 +333,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
-   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,shared_quota:None,
   })
  }
  /// Directly invoke a hot-upgradable Actor AND send its result to the
@@ -232,7 +361,7 @@ impl WireIngress{
    max_total_bytes:DEFAULT_TOTAL_QUEUED_BYTES,queued_bytes:0,
    max_incomplete_bytes:DEFAULT_TOTAL_INCOMPLETE_BYTES,incomplete_bytes:0,
    partial_timeout:Duration::from_secs(10),expired_frames:0,
-   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,
+   handshake_timeout:Duration::from_secs(15),expired_handshakes:0,shared_quota:None,
   })
  }
  /// Configure the maximum count of decoded queued Wire BYTES.
@@ -332,16 +461,28 @@ impl WireIngress{
   let session=self.sessions.remove(&id)?;
   self.queued_bytes-=session.queued_bytes;
   self.incomplete_bytes-=session.incomplete_bytes;
+  if let Some(q)=self.shared_quota.as_ref(){
+   use std::sync::atomic::Ordering;
+   q.sessions.fetch_sub(1,Ordering::AcqRel);
+   if session.queued_bytes>0{q.queued_bytes.fetch_sub(session.queued_bytes,Ordering::AcqRel);}
+   if session.incomplete_bytes>0{q.incomplete_bytes.fetch_sub(session.incomplete_bytes,Ordering::AcqRel);}
+  }
   Some(session)
  }
- /// Release all in-memory decoded and partial-frame buffers AFTER
- /// the owning Reactor and source ReadEvent Actor have stopped.
- /// This never sends Close commands: kernel sockets are already gone.
  pub fn clear_after_shutdown(&mut self){
+  let released_sessions=self.sessions.len();
+  let released_q=self.queued_bytes;
+  let released_inc=self.incomplete_bytes;
   self.sessions.clear();
   self.close_pending.clear();
   self.queued_bytes=0;
   self.incomplete_bytes=0;
+  if let Some(q)=self.shared_quota.as_ref(){
+   use std::sync::atomic::Ordering;
+   if released_sessions>0{q.sessions.fetch_sub(released_sessions,Ordering::AcqRel);}
+   if released_q>0{q.queued_bytes.fetch_sub(released_q,Ordering::AcqRel);}
+   if released_inc>0{q.incomplete_bytes.fetch_sub(released_inc,Ordering::AcqRel);}
+  }
  }
  pub fn connections(&self)->usize{self.sessions.len()}
  pub fn pending_closes(&self)->usize{self.close_pending.len()}
@@ -414,7 +555,20 @@ impl WireIngress{
   match event{
    ReadEvent::Accepted{connection,..}=>{
     if self.sessions.contains_key(&connection){return Err(Error::DuplicateConnection);}
-    if self.sessions.len()>=self.max_sessions{
+    if let Some(q)=self.shared_quota.as_ref(){
+     use std::sync::atomic::Ordering;
+     let mut cur=q.sessions.load(Ordering::Acquire);
+     loop{
+      if cur>=self.max_sessions{
+       self.close_or_defer(connection);
+       return Err(Error::Capacity);
+      }
+      match q.sessions.compare_exchange_weak(cur,cur+1,Ordering::AcqRel,Ordering::Acquire){
+       Ok(_)=>break,
+       Err(actual)=>cur=actual,
+      }
+     }
+    }else if self.sessions.len()>=self.max_sessions{
      self.close_or_defer(connection);
      return Err(Error::Capacity);
     }
@@ -458,6 +612,26 @@ impl WireIngress{
      self.remove_session(connection);
      return Err(Error::Capacity);
     }
+    if let Some(q)=self.shared_quota.as_ref(){
+     use std::sync::atomic::Ordering;
+     if new_incomplete>old_incomplete{
+      let delta=new_incomplete-old_incomplete;
+      let mut cur=q.incomplete_bytes.load(Ordering::Acquire);
+      loop{
+       let Some(nxt)=cur.checked_add(delta).filter(|&n|n<=self.max_incomplete_bytes) else{
+        self.close_or_defer(connection);
+        self.remove_session(connection);
+        return Err(Error::Capacity);
+       };
+       match q.incomplete_bytes.compare_exchange_weak(cur,nxt,Ordering::AcqRel,Ordering::Acquire){
+        Ok(_)=>break,
+        Err(actual)=>cur=actual,
+       }
+      }
+     }else if old_incomplete>new_incomplete{
+      q.incomplete_bytes.fetch_sub(old_incomplete-new_incomplete,Ordering::AcqRel);
+     }
+    }
     self.incomplete_bytes=next_incomplete.expect("checked");
     let session=self.sessions.get_mut(&connection).expect("session owned");
     session.incomplete_bytes=new_incomplete;
@@ -487,6 +661,23 @@ impl WireIngress{
      self.close_or_defer(connection);
      self.remove_session(connection);
      return Err(Error::Capacity);
+    }
+    if added>0{
+     if let Some(q)=self.shared_quota.as_ref(){
+      use std::sync::atomic::Ordering;
+      let mut cur=q.queued_bytes.load(Ordering::Acquire);
+      loop{
+       let Some(nxt)=cur.checked_add(added).filter(|&n|n<=self.max_total_bytes) else{
+        self.close_or_defer(connection);
+        self.remove_session(connection);
+        return Err(Error::Capacity);
+       };
+       match q.queued_bytes.compare_exchange_weak(cur,nxt,Ordering::AcqRel,Ordering::Acquire){
+        Ok(_)=>break,
+        Err(actual)=>cur=actual,
+       }
+      }
+     }
     }
     let session=self.sessions.get_mut(&connection).ok_or(Error::UnknownConnection)?;
     session.pending.extend(sized);
@@ -527,6 +718,11 @@ impl WireIngress{
      self.sessions.get_mut(&connection).expect("session owned")
       .queued_bytes-=bytes;
      self.queued_bytes-=bytes;
+     if bytes>0{
+      if let Some(q)=self.shared_quota.as_ref(){
+       q.queued_bytes.fetch_sub(bytes,std::sync::atomic::Ordering::AcqRel);
+      }
+     }
     }
     Err(SendError::Full(frame))=>{
      self.sessions.get_mut(&connection).expect("session owned")

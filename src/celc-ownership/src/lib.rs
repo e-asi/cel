@@ -1348,7 +1348,9 @@ impl Scanner {
                 "await" => {
                     if self.bindings.iter().any(|(owner, value)| {
                         if value.borrowed_view {
-                            !value.moved && self.is_view_live_now(owner, value.decl_depth)
+                            Self::has_borrow(&value.kind)
+                                && !value.moved
+                                && self.is_view_live_now(owner, value.decl_depth)
                         } else {
                             value.is_active_borrow()
                                 || (Self::has_borrow(&value.kind) && !value.moved)
@@ -2502,6 +2504,10 @@ fn is_readonly_builtin_arg(name: &str, _arg_idx: usize) -> bool {
     if celc_parser::value_builtins::signature(name).is_some()
         || celc_parser::runtime_primitives::is_builtin(name)
         || name.starts_with("__cel_codec_")
+        || name.starts_with("__cel_heap_wire_match_")
+        || name.starts_with("__cel_heap_match_")
+        || name.starts_with("__cel_heap_wire_format_")
+        || name.starts_with("__cel_format_")
         || name.starts_with("__cel_proc_tcp_")
     {
         return true;
@@ -2518,6 +2524,7 @@ fn is_readonly_builtin_arg(name: &str, _arg_idx: usize) -> bool {
             | "vec_get"
             | "clone"
             | "map_get"
+            | "map_at"
             | "map_keys"
             | "map_values"
             | "map_entries"
@@ -2537,6 +2544,10 @@ fn is_fresh_snapshot_builtin(name: &str) -> bool {
     if celc_parser::value_builtins::signature(name).is_some()
         || celc_parser::runtime_primitives::is_builtin(name)
         || name.starts_with("__cel_codec_")
+        || name.starts_with("__cel_heap_wire_match_")
+        || name.starts_with("__cel_heap_match_")
+        || name.starts_with("__cel_heap_wire_format_")
+        || name.starts_with("__cel_format_")
         || name.starts_with("__cel_proc_tcp_")
         || is_scalar_result_readonly_builtin(name)
     {
@@ -2553,6 +2564,7 @@ fn is_fresh_snapshot_builtin(name: &str) -> bool {
             | "str_concat"
             | "binary_concat"
             | "map_get"
+            | "map_at"
             | "map_keys"
             | "map_values"
             | "map_entries"
@@ -2821,6 +2833,10 @@ fn infer_expr_kind(
                     }
                 }
                 "map_new" => Kind::Map(Box::new(Kind::Owned), Box::new(Kind::Owned)),
+                "map_at" => match first() {
+                    Kind::Map(k, v) => Kind::tuple(vec![*k, *v]),
+                    _ => Kind::Owned,
+                },
                 "map_get" | "map_remove" => {
                     let value = match first() {
                         Kind::Map(_, value) => *value,

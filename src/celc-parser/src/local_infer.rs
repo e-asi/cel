@@ -581,6 +581,13 @@ impl Env {
                             arguments: vec![m.arguments[1].clone()],
                         });
                     }
+                    "map_at" => {
+                        let m = self.infer_expr(arguments.first()?, locals)?;
+                        return (m.name == "Map" && m.arguments.len() == 2).then(|| Type {
+                            name: super::TUPLE_TYPE.into(),
+                            arguments: m.arguments,
+                        });
+                    }
                     "Some" if arguments.len() == 1 => {
                         return Some(Type {
                             name: "Option".into(),
@@ -911,6 +918,9 @@ impl Env {
                                     .and_then(|r| self.infer_expr(r, locals))
                                     .filter(|r| r.name == "Map" && r.arguments.len() == 2)
                                     .map(|r| r.arguments[0].clone());
+                            }
+                            ("map_at", 1) => {
+                                arg_exp = Some(plain("u64"));
                             }
                             ("map_put", 2) => {
                                 arg_exp = arguments

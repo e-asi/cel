@@ -5,50 +5,48 @@ use celc_mir::sum_layout::Value;
 const ROWS: u64 = 2048;
 const ACTORS: &str = r#"
 actor Owner {
-    on Reserve()->Result<u64,String>{
-        table=std::table::new(10000000,160000000)?;
-        std::table::new(10000000,160000000)?;
-        std::table::new(10000000,160000000)?;
-        std::table::new(10000000,160000000)?;
-        return Ok(table);
-    }
+    Reserve(): Result<u64, String> ->
+        table = std::table::new(10000000, 160000000)?,
+        std::table::new(10000000, 160000000)?,
+        std::table::new(10000000, 160000000)?,
+        std::table::new(10000000, 160000000)?,
+        return Ok(table).
 }
 actor Root {
-    state { owner:Option<ActorRef<Owner>>=None; table:u64=0; }
-    on Start()->Result<u64,String>{
-        owner=spawn(Owner);
-        case call(owner,Owner::Reserve()) of
-            Ok(table) -> begin state.owner=Some(owner);state.table=table;return Ok(table); end;
-            Err(reason) -> begin stop(owner,Owner);return Err(reason); end
-        end
-    }
-    on Another()->Result<u64,String>{return std::table::new(1,1);}
-    on Fill(count:u64)->Result<u64,String>{
-        i:u64=0;
-        while i<count {
-            key=<<i/256,i%256>>,
-            assert(std::table::put_if_absent(state.table,key,<<i%256,i/256>>)?),
-            i+=1
-        }
-        return Ok(i);
-    }
-    on Verify(count:u64)->Result<u64,String>{
-        i:u64=0;
-        while i<count {
-            case std::table::get(state.table,<<i/256,i%256>>)? of
-                Some(value) -> begin assert(len(value)==2);assert(value[0]==i%256);assert(value[1]==i/256); end;
-                None -> begin return Err("missing row"); end
+    state { owner: Option<ActorRef<Owner>> = None, table: u64 = 0 }
+    Start(): Result<u64, String> ->
+        owner = spawn(Owner),
+        case call(owner, Owner::Reserve()) of
+            Ok(table) -> begin state.owner = Some(owner), state.table = table, return Ok(table) end;
+            Err(reason) -> begin stop(owner, Owner), return Err(reason) end
+        end.
+    Another(): Result<u64, String> -> return std::table::new(1, 1).
+    Fill(count: u64): Result<u64, String> ->
+        i: u64 = 0,
+        while i < count {
+            key = <<i / 256, i % 256>>,
+            assert(std::table::put_if_absent(state.table, key, <<i % 256, i / 256>>)?),
+            i += 1
+        },
+        return Ok(i).
+    Verify(count: u64): Result<u64, String> ->
+        i: u64 = 0,
+        while i < count {
+            case std::table::get(state.table, <<i / 256, i % 256>>)? of
+                Some(value) -> begin assert(len(value) == 2), assert(value[0] == i % 256), assert(value[1] == i / 256) end;
+                None -> begin return Err("missing row") end
             end,
-            i+=1
-        }
-        return Ok(i);
-    }
-    on StopOwner()->bool{
-        case state.owner of Some(owner) -> begin stop(owner,Owner); end; None -> begin return false; end end
-        state.owner=None;
-        return true;
-    }
-    on Stale()->Result<Option<Binary>,String>{return std::table::get(state.table,<<0,0>>);}
+            i += 1
+        },
+        return Ok(i).
+    StopOwner(): bool ->
+        case state.owner of
+            Some(owner) -> begin stop(owner, Owner) end;
+            None -> begin return false end
+        end,
+        state.owner = None,
+        return true.
+    Stale(): Result<Option<Binary>, String> -> return std::table::get(state.table, <<0, 0>>).
     SHARED_HANDLER
 }
 "#;

@@ -1,10 +1,10 @@
-//! 仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块。
+//! 仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块（直通 Rust `&[u8]` 零中间 `String` 转码）。
 module base64.
 export_all.
 
 /// 将 `Binary` 编码为标准 Base64 字节串，对应 Erlang `base64:encode/1`。
 encode(data: Binary): Binary ->
-    std::text::encode_utf8(std::binary::base64_encode(data)).
+    std::binary::base64_encode_bytes(data).
 
 /// 将 `Binary` 编码为标准 Base64 字符串，对应 Erlang `base64:encode_to_string/1`。
 encode_to_string(data: Binary): String ->
@@ -12,8 +12,7 @@ encode_to_string(data: Binary): String ->
 
 /// 解码标准 Base64 字节串，对应 Erlang `base64:decode/1`。
 decode(data: Binary): Result<Binary, String> ->
-    text = std::text::decode_utf8(data)?,
-    std::binary::base64_decode(text).
+    std::binary::base64_decode_bytes(data).
 
 /// 解码标准 Base64 字符串，对应 Erlang `base64:decode_to_string/1`。
 decode_to_string(text: String): Result<Binary, String> ->

@@ -222,16 +222,108 @@ unsafe impl Stack for PooledStack {
 
 /// Reply delivered into a suspended `NativeFiberSession` on I/O or process wakeup.
 /// `DirectReadBytes` and `InlineWords` bypass `Value` boxing/unboxing on hot paths.
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) enum FiberIoReply {
     #[default]
     None,
-    Value(Value),
     DirectReadBytes(celc_mir::sum_layout::SharedBytes),
+    DirectBytesRes(Result<celc_mir::sum_layout::SharedBytes, String>),
+    DirectOptBytes(Result<Option<celc_mir::sum_layout::SharedBytes>, String>),
+    DirectU64(Result<u64, String>),
+    DirectBool(Result<bool, String>),
+    DirectVecStrings(Result<Vec<String>, String>),
+    DirectUdpPacket(Result<(String, u64, celc_mir::sum_layout::SharedBytes), String>),
+    DirectVecBytes(Result<Vec<celc_mir::sum_layout::SharedBytes>, String>),
     InlineWords {
         len: u8,
         words: [u64; 8],
     },
+    HostPayload(Value),
+}
+
+impl FiberIoReply {
+    #[inline]
+    pub(crate) fn logical_boundary_bytes(&self) -> Result<usize, crate::owned_async::Error> {
+        let val_sz = std::mem::size_of::<Value>();
+        Ok(match self {
+            Self::None => 0,
+            Self::DirectReadBytes(b) => (2 * val_sz).saturating_add(b.capacity()),
+            Self::DirectBytesRes(Ok(b)) => (2 * val_sz).saturating_add(b.capacity()),
+            Self::DirectBytesRes(Err(e)) => (2 * val_sz).saturating_add(e.capacity()),
+            Self::DirectOptBytes(Ok(None)) => 2 * val_sz,
+            Self::DirectOptBytes(Ok(Some(b))) => (3 * val_sz).saturating_add(b.capacity()),
+            Self::DirectOptBytes(Err(e)) => (2 * val_sz).saturating_add(e.capacity()),
+            Self::DirectU64(Ok(_)) | Self::DirectBool(Ok(_)) => 2 * val_sz,
+            Self::DirectU64(Err(e)) | Self::DirectBool(Err(e)) => {
+                (2 * val_sz).saturating_add(e.capacity())
+            }
+            Self::DirectVecStrings(Ok(v)) => {
+                let mut total = (2 + v.len()) * val_sz;
+                for s in v {
+                    total = total.saturating_add(s.capacity());
+                }
+                total
+            }
+            Self::DirectVecStrings(Err(e)) => (2 * val_sz).saturating_add(e.capacity()),
+            Self::DirectUdpPacket(Ok((ip, _, b))) => (5 * val_sz)
+                .saturating_add(ip.capacity())
+                .saturating_add(b.capacity()),
+            Self::DirectUdpPacket(Err(e)) => (2 * val_sz).saturating_add(e.capacity()),
+            Self::DirectVecBytes(Ok(v)) => {
+                let mut total = (2 + v.len()) * val_sz;
+                for b in v {
+                    total = total.saturating_add(b.capacity());
+                }
+                total
+            }
+            Self::DirectVecBytes(Err(e)) => (2 * val_sz).saturating_add(e.capacity()),
+            Self::InlineWords { len, .. } => (*len as usize) * 8,
+            Self::HostPayload(v) => crate::owned_async::boundary_bytes(std::iter::once(v))?,
+        })
+    }
+
+    pub(crate) fn into_fallback_value(self) -> Option<Value> {
+        match self {
+            Self::None => None,
+            Self::DirectReadBytes(b) => Some(Value::Ok(crate::box_value(Value::Bytes(b)))),
+            Self::DirectBytesRes(Ok(b)) => Some(Value::Ok(crate::box_value(Value::Bytes(b)))),
+            Self::DirectBytesRes(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::DirectOptBytes(Ok(None)) => Some(Value::Ok(crate::box_value(Value::None))),
+            Self::DirectOptBytes(Ok(Some(b))) => Some(Value::Ok(crate::box_value(Value::Some(
+                crate::box_value(Value::Bytes(b)),
+            )))),
+            Self::DirectOptBytes(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::DirectU64(Ok(n)) => Some(Value::Ok(crate::box_value(Value::U64(n)))),
+            Self::DirectU64(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::DirectBool(Ok(b)) => Some(Value::Ok(crate::box_value(Value::Bool(b)))),
+            Self::DirectBool(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::DirectVecStrings(Ok(items)) => {
+                let cap = items.len();
+                let elements: Vec<Value> = items.into_iter().map(Value::Text).collect();
+                Some(Value::Ok(crate::box_value(Value::Vector {
+                    elements: elements.into(),
+                    capacity: cap,
+                })))
+            }
+            Self::DirectVecStrings(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::DirectUdpPacket(Ok((ip, port, bytes))) => Some(Value::Ok(crate::box_value(
+                Value::Record(vec![Value::Text(ip), Value::U64(port), Value::Bytes(bytes)]),
+            ))),
+            Self::DirectUdpPacket(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::DirectVecBytes(Ok(items)) => {
+                let cap = items.len();
+                let elements: Vec<Value> = items.into_iter().map(Value::Bytes).collect();
+                Some(Value::Ok(crate::box_value(Value::Vector {
+                    elements: elements.into(),
+                    capacity: cap,
+                })))
+            }
+            Self::DirectVecBytes(Err(m)) => Some(Value::Err(crate::box_value(Value::Text(m)))),
+            Self::InlineWords { .. } => None,
+            Self::HostPayload(v) => Some(v),
+        }
+    }
 }
 
 /// Synchronous resume payload handed to a suspended `NativeFiberSession` for

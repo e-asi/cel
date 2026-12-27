@@ -1,62 +1,68 @@
-//! 轻量级纯 `.cer` Mustache 风格模板引擎（支持 `{{key}}` 插值与 `{{! comment }}` 注释）。
+//! 轻量级纯 `.cer` Mustache 风格模板引擎（`CowText` 零拷贝切片 + 单趟构建器，消除循环 `string:concat` O(N^2)）。
 module template.
 export [render/2, render_strict/2].
 
 /// 渲染模板：将 `{{key}}` 替换为 `vars` 中对应值（缺键替换为空串），忽略 `{{! ... }}` 注释。
 render(tpl: String, vars: Map<String, String>): String ->
-    out: String = "",
+    if not string:contains(tpl, "{{") -> return tpl end,
+    parts: Vec<String> = vec:with_capacity(16),
     rem = tpl,
     while len(rem) > 0 {
         case string:find(rem, "{{") of
             None ->
-                out = string:concat(out, rem),
-                return out;
+                vec:push(parts, rem),
+                return std::text::join(parts, "");
             Some(open_pos) ->
-                out = string:concat(out, string:slice(rem, 0, open_pos)),
+                if open_pos > 0 ->
+                    vec:push(parts, string:slice(rem, 0, open_pos))
+                end,
                 after_open = string:slice(rem, open_pos + 2, len(rem)),
                 case string:find(after_open, "}}") of
                     None ->
-                        out = string:concat(out, "{{"),
-                        out = string:concat(out, after_open),
-                        return out;
+                        vec:push(parts, "{{"),
+                        vec:push(parts, after_open),
+                        return std::text::join(parts, "");
                     Some(close_pos) ->
                         key = string:trim(string:slice(after_open, 0, close_pos)),
-                        if len(key) > 0 andalso string:slice(key, 0, 1) != "!" ->
-                            val = maps:get_or(vars, key, ""),
-                            out = string:concat(out, val);
-                        _ -> out = out
+                        if len(key) > 0 andalso std::text::byte_at(key, 0) != 33 ->
+                            case maps:get(vars, key) of
+                                Some(val) -> vec:push(parts, val);
+                                None -> {}
+                            end
                         end,
                         rem = string:slice(after_open, close_pos + 2, len(after_open))
                 end
         end
     },
-    out.
+    std::text::join(parts, "").
 
 /// 严格模式渲染：遇到 `vars` 中未定义的 `{{key}}` 返回 `Err`。
 render_strict(tpl: String, vars: Map<String, String>): Result<String, String> ->
-    out: String = "",
+    if not string:contains(tpl, "{{") -> return Ok(tpl) end,
+    parts: Vec<String> = vec:with_capacity(16),
     rem = tpl,
     while len(rem) > 0 {
         case string:find(rem, "{{") of
             None ->
-                out = string:concat(out, rem),
-                return Ok(out);
+                vec:push(parts, rem),
+                return Ok(std::text::join(parts, ""));
             Some(open_pos) ->
-                out = string:concat(out, string:slice(rem, 0, open_pos)),
+                if open_pos > 0 ->
+                    vec:push(parts, string:slice(rem, 0, open_pos))
+                end,
                 after_open = string:slice(rem, open_pos + 2, len(rem)),
                 case string:find(after_open, "}}") of
                     None -> return Err("unterminated template tag `{{`");
                     Some(close_pos) ->
                         key = string:trim(string:slice(after_open, 0, close_pos)),
-                        if len(key) > 0 andalso string:slice(key, 0, 1) != "!" ->
-                            case maps:get(vars, key) of
-                                Some(val) -> out = string:concat(out, val);
+                        if len(key) > 0 andalso std::text::byte_at(key, 0) != 33 ->
+                            case maps:get(vars, clone(key)) of
+                                Some(val) -> vec:push(parts, val);
                                 None -> return Err("missing template key: ${key}")
-                            end;
-                        _ -> out = out
+                            end
                         end,
                         rem = string:slice(after_open, close_pos + 2, len(after_open))
                 end
         end
     },
-    Ok(out).
+    Ok(std::text::join(parts, "")).

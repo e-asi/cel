@@ -199,6 +199,7 @@ fn publish_exit(notices: Option<ExitNotice>) {
 
 struct Mailbox<M> {
     state: Mutex<MailboxState<M>>,
+    closed_fast: std::sync::atomic::AtomicBool,
     capacity: usize,
 }
 /// A concurrent close and terminating handler may drain independently.
@@ -222,6 +223,7 @@ fn close_mailbox<M>(mailbox:&Mailbox<M>,id:ActorId)->bool{
         if state.closed{
             (false,VecDeque::new())
         }else{
+            mailbox.closed_fast.store(true,Ordering::Release);
             state.closed=true;
             state.scheduled=false;
             state.stop_reason=Some(StopReason::ExplicitClose);
@@ -249,6 +251,7 @@ fn begin_shutdown_mailbox<M:Send+'static>(
     let abandoned={
         let mut state=lock(&mailbox.state);
         if state.closed{return None;}
+        mailbox.closed_fast.store(true,Ordering::Release);
         state.closed=true;
         state.scheduled=false;
         state.stop_reason=Some(StopReason::ExplicitClose);
@@ -363,18 +366,21 @@ where
                     Ok(decision) => {
                         state.processed = state.processed.saturating_add(1);
                         if decision == ActorDecision::Stop && !state.closed {
+                            self.mailbox.closed_fast.store(true, Ordering::Release);
                             state.closed = true;
                             state.stop_reason = Some(StopReason::HandlerStopped);
                         }
                     }
                     Err(_) => {
                         if !state.closed {
+                            self.mailbox.closed_fast.store(true, Ordering::Release);
                             state.closed = true;
                             state.stop_reason = Some(StopReason::Panicked);
                         }
                     }
                 }
                 if state.drain_requested&&!state.closed&&state.messages.is_empty(){
+                    self.mailbox.closed_fast.store(true,Ordering::Release);
                     state.closed=true;
                     state.stop_reason=Some(StopReason::ExplicitClose);
                 }
@@ -820,6 +826,7 @@ impl<M: Send + 'static> ActorRef<M> {
             if state.closed||state.drain_requested{return false;}
             state.drain_requested=true;
             if !state.running&&state.messages.is_empty(){
+                self.mailbox.closed_fast.store(true,Ordering::Release);
                 state.closed=true;
                 state.scheduled=false;
                 state.stop_reason=Some(StopReason::ExplicitClose);
@@ -841,6 +848,9 @@ impl<M: Send + 'static> ActorRef<M> {
         if self.scheduler.is_stopped() {
             return Err(SendError::RuntimeStopped(message));
         }
+        if self.mailbox.closed_fast.load(Ordering::Acquire) {
+            return Err(SendError::Closed(message));
+        }
         let mut state = lock(&self.mailbox.state);
         if state.closed||state.drain_requested||state.pause_requested{
             return Err(SendError::Closed(message));
@@ -858,6 +868,7 @@ impl<M: Send + 'static> ActorRef<M> {
         if need_schedule && !self.scheduler.enqueue(Arc::clone(&self.runner)) {
             let mut state = lock(&self.mailbox.state);
             state.scheduled = false;
+            self.mailbox.closed_fast.store(true, Ordering::Release);
             state.closed = true;
             if idx < state.messages.len() {
                 if let Some(msg) = state.messages.remove(idx) {
@@ -881,6 +892,9 @@ impl<M: Send + 'static> ActorRef<M> {
         if self.scheduler.is_stopped(){
             return Err(SendBatchError::RuntimeStopped(messages));
         }
+        if self.mailbox.closed_fast.load(Ordering::Acquire){
+            return Err(SendBatchError::Closed(messages));
+        }
         let mut state=lock(&self.mailbox.state);
         if state.closed||state.drain_requested||state.pause_requested{
             return Err(SendBatchError::Closed(messages));
@@ -901,6 +915,7 @@ impl<M: Send + 'static> ActorRef<M> {
         if need_schedule && !self.scheduler.enqueue(Arc::clone(&self.runner)) {
             let mut state = lock(&self.mailbox.state);
             state.scheduled = false;
+            self.mailbox.closed_fast.store(true, Ordering::Release);
             state.closed = true;
             if start_len + count <= state.messages.len() {
                 let returned: Vec<M> = state.messages.drain(start_len..start_len + count).collect();
@@ -999,6 +1014,7 @@ impl Runtime {
                 exit_callbacks: HashMap::new(),
                 next_exit_callback:1,
             }),
+            closed_fast: std::sync::atomic::AtomicBool::new(false),
             capacity,
         });
         let task=Arc::new(ActorTask {

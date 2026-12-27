@@ -93,7 +93,7 @@ with_intensity(spec: ChildSpec, max_restarts: u64, window_ms: u64): ChildSpec ->
 
 /// 批量构造 `count` 个同规格 Worker 子进程列表（供 `supervisor:start` 使用）。
 worker_pool(prefix: String, count: u64, restart: Restart, max_restarts: u64, window_ms: u64, shutdown_ms: u64): Vec<ChildSpec> ->
-    out: Vec<ChildSpec> = vec_new(),
+    out: Vec<ChildSpec> = vec_with_capacity(count),
     i: u64 = 0,
     while i < count {
         spec = ChildSpec {

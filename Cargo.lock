@@ -313,6 +313,7 @@ dependencies = [
 name = "cel-distributed"
 version = "0.0.1"
 dependencies = [
+ "arc-swap",
  "cel-allocator",
  "cel-mailbox",
  "cel-runtime",
@@ -329,6 +330,10 @@ dependencies = [
 [[package]]
 name = "cel-effects-executor"
 version = "0.0.1"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
 
 [[package]]
 name = "cel-eval"
@@ -514,6 +519,7 @@ dependencies = [
  "cel-code-lifetime",
  "cel-io",
  "cel-lifecycle",
+ "cel-memory",
  "cel-runtime",
  "cel-schema",
  "cel-timer",
@@ -548,6 +554,9 @@ dependencies = [
 [[package]]
 name = "cel-protocol"
 version = "0.0.1"
+dependencies = [
+ "smallvec",
+]
 
 [[package]]
 name = "cel-release"

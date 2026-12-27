@@ -12,7 +12,7 @@ use super::{
 };
 use crate::eval::{value_call_budget};
 
-const OPS: [ValueBuiltin; 19] = [
+const OPS: [ValueBuiltin; 23] = [
     ValueBuiltin::TextEncodeUtf8,
     ValueBuiltin::TextDecodeUtf8,
     ValueBuiltin::BinaryHexEncode,
@@ -32,6 +32,10 @@ const OPS: [ValueBuiltin; 19] = [
     ValueBuiltin::ZlibGunzip,
     ValueBuiltin::ZlibZip,
     ValueBuiltin::ZlibUnzip,
+    ValueBuiltin::BinaryBase64EncodeBytes,
+    ValueBuiltin::BinaryBase64DecodeBytes,
+    ValueBuiltin::UriPercentEncode,
+    ValueBuiltin::UriPercentDecode,
 ];
 
 pub(super) enum Codec {
@@ -105,18 +109,32 @@ fn jit_codec_inner(ctx: &mut JitContext, id: u32, handle: u64) -> u8 {
     }
 
     if op == ValueBuiltin::JsonParse {
-        let Some(s) = text::resolve_str(ctx, handle) else { return FAULT_INVALID_VALUE as u8; };
-        let (tag, out_text) = match celc_mir::codecs::parse_canonical(s) {
-            Ok(canonical) => (0u64, canonical),
-            Err(err) => (1u64, err),
+        let res = {
+            let Some(s) = text::resolve_str(ctx, handle) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            super::json_tape::JsonTapeDoc::parse_canonical(s)
         };
-        if !super::map::check_mem(ctx, out_text.capacity()) {
-            return FAULT_MEMORY as u8;
+        match res {
+            Ok(doc) => {
+                if !super::map::check_mem(ctx, doc.approx_bytes()) {
+                    return FAULT_MEMORY as u8;
+                }
+                let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                    return FAULT_MEMORY as u8;
+                };
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = jh;
+            }
+            Err(err) => {
+                if !super::map::check_mem(ctx, err.capacity()) {
+                    return FAULT_MEMORY as u8;
+                }
+                let id = ctx.texts.push_str_slice(&err);
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = id;
+            }
         }
-        let id = ctx.texts.len() as u64;
-        ctx.texts.push(out_text);
-        ctx.ret_slots[0] = tag;
-        ctx.ret_slots[1] = id;
         return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
     }
     let result_shape = signature.result.as_ref().expect("codec result");
@@ -146,6 +164,27 @@ fn jit_codec_inner(ctx: &mut JitContext, id: u32, handle: u64) -> u8 {
         }
         value => (0, value),
     };
+    let is_ok_json = match result_shape {
+        ValueShape::Result(ok, _) => super::is_json_shape(ok) && slot == 1 && ctx.ret_slots[0] == 0,
+        other => super::is_json_shape(other),
+    };
+    if is_ok_json {
+        let Value::Record(mut fields) = payload else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        let Some(Value::Text(s)) = fields.pop() else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        let doc = super::json_tape::JsonTapeDoc::from_trusted_or_raw(&s);
+        if !super::map::check_mem(ctx, doc.approx_bytes()) {
+            return FAULT_MEMORY as u8;
+        }
+        let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+            return FAULT_MEMORY as u8;
+        };
+        ctx.ret_slots[slot] = jh;
+        return jit_safepoint(ctx);
+    }
     let buffer = match payload {
         Value::Record(mut fields) if fields.len() == 1 => fields.pop().unwrap(),
         value => value,
@@ -197,22 +236,58 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
             let size = super::host_heap::cell_bytes(ctx, slot)?;
             add(size, size as u64);
         }
+        ValueShape::Struct { .. } if super::is_json_shape(shape) => {
+            let len = super::json_tape::resolve_len(ctx, slot)?;
+            add(len, len as u64);
+        }
         ValueShape::Struct { fields, .. } => {
             let mut rest = slots;
             for (_, field) in fields {
-                let width = match field {
-                    ValueShape::Wide(_) => 2,
-                    ValueShape::Struct { .. } | ValueShape::Result(_, _) | ValueShape::Option(_)
-                        | ValueShape::Enum { .. } => super::ShapeLayout::of(field)?.slots.len(),
-                    _ => 1,
-                };
+                let width = super::slot_count(field)?;
                 let (child, next) = rest.split_at_checked(width)?;
                 let (size, cost) = measure(ctx, field, child)?;
                 add(size, cost);
                 rest = next;
             }
         }
-        ValueShape::Vector(elem) | ValueShape::Array(elem, _) | ValueShape::Slice(elem) => {
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            add(size_of::<Value>(), 1);
+            let width = super::slot_count(elem)?;
+            let mut rest = slots;
+            for _ in 0..*len {
+                let (child, next) = rest.split_at_checked(width)?;
+                let (size, cost) = measure(ctx, elem, child)?;
+                add(size, cost);
+                rest = next;
+            }
+        }
+        ValueShape::Slice(elem) => {
+            let (start, slen) = super::unpack_slice_meta(*slots.get(1)?);
+            if slen == 0 {
+                return Some((bytes, work));
+            }
+            if slot == u64::MAX {
+                return None;
+            }
+            let idx = usize::try_from(slot).ok()?;
+            let vector = ctx.vecs.get(idx)?;
+            let vlen = ctx.vec_headers.get(idx).map_or(vector.len(), |h| h.len as usize);
+            if start.checked_add(slen)? > vlen {
+                return None;
+            }
+            if crate::eval::fixed_scalar(elem) {
+                add(slen.saturating_mul(size_of::<Value>()), slen as u64);
+            } else {
+                let s_w = start * vector.elem_slots;
+                let e_w = (start + slen) * vector.elem_slots;
+                let all_words = unsafe { std::slice::from_raw_parts(vector.data.as_ptr(), e_w) };
+                for child in all_words[s_w..e_w].chunks_exact(vector.elem_slots) {
+                    let (size, cost) = measure(ctx, elem, child)?;
+                    add(size, cost);
+                }
+            }
+        }
+        ValueShape::Vector(elem) | ValueShape::Array(elem, _) => {
             let idx = slot as usize;
             let vector = ctx.vecs.get(idx)?;
             let vlen = ctx.vec_headers.get(idx).map_or(vector.len(), |h| h.len as usize);
@@ -257,20 +332,45 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
                 },
                 JitMap::Multi { entries, .. } => for (k, v) in entries.iter() { entry(k, v)?; },
                 JitMap::Host { entries, .. } => {
-                    let (size, work) = crate::eval::entry_copy_cost(&Value::Map(entries.clone()), shape).ok()?;
+                    let (size, work) = crate::eval::entry_copy_cost(&Value::Map((**entries).clone()), shape).ok()?;
                     add(size, work / 4);
                 }
             }
         }
-        ValueShape::Option(inner) => match slot {
-            0 => {},
-            1 => { let (size, cost) = measure(ctx, inner, slots.get(1..)?)?; add(size, cost); }
-            _ => return None,
-        },
+        ValueShape::Option(inner) => {
+            if super::has_u64_max_niche(inner) {
+                if slot != u64::MAX {
+                    let (size, cost) = measure(ctx, inner, slots.get(..1)?)?;
+                    add(size, cost);
+                }
+            } else if super::is_niche_bool_option_inner(inner) {
+                if slot > 2 {
+                    return None;
+                }
+            } else {
+                match slot {
+                    0 => {}
+                    1 => {
+                        let (size, cost) = measure(ctx, inner, slots.get(1..)?)?;
+                        add(size, cost);
+                    }
+                    _ => return None,
+                }
+            }
+        }
         ValueShape::Enum { variants, .. } => {
             if let Some(payload) = &variants.get(slot as usize)?.1 {
-                let (size, cost) = measure(ctx, payload, slots.get(1..)?)?;
-                add(size, cost);
+                if super::is_enum_cold_payload_in(variants, payload) {
+                    let vec_h = usize::try_from(*slots.get(1)?).ok()?;
+                    let w = super::slot_count(payload)?;
+                    let v = ctx.vecs.get(vec_h)?;
+                    let payload_slots = v.data.as_slice().get(..w)?;
+                    let (size, cost) = measure(ctx, payload, payload_slots)?;
+                    add(size, cost);
+                } else {
+                    let (size, cost) = measure(ctx, payload, slots.get(1..)?)?;
+                    add(size, cost);
+                }
             }
         }
         ValueShape::Result(ok, err) => {
@@ -309,6 +409,90 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
     // CowBinary view directly and charge only the bytes actually read (<= 8 bytes)
     // instead of billing 44x the entire parent buffer and materializing a Vec<u8>.
     match *op {
+        ValueBuiltin::BinaryEncodeFloat => {
+            if let Err(status) = preflight(ctx, Some(*op), 8, 8) {
+                return status;
+            }
+            let f = f64::from_bits(ctx.arg_slots[0]);
+            let bits = ctx.arg_slots[1];
+            let little = ctx.arg_slots[2] != 0;
+            let handle = match bits {
+                32 => {
+                    let f32v = f as f32;
+                    let b = if little { f32v.to_le_bytes() } else { f32v.to_be_bytes() };
+                    super::binary::push_slice(ctx, &b)
+                }
+                64 => {
+                    let b = if little { f.to_le_bytes() } else { f.to_be_bytes() };
+                    super::binary::push_slice(ctx, &b)
+                }
+                _ => {
+                    ctx.codec_error = Some("binary encode_float supports 32 or 64 bits".into());
+                    return FAULT_CODEC as u8;
+                }
+            };
+            let Some(handle) = handle else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryEncodeUtf8Char => {
+            if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
+                return status;
+            }
+            let Some(ch) = u32::try_from(ctx.arg_slots[0]).ok().and_then(char::from_u32) else {
+                ctx.codec_error = Some("invalid Unicode scalar value for utf8 segment".into());
+                return FAULT_CODEC as u8;
+            };
+            let mut buf = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut buf).as_bytes();
+            let Some(handle) = super::binary::push_slice(ctx, bytes) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryEncodeUtf16Char => {
+            if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
+                return status;
+            }
+            let Some(ch) = u32::try_from(ctx.arg_slots[0]).ok().and_then(char::from_u32) else {
+                ctx.codec_error = Some("invalid Unicode scalar value for utf16 segment".into());
+                return FAULT_CODEC as u8;
+            };
+            let little = ctx.arg_slots[1] != 0;
+            let mut units = [0u16; 2];
+            let enc = ch.encode_utf16(&mut units);
+            let mut buf = [0u8; 4];
+            let mut len = 0usize;
+            for u in enc.iter().copied() {
+                let b = if little { u.to_le_bytes() } else { u.to_be_bytes() };
+                buf[len..len + 2].copy_from_slice(&b);
+                len += 2;
+            }
+            let Some(handle) = super::binary::push_slice(ctx, &buf[..len]) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryEncodeUtf32Char => {
+            if let Err(status) = preflight(ctx, Some(*op), 4, 4) {
+                return status;
+            }
+            let Some(ch) = u32::try_from(ctx.arg_slots[0]).ok().and_then(char::from_u32) else {
+                ctx.codec_error = Some("invalid Unicode scalar value for utf32 segment".into());
+                return FAULT_CODEC as u8;
+            };
+            let raw = ch as u32;
+            let b = if ctx.arg_slots[1] != 0 { raw.to_le_bytes() } else { raw.to_be_bytes() };
+            let Some(handle) = super::binary::push_slice(ctx, &b) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
         ValueBuiltin::BinaryPackU64 | ValueBuiltin::BinaryPackI64 => {
             let word = ctx.arg_slots[0];
             let bytes = if ctx.arg_slots[1] != 0 { word.to_le_bytes() } else { word.to_be_bytes() };
@@ -449,8 +633,177 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
+        ValueBuiltin::JsonNull => {
+            let Some(jh) = ctx.jsons.push_handle(super::json_tape::JsonTapeDoc::from_null(), 0) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = jh;
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonBoolean => {
+            let Some(jh) = ctx.jsons.push_handle(super::json_tape::JsonTapeDoc::from_bool(ctx.arg_slots[0] != 0), 0) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = jh;
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonInteger => {
+            let doc = super::json_tape::JsonTapeDoc::from_i64(ctx.arg_slots[0] as i64);
+            if !super::map::check_mem(ctx, 32) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = jh;
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonUnsigned => {
+            let doc = super::json_tape::JsonTapeDoc::from_u64(ctx.arg_slots[0]);
+            if !super::map::check_mem(ctx, 32) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = jh;
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonFloat => {
+            match super::json_tape::JsonTapeDoc::from_f64(ctx.arg_slots[0]) {
+                Ok(doc) => {
+                    if !super::map::check_mem(ctx, 48) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = jh;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.len()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = ctx.texts.push_str_slice(&err);
+                }
+            }
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonString => {
+            let Some(slen) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), slen + 32, 1 + slen as u64) {
+                return status;
+            }
+            let res = {
+                let Some(s) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                super::json_tape::JsonTapeDoc::from_str_val(s)
+            };
+            match res {
+                Ok(doc) => {
+                    if !super::map::check_mem(ctx, doc.approx_bytes()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = jh;
+                }
+                Err(msg) => {
+                    ctx.codec_error = Some(msg);
+                    return FAULT_CODEC as u8;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonArray => {
+            let vec_idx = ctx.arg_slots[0] as usize;
+            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
+                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            }) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let handles: Vec<u64> = ctx.vecs[vec_idx].data.as_slice().get(..vlen).map(<[u64]>::to_vec).unwrap_or_default();
+            let doc = match super::json_tape::build_array_doc(ctx, &handles) {
+                Ok(d) => d,
+                Err(msg) => {
+                    ctx.codec_error = Some(msg);
+                    return FAULT_CODEC as u8;
+                }
+            };
+            if let Err(status) = preflight(ctx, Some(*op), doc.raw.len() + 32, 1 + doc.raw.len() as u64) {
+                return status;
+            }
+            if !super::map::check_mem(ctx, doc.approx_bytes()) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = jh;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonObject => {
+            let map_idx = ctx.arg_slots[0] as usize;
+            if matches!(ctx.maps.get(map_idx), Some(JitMap::Host { .. })) {
+                // Fallback to slow path which materializes or decodes Host maps.
+            } else {
+                let raw_pairs: Option<Vec<(u64, u64)>> = match ctx.maps.get(map_idx) {
+                    Some(JitMap::Scalar { entries, .. }) => Some(entries.iter().map(|(&k, &v)| (k, v)).collect()),
+                    Some(JitMap::ScalarPersistent { entries, .. }) => Some(entries.iter().copied().collect()),
+                    _ => None,
+                };
+                if let Some(rp) = raw_pairs {
+                    let doc_res = {
+                        let mut borrowed: Vec<(&str, u64)> = Vec::with_capacity(rp.len());
+                        let mut ok = true;
+                        for &(kh, vh) in &rp {
+                            if let Some(ks) = super::map::resolve_map_key_str(ctx, kh) {
+                                borrowed.push((ks, vh));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            return FAULT_INVALID_VALUE as u8;
+                        }
+                        super::json_tape::build_object_doc(ctx, borrowed)
+                    };
+                    let doc = match doc_res {
+                        Ok(d) => d,
+                        Err(msg) => {
+                            ctx.codec_error = Some(msg);
+                            return FAULT_CODEC as u8;
+                        }
+                    };
+                    if let Err(status) = preflight(ctx, Some(*op), doc.raw.len() + 32, 1 + doc.raw.len() as u64) {
+                        return status;
+                    }
+                    if !super::map::check_mem(ctx, doc.approx_bytes()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let Some(jh) = ctx.jsons.push_handle(doc, 0) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = jh;
+                    return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+                }
+            }
+        }
         ValueBuiltin::JsonStringify => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+            let jh = ctx.arg_slots[0];
+            let Some(len) = super::json_tape::resolve_len(ctx, jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             if len > celc_mir::codecs::max_codec_bytes() {
@@ -460,19 +813,21 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let Some(out) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::to_owned) else { return FAULT_INVALID_VALUE as u8; };
-            if !super::map::check_mem(ctx, out.capacity()) {
+            if len > 23 && !super::map::check_mem(ctx, len) {
                 return FAULT_MEMORY as u8;
             }
-            let id = ctx.texts.len() as u64;
-            ctx.texts.push(out);
-            ctx.ret_slots[0] = id;
+            let Some(out_owned) = super::json_tape::resolve_raw(ctx, jh).map(str::to_owned) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            ctx.ret_slots[0] = ctx.texts.push_owned_string(out_owned);
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonGet => {
+            let jh = ctx.arg_slots[0];
+            let kh = ctx.arg_slots[1];
             let (Some(raw_len), Some(key_len)) = (
-                text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len),
-                text::resolve_str(ctx, ctx.arg_slots[1]).map(str::len),
+                super::json_tape::resolve_len(ctx, jh),
+                text::resolve_str(ctx, kh).map(str::len),
             ) else {
                 return FAULT_INVALID_VALUE as u8;
             };
@@ -481,139 +836,228 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                 ctx.codec_error = Some("JSON exceeds codec byte budget".into());
                 return FAULT_CODEC as u8;
             }
-            let work = 1 + raw_len as u64 + key_len as u64;
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + raw_len, work) {
+            if let Err(status) = preflight(ctx, Some(*op), 64 + key_len, 1 + key_len as u64) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            let Some(key) = text::resolve_str(ctx, ctx.arg_slots[1]) else { return FAULT_INVALID_VALUE as u8; };
-            let found = celc_mir::codecs::json_get_raw(raw, key).map(str::to_owned);
-            match found {
-                Some(slice) => {
-                    if !super::map::check_mem(ctx, slice.capacity()) {
-                        return FAULT_MEMORY as u8;
-                    }
-                    let id = ctx.texts.len() as u64;
-                    ctx.texts.push(slice);
-                    ctx.ret_slots[0] = 1;
-                    ctx.ret_slots[1] = id;
+            let fast = {
+                let Some(key) = text::resolve_str(ctx, kh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                super::json_tape::get_field(ctx, jh, key)
+            };
+            match fast {
+                Some(Some(child_jh)) => {
+                    ctx.ret_slots[0] = child_jh;
+                    return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
                 }
-                None => {
-                    ctx.ret_slots[0] = 0;
-                    ctx.ret_slots[1] = 0;
+                Some(None) => {
+                    ctx.ret_slots[0] = u64::MAX;
+                    return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
                 }
+                None => {}
             }
-            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonAt => {
+            let jh = ctx.arg_slots[0];
+            let idx = ctx.arg_slots[1];
+            if super::json_tape::resolve_len(ctx, jh).is_none() {
+                return FAULT_INVALID_VALUE as u8;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), 32, 1) {
+                return status;
+            }
+            match super::json_tape::at_index(ctx, jh, idx) {
+                Some(Some(child_jh)) => {
+                    ctx.ret_slots[0] = child_jh;
+                    return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+                }
+                Some(None) => {
+                    ctx.ret_slots[0] = u64::MAX;
+                    return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+                }
+                None => {}
+            }
         }
         ValueBuiltin::JsonAsU64 => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+            let jh = ctx.arg_slots[0];
+            let Some(len) = super::json_tape::resolve_len(ctx, jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+            if let Err(status) = preflight(ctx, Some(*op), 32 + len, 1 + len as u64) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            let val = celc_mir::codecs::json_as_u64_raw(raw);
-            match val {
+            let Some(raw) = super::json_tape::resolve_raw(ctx, jh) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            match celc_mir::codecs::json_as_u64_raw(raw) {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v; }
                 None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonAsI64 => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+            let jh = ctx.arg_slots[0];
+            let Some(len) = super::json_tape::resolve_len(ctx, jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+            if let Err(status) = preflight(ctx, Some(*op), 32 + len, 1 + len as u64) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            let val = celc_mir::codecs::json_as_i64_raw(raw);
-            match val {
+            let Some(raw) = super::json_tape::resolve_raw(ctx, jh) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            match celc_mir::codecs::json_as_i64_raw(raw) {
                 Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v as u64; }
                 None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
-        ValueBuiltin::JsonAsBool => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+        ValueBuiltin::JsonAsF64 => {
+            let jh = ctx.arg_slots[0];
+            let Some((doc, node)) = ctx.jsons.get_node(jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+            let len = (node.end - node.start) as usize;
+            let val = if node.kind == super::json_tape::JsonNodeKind::Number {
+                doc.raw[node.start as usize..node.end as usize]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+            } else if node.kind == super::json_tape::JsonNodeKind::RawFallback {
+                celc_mir::codecs::json_as_f64_raw(&doc.raw[node.start as usize..node.end as usize])
+            } else {
+                None
+            };
+            if let Err(status) = preflight(ctx, Some(*op), 32 + len, 1 + len as u64) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            let val = celc_mir::codecs::json_as_bool_raw(raw);
             match val {
-                Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = u64::from(v); }
+                Some(v) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = v.to_bits(); }
                 None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
-        ValueBuiltin::JsonIsNull => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+        ValueBuiltin::JsonAsBool => {
+            let jh = ctx.arg_slots[0];
+            let Some((_, node)) = ctx.jsons.get_node(jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+            let kind = node.kind;
+            if let Err(status) = preflight(ctx, Some(*op), 16, 1) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            ctx.ret_slots[0] = u64::from(celc_mir::codecs::json_is_null_raw(raw));
+            match kind {
+                super::json_tape::JsonNodeKind::True => { ctx.ret_slots[0] = 1; }
+                super::json_tape::JsonNodeKind::False => { ctx.ret_slots[0] = 0; }
+                super::json_tape::JsonNodeKind::RawFallback => {
+                    let raw = super::json_tape::resolve_raw(ctx, jh).unwrap_or("");
+                    match celc_mir::codecs::json_as_bool_raw(raw) {
+                        Some(v) => { ctx.ret_slots[0] = u64::from(v); }
+                        None => { ctx.ret_slots[0] = 2; }
+                    }
+                }
+                _ => { ctx.ret_slots[0] = 2; }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::JsonIsNull => {
+            let jh = ctx.arg_slots[0];
+            let Some((_, node)) = ctx.jsons.get_node(jh) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let is_n = match node.kind {
+                super::json_tape::JsonNodeKind::Null => true,
+                super::json_tape::JsonNodeKind::RawFallback => {
+                    super::json_tape::resolve_raw(ctx, jh).is_some_and(celc_mir::codecs::json_is_null_raw)
+                }
+                _ => false,
+            };
+            if let Err(status) = preflight(ctx, Some(*op), 16, 1) {
+                return status;
+            }
+            ctx.ret_slots[0] = u64::from(is_n);
             return 0;
         }
         ValueBuiltin::JsonAsString => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+            let jh = ctx.arg_slots[0];
+            let Some(len) = super::json_tape::resolve_len(ctx, jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            let val = celc_mir::codecs::json_as_str_raw(raw).map(|c| c.into_owned());
+            let val = {
+                let Some((doc, node)) = ctx.jsons.get_node(jh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let slice = &doc.raw[node.start as usize..node.end as usize];
+                match node.kind {
+                    super::json_tape::JsonNodeKind::StringNoEscape if slice.len() >= 2 => {
+                        Some(slice[1..slice.len() - 1].to_owned())
+                    }
+                    super::json_tape::JsonNodeKind::StringHasEscape
+                    | super::json_tape::JsonNodeKind::RawFallback => {
+                        celc_mir::codecs::json_as_str_raw(slice).map(|c| c.into_owned())
+                    }
+                    _ => None,
+                }
+            };
             match val {
                 Some(s) => {
-                    if !super::map::check_mem(ctx, s.capacity()) {
+                    if s.len() > 23 && !super::map::check_mem(ctx, s.capacity()) {
                         return FAULT_MEMORY as u8;
                     }
-                    let id = ctx.texts.len() as u64;
-                    ctx.texts.push(s);
-                    ctx.ret_slots[0] = 1;
-                    ctx.ret_slots[1] = id;
+                    ctx.ret_slots[0] = ctx.texts.push_owned_string(s);
                 }
                 None => {
-                    ctx.ret_slots[0] = 0;
-                    ctx.ret_slots[1] = 0;
+                    ctx.ret_slots[0] = u64::MAX;
                 }
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonKeys => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+            let jh = ctx.arg_slots[0];
+            let Some(len) = super::json_tape::resolve_len(ctx, jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
             if len > celc_mir::codecs::max_codec_bytes() {
                 ctx.codec_error = Some("JSON exceeds codec byte budget".into());
                 return FAULT_CODEC as u8;
             }
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+            if let Err(status) = preflight(ctx, Some(*op), 64 + len, 1 + (len as u64 >> 2)) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            match celc_mir::codecs::json_keys_raw(raw) {
+            let keys_opt: Option<Vec<String>> = {
+                let Some((doc, node)) = ctx.jsons.get_node(jh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                match node.kind {
+                    super::json_tape::JsonNodeKind::Object => {
+                        let start = node.children_off as usize;
+                        let entries = &doc.obj_entries[start..start + node.count as usize];
+                        Some(entries.iter().map(|e| e.key.as_ref().to_owned()).collect())
+                    }
+                    super::json_tape::JsonNodeKind::RawFallback => {
+                        celc_mir::codecs::json_keys_raw(&doc.raw[node.start as usize..node.end as usize])
+                    }
+                    _ => None,
+                }
+            };
+            match keys_opt {
                 Some(keys) => {
                     let count = keys.len();
                     let mut total_bytes = count.saturating_mul(size_of::<u64>());
                     for k in &keys {
-                        total_bytes = total_bytes.saturating_add(k.capacity());
+                        if k.len() > 23 {
+                            total_bytes = total_bytes.saturating_add(k.len());
+                        }
                     }
                     if total_bytes > 0 && !super::map::check_mem(ctx, total_bytes) {
                         return FAULT_MEMORY as u8;
                     }
                     let mut data = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
                     for k in keys {
-                        let id = ctx.texts.len() as u64;
-                        ctx.texts.push(k);
-                        data.push(id);
+                        data.push(ctx.texts.push_owned_string(k));
                     }
                     let max_len = celc_mir::sum_layout::max_container_items().max(count);
                     let vec_id = super::vec::push_vec(
@@ -626,36 +1070,727 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                             data: super::vec::VecStorage::Owned(data),
                         },
                     );
-                    ctx.ret_slots[0] = 1;
-                    ctx.ret_slots[1] = vec_id;
+                    ctx.ret_slots[0] = vec_id;
                 }
                 None => {
-                    ctx.ret_slots[0] = 0;
-                    ctx.ret_slots[1] = 0;
+                    ctx.ret_slots[0] = u64::MAX;
                 }
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
         ValueBuiltin::JsonLen => {
-            let Some(len) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+            let jh = ctx.arg_slots[0];
+            let Some((doc, node)) = ctx.jsons.get_node(jh) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            if len > celc_mir::codecs::max_codec_bytes() {
-                ctx.codec_error = Some("JSON exceeds codec byte budget".into());
-                return FAULT_CODEC as u8;
-            }
-            if let Err(status) = preflight(ctx, Some(*op), size_of::<Value>() + len, 1 + len as u64) {
+            let n_opt = match node.kind {
+                super::json_tape::JsonNodeKind::Array | super::json_tape::JsonNodeKind::Object => {
+                    Some(u64::from(node.count))
+                }
+                super::json_tape::JsonNodeKind::RawFallback => {
+                    celc_mir::codecs::json_len_raw(&doc.raw[node.start as usize..node.end as usize])
+                }
+                _ => None,
+            };
+            if let Err(status) = preflight(ctx, Some(*op), 16, 1) {
                 return status;
             }
-            let Some(raw) = text::resolve_str(ctx, ctx.arg_slots[0]) else { return FAULT_INVALID_VALUE as u8; };
-            match celc_mir::codecs::json_len_raw(raw) {
-                Some(n) => {
-                    ctx.ret_slots[0] = 1;
-                    ctx.ret_slots[1] = n;
+            match n_opt {
+                Some(n) => { ctx.ret_slots[0] = 1; ctx.ret_slots[1] = n; }
+                None => { ctx.ret_slots[0] = 0; ctx.ret_slots[1] = 0; }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::TextByteAt => {
+            let Some(s) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let idx = ctx.arg_slots[1];
+            let Some(&b) = usize::try_from(idx).ok().and_then(|i| s.as_bytes().get(i)) else {
+                ctx.codec_error = Some("string:byte_at index out of bounds".into());
+                return FAULT_CODEC as u8;
+            };
+            ctx.ret_slots[0] = u64::from(b);
+            ctx.slice_fuel -= 1;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::TextJoin => {
+            let vec_idx = ctx.arg_slots[0] as usize;
+            let sep_handle = ctx.arg_slots[1];
+            let Some(sep_len) = text::resolve_str(ctx, sep_handle).map(str::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
+                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            }) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if vlen == 0 {
+                let id = ctx.texts.push_str_slice("");
+                ctx.ret_slots[0] = id;
+                ctx.slice_fuel -= 1;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            let handles: Vec<u64> = {
+                let v = &ctx.vecs[vec_idx];
+                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
+                slice.to_vec()
+            };
+            if vlen == 1 {
+                let cloned = text::jit_text_clone(ctx as *mut JitContext, handles[0]);
+                if ctx.fault != super::FAULT_NONE {
+                    return ctx.fault as u8;
                 }
-                None => {
+                ctx.ret_slots[0] = cloned;
+                ctx.slice_fuel -= 1;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            let mut total = 0usize;
+            for (i, &h) in handles.iter().enumerate() {
+                if i > 0 {
+                    let Some(next) = total.checked_add(sep_len) else {
+                        ctx.codec_error = Some("joined string overflows".into());
+                        return FAULT_CODEC as u8;
+                    };
+                    total = next;
+                }
+                let Some(plen) = text::resolve_str(ctx, h).map(str::len) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(next) = total.checked_add(plen) else {
+                    ctx.codec_error = Some("joined string overflows".into());
+                    return FAULT_CODEC as u8;
+                };
+                total = next;
+            }
+            let max_str = celc_mir::sum_layout::max_heap_bytes()
+                .max(celc_mir::codecs::max_codec_bytes());
+            if total > max_str {
+                ctx.codec_error = Some("joined string exceeds limit".into());
+                return FAULT_CODEC as u8;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), total, 1 + (total as u64) / 4) {
+                return status;
+            }
+            let mut out = String::with_capacity(total);
+            {
+                let Some(sep) = text::resolve_str(ctx, sep_handle) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let sep_owned = if sep_len > 0 { Some(sep.to_owned()) } else { None };
+                for (i, &h) in handles.iter().enumerate() {
+                    if i > 0 {
+                        if let Some(ref s) = sep_owned {
+                            out.push_str(s);
+                        }
+                    }
+                    let Some(part) = text::resolve_str(ctx, h) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    out.push_str(part);
+                }
+            }
+            if !super::map::check_mem(ctx, out.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            let id = ctx.texts.push_str_slice(&out);
+            ctx.ret_slots[0] = id;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::TextSplit => {
+            let subj_h = ctx.arg_slots[0];
+            let pat_h = ctx.arg_slots[1];
+            let Some(mode) = super::lookup_atom(ctx.arg_slots[2]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let (Some(s_len), Some(p_len)) = (
+                text::resolve_str(ctx, subj_h).map(str::len),
+                text::resolve_str(ctx, pat_h).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), s_len + p_len, 1 + (s_len as u64)) {
+                return status;
+            }
+            let ranges = {
+                let Some(s) = text::resolve_str(ctx, subj_h) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(p) = text::resolve_str(ctx, pat_h) else { return FAULT_INVALID_VALUE as u8; };
+                match celc_mir::codecs::text_split_ranges(s, p, mode.as_str()) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        ctx.codec_error = Some(msg);
+                        return FAULT_CODEC as u8;
+                    }
+                }
+            };
+            let count = ranges.len();
+            if !super::map::check_mem(ctx, count * size_of::<u64>()) {
+                return FAULT_MEMORY as u8;
+            }
+            let mut data = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
+            for (start, end) in ranges {
+                let Some(sub_h) = text::slice_handle_checked(ctx, subj_h, start, end) else {
+                    return FAULT_MEMORY as u8;
+                };
+                data.push(sub_h);
+            }
+            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+            let vec_id = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: super::TEXT_SINGLE_PLAN_ID,
+                    max_len,
+                    capacity: count,
+                    data: super::vec::VecStorage::Owned(data),
+                },
+            );
+            ctx.ret_slots[0] = vec_id;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::TextReplace => {
+            let (sh, ph, rh) = (ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2]);
+            let Some(mode) = super::lookup_atom(ctx.arg_slots[3]) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let (Some(sl), Some(pl), Some(rl)) = (
+                text::resolve_str(ctx, sh).map(str::len),
+                text::resolve_str(ctx, ph).map(str::len),
+                text::resolve_str(ctx, rh).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl + pl + rl, 1 + sl as u64) {
+                return status;
+            }
+            let replaced = {
+                let Some(s) = text::resolve_str(ctx, sh) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(p) = text::resolve_str(ctx, ph) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(r) = text::resolve_str(ctx, rh) else { return FAULT_INVALID_VALUE as u8; };
+                match celc_mir::codecs::text_replace_str(s, p, r, mode.as_str()) {
+                    Ok(out) => out,
+                    Err(msg) => {
+                        ctx.codec_error = Some(msg);
+                        return FAULT_CODEC as u8;
+                    }
+                }
+            };
+            if !super::map::check_mem(ctx, replaced.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            { let __tid = ctx.texts.len() as u64; ctx.texts.push(replaced); ctx.ret_slots[0] = __tid; }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinarySplit => {
+            let subj_h = ctx.arg_slots[0];
+            let pat_h = ctx.arg_slots[1];
+            let global = ctx.arg_slots[2] != 0;
+            super::binary::sync_binary_len(ctx, subj_h as usize);
+            super::binary::sync_binary_len(ctx, pat_h as usize);
+            let ranges = {
+                let Some(subj) = super::binary::binary_slice(ctx, subj_h as usize) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(pat) = super::binary::binary_slice(ctx, pat_h as usize) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let sl = subj.len();
+                let pl = pat.len();
+                match celc_mir::codecs::binary_split_ranges(subj, pat, global) {
+                    Ok(r) => (r, sl, pl),
+                    Err(msg) => {
+                        ctx.codec_error = Some(msg);
+                        return FAULT_CODEC as u8;
+                    }
+                }
+            };
+            let (ranges, sl, pl) = ranges;
+            if let Err(status) = preflight(ctx, Some(*op), sl + pl, 1 + sl as u64) {
+                return status;
+            }
+            let count = ranges.len();
+            if !super::map::check_mem(ctx, count * size_of::<u64>()) {
+                return FAULT_MEMORY as u8;
+            }
+            let mut data = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
+            for (start, end) in ranges {
+                let sub_h = super::binary::jit_binary_slice(
+                    ctx as *mut JitContext,
+                    subj_h,
+                    start as u64,
+                    0,
+                    end as u64,
+                    0,
+                    0,
+                );
+                if ctx.fault != super::FAULT_NONE {
+                    return ctx.fault as u8;
+                }
+                data.push(sub_h);
+            }
+            let max_len = celc_mir::sum_layout::max_container_items().max(count);
+            let vec_id = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
+                    max_len,
+                    capacity: count,
+                    data: super::vec::VecStorage::Owned(data),
+                },
+            );
+            ctx.ret_slots[0] = vec_id;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryConcatParts => {
+            let vec_idx = ctx.arg_slots[0] as usize;
+            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
+                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            }) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let handles: Vec<u64> = {
+                let v = &ctx.vecs[vec_idx];
+                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
+                slice.to_vec()
+            };
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let mut total = 0usize;
+            for &h in &handles {
+                let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(next) = total.checked_add(b.len()) else {
+                    ctx.codec_error = Some("concatenated binary overflows".into());
+                    return FAULT_CODEC as u8;
+                };
+                if next > max_b {
+                    ctx.codec_error = Some("concatenated binary exceeds codec byte limit".into());
+                    return FAULT_CODEC as u8;
+                }
+                total = next;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), total, 1 + total as u64) {
+                return status;
+            }
+            let mut out = Vec::with_capacity(total);
+            for &h in &handles {
+                let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                out.extend_from_slice(b);
+            }
+            if !super::map::check_mem(ctx, out.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(handle) = super::binary::push_buffer(ctx, out) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::ReCompileId => {
+            let Some(plen) = text::resolve_str(ctx, ctx.arg_slots[0]).map(str::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), plen, 1 + plen as u64) {
+                return status;
+            }
+            let res = {
+                let Some(pat) = text::resolve_str(ctx, ctx.arg_slots[0]) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                celc_mir::codecs::re_compile_id(pat)
+            };
+            match res {
+                Ok(id) => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = id;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::ReRun => {
+            let (sh, ph) = (ctx.arg_slots[0], ctx.arg_slots[1]);
+            let (Some(sl), Some(pl)) = (
+                text::resolve_str(ctx, sh).map(str::len),
+                text::resolve_str(ctx, ph).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl + pl, 1 + sl as u64) {
+                return status;
+            }
+            let res = {
+                let Some(s) = text::resolve_str(ctx, sh) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(p) = text::resolve_str(ctx, ph) else { return FAULT_INVALID_VALUE as u8; };
+                celc_mir::codecs::re_run_raw(s, p)
+            };
+            match res {
+                Ok(Some((start, len))) => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 1;
+                    ctx.ret_slots[2] = start;
+                    ctx.ret_slots[3] = len;
+                }
+                Ok(None) => {
                     ctx.ret_slots[0] = 0;
                     ctx.ret_slots[1] = 0;
+                    ctx.ret_slots[2] = 0;
+                    ctx.ret_slots[3] = 0;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
+                    ctx.ret_slots[2] = 0;
+                    ctx.ret_slots[3] = 0;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::ReFindAll | ValueBuiltin::ReSplit => {
+            let (sh, ph) = (ctx.arg_slots[0], ctx.arg_slots[1]);
+            let (Some(sl), Some(pl)) = (
+                text::resolve_str(ctx, sh).map(str::len),
+                text::resolve_str(ctx, ph).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl + pl, 1 + sl as u64) {
+                return status;
+            }
+            let res = {
+                let Some(s) = text::resolve_str(ctx, sh) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(p) = text::resolve_str(ctx, ph) else { return FAULT_INVALID_VALUE as u8; };
+                if *op == ValueBuiltin::ReFindAll {
+                    celc_mir::codecs::re_find_all_ranges(s, p)
+                } else {
+                    celc_mir::codecs::re_split_ranges(s, p)
+                }
+            };
+            match res {
+                Ok(ranges) => {
+                    let count = ranges.len();
+                    if !super::map::check_mem(ctx, count * size_of::<u64>()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let mut data = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
+                    for (start, end) in ranges {
+                        let Some(sub_h) = text::slice_handle_checked(ctx, sh, start, end) else {
+                            return FAULT_MEMORY as u8;
+                        };
+                        data.push(sub_h);
+                    }
+                    let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                    let vec_id = super::vec::push_vec(
+                        ctx,
+                        super::vec::JitVec {
+                            elem_slots: 1,
+                            elem_shape_id: super::TEXT_SINGLE_PLAN_ID,
+                            max_len,
+                            capacity: count,
+                            data: super::vec::VecStorage::Owned(data),
+                        },
+                    );
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = vec_id;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::ReReplace => {
+            let (sh, ph, rh) = (ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2]);
+            let global = ctx.arg_slots[3] != 0;
+            let (Some(sl), Some(pl), Some(rl)) = (
+                text::resolve_str(ctx, sh).map(str::len),
+                text::resolve_str(ctx, ph).map(str::len),
+                text::resolve_str(ctx, rh).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl + pl + rl, 1 + sl as u64) {
+                return status;
+            }
+            let res = {
+                let Some(s) = text::resolve_str(ctx, sh) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(p) = text::resolve_str(ctx, ph) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(r) = text::resolve_str(ctx, rh) else { return FAULT_INVALID_VALUE as u8; };
+                celc_mir::codecs::re_replace_str(s, p, r, global)
+            };
+            match res {
+                Ok(out) => {
+                    if !super::map::check_mem(ctx, out.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 0;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(out); ctx.ret_slots[1] = __tid; }
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::ReCaptures | ValueBuiltin::ReCapturesId => {
+            let (sh, cache_id, ph, offset) = if *op == ValueBuiltin::ReCapturesId {
+                (ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2], ctx.arg_slots[3])
+            } else {
+                (ctx.arg_slots[0], 0, ctx.arg_slots[1], ctx.arg_slots[2])
+            };
+            let (Some(sl), Some(pl)) = (
+                text::resolve_str(ctx, sh).map(str::len),
+                text::resolve_str(ctx, ph).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl + pl, 1 + sl as u64) {
+                return status;
+            }
+            let res = {
+                let Some(s) = text::resolve_str(ctx, sh) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(p) = text::resolve_str(ctx, ph) else { return FAULT_INVALID_VALUE as u8; };
+                celc_mir::codecs::re_captures_raw_id(s, cache_id, p, offset)
+            };
+            match res {
+                Ok(Some(groups)) => {
+                    let count = groups.len();
+                    // Option<{u64, u64}> occupies 3 slots: [tag, start, len].
+                    let words = count * 3;
+                    if !super::map::check_mem(ctx, words * size_of::<u64>()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let mut data = super::arena::ArenaVec::with_capacity_in(words, super::arena::Arena);
+                    for g in groups {
+                        match g {
+                            Some((s, l)) => {
+                                data.push(1);
+                                data.push(s);
+                                data.push(l);
+                            }
+                            None => {
+                                data.push(0);
+                                data.push(0);
+                                data.push(0);
+                            }
+                        }
+                    }
+                    let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                    let vec_id = super::vec::push_vec(
+                        ctx,
+                        super::vec::JitVec {
+                            elem_slots: 3,
+                            elem_shape_id: u32::MAX,
+                            max_len,
+                            capacity: count,
+                            data: super::vec::VecStorage::Owned(data),
+                        },
+                    );
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = vec_id;
+                }
+                Ok(None) => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = u64::MAX;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::ZipExtractFile => {
+            let arch_h = ctx.arg_slots[0] as usize;
+            let name_h = ctx.arg_slots[1];
+            super::binary::sync_binary_len(ctx, arch_h);
+            let (Some(alen), Some(nlen)) = (
+                super::binary::binary_slice(ctx, arch_h).map(<[u8]>::len),
+                text::resolve_str(ctx, name_h).map(str::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), alen + nlen, 1 + alen as u64) {
+                return status;
+            }
+            let res = {
+                let Some(arch) = super::binary::binary_slice(ctx, arch_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(name) = text::resolve_str(ctx, name_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                celc_mir::codecs::zip_extract_file_bytes(arch, name)
+            };
+            match res {
+                Ok(Some(body)) => {
+                    if !super::map::check_mem(ctx, body.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let Some(bh) = super::binary::push_buffer(ctx, body) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = bh;
+                }
+                Ok(None) => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = u64::MAX;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::UriComposeQuery => {
+            let vec_idx = ctx.arg_slots[0] as usize;
+            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
+                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            }) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if vlen == 0 {
+                ctx.ret_slots[0] = ctx.texts.push_str_slice("");
+                ctx.slice_fuel -= 1;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            let pairs: Vec<(u64, u64)> = {
+                let v = &ctx.vecs[vec_idx];
+                if v.elem_slots != 2 {
+                    return FAULT_INVALID_VALUE as u8;
+                }
+                let raw = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen * 2) };
+                raw.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+            };
+            let mut approx = vlen * 4;
+            for &(kh, vh) in &pairs {
+                let (Some(kl), Some(vl)) = (
+                    text::resolve_str(ctx, kh).map(str::len),
+                    text::resolve_str(ctx, vh).map(str::len),
+                ) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                approx = approx.saturating_add(kl + vl);
+            }
+            if let Err(status) = preflight(ctx, Some(*op), approx, 1 + approx as u64) {
+                return status;
+            }
+            let mut out = String::with_capacity(approx);
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            for (i, &(kh, vh)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    if out.len() + 1 > max_b {
+                        ctx.codec_error = Some("URI query exceeds codec byte limit".into());
+                        return FAULT_CODEC as u8;
+                    }
+                    out.push('&');
+                }
+                let Some(k) = text::resolve_str(ctx, kh) else { return FAULT_INVALID_VALUE as u8; };
+                if let Err(msg) = celc_mir::codecs::uri_percent_encode_into(k.as_bytes(), &mut out) {
+                    ctx.codec_error = Some(msg);
+                    return FAULT_CODEC as u8;
+                }
+                if out.len() + 1 > max_b {
+                    ctx.codec_error = Some("URI query exceeds codec byte limit".into());
+                    return FAULT_CODEC as u8;
+                }
+                out.push('=');
+                let Some(v) = text::resolve_str(ctx, vh) else { return FAULT_INVALID_VALUE as u8; };
+                if let Err(msg) = celc_mir::codecs::uri_percent_encode_into(v.as_bytes(), &mut out) {
+                    ctx.codec_error = Some(msg);
+                    return FAULT_CODEC as u8;
+                }
+            }
+            if !super::map::check_mem(ctx, out.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = ctx.texts.push_str_slice(&out);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::UriDissectQuery => {
+            let qh = ctx.arg_slots[0];
+            let Some(qlen) = text::resolve_str(ctx, qh).map(str::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), qlen, 1 + qlen as u64) {
+                return status;
+            }
+            let res = {
+                let Some(q) = text::resolve_str(ctx, qh) else { return FAULT_INVALID_VALUE as u8; };
+                celc_mir::codecs::uri_dissect_query_pairs(q)
+            };
+            match res {
+                Ok(pairs) => {
+                    let count = pairs.len();
+                    let mut total_bytes = count * 2 * size_of::<u64>();
+                    for (k, v) in &pairs {
+                        total_bytes = total_bytes.saturating_add(k.len() + v.len());
+                    }
+                    if total_bytes > 0 && !super::map::check_mem(ctx, total_bytes) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let mut data = super::arena::ArenaVec::with_capacity_in(count * 2, super::arena::Arena);
+                    for (k, v) in pairs {
+                        data.push(ctx.texts.push_str_slice(&k));
+                        data.push(ctx.texts.push_str_slice(&v));
+                    }
+                    let pair_shape = ValueShape::Struct {
+                        name: celc_parser::TUPLE_TYPE.into(),
+                        fields: vec![
+                            (celc_parser::tuple_field(2, 0), ValueShape::HeapText),
+                            (celc_parser::tuple_field(2, 1), ValueShape::HeapText),
+                        ],
+                    };
+                    let elem_shape_id = super::register_runtime_clone_plan(ctx, &pair_shape);
+                    let max_len = celc_mir::sum_layout::max_container_items().max(count);
+                    let vec_id = super::vec::push_vec(
+                        ctx,
+                        super::vec::JitVec {
+                            elem_slots: 2,
+                            elem_shape_id,
+                            max_len,
+                            capacity: count,
+                            data: super::vec::VecStorage::Owned(data),
+                        },
+                    );
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = vec_id;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    { let __tid = ctx.texts.len() as u64; ctx.texts.push(err); ctx.ret_slots[1] = __tid; }
                 }
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
@@ -670,6 +1805,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
 }
 
 fn jit_value_codec_slow(ctx: &mut JitContext, op: ValueBuiltin, signature: &Signature) -> u8 {
+    celc_mir::perf_telemetry::record_jit_value_codec_slow("jit_value_codec_slow");
     let op = &op;
     let mut bytes = 0usize;
     let mut work = 0u64;

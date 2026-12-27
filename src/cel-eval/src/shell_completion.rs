@@ -323,7 +323,7 @@ mod tests {
             candidates("vec:"),
             [
                 "vec:all", "vec:any", "vec:capacity", "vec:clear", "vec:clone", "vec:concat",
-                "vec:contains", "vec:dedup", "vec:drop", "vec:enumerate", "vec:extend",
+                "vec:contains", "vec:dedup", "vec:dedup_hash", "vec:drop", "vec:enumerate", "vec:extend",
                 "vec:filter", "vec:find", "vec:first", "vec:flatten", "vec:fold",
                 "vec:from", "vec:get", "vec:index_of", "vec:insert", "vec:is_empty",
                 "vec:last", "vec:len", "vec:map", "vec:new", "vec:pop", "vec:push",

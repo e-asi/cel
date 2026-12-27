@@ -647,11 +647,15 @@ pub(super) fn sync_binary_len(ctx: &mut JitContext, idx: usize) {
 
 #[inline]
 pub(super) fn sync_all_binary_lens(ctx: &mut JitContext) {
+    if !ctx.bins_len_dirty {
+        return;
+    }
     for idx in 0..ctx.binary_caps.len() {
         if ctx.binary_caps[idx] != 0 {
             sync_binary_len(ctx, idx);
         }
     }
+    ctx.bins_len_dirty = false;
 }
 
 pub(super) fn compact_binaries(
@@ -726,7 +730,7 @@ pub(super) fn compact_binaries(
 }
 
 #[inline]
-fn invalidate_binary_cap(ctx: &mut JitContext, idx: usize) {
+pub(in crate::cranelift_jit) fn invalidate_binary_cap(ctx: &mut JitContext, idx: usize) {
     sync_binary_len(ctx, idx);
     if let Some(cap) = ctx.binary_caps.get_mut(idx) {
         *cap = 0;
@@ -1033,7 +1037,7 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
             let mut freed_vec_bytes = 0usize;
             for v in &ctx.vecs[keep_vec_len..] {
                 freed_vec_bytes = freed_vec_bytes
-                    .saturating_add(v.data.owned_capacity().saturating_mul(size_of::<u64>()));
+                    .saturating_add(v.data.owned_billed_bytes());
             }
             ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_vec_bytes);
             ctx.vecs.truncate(keep_vec_len);
@@ -1065,6 +1069,247 @@ pub(super) extern "C" fn jit_binary_rewind(ctx: *mut JitContext, bin_mark: u64, 
 /// Amortized loop back-edge arena rewind: only rewinds once temporary binary or
 /// text handles allocated inside a scalar-carried loop grow past a small batch
 /// threshold, keeping long-lived server loops at O(1) steady-state memory.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(in crate::cranelift_jit) struct LoopArenaMark8 {
+    pub heap_bytes: u64,
+    pub bin_len: u32,
+    pub pinned_bin_len: u32,
+    pub text_len: u32,
+    pub vec_len: u32,
+    pub map_len: u32,
+    pub term_words_len: u32,
+    pub json_len: u32,
+    pub map_strings_len: u32,
+    pub heap_cells_len: u32,
+    pub heap_words_len: u32,
+    pub cons_bytes_len: u32,
+    pub host_cells_len: u32,
+    pub _pad: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<LoopArenaMark8>() == 64);
+
+pub(super) extern "C" fn jit_loop_arena_mark8(ctx: *mut JitContext, mark_ptr: *mut LoopArenaMark8) {
+    let ctx = unsafe { &mut *ctx };
+    ctx.sync_pure_heap_bytes();
+    ctx.sync_text_fast();
+    if ctx.host_cells_len > 0 {
+        super::host_heap::sync_host_cells_len(ctx);
+    }
+    // Materialize any pending JitMap::Host handles BEFORE taking the 8-arena snapshot
+    // so read-only lookups inside the loop never allocate into map_strings/texts/vecs for outer maps!
+    let n_maps = ctx.maps.len();
+    for i in 0..n_maps {
+        if matches!(ctx.maps.get(i), Some(super::map::JitMap::Host { .. })) {
+            let _ = super::map::ensure_native_map(ctx, i);
+        }
+    }
+    let mark = LoopArenaMark8 {
+        heap_bytes: ctx.heap_bytes as u64,
+        bin_len: ctx.binaries.len() as u32,
+        pinned_bin_len: ctx.pinned_binary_buffers.len() as u32,
+        text_len: ctx.texts.len() as u32,
+        vec_len: ctx.vecs.len() as u32,
+        map_len: ctx.maps.len() as u32,
+        term_words_len: ctx.term_nodes.len() as u32,
+        json_len: ctx.jsons.len() as u32,
+        map_strings_len: ctx.map_strings.len() as u32,
+        heap_cells_len: ctx.heap_cells_len as u32,
+        heap_words_len: ctx.heap_cell_words.len() as u32,
+        cons_bytes_len: ctx.cons_bytes_len as u32,
+        host_cells_len: ctx.host_cells_len as u32,
+        _pad: 0,
+    };
+    unsafe { mark_ptr.write(mark); }
+}
+
+/// P0-6: Rewind all 8 arenas (`binaries, texts, vecs, maps, term_nodes, jsons, map_strings, heap_cells/host_cells`)
+/// and `ctx.heap_bytes` on non-escaping loop back-edges, keeping steady-state delta strictly 0.
+pub(super) extern "C" fn jit_loop_arena_rewind8(ctx: *mut JitContext, mark_ptr: *mut LoopArenaMark8) {
+    let ctx = unsafe { &mut *ctx };
+    let mut mark = unsafe { mark_ptr.read() };
+    let saved_bin = mark.bin_len as usize;
+    let saved_text = mark.text_len as usize;
+    let saved_vec = mark.vec_len as usize;
+    let saved_map = mark.map_len as usize;
+    let saved_term = mark.term_words_len as usize;
+    let saved_json = mark.json_len as usize;
+    let saved_mstr = mark.map_strings_len as usize;
+    let saved_hcells = u64::from(mark.heap_cells_len);
+    let saved_hwords = mark.heap_words_len as usize;
+    let saved_cons = u64::from(mark.cons_bytes_len);
+    let saved_host = mark.host_cells_len as usize;
+
+    if ctx.binaries.len() == saved_bin
+        && ctx.texts.len() == saved_text
+        && ctx.vecs.len() == saved_vec
+        && ctx.maps.len() == saved_map
+        && ctx.term_nodes.len() == saved_term
+        && ctx.jsons.len() == saved_json
+        && ctx.map_strings.len() == saved_mstr
+        && ctx.heap_cells_len == saved_hcells
+        && ctx.cons_bytes_len == saved_cons
+        && ctx.host_cells_len == saved_host
+    {
+        return;
+    }
+
+    ctx.sync_pure_heap_bytes();
+    ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
+
+    // 1. binaries + pinned_binary_buffers
+    if saved_bin < ctx.binaries.len() {
+        ctx.binaries.truncate(saved_bin);
+        ctx.binary_headers.truncate(saved_bin);
+        ctx.binary_caps.truncate(saved_bin);
+        ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
+        ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+        for slot in &mut ctx.scratch_bin_handles {
+            if *slot != u64::MAX && (*slot as usize) >= saved_bin {
+                *slot = u64::MAX;
+            }
+        }
+        for slot in &mut ctx.io_read_bin_slots {
+            if slot.is_some_and(|idx| idx >= saved_bin) {
+                *slot = None;
+            }
+        }
+    }
+    let mut keep_pinned = mark.pinned_bin_len as usize;
+    if keep_pinned < ctx.pinned_binary_buffers.len() {
+        let mut cursor = keep_pinned;
+        while cursor < ctx.pinned_binary_buffers.len() {
+            let referenced = {
+                let vec_ref = unsafe { &*ctx.pinned_binary_buffers[cursor].get() };
+                let base = vec_ref.as_ptr() as usize;
+                let end = base.saturating_add(vec_ref.len());
+                (0..saved_bin).any(|kidx| {
+                    matches!(
+                        ctx.binaries.get(kidx),
+                        Some(CowBinary::PinnedSlice { ptr, len })
+                            if *len > 0 && (*ptr as usize) >= base && (*ptr as usize) < end
+                    )
+                })
+            };
+            if referenced {
+                ctx.pinned_binary_buffers.swap(keep_pinned, cursor);
+                keep_pinned += 1;
+            }
+            cursor += 1;
+        }
+        ctx.pinned_binary_buffers.truncate(keep_pinned);
+        if keep_pinned != mark.pinned_bin_len as usize {
+            mark.pinned_bin_len = keep_pinned as u32;
+            unsafe { mark_ptr.write(mark); }
+        }
+    }
+
+    // 2. texts
+    if saved_text < ctx.texts.len() {
+        super::text::rewind_texts(ctx, saved_text);
+    }
+
+    // 3. vecs
+    if saved_vec < ctx.vecs.len() {
+        ctx.vecs.truncate(saved_vec);
+        ctx.vec_headers.truncate(saved_vec);
+        ctx.vec_headers_ptr = ctx.vec_headers.as_ptr();
+        if ctx.scratch_vec_handle != u64::MAX && (ctx.scratch_vec_handle as usize) >= saved_vec {
+            ctx.scratch_vec_handle = u64::MAX;
+        }
+        if ctx.scratch_vec_handle2 != u64::MAX && (ctx.scratch_vec_handle2 as usize) >= saved_vec {
+            ctx.scratch_vec_handle2 = u64::MAX;
+        }
+    }
+
+    // 4. maps
+    if saved_map < ctx.maps.len() {
+        ctx.maps.truncate(saved_map);
+        ctx.map_scalar_headers.truncate(saved_map);
+        ctx.map_scalar_headers_ptr = ctx.map_scalar_headers.as_ptr();
+    }
+
+    // 5. term_nodes
+    if saved_term < ctx.term_nodes.len() {
+        ctx.term_nodes.truncate(saved_term);
+        ctx.sync_term_nodes_view();
+    }
+
+    // 6. jsons
+    if saved_json < ctx.jsons.len() {
+        ctx.jsons.truncate(saved_json);
+    }
+
+    // 7. map_strings + string_key_cache + text_map_ords invalidation
+    if saved_mstr < ctx.map_strings.len() {
+        ctx.map_strings.truncate(saved_mstr);
+        for slot in &mut ctx.string_key_cache {
+            if let Some((_, interned)) = *slot {
+                if (interned & super::map::CONST_MAP_KEY_BIT) == 0 && (interned as usize) >= saved_mstr {
+                    *slot = None;
+                }
+            }
+        }
+        for slot in &mut ctx.text_map_ords {
+            if *slot != u32::MAX && (*slot & 0x8000_0000) == 0 && (*slot as usize) >= saved_mstr {
+                *slot = u32::MAX;
+            }
+        }
+    }
+
+    // 8a. heap_cells + cons_data + heap_cell_words
+    if saved_hwords < ctx.heap_cell_words.len() {
+        ctx.heap_cell_words.truncate(saved_hwords);
+    }
+    if saved_cons >= 16 && saved_cons < ctx.cons_bytes_len {
+        ctx.cons_bytes_len = saved_cons;
+        ctx.cons_bytes_base = saved_cons;
+        let target_elems = (saved_cons >> 4) as usize;
+        if target_elems < ctx.heap_cells.cons_data.len() {
+            ctx.heap_cells.cons_data.truncate(target_elems);
+        }
+        if ctx.heap_cells.cons_data.capacity() > 0 {
+            let phys_bytes = (ctx.heap_cells.cons_data.capacity() as u64) << 4;
+            let mem_room = (ctx.max_memory_bytes.saturating_sub(mark.heap_bytes as usize).saturating_sub(65536) as u64) & !15u64;
+            ctx.cons_bytes_cap = phys_bytes.min(saved_cons.saturating_add(mem_room));
+        }
+    }
+    if saved_hcells < ctx.heap_cells_len {
+        ctx.heap_cells_len = saved_hcells;
+        ctx.heap_pure_prefix = ctx.heap_pure_prefix.min(saved_hcells);
+        ctx.heap_pure_base_len = ctx.heap_pure_base_len.min(saved_hcells);
+        if (saved_hcells as usize) < ctx.heap_cells.inline_data.len() {
+            ctx.heap_cells.inline_data.truncate(saved_hcells as usize);
+        }
+        if (saved_hcells as usize) < ctx.heap_cells.meta.len() {
+            ctx.heap_cells.meta.truncate(saved_hcells as usize);
+        }
+        if ctx.heap_pure_prefix == saved_hcells {
+            let phys = ctx.heap_cells.inline_data.capacity().min(ctx.heap_cells.meta.capacity()) as u64;
+            let mem_room = (ctx.max_memory_bytes.saturating_sub(mark.heap_bytes as usize).saturating_sub(65536) / 33) as u64;
+            ctx.heap_pure_cap = phys.min(saved_hcells.saturating_add(mem_room));
+        } else {
+            ctx.heap_pure_cap = 0;
+        }
+    }
+
+    // 8b. host_cells + host_vm_cells
+    if saved_host < ctx.host_cells_len {
+        ctx.host_cells_len = saved_host;
+        if saved_host < ctx.host_cells.len() {
+            ctx.host_cells.truncate(saved_host);
+        }
+        ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
+        if !ctx.host_vm_cells.is_empty() {
+            ctx.host_vm_cells.retain(|&k, _| k < saved_host);
+        }
+    }
+
+    // Restore exact pre-iteration heap_bytes (delta = 0).
+    ctx.heap_bytes = mark.heap_bytes as usize;
+}
+
 pub(super) extern "C" fn jit_loop_arena_rewind(
     ctx: *mut JitContext,
     bin_mark: u64,
@@ -1556,6 +1801,44 @@ unsafe fn append_bytes_persistent_raw(
         owned.extend_from_slice(unsafe { std::slice::from_raw_parts(extra_ptr, extra_len) });
     }
     push_buffer(ctx, owned).unwrap_or(0)
+}
+
+pub(super) extern "C" fn jit_binary_push_wide(
+    ctx: *mut JitContext,
+    handle: u64,
+    lo: u64,
+    hi: u64,
+    is_signed: u8,
+    moved: u8,
+) -> u64 {
+    if hi != 0 || lo > 255 || (is_signed != 0 && (hi as i64) < 0) {
+        unsafe { (*ctx).fault = FAULT_INVALID_VALUE };
+        return 0;
+    }
+    jit_binary_push(ctx, handle, lo, 0, moved)
+}
+
+pub(super) extern "C" fn jit_binary_push_float(
+    ctx: *mut JitContext,
+    handle: u64,
+    bits: u64,
+    width_bytes: u8,
+    moved: u8,
+) -> u64 {
+    let ctx_ref = unsafe { &mut *ctx };
+    let mut tmp = [0u8; 8];
+    let slice: &[u8] = if width_bytes == 4 {
+        tmp[..4].copy_from_slice(&(bits as u32).to_be_bytes());
+        &tmp[..4]
+    } else {
+        tmp.copy_from_slice(&bits.to_be_bytes());
+        &tmp[..8]
+    };
+    let Some(rhs) = push_slice(ctx_ref, slice) else {
+        ctx_ref.fault = FAULT_MEMORY;
+        return 0;
+    };
+    jit_binary_concat(ctx, handle, rhs, moved)
 }
 
 pub(super) extern "C" fn jit_binary_push(

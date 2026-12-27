@@ -14,16 +14,97 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 const DEFAULT_SHARDS: usize = 64;
+const ROW_HASH_INDEX_THRESHOLD: usize = 8;
 
 struct DupBucket {
     hash: u64,
     rows: Vec<RowPayload>,
+    /// Built lazily once `rows.len() > ROW_HASH_INDEX_THRESHOLD` (#33): maps `row_hash -> row_idx`
+    /// in a multiset `HashTable<(u64, u32)>` so `delete_object` runs in O(K) instead of O(M).
+    row_index: Option<Box<HashTable<(u64, u32)>>>,
 }
 
 impl DupBucket {
     #[inline(always)]
     fn with_first(hash: u64, row: RowPayload) -> Self {
-        Self { hash, rows: vec![row] }
+        Self {
+            hash,
+            rows: vec![row],
+            row_index: None,
+        }
+    }
+
+    #[inline]
+    fn push_row(&mut self, row: RowPayload, schema: &RowSchema, hasher: &FastBuildHasher) {
+        let idx = self.rows.len() as u32;
+        self.rows.push(row);
+        if let Some(tbl) = self.row_index.as_mut() {
+            let rh = self.rows[idx as usize].hash_whole_row(schema, hasher);
+            tbl.insert_unique(rh, (rh, idx), |&(h, _)| h);
+        } else if self.rows.len() > ROW_HASH_INDEX_THRESHOLD {
+            let mut tbl = HashTable::with_capacity(self.rows.len() * 2);
+            for (i, r) in self.rows.iter().enumerate() {
+                let rh = r.hash_whole_row(schema, hasher);
+                tbl.insert_unique(rh, (rh, i as u32), |&(h, _)| h);
+            }
+            self.row_index = Some(Box::new(tbl));
+        }
+    }
+
+    fn delete_matching_rows(
+        &mut self,
+        target: &RowPayload,
+        schema: &RowSchema,
+        hasher: &FastBuildHasher,
+    ) -> (usize, u64) {
+        let Some(tbl) = self.row_index.as_mut() else {
+            let mut freed = 0u64;
+            let before = self.rows.len();
+            self.rows.retain(|r| {
+                if r.row_eq(schema, target) {
+                    freed += r.approx_bytes() as u64;
+                    false
+                } else {
+                    true
+                }
+            });
+            return (before - self.rows.len(), freed);
+        };
+        let target_rh = target.hash_whole_row(schema, hasher);
+        let mut matched: Vec<u32> = Vec::new();
+        loop {
+            let rows_ref = &self.rows;
+            match tbl.find_entry(target_rh, |&(h, i)| {
+                h == target_rh && rows_ref[i as usize].row_eq(schema, target)
+            }) {
+                Ok(occ) => {
+                    let ((_, idx), _) = occ.remove();
+                    matched.push(idx);
+                }
+                Err(_) => break,
+            }
+        }
+        if matched.is_empty() {
+            return (0, 0);
+        }
+        matched.sort_unstable_by(|a, b| b.cmp(a));
+        let mut freed = 0u64;
+        let removed = matched.len();
+        for idx in matched {
+            let last_idx = (self.rows.len() - 1) as u32;
+            let ev = self.rows.swap_remove(idx as usize);
+            freed += ev.approx_bytes() as u64;
+            if idx < last_idx {
+                let moved_rh = self.rows[idx as usize].hash_whole_row(schema, hasher);
+                if let Some(entry) = tbl.find_mut(moved_rh, |&(h, i)| h == moved_rh && i == last_idx) {
+                    entry.1 = idx;
+                }
+            }
+        }
+        if self.rows.len() <= ROW_HASH_INDEX_THRESHOLD / 2 {
+            self.row_index = None;
+        }
+        (removed, freed)
     }
 
     #[inline(always)]
@@ -198,7 +279,7 @@ impl EtsDuplicateBag {
         let mut shard = self.shards[self.shard_idx(h)].0.write();
         let schema = &self.schema;
         if let Some(idx) = shard.find_idx_row(h, schema, &row) {
-            shard.buckets[idx].rows.push(row);
+            shard.buckets[idx].push_row(row, schema, &self.hasher);
         } else {
             shard.push_bucket(h, DupBucket::with_first(h, row));
         }
@@ -285,6 +366,7 @@ impl EtsDuplicateBag {
             return Ok(Vec::new());
         };
         if fixed {
+            shard.buckets[idx].row_index = None;
             let rows = std::mem::take(&mut shard.buckets[idx].rows);
             let freed: u64 = rows.iter().map(|r| r.approx_bytes() as u64).sum();
             shard.live_rows -= rows.len();
@@ -312,18 +394,8 @@ impl EtsDuplicateBag {
         let Some(idx) = shard.find_idx_row(h, schema, row) else {
             return 0;
         };
-        let mut freed = 0u64;
         let bucket = &mut shard.buckets[idx];
-        let before = bucket.rows.len();
-        bucket.rows.retain(|r| {
-            if r.row_eq(schema, row) {
-                freed += r.approx_bytes() as u64;
-                false
-            } else {
-                true
-            }
-        });
-        let removed = before - bucket.rows.len();
+        let (removed, freed) = bucket.delete_matching_rows(row, schema, &self.hasher);
         if bucket.is_tombstone() {
             if fixed {
                 shard.has_tombstones = true;

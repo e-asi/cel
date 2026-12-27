@@ -97,9 +97,12 @@ summarize(durations: Vec<u64>, wall: u64): Result<Stats, String> ->
     count = len(durations),
     if count == 0 -> begin return Err("no timing samples") end end,
     sum: u64 = 0,
-    for ns in clone(durations) {
+    di: u64 = 0,
+    while di < count {
+        ns = durations[di],
         if ns > 18446744073709551615 - sum -> begin return Err("sample duration sum exceeds u64") end end,
-        sum += ns
+        sum += ns,
+        di += 1
     },
     sorted = lists:sort(durations),
     rate: Option<u64> = None,

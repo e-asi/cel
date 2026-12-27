@@ -19,6 +19,45 @@ fn strings<'a>(items: impl Iterator<Item = &'a str>) -> Result<V> {
     })
 }
 
+pub(crate) fn split_ranges(s: &str, pat: &str, mode: &str) -> Result<Vec<(usize, usize)>> {
+    if !matches!(mode, "leading" | "trailing" | "all") {
+        return Err("invalid split direction".into());
+    }
+    if pat.is_empty() {
+        return Ok(vec![(0, s.len())]);
+    }
+    let base = s.as_ptr() as usize;
+    let mut out = Vec::new();
+    let mut push_sub = |sub: &str| -> Result<()> {
+        if out.len() >= crate::sum_layout::max_container_items() {
+            return Err("too many text fragments".into());
+        }
+        let start = (sub.as_ptr() as usize) - base;
+        out.push((start, start + sub.len()));
+        Ok(())
+    };
+    match mode {
+        "all" => {
+            for sub in s.split(pat) {
+                push_sub(sub)?;
+            }
+        }
+        "leading" => {
+            for sub in s.splitn(2, pat) {
+                push_sub(sub)?;
+            }
+        }
+        _ => match s.rsplit_once(pat) {
+            Some((a, b)) => {
+                push_sub(a)?;
+                push_sub(b)?;
+            }
+            None => push_sub(s)?,
+        },
+    }
+    Ok(out)
+}
+
 pub(super) fn split(s: &str, pat: &str, mode: &str) -> Result<V> {
     if !matches!(mode, "leading" | "trailing" | "all") {
         return Err("invalid split direction".into());
@@ -36,12 +75,12 @@ pub(super) fn split(s: &str, pat: &str, mode: &str) -> Result<V> {
     }
 }
 
-pub(super) fn replace(s: &str, pat: &str, repl: &str, mode: &str) -> Result<V> {
+pub(crate) fn replace_str(s: &str, pat: &str, repl: &str, mode: &str) -> Result<String> {
     if !matches!(mode, "leading" | "trailing" | "all") {
         return Err("invalid replace direction".into());
     }
     if pat.is_empty() {
-        return Ok(V::Text(s.into()));
+        return Ok(s.into());
     }
     let count = if mode == "all" {
         s.matches(pat).count()
@@ -71,7 +110,11 @@ pub(super) fn replace(s: &str, pat: &str, repl: &str, mode: &str) -> Result<V> {
         }
         result.push_str(&s[last..]);
     }
-    Ok(V::Text(result))
+    Ok(result)
+}
+
+pub(super) fn replace(s: &str, pat: &str, repl: &str, mode: &str) -> Result<V> {
+    replace_str(s, pat, repl, mode).map(V::Text)
 }
 
 pub(super) fn lexemes(s: &str, separators: &[V]) -> Result<V> {
@@ -314,4 +357,103 @@ pub(super) fn uri(reference: &str, base: Option<&str>) -> Result<V> {
         return Err("URI exceeds byte budget".into());
     }
     Ok(V::Text(result))
+}
+
+#[inline]
+fn is_uri_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+#[inline]
+fn from_hex_u8(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn percent_encode_into(input: &[u8], out: &mut String) -> Result<()> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input {
+        let extra = if is_uri_unreserved(b) { 1 } else { 3 };
+        if out.len() + extra > max_codec_bytes() {
+            return Err("percent-encoded URI exceeds codec byte limit".into());
+        }
+        if is_uri_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn percent_encode_str(input: &str) -> Result<String> {
+    if input.bytes().all(is_uri_unreserved) {
+        if input.len() > max_codec_bytes() {
+            return Err("percent-encoded URI exceeds codec byte limit".into());
+        }
+        return Ok(input.to_owned());
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    percent_encode_into(input.as_bytes(), &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn percent_decode_bytes(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > max_codec_bytes() {
+        return Err("URI exceeds codec byte limit".into());
+    }
+    if !bytes.contains(&b'%') {
+        return std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 byte sequence".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent escape".into());
+            }
+            let Some(v1) = from_hex_u8(bytes[i + 1]) else {
+                return Err("invalid percent escape".into());
+            };
+            let Some(v2) = from_hex_u8(bytes[i + 2]) else {
+                return Err("invalid percent escape".into());
+            };
+            out.push((v1 << 4) | v2);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 byte sequence".into())
+}
+
+pub(crate) fn dissect_query_pairs(query: &str) -> Result<Vec<(String, String)>> {
+    if query.len() > max_codec_bytes() {
+        return Err("URI query exceeds codec byte limit".into());
+    }
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for seg in query.as_bytes().split(|&b| b == b'&') {
+        if out.len() >= crate::sum_layout::max_container_items() {
+            return Err("too many URI query parameters".into());
+        }
+        let (k, v) = match seg.iter().position(|&b| b == b'=') {
+            Some(eq) => (percent_decode_bytes(&seg[..eq])?, percent_decode_bytes(&seg[eq + 1..])?),
+            None => (percent_decode_bytes(seg)?, String::new()),
+        };
+        out.push((k, v));
+    }
+    Ok(out)
 }

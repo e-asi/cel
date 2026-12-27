@@ -1,9 +1,4 @@
-//! 持久化有序映射 `Map<K, V>` 标准库模块（纯 `.cer`，100% 走 Cranelift JIT）。
-//!
-//! 基础原语 `maps:new()`、`maps:put(m, k, v)`、`maps:get(m, k)`、`maps:has(m, k)`、
-//! `maps:remove(m, k)`、`maps:len(m)` 由编译器直接内建支持，采用原地零拷贝语义（与 `vec:` 一致）；
-//! 本模块补齐高频查询、批量合并、原地更新与高阶变换接口，所有函数统一以 `m: Map<K, V>` 为第一参数。
-//! 需要保留旧版本快照时，由调用方显式传入 `clone(m)`。
+//! 持久化有序映射 `Map<K, V>` 标准库模块（纯 `.cer`，100% 走 Cranelift JIT，零中间 `Vec` 物化迭代）。
 module maps.
 export_all.
 
@@ -26,15 +21,38 @@ fetch<K, V>(m: Map<K, V>, key: K): Result<V, String> ->
 
 /// 返回所有键列表（按插入顺序）。
 keys<K, V>(m: Map<K, V>): Vec<K> ->
-    [k || k := _ <- m].
+    n = len(m),
+    out: Vec<K> = vec:with_capacity(n),
+    i: u64 = 0,
+    while i < n {
+        {k, _} = maps:at(m, i),
+        vec:push(out, k),
+        i += 1
+    },
+    out.
 
 /// 返回所有值列表（按插入顺序）。
 values<K, V>(m: Map<K, V>): Vec<V> ->
-    [v || _ := v <- m].
+    n = len(m),
+    out: Vec<V> = vec:with_capacity(n),
+    i: u64 = 0,
+    while i < n {
+        {_, v} = maps:at(m, i),
+        vec:push(out, v),
+        i += 1
+    },
+    out.
 
 /// 转换为 `{K, V}` 列表（按插入顺序）。
 to_list<K, V>(m: Map<K, V>): Vec<{K, V}> ->
-    [{k, v} || k := v <- m].
+    n = len(m),
+    out: Vec<{K, V}> = vec:with_capacity(n),
+    i: u64 = 0,
+    while i < n {
+        vec:push(out, maps:at(m, i)),
+        i += 1
+    },
+    out.
 
 /// 从 `{K, V}` 列表构造 Map。
 from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V> ->
@@ -48,13 +66,12 @@ from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V> ->
     },
     out.
 
-/// 将 `other` 原地合并进 `m`（同名键由 `other` 覆盖）并返回 `m`。
+/// 将 `other` 原地合并进 `m`（同名键由 `other` 覆盖，零中间 `Vec` 物化）并返回 `m`。
 merge<K, V>(m: Map<K, V>, other: Map<K, V>): Map<K, V> ->
-    entries = [{k, v} || k := v <- other],
-    n = len(entries),
+    n = len(other),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(entries[i]),
+        {k, v} = maps:at(other, i),
         maps:put(m, k, v),
         i += 1
     },
@@ -66,9 +83,8 @@ with<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
     n = len(ks),
     i: u64 = 0,
     while i < n {
-        k = clone(ks[i]),
-        case maps:get(m, k) of
-            Some(v) -> maps:put(out, k, v);
+        case maps:get(m, ks[i]) of
+            Some(v) -> maps:put(out, clone(ks[i]), v);
             None -> {}
         end,
         i += 1
@@ -87,13 +103,13 @@ without<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V> ->
 
 /// 只更新已有键，缺键时返回 `Err`。
 update<K, V>(m: Map<K, V>, key: K, value: V): Result<Map<K, V>, String> ->
-    if not maps:has(m, key) -> return Err("missing map key") end,
+    if not maps:has(m, clone(key)) -> return Err("missing map key") end,
     maps:put(m, key, value),
     Ok(m).
 
 /// 对已有值原地应用回调，缺键时返回 `Err`。
 update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String> ->
-    case maps:get(m, key) of
+    case maps:get(m, clone(key)) of
         Some(old) -> begin
             maps:put(m, key, f(old)),
             Ok(m)
@@ -103,52 +119,69 @@ update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String> 
 
 /// 缺键时直接插入 `initial`，命中时调用 `f(old)` 原地更新并返回 `m`。
 update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>, initial: V): Map<K, V> ->
-    v = case maps:get(m, key) of Some(old) -> f(old); None -> initial end,
+    v = case maps:get(m, clone(key)) of Some(old) -> f(old); None -> initial end,
     maps:put(m, key, v),
     m.
 
-/// 原地合并两张表到 `left`，仅在键冲突时调用 `f(key, left_val, right_val)`。
+/// 原地合并两张表到 `left`，仅在键冲突时调用 `f(key, left_val, right_val)`（零中间 `Vec` 物化）。
 merge_with<K, V>(left: Map<K, V>, right: Map<K, V>, f: Fn<K, V, V, V>): Map<K, V> ->
-    for entry in to_list(right) {
-        {k, v} = entry,
-        merged = case maps:get(left, k) of Some(old) -> f(k, old, v); None -> v end,
-        maps:put(left, k, merged)
+    n = len(right),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = maps:at(right, i),
+        merged = case maps:get(left, clone(k)) of Some(old) -> f(clone(k), old, v); None -> v end,
+        maps:put(left, k, merged),
+        i += 1
     },
     left.
 
-/// 用 `f(key, value)` 转换值并构造新 Map，保留所有键。
+/// 用 `f(key, value)` 转换值并构造新 Map，保留所有键（零中间 `Vec` 物化）。
 map<K, V, U>(m: Map<K, V>, f: Fn<K, V, U>): Map<K, U> ->
     out: Map<K, U> = maps:new(),
-    for entry in to_list(m) { {k, v} = entry, maps:put(out, clone(k), f(k, v)) },
-    out.
-
-/// 保留 `f(key, value)` 为真的条目并构造新 Map。
-filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V> ->
-    out: Map<K, V> = maps:new(),
-    for entry in to_list(m) {
-        {k, v} = entry,
-        if f(k, v) -> maps:put(out, k, v) end
+    n = len(m),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = maps:at(m, i),
+        maps:put(out, clone(k), f(k, v)),
+        i += 1
     },
     out.
 
-/// 按插入顺序折叠，回调签名为 `f(acc, key, value) -> next_acc`（与 `vec:fold` 一致）。
+/// 保留 `f(key, value)` 为真的条目并构造新 Map（零中间 `Vec` 物化）。
+filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V> ->
+    out: Map<K, V> = maps:new(),
+    n = len(m),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = maps:at(m, i),
+        if f(clone(k), clone(v)) -> maps:put(out, k, v) end,
+        i += 1
+    },
+    out.
+
+/// 按插入顺序折叠，回调签名为 `f(acc, key, value) -> next_acc`（零中间 `Vec` 物化）。
 fold<K, V, A>(m: Map<K, V>, initial: A, f: Fn<A, K, V, A>): A ->
     acc = initial,
-    for entry in to_list(m) { {k, v} = entry, acc = f(acc, k, v) },
+    n = len(m),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = maps:at(m, i),
+        acc = f(acc, k, v),
+        i += 1
+    },
     acc.
 
-/// 迭代器持有创建时的键值快照。迭代过程中不依赖原 Map 的生命周期。
-struct Iterator<K, V> { pending: Vec<{K, V}> }
+/// 迭代器持有创建时的 O(1) CoW Map 快照与当前游标。
+struct Iterator<K, V> { source: Map<K, V>, index: u64, total: u64 }
 
-/// 创建一个可逐项消费的快照迭代器。
+/// 创建一个可逐项消费的惰性快照迭代器（O(1) 初始化，零 `Vec` 预物化）。
 iterator<K, V>(m: Map<K, V>): Iterator<K, V> ->
-    pending = to_list(m),
-    vec_reverse(pending),
-    Iterator { pending }.
+    total = len(m),
+    Iterator { source: m, index: 0, total }.
 
 /// 取下一项和后续迭代器，耗尽后返回 None。
 next<K, V>(it: Iterator<K, V>): Option<{K, V, Iterator<K, V>}> ->
-    case vec:pop(it.pending) of
-        Some({k, v}) -> Some({k, v, it});
-        None -> None
-    end.
+    if it.index >= it.total -> return None end,
+    {k, v} = maps:at(it.source, it.index),
+    it.index += 1,
+    Some({k, v, it}).

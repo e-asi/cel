@@ -54,23 +54,34 @@ const DEFAULT_LOOKUP_MAX_ITEMS: usize = 65_536;
 /// keeps exact offset pagination while `contains` / `remove_matching` stay O(1) / O(k).
 struct DupIndexedBag {
     items: Vec<SmallBytes>,
-    positions: std::collections::HashMap<SmallBytes, Vec<u32>, FastBuildHasher>,
+    positions: std::collections::HashMap<SmallBytes, IndexSet<u32, FastBuildHasher>, FastBuildHasher>,
+    hasher: FastBuildHasher,
 }
 
 impl DupIndexedBag {
     fn from_list(items: Vec<SmallBytes>, hasher: FastBuildHasher) -> Self {
-        let mut positions: std::collections::HashMap<SmallBytes, Vec<u32>, FastBuildHasher> =
-            std::collections::HashMap::with_capacity_and_hasher(items.len(), hasher);
+        let mut positions: std::collections::HashMap<
+            SmallBytes,
+            IndexSet<u32, FastBuildHasher>,
+            FastBuildHasher,
+        > = std::collections::HashMap::with_capacity_and_hasher(items.len(), hasher);
         for (idx, item) in items.iter().enumerate() {
-            positions.entry(item.clone()).or_default().push(idx as u32);
+            positions
+                .entry(item.clone())
+                .or_insert_with(|| IndexSet::with_hasher(hasher))
+                .insert(idx as u32);
         }
-        Self { items, positions }
+        Self { items, positions, hasher }
     }
 
     #[inline]
     fn push(&mut self, value: SmallBytes) {
         let idx = self.items.len() as u32;
-        self.positions.entry(value.clone()).or_default().push(idx);
+        let hasher = self.hasher;
+        self.positions
+            .entry(value.clone())
+            .or_insert_with(|| IndexSet::with_hasher(hasher))
+            .insert(idx);
         self.items.push(value);
     }
 
@@ -80,9 +91,10 @@ impl DupIndexedBag {
     }
 
     fn remove_matching(&mut self, value: &[u8], evicted: &mut Vec<SmallBytes>) {
-        let Some(mut pos_list) = self.positions.remove(value) else {
+        let Some(pos_set) = self.positions.remove(value) else {
             return;
         };
+        let mut pos_list: Vec<u32> = pos_set.into_iter().collect();
         // Remove from largest index down to smallest so earlier indices stay valid.
         pos_list.sort_unstable_by(|a, b| b.cmp(a));
         for idx in pos_list {
@@ -90,11 +102,11 @@ impl DupIndexedBag {
             let removed = self.items.swap_remove(idx as usize);
             evicted.push(removed);
             if idx < last_idx {
-                // Fix up the moved tail element's recorded position in `positions`.
+                // O(1) fix-up of moved tail element's recorded position in `positions`.
                 let moved_val = &self.items[idx as usize];
                 if let Some(moved_positions) = self.positions.get_mut(moved_val.as_slice()) {
-                    if let Some(slot) = moved_positions.iter_mut().find(|p| **p == last_idx) {
-                        *slot = idx;
+                    if moved_positions.swap_remove(&last_idx) {
+                        moved_positions.insert(idx);
                     }
                 }
             }

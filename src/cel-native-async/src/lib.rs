@@ -29,7 +29,57 @@ fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
 fn span(bytes:&[u8])->ByteSpan{
  ByteSpan{ptr:if bytes.is_empty(){std::ptr::null()}else{bytes.as_ptr()},len:bytes.len()}
 }
-fn output(buffer:&mut Vec<u8>)->MutableByteSpan{
+struct AsyncScratch {
+ next: Vec<u8>,
+ effect: Vec<u8>,
+ result: Vec<u8>,
+}
+
+const MAX_ASYNC_TLS_RETAIN: usize = 64 * 1024;
+
+thread_local! {
+ static ASYNC_TLS_SCRATCH: std::cell::RefCell<Option<AsyncScratch>> = const { std::cell::RefCell::new(None) };
+}
+
+struct AsyncScratchGuard(Option<AsyncScratch>);
+
+impl AsyncScratchGuard {
+ fn acquire() -> Self {
+  let s = ASYNC_TLS_SCRATCH
+   .try_with(|c| c.borrow_mut().take())
+   .ok()
+   .flatten()
+   .unwrap_or_else(|| AsyncScratch {
+    next: vec![0u8; 4096],
+    effect: vec![0u8; 4096],
+    result: vec![0u8; 4096],
+   });
+  Self(Some(s))
+ }
+}
+
+impl Drop for AsyncScratchGuard {
+ fn drop(&mut self) {
+  if let Some(mut s) = self.0.take() {
+   if s.next.capacity() > MAX_ASYNC_TLS_RETAIN { s.next = vec![0u8; 4096]; }
+   if s.effect.capacity() > MAX_ASYNC_TLS_RETAIN { s.effect = vec![0u8; 4096]; }
+   if s.result.capacity() > MAX_ASYNC_TLS_RETAIN { s.result = vec![0u8; 4096]; }
+   let _ = ASYNC_TLS_SCRATCH.try_with(|c| {
+    let mut slot = c.borrow_mut();
+    if slot.is_none() { *slot = Some(s); }
+   });
+  }
+ }
+}
+
+#[inline]
+fn ensure_len_unzeroed(buf: &mut Vec<u8>, required: usize) {
+ if buf.len() < required {
+  buf.resize(required, 0);
+ }
+}
+
+fn output(buffer:&mut [u8])->MutableByteSpan{
  MutableByteSpan{
   ptr:buffer.as_mut_ptr(),capacity:buffer.len(),written:0,
  }
@@ -119,13 +169,15 @@ impl NativeMachine{
   let mut frame_cap=4096usize;
   let mut effect_cap=4096usize;
   let mut reply_cap=4096usize;
+  let mut lease=AsyncScratchGuard::acquire();
+  let scratch=lease.0.as_mut().expect("active async scratch");
   for _ in 0..5{
-   let mut next=vec![0u8;frame_cap];
-   let mut effect=vec![0u8;effect_cap];
-   let mut result=vec![0u8;reply_cap];
-   let mut next_out=output(&mut next);
-   let mut effect_out=output(&mut effect);
-   let mut result_out=output(&mut result);
+   ensure_len_unzeroed(&mut scratch.next,frame_cap);
+   ensure_len_unzeroed(&mut scratch.effect,effect_cap);
+   ensure_len_unzeroed(&mut scratch.result,reply_cap);
+   let mut next_out=output(&mut scratch.next[..frame_cap]);
+   let mut effect_out=output(&mut scratch.effect[..effect_cap]);
+   let mut result_out=output(&mut scratch.result[..reply_cap]);
    let mut outcome=NativeAsyncOutcome::default();
    // SAFETY: NativeCode was opened from a trusted signed image with a pinned
    // CodeImage; the ABI forbids retaining any pointer after this call.
@@ -153,9 +205,9 @@ impl NativeMachine{
     return Err(format!("native async guest status: {status}"));
    }
    if outcome.reserved!=0{return Err("invalid reserved native outcome".into());}
-   let frame_bytes=checked_output(&next,next_out.written)?;
-   let effect_bytes=checked_output(&effect,effect_out.written)?;
-   let reply_bytes=checked_output(&result,result_out.written)?;
+   let frame_bytes=checked_output(&scratch.next[..frame_cap],next_out.written)?;
+   let effect_bytes=checked_output(&scratch.effect[..effect_cap],effect_out.written)?;
+   let reply_bytes=checked_output(&scratch.result[..reply_cap],result_out.written)?;
    match outcome.kind{
     ASYNC_STEP_YIELD=>{
      if !effect_bytes.is_empty()||!reply_bytes.is_empty()||outcome.request_id!=0{

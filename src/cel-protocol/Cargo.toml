@@ -3,3 +3,6 @@ name = "cel-protocol"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+smallvec = "1"

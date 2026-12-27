@@ -32,11 +32,13 @@ split(subject: String, pattern: String): Result<Vec<String>, String> ->
 
 /// 捕获模式可跨调用复用。语法采用 Rust regex 的 Unicode 正则子集，支持命名组。
 /// 反向引用与前后查找会返回编译错误。
-struct Pattern { source: String }
+struct Pattern { source: String, cache_id: u64 }
 
-/// 验证并缓存捕获模式。模式最长 4096 字节。
-compile(pattern: String): Result<Pattern, String> -> Ok(Pattern { source: std::re::compile(pattern)? }).
+/// 验证并缓存捕获模式（携带 O(1) 预编译槽 `cache_id`）。模式最长 4096 字节。
+compile(pattern: String): Result<Pattern, String> ->
+    id = std::re::compile_id(clone(pattern))?,
+    Ok(Pattern { source: pattern, cache_id: id }).
 
 /// 从 UTF-8 字节边界 offset 查找。第零组是整段匹配，未参与匹配的组为 None。
 run(subject: String, pattern: Pattern, offset: u64): Result<Option<Vec<Option<{u64, u64}>>>, String> ->
-    std::re::captures(subject, pattern.source, offset).
+    std::re::captures_id(subject, pattern.cache_id, pattern.source, offset).

@@ -287,7 +287,8 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                 match conn.reader().read(&mut buffer[filled..]) {
                     Ok(0) => {
                         if *pos >= buf.len() {
-                            *pending_rx = None;
+                            buf.clear();
+                            *pos = 0;
                         }
                         return Ok(filled);
                     }
@@ -295,7 +296,8 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
                         if *pos >= buf.len() {
-                            *pending_rx = None;
+                            buf.clear();
+                            *pos = 0;
                         }
                         if filled > 0 {
                             return Ok(filled);
@@ -305,13 +307,17 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                 }
             }
         }
-        if *pos >= buf.len() {
-            *pending_rx = None;
-        }
+        let still_unread = if *pos >= buf.len() {
+            buf.clear();
+            *pos = 0;
+            false
+        } else {
+            true
+        };
         if filled > 0 {
             return Ok(filled);
         }
-        if pending_rx.is_some() {
+        if still_unread {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
     }
@@ -350,8 +356,26 @@ fn read_nonblocking_conn<D, S: Read + Write>(
             while pos < raw_len {
                 let mut slice = &raw[pos..raw_len];
                 let consumed = conn.read_tls(&mut slice)?;
+                let stash_tail = |pending: &mut Option<(Vec<u8>, usize)>, tail: &[u8]| {
+                    if let Some((buf, cur)) = pending.as_mut() {
+                        if *cur >= buf.len() {
+                            buf.clear();
+                            *cur = 0;
+                        } else if *cur > 0 && buf.len() - *cur + tail.len() > buf.capacity() {
+                            let rem = buf.len() - *cur;
+                            buf.copy_within(*cur.., 0);
+                            buf.truncate(rem);
+                            *cur = 0;
+                        }
+                        buf.extend_from_slice(tail);
+                    } else {
+                        let mut buf = Vec::with_capacity(tail.len().max(4096));
+                        buf.extend_from_slice(tail);
+                        *pending = Some((buf, 0));
+                    }
+                };
                 if consumed == 0 {
-                    *pending_rx = Some((raw[pos..raw_len].to_vec(), 0));
+                    stash_tail(pending_rx, &raw[pos..raw_len]);
                     break;
                 }
                 pos += consumed;
@@ -361,7 +385,7 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                     match conn.reader().read(&mut buffer[filled..]) {
                         Ok(0) => {
                             if pos < raw_len {
-                                *pending_rx = Some((raw[pos..raw_len].to_vec(), 0));
+                                stash_tail(pending_rx, &raw[pos..raw_len]);
                             }
                             return Ok(filled);
                         }
@@ -369,7 +393,7 @@ fn read_nonblocking_conn<D, S: Read + Write>(
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
                             if pos < raw_len {
-                                *pending_rx = Some((raw[pos..raw_len].to_vec(), 0));
+                                stash_tail(pending_rx, &raw[pos..raw_len]);
                             }
                             if filled > 0 {
                                 return Ok(filled);

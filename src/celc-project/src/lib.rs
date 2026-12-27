@@ -409,13 +409,13 @@ fn builtin(name:&str)->bool{
  if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"|"std::debug::stacktrace"){return true;}
  if celc_async_mir::shared::operation(name){return true;}
  matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
-  "clone"|"len"|"to_string"|"__cel_codec_to_json"|"__cel_codec_to_term"|"__cel_codec_uct_encode"|"__cel_codec_uct_decode"|"__cel_codec_uct_decode_default"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+  "clone"|"len"|"to_string"|"__cel_codec_to_json"|"__cel_codec_to_term"|"__cel_codec_uct_encode"|"__cel_codec_uct_decode"|"__cel_codec_uct_decode_default"|"__cel_codec_term_eq"|"__cel_codec_iolist_size"|"__cel_codec_iolist_to_binary"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
   "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
   "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
   "vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|"vec_capacity"|
   "vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|
   "vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|"vec_is_empty"|
-  "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+  "map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
   "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")
 }
 // Actor type operands are syntax, not ordinary variable arguments. Keep their

@@ -16,20 +16,31 @@ actor Endpoint {
 
     Invoke(mod_name: atom, fun_name: atom, args: Vec<Binary>): Result<Binary,String> ->
         allowed = false,
-        for entry in clone(state.exports) {
-            {m,f,n} = entry,
-            if m == mod_name andalso f == fun_name andalso n == len(args) -> allowed = true end
+        n_exp = len(state.exports),
+        argc = len(args),
+        ei: u64 = 0,
+        while ei < n_exp {
+            {m,f,n} = state.exports[ei],
+            if m == mod_name andalso f == fun_name andalso n == argc ->
+                allowed = true,
+                break
+            end,
+            ei += 1
         },
         mod_text = binary:to_utf8(term:atom_to_binary(mod_name))?,
         if not state.ready ->
             // serve-node 的只读启动参数由本地部署者提供，格式为 module:function/arity。
             fun_text = binary:to_utf8(term:atom_to_binary(fun_name))?,
-            key = io_lib:format("~s:~s/~B",[clone(mod_text),fun_text,len(args)]),
+            key = io_lib:format("~s:~s/~B",[clone(mod_text),fun_text,argc]),
             allowed = lists:member(std::env::args(),key)
         end,
         if not allowed -> return Err("function is not exported by this RPC endpoint") end,
-        values: Vec<Term> = vec:new(),
-        for arg in args { vec:push(values, term:binary_to_term_with_atoms(arg,clone(state.atoms))?) },
+        values: Vec<Term> = vec:with_capacity(argc),
+        ai: u64 = 0,
+        while ai < argc {
+            vec:push(values, term:binary_to_term_with_atoms(args[ai], state.atoms)?),
+            ai += 1
+        },
         if not code:is_loaded(clone(mod_text))? -> _ = code:ensure_loaded(mod_text)? end,
         result = code:apply(mod_name,fun_name,values)?,
         term:term_to_binary(result).

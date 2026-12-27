@@ -1,4 +1,4 @@
-//! 仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，支持集合代运算）。
+//! 仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，零中间 `Vec` 物化集合运算）。
 module sets.
 export [Set, new/0, is_empty/1, size/1, is_element/2, add_element/2, del_element/2,
         to_list/1, from_list/1, union/2, intersection/2, subtract/2, is_subset/2, is_disjoint/2, fold/3, filter/2].
@@ -30,7 +30,15 @@ del_element<T>(s: Set<T>, elem: T): Set<T> ->
 
 /// 转为列表，对应 Erlang `sets:to_list/1`。
 to_list<T>(s: Set<T>): Vec<T> ->
-    [k || k := _ <- s.entries].
+    n = len(s.entries),
+    out: Vec<T> = vec:with_capacity(n),
+    i: u64 = 0,
+    while i < n {
+        {k, _} = maps:at(s.entries, i),
+        vec:push(out, k),
+        i += 1
+    },
+    out.
 
 /// 从列表构造集合，对应 Erlang `sets:from_list/1`。
 from_list<T>(xs: Vec<T>): Set<T> ->
@@ -43,78 +51,93 @@ from_list<T>(xs: Vec<T>): Set<T> ->
     },
     Set { entries }.
 
-/// 并集，对应 Erlang `sets:union/2`。
+/// 并集（零中间 `Vec` 物化），对应 Erlang `sets:union/2`。
 union<T>(a: Set<T>, b: Set<T>): Set<T> ->
-    ks = [k || k := _ <- b.entries],
-    n = len(ks),
+    n = len(b.entries),
     i: u64 = 0,
     while i < n {
-        maps:put(a.entries, clone(ks[i]), true),
+        {k, _} = maps:at(b.entries, i),
+        maps:put(a.entries, k, true),
         i += 1
     },
     a.
 
 intersection_iter<T>(small: Set<T>, large: Set<T>): Set<T> ->
     entries: Map<T, bool> = maps:new(),
-    ks = [k || k := _ <- small.entries],
-    n = len(ks),
+    n = len(small.entries),
     i: u64 = 0,
     while i < n {
-        k = clone(ks[i]),
-        if maps:has(large.entries, k) -> maps:put(entries, k, true) end,
+        {k, _} = maps:at(small.entries, i),
+        if maps:has(large.entries, clone(k)) -> maps:put(entries, k, true) end,
         i += 1
     },
     Set { entries }.
 
-/// 交集，对应 Erlang `sets:intersection/2`。
+/// 交集（零中间 `Vec` 物化），对应 Erlang `sets:intersection/2`。
 intersection<T>(a: Set<T>, b: Set<T>): Set<T> ->
     if len(a.entries) <= len(b.entries) -> intersection_iter(a, b);
     _ -> intersection_iter(b, a)
     end.
 
-/// 差集（`a \ b`），对应 Erlang `sets:subtract/2`。
+/// 差集（`a \ b`，零中间 `Vec` 物化），对应 Erlang `sets:subtract/2`。
 subtract<T>(a: Set<T>, b: Set<T>): Set<T> ->
-    ks = [k || k := _ <- b.entries],
-    n = len(ks),
+    n = len(b.entries),
     i: u64 = 0,
     while i < n {
-        maps:remove(a.entries, ks[i]),
+        {k, _} = maps:at(b.entries, i),
+        _ = maps:remove(a.entries, k),
         i += 1
     },
     a.
 
-/// 判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
+/// 判断 `a` 是否为 `b` 的子集（零中间 `Vec` 物化），对应 Erlang `sets:is_subset/2`。
 is_subset<T>(a: Set<T>, b: Set<T>): bool ->
-    if len(a.entries) > len(b.entries) -> return false end,
-    ks = [k || k := _ <- a.entries],
-    n = len(ks),
+    na = len(a.entries),
+    if na > len(b.entries) -> return false end,
     i: u64 = 0,
-    while i < n {
-        if not maps:has(b.entries, ks[i]) -> return false end,
+    while i < na {
+        {k, _} = maps:at(a.entries, i),
+        if not maps:has(b.entries, k) -> return false end,
         i += 1
     },
     true.
 
 disjoint_iter<T>(small: Set<T>, large: Set<T>): bool ->
-    ks = [k || k := _ <- small.entries],
-    n = len(ks),
+    n = len(small.entries),
     i: u64 = 0,
     while i < n {
-        if maps:has(large.entries, ks[i]) -> return false end,
+        {k, _} = maps:at(small.entries, i),
+        if maps:has(large.entries, k) -> return false end,
         i += 1
     },
     true.
 
-/// 判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
+/// 判断两个集合是否不相交（零中间 `Vec` 物化），对应 Erlang `sets:is_disjoint/2`。
 is_disjoint<T>(a: Set<T>, b: Set<T>): bool ->
     if len(a.entries) <= len(b.entries) -> disjoint_iter(a, b);
     _ -> disjoint_iter(b, a)
     end.
 
-/// 按集合的遍历顺序累加；空集合返回 initial。
+/// 按集合的遍历顺序累加（零中间 `Vec` 物化）；空集合返回 initial。
 fold<T, A>(items: Set<T>, initial: A, f: Fn<A, T, A>): A ->
-    lists:foldl(to_list(items), initial, f).
+    acc = initial,
+    n = len(items.entries),
+    i: u64 = 0,
+    while i < n {
+        {k, _} = maps:at(items.entries, i),
+        acc = f(acc, k),
+        i += 1
+    },
+    acc.
 
-/// 保留满足谓词的元素。
+/// 保留满足谓词的元素（零中间 `Vec` 物化）。
 filter<T>(items: Set<T>, pred: Fn<T, bool>): Set<T> ->
-    from_list(lists:filter(to_list(items), pred)).
+    entries: Map<T, bool> = maps:new(),
+    n = len(items.entries),
+    i: u64 = 0,
+    while i < n {
+        {k, _} = maps:at(items.entries, i),
+        if pred(clone(k)) -> maps:put(entries, k, true) end,
+        i += 1
+    },
+    Set { entries }.

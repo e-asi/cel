@@ -40,8 +40,76 @@ pub enum Error{Closed,Full,Limit,Protocol,PeerMissing,StaleBinding,UnknownExport
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"remote RPC: {self:?}")}}
 impl std::error::Error for Error{}
 fn lock<T>(value:&Mutex<T>)->MutexGuard<'_,T>{value.lock().unwrap_or_else(|error|error.into_inner())}
-fn read_lock<T>(value:&std::sync::RwLock<T>)->std::sync::RwLockReadGuard<'_,T>{value.read().unwrap_or_else(|error|error.into_inner())}
-fn write_lock<T>(value:&std::sync::RwLock<T>)->std::sync::RwLockWriteGuard<'_,T>{value.write().unwrap_or_else(|error|error.into_inner())}
+struct ExportStore{
+ snap:arc_swap::ArcSwap<ExportTable>,
+ writer:Mutex<()>,
+}
+impl Default for ExportStore{
+ fn default()->Self{
+  Self{snap:arc_swap::ArcSwap::from_pointee(ExportTable::default()),writer:Mutex::new(())}
+ }
+}
+struct ExportWriteGuard<'a>{
+ store:&'a ExportStore,
+ _guard:MutexGuard<'a,()>,
+ working:Option<ExportTable>,
+}
+impl std::ops::Deref for ExportWriteGuard<'_>{
+ type Target=ExportTable;
+ #[inline] fn deref(&self)->&ExportTable{self.working.as_ref().unwrap()}
+}
+impl std::ops::DerefMut for ExportWriteGuard<'_>{
+ #[inline] fn deref_mut(&mut self)->&mut ExportTable{self.working.as_mut().unwrap()}
+}
+impl Drop for ExportWriteGuard<'_>{
+ fn drop(&mut self){
+  if let Some(next)=self.working.take(){
+   self.store.snap.store(Arc::new(next));
+  }
+ }
+}
+#[inline]
+fn read_lock(store:&ExportStore)->arc_swap::Guard<Arc<ExportTable>>{store.snap.load()}
+#[inline]
+fn write_lock(store:&ExportStore)->ExportWriteGuard<'_>{
+ let g=lock(&store.writer);
+ let cur=(**store.snap.load()).clone();
+ ExportWriteGuard{store,_guard:g,working:Some(cur)}
+}
+
+struct PeerDirectory{
+ entries:Box<[(NodeName,Peer)]>,
+ by_name:HashMap<NodeName,usize>,
+}
+impl PeerDirectory{
+ fn from_btree(map:BTreeMap<NodeName,Peer>)->Self{
+  let entries:Box<[(NodeName,Peer)]>=map.into_iter().collect::<Vec<_>>().into_boxed_slice();
+  let mut by_name=HashMap::with_capacity(entries.len()*2);
+  for (i,(name,_)) in entries.iter().enumerate(){
+   by_name.insert(name.clone(),i);
+  }
+  Self{entries,by_name}
+ }
+ #[inline] fn len(&self)->usize{self.entries.len()}
+ #[inline] fn contains_key(&self,name:&NodeName)->bool{self.by_name.contains_key(name)}
+ #[inline] fn get(&self,name:&NodeName)->Option<&Peer>{self.by_name.get(name).map(|&i|&self.entries[i].1)}
+ #[inline] fn iter(&self)->PeerDirIter<'_>{PeerDirIter(self.entries.iter())}
+ #[inline] fn values(&self)->impl Iterator<Item=&Peer>{self.entries.iter().map(|(_,p)|p)}
+}
+struct PeerDirIter<'a>(std::slice::Iter<'a,(NodeName,Peer)>);
+impl<'a> Iterator for PeerDirIter<'a>{
+ type Item=(&'a NodeName,&'a Peer);
+ #[inline] fn next(&mut self)->Option<Self::Item>{self.0.next().map(|(n,p)|(n,p))}
+}
+impl<'a> IntoIterator for &'a PeerDirectory{
+ type Item=(&'a NodeName,&'a Peer);
+ type IntoIter=PeerDirIter<'a>;
+ #[inline] fn into_iter(self)->PeerDirIter<'a>{self.iter()}
+}
+impl std::ops::Index<&NodeName> for PeerDirectory{
+ type Output=Peer;
+ #[inline] fn index(&self,name:&NodeName)->&Peer{self.get(name).expect("known peer")}
+}
 fn valid_name(name:&str)->bool{!name.is_empty()&&name.len()<=wire::MAX_NAME_BYTES&&!name.chars().any(char::is_control)}
 struct Bytes{used:Arc<AtomicUsize>,size:usize,budget:usize}
 impl Bytes{
@@ -89,6 +157,7 @@ impl WriterWake{
  #[inline] fn notify_one(&self){self.0.notify();}
 }
 struct Peer{state:Mutex<PeerState>,changed:WriterWake,controls:SyncSender<health::Control>,queued:Arc<AtomicUsize>,writes:Arc<AtomicUsize>,active:Arc<AtomicUsize>,reactor:usize,ingress:usize}
+#[derive(Clone)]
 struct Export{binding:Binding,handlers:BTreeSet<u32>,owner:Option<u64>,wake:Option<CompletionWaker>}
 pub struct ExportSpec{pub name:String,pub actor_type:u128,pub version:u32,pub directory:[u8;32],pub handlers:BTreeSet<u32>}
 struct EventLog{queue:VecDeque<NodeEvent>,dropped:u64}
@@ -207,9 +276,9 @@ impl WaitingTable{
   self.lock_shard(reference).map.remove(&reference)
  }
 }
-#[derive(Default)]
+#[derive(Clone,Default)]
 struct ExportTable{
- by_name:BTreeMap<String,Export>,
+ by_name:HashMap<String,Export>,
  by_addr:HashMap<RemoteActor,String>,
 }
 impl ExportTable{
@@ -232,9 +301,9 @@ impl ExportTable{
   Some(removed)
  }
  fn clear(&mut self){self.by_name.clear();self.by_addr.clear();}
- fn values(&self)->std::collections::btree_map::Values<'_,String,Export>{self.by_name.values()}
+ fn values(&self)->std::collections::hash_map::Values<'_,String,Export>{self.by_name.values()}
 }
-struct Shared{local:NodeIdentity,peers:BTreeMap<NodeName,Peer>,waiting:WaitingTable,exports:std::sync::RwLock<ExportTable>,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
+struct Shared{local:NodeIdentity,peers:PeerDirectory,waiting:WaitingTable,exports:ExportStore,incoming:Vec<inbox::Sender<Incoming>>,closed:AtomicBool,
  liveness:LivenessConfig,credit:CreditConfig,batch:BatchConfig,events:Mutex<EventLog>,completion_waker:Mutex<Option<CompletionWaker>>,
  request_bytes:Arc<AtomicUsize>,write_bytes:Arc<AtomicUsize>,incoming_bytes:Arc<AtomicUsize>,byte_budget:usize,monitors:Mutex<monitor::Book>,monitor_entries:AtomicUsize,groups:Mutex<groups::Book>,pg:pg::Source,
  reactors:Vec<crate::transport::reactor::Handle>,drivers:Vec<Arc<driver::Driver>>,direct:AtomicU64,queued:AtomicU64,release_peers:Mutex<BTreeSet<NodeName>>}
@@ -417,7 +486,8 @@ impl Endpoint{
   let eligible=peers.len()==1;
   let drivers=reactors.into_iter().map(|reactor|Arc::new(driver::Driver::new(reactor,eligible))).collect::<Vec<_>>();
   let byte_budget=usize::try_from(credit.bytes).unwrap_or(usize::MAX).saturating_mul(peers.len().max(1)).max(BYTE_BUDGET);
-  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:std::sync::RwLock::new(ExportTable::default()),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
+  let peers=PeerDirectory::from_btree(peers);
+  let shared=Arc::new(Shared{local,peers,waiting:WaitingTable::new(),exports:ExportStore::default(),incoming,closed:AtomicBool::new(false),liveness,credit,batch,events:Mutex::new(journal),completion_waker:Mutex::new(None),
    request_bytes:Arc::new(AtomicUsize::new(0)),write_bytes:Arc::new(AtomicUsize::new(0)),incoming_bytes:Arc::new(AtomicUsize::new(0)),byte_budget,monitors:Mutex::new(monitor::Book::default()),monitor_entries:AtomicUsize::new(0),groups:Mutex::new(groups::Book::default()),pg:pg::Source::default(),reactors:reactor_handles,drivers,direct:AtomicU64::new(0),queued:AtomicU64::new(0),release_peers:Mutex::new(BTreeSet::new())});
   let mut endpoint=EndpointCore{handle:Handle{shared:Arc::clone(&shared),wake:None},threads:vec![]};
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}

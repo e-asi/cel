@@ -1,4 +1,4 @@
-//! 仿 Erlang `uri_string` 的纯 `.cer` RFC 3986 URI 解析、重组与百分比编解码模块。
+//! 仿 Erlang `uri_string` 的 RFC 3986 URI 解析、重组与百分比编解码模块（直通 Rust `&[u8]` 切片与零拷贝 `CowText`）。
 module uri_string.
 export_all.
 
@@ -24,85 +24,37 @@ from_hex_byte(b: u64): Option<u64> ->
         _ -> None
     end.
 
-/// RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。
+/// RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`（直通 Rust 单趟缓冲）。
 percent_encode(text: String): String ->
-    bytes = std::text::encode_utf8(text),
-    n = len(bytes),
-    out = binary:new(),
-    i: u64 = 0,
-    while i < n {
-        b = bytes[i],
-        if is_unreserved(b) ->
-            binary:push(out, b)
-        ; _ -> begin
-            binary:push(out, 37),
-            binary:push(out, hex_byte(b / 16)),
-            binary:push(out, hex_byte(b % 16))
-        end end,
-        i += 1
-    },
-    case std::text::decode_utf8(out) of
-        Ok(s) -> s;
-        Err(_) -> ""
-    end.
+    std::uri::percent_encode(text).
 
-/// RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`。
+/// RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`（直通 Rust 单趟缓冲）。
 percent_decode(text: String): Result<String, String> ->
-    bytes = std::text::encode_utf8(text),
-    n = len(bytes),
-    out = binary:new(),
-    i: u64 = 0,
-    while i < n {
-        b = bytes[i],
-        if b == 37 -> begin
-            if i + 2 >= n -> return Err("truncated percent escape") end,
-            h1 = from_hex_byte(bytes[i + 1]),
-            h2 = from_hex_byte(bytes[i + 2]),
-            case h1 of
-                Some(v1) ->
-                    case h2 of
-                        Some(v2) -> {
-                            binary:push(out, v1 * 16 + v2),
-                            i += 3
-                        };
-                        None -> { return Err("invalid percent escape") }
-                    end;
-                None -> { return Err("invalid percent escape") }
-            end
-        end; _ -> begin
-            binary:push(out, b),
-            i += 1
-        end end
-    },
-    std::text::decode_utf8(out).
+    std::uri::percent_decode(text).
 
 /// 解析 URI 为键值映射（含 `"scheme"`/`"userinfo"`/`"host"`/`"port"`/`"path"`/`"query"`/`"fragment"`），对应 Erlang `uri_string:parse/1`。
 parse(uri: String): Map<String, String> ->
     out: Map<String, String> = maps:new(),
     rest = uri,
-    // 1. fragment (#...)
     case string:find(rest, "#") of
         Some(pos) -> {
-            maps:put(out, "fragment", string:slice(clone(rest), pos + 1, string:len(rest))),
+            maps:put(out, "fragment", string:slice(rest, pos + 1, string:len(rest))),
             rest = string:slice(rest, 0, pos)
         };
         None -> {}
     end,
-    // 2. query (?...)
     case string:find(rest, "?") of
         Some(pos) -> {
-            maps:put(out, "query", string:slice(clone(rest), pos + 1, string:len(rest))),
+            maps:put(out, "query", string:slice(rest, pos + 1, string:len(rest))),
             rest = string:slice(rest, 0, pos)
         };
         None -> {}
     end,
-    // 3. scheme (scheme:...)
     case string:find(rest, ":") of
         Some(pos) -> {
             if pos > 0 -> begin
                 prefix = string:slice(rest, 0, pos),
-                slash = string:find(prefix, "/"),
-                case slash of
+                case string:find(prefix, "/") of
                     None -> {
                         maps:put(out, "scheme", prefix),
                         rest = string:slice(rest, pos + 1, string:len(rest))
@@ -113,12 +65,11 @@ parse(uri: String): Map<String, String> ->
         };
         None -> {}
     end,
-    // 4. authority (//userinfo@host:port)
     if string:starts_with(rest, "//") ->
         after_slashes = string:slice(rest, 2, string:len(rest)),
         auth = case string:find(after_slashes, "/") of
             Some(pos) -> {
-                rest = string:slice(clone(after_slashes), pos, string:len(after_slashes)),
+                rest = string:slice(after_slashes, pos, string:len(after_slashes)),
                 string:slice(after_slashes, 0, pos)
             };
             None -> {
@@ -144,138 +95,57 @@ parse(uri: String): Map<String, String> ->
             None -> begin maps:put(out, "host", hostport) end
         end
      end,
-    // 5. path
     maps:put(out, "path", rest),
     out.
 
-/// 从 URI 部件映射重组完整 URI，对应 Erlang `uri_string:recompose/1`。
+/// 从 URI 部件映射单趟重组完整 URI，对应 Erlang `uri_string:recompose/1`。
 recompose(parts: Map<String, String>): String ->
-    out = "",
+    buf: Vec<String> = vec:with_capacity(14),
     case maps:get(parts, "scheme") of
-        Some(s) -> { out = string:concat(out, string:concat(s, ":")) };
+        Some(s) -> vec:push(buf, s), vec:push(buf, ":");
         None -> {}
     end,
     has_host = maps:has(parts, "host"),
-    if has_host -> begin
-        out = string:concat(out, "//"),
+    if has_host ->
+        vec:push(buf, "//"),
         case maps:get(parts, "userinfo") of
-            Some(u) -> { out = string:concat(out, string:concat(u, "@")) };
+            Some(u) -> vec:push(buf, u), vec:push(buf, "@");
             None -> {}
         end,
         case maps:get(parts, "host") of
-            Some(h) -> { out = string:concat(out, h) };
+            Some(h) -> vec:push(buf, h);
             None -> {}
         end,
         case maps:get(parts, "port") of
-            Some(p) -> { out = string:concat(out, string:concat(":", p)) };
+            Some(p) -> vec:push(buf, ":"), vec:push(buf, p);
             None -> {}
         end
-    end end,
+    end,
     case maps:get(parts, "path") of
-        Some(p) -> {
-            if has_host andalso string:len(p) > 0 andalso not string:starts_with(p, "/") ->
-                begin out = string:concat(out, "/") end
+        Some(p) ->
+            if has_host andalso string:len(p) > 0 andalso std::text::byte_at(p, 0) != 47 ->
+                vec:push(buf, "/")
             end,
-            out = string:concat(out, p)
-        };
+            vec:push(buf, p);
         None -> {}
     end,
     case maps:get(parts, "query") of
-        Some(q) -> { out = string:concat(out, string:concat("?", q)) };
+        Some(q) -> vec:push(buf, "?"), vec:push(buf, q);
         None -> {}
     end,
     case maps:get(parts, "fragment") of
-        Some(f) -> { out = string:concat(out, string:concat("#", f)) };
+        Some(f) -> vec:push(buf, "#"), vec:push(buf, f);
         None -> {}
     end,
-    out.
+    std::text::join(buf, "").
 
 /// 将 `{Key, Value}` 列表编码为查询字符串，对应 Erlang `uri_string:compose_query/1`。
 compose_query(params: Vec<{String, String}>): String ->
-    n = len(params),
-    if n == 0 -> return "" end,
-    chunks: Vec<Binary> = vec:new(),
-    amp = std::text::encode_utf8("&"),
-    eq = std::text::encode_utf8("="),
-    i: u64 = 0,
-    while i < n {
-        if i > 0 -> vec:push(chunks, clone(amp)) end,
-        {k, v} = clone(params[i]),
-        vec:push(chunks, std::text::encode_utf8(percent_encode(k))),
-        vec:push(chunks, clone(eq)),
-        vec:push(chunks, std::text::encode_utf8(percent_encode(v))),
-        i += 1
-    },
-    case std::binary::concat_parts(chunks) of
-        Ok(joined) ->
-            case std::text::decode_utf8(joined) of
-                Ok(s) -> s;
-                Err(_) -> ""
-            end;
-        Err(_) -> ""
-    end.
-
-percent_decode_binary(bytes: Binary): Result<String, String> ->
-    n = len(bytes),
-    out = binary:new(),
-    i: u64 = 0,
-    while i < n {
-        b = bytes[i],
-        if b == 37 -> begin
-            if i + 2 >= n -> return Err("truncated percent escape") end,
-            h1 = from_hex_byte(bytes[i + 1]),
-            h2 = from_hex_byte(bytes[i + 2]),
-            case h1 of
-                Some(v1) ->
-                    case h2 of
-                        Some(v2) -> {
-                            binary:push(out, v1 * 16 + v2),
-                            i += 3
-                        };
-                        None -> { return Err("invalid percent escape") }
-                    end;
-                None -> { return Err("invalid percent escape") }
-            end
-        end; _ -> begin
-            binary:push(out, b),
-            i += 1
-        end end
-    },
-    std::text::decode_utf8(out).
+    std::uri::compose_query(params).
 
 /// 将查询字符串解析为 `{Key, Value}` 列表，对应 Erlang `uri_string:dissect_query/1`。
 dissect_query(query: String): Result<Vec<{String, String}>, String> ->
-    out: Vec<{String, String}> = vec:new(),
-    if string:is_empty(query) -> return Ok(out) end,
-    bytes = std::text::encode_utf8(query),
-    n = len(bytes),
-    kbuf = binary:new(),
-    vbuf = binary:new(),
-    in_val = false,
-    i: u64 = 0,
-    while i <= n {
-        is_end = i == n,
-        if not is_end -> is_end = bytes[i] == 38 end,
-        if is_end -> begin
-            k = percent_decode_binary(kbuf)?,
-            v = if in_val -> percent_decode_binary(vbuf)?; _ -> "" end,
-            vec:push(out, {k, v}),
-            kbuf = binary:new(),
-            vbuf = binary:new(),
-            in_val = false
-        end; _ -> begin
-            b = bytes[i],
-            if not in_val andalso b == 61 ->
-                in_val = true
-            ; in_val ->
-                binary:push(vbuf, b)
-            ; _ ->
-                binary:push(kbuf, b)
-            end
-        end end,
-        i += 1
-    },
-    Ok(out).
+    std::uri::dissect_query(query).
 
 /// 规范化绝对 ASCII URI 的大小写、转义和点路径段，非法 URI 返回 Err。
 normalize(uri: String): Result<String, String> -> std::uri::normalize(uri).

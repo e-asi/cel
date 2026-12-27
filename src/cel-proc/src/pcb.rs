@@ -340,14 +340,248 @@ pub struct OwnedResource {
 /// Once lazily allocated on a `ProcessSlot`, `ProcessCold` persists for the lifetime of
 /// `ProcessTable` (reap clears fields and marks `sealed = true` under `link_lock`, never freeing
 /// the block while concurrent `link`/`monitor` callers may hold `&ProcessCold`).
+const COLD_FANOUT_HASH_THRESHOLD: usize = 8;
+
+/// Adaptive link set (#34): 0-heap `SmallVec<[Pid; 2]>` for ordinary processes (`<= 2` links),
+/// compact linear up to `8`, and automatic O(1) `HashSet` upgrade for high-fanout supervisors/gateways.
+pub enum ColdLinkSet {
+    Small(SmallVec<[Pid; 2]>),
+    Hashed(std::collections::HashSet<Pid>),
+}
+
+impl Default for ColdLinkSet {
+    #[inline]
+    fn default() -> Self {
+        Self::Small(SmallVec::new())
+    }
+}
+
+impl ColdLinkSet {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Small(v) => v.len(),
+            Self::Hashed(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, pid: Pid) -> bool {
+        match self {
+            Self::Small(vec) => {
+                if vec.contains(&pid) {
+                    return false;
+                }
+                if vec.len() >= COLD_FANOUT_HASH_THRESHOLD {
+                    let mut set: std::collections::HashSet<Pid> =
+                        std::collections::HashSet::with_capacity(vec.len() * 2);
+                    for p in vec.drain(..) {
+                        set.insert(p);
+                    }
+                    set.insert(pid);
+                    *self = Self::Hashed(set);
+                } else {
+                    vec.push(pid);
+                }
+                true
+            }
+            Self::Hashed(set) => set.insert(pid),
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, pid: Pid) -> bool {
+        match self {
+            Self::Small(vec) => {
+                if let Some(pos) = vec.iter().position(|&p| p == pid) {
+                    vec.swap_remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Hashed(set) => {
+                let removed = set.remove(&pid);
+                if set.len() <= 2 {
+                    let mut small = SmallVec::new();
+                    for &p in set.iter() {
+                        small.push(p);
+                    }
+                    *self = Self::Small(small);
+                }
+                removed
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Small(vec) => vec.clear(),
+            Self::Hashed(_) => *self = Self::Small(SmallVec::new()),
+        }
+    }
+}
+
+pub enum ColdLinkIter {
+    Small(smallvec::IntoIter<[Pid; 2]>),
+    Hashed(std::collections::hash_set::IntoIter<Pid>),
+}
+
+impl Iterator for ColdLinkIter {
+    type Item = Pid;
+    #[inline]
+    fn next(&mut self) -> Option<Pid> {
+        match self {
+            Self::Small(it) => it.next(),
+            Self::Hashed(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for ColdLinkSet {
+    type Item = Pid;
+    type IntoIter = ColdLinkIter;
+    #[inline]
+    fn into_iter(self) -> ColdLinkIter {
+        match self {
+            Self::Small(v) => ColdLinkIter::Small(v.into_iter()),
+            Self::Hashed(s) => ColdLinkIter::Hashed(s.into_iter()),
+        }
+    }
+}
+
+/// Adaptive monitor map (#34): 0-heap `SmallVec<[(u64, Pid); 2]>` up to `8`, automatically upgrading
+/// to O(1) `HashMap<u64, Pid>` on high-fanout processes.
+pub enum ColdMonitorMap {
+    Small(SmallVec<[(u64, Pid); 2]>),
+    Hashed(std::collections::HashMap<u64, Pid>),
+}
+
+impl Default for ColdMonitorMap {
+    #[inline]
+    fn default() -> Self {
+        Self::Small(SmallVec::new())
+    }
+}
+
+impl ColdMonitorMap {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Small(v) => v.len(),
+            Self::Hashed(m) => m.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, mref_raw: u64, pid: Pid) {
+        match self {
+            Self::Small(vec) => {
+                if vec.len() >= COLD_FANOUT_HASH_THRESHOLD {
+                    let mut map: std::collections::HashMap<u64, Pid> =
+                        std::collections::HashMap::with_capacity(vec.len() * 2);
+                    for (k, v) in vec.drain(..) {
+                        map.insert(k, v);
+                    }
+                    map.insert(mref_raw, pid);
+                    *self = Self::Hashed(map);
+                } else {
+                    vec.push((mref_raw, pid));
+                }
+            }
+            Self::Hashed(map) => {
+                map.insert(mref_raw, pid);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, mref_raw: u64) -> Option<Pid> {
+        match self {
+            Self::Small(vec) => vec
+                .iter()
+                .position(|&(id, _)| id == mref_raw)
+                .map(|pos| vec.swap_remove(pos).1),
+            Self::Hashed(map) => {
+                let out = map.remove(&mref_raw);
+                if map.len() <= 2 {
+                    let mut small = SmallVec::new();
+                    for (&k, &v) in map.iter() {
+                        small.push((k, v));
+                    }
+                    *self = Self::Small(small);
+                }
+                out
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Small(vec) => vec.clear(),
+            Self::Hashed(_) => *self = Self::Small(SmallVec::new()),
+        }
+    }
+}
+
+pub enum ColdMonitorIter {
+    Small(smallvec::IntoIter<[(u64, Pid); 2]>),
+    Hashed(std::collections::hash_map::IntoIter<u64, Pid>),
+}
+
+impl Iterator for ColdMonitorIter {
+    type Item = (u64, Pid);
+    #[inline]
+    fn next(&mut self) -> Option<(u64, Pid)> {
+        match self {
+            Self::Small(it) => it.next(),
+            Self::Hashed(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for ColdMonitorMap {
+    type Item = (u64, Pid);
+    type IntoIter = ColdMonitorIter;
+    #[inline]
+    fn into_iter(self) -> ColdMonitorIter {
+        match self {
+            Self::Small(v) => ColdMonitorIter::Small(v.into_iter()),
+            Self::Hashed(m) => ColdMonitorIter::Hashed(m.into_iter()),
+        }
+    }
+}
+
 pub struct ColdData {
     pub sealed: bool,
     pub live_gen: u32,
     pub parent: Option<Pid>,
     pub registered_name: Option<u32>,
-    pub links: SmallVec<[Pid; 2]>,
-    pub monitors_in: SmallVec<[(u64, Pid); 2]>,
-    pub monitors_out: SmallVec<[(u64, Pid); 2]>,
+    pub links: ColdLinkSet,
+    pub monitors_in: ColdMonitorMap,
+    pub monitors_out: ColdMonitorMap,
     pub owned_resources: SmallVec<[OwnedResource; 2]>,
     pub joined_groups: SmallVec<[(u32, String); 1]>,
     pub exit_reason: Option<ExitReason>,
@@ -367,9 +601,9 @@ impl ColdData {
             live_gen: 0,
             parent: None,
             registered_name: None,
-            links: SmallVec::new(),
-            monitors_in: SmallVec::new(),
-            monitors_out: SmallVec::new(),
+            links: ColdLinkSet::new(),
+            monitors_in: ColdMonitorMap::new(),
+            monitors_out: ColdMonitorMap::new(),
             owned_resources: SmallVec::new(),
             joined_groups: SmallVec::new(),
             exit_reason: None,
@@ -402,6 +636,7 @@ impl ColdData {
 /// then reused across slot incarnations with zero UAF and zero re-allocation churn).
 pub struct ProcessCold {
     link_lock: AtomicU8,
+    pub heap_bytes: std::sync::atomic::AtomicUsize,
     data: UnsafeCell<ColdData>,
 }
 
@@ -420,6 +655,7 @@ impl ProcessCold {
     pub fn new() -> Self {
         Self {
             link_lock: AtomicU8::new(0),
+            heap_bytes: std::sync::atomic::AtomicUsize::new(0),
             data: UnsafeCell::new(ColdData::new()),
         }
     }
@@ -432,6 +668,7 @@ impl ProcessCold {
         d.parent = parent;
         Self {
             link_lock: AtomicU8::new(0),
+            heap_bytes: std::sync::atomic::AtomicUsize::new(0),
             data: UnsafeCell::new(d),
         }
     }
@@ -736,9 +973,25 @@ impl ProcessSlot {
         unsafe { &mut *self.frame.get() }
     }
 
+    const INLINE_HEAP_SHIFT: u32 = 20;
+    const INLINE_HEAP_MASK: u64 = (1u64 << Self::INLINE_HEAP_SHIFT) - 1;
+    const INLINE_HEAP_OVERFLOW: u64 = Self::INLINE_HEAP_MASK;
+
     #[inline(always)]
     pub fn reductions_total_relaxed(&self) -> u64 {
-        unsafe { (*self.frame.get()).reductions_total.load(Ordering::Relaxed) }
+        unsafe { (*self.frame.get()).reductions_total.load(Ordering::Relaxed) >> Self::INLINE_HEAP_SHIFT }
+    }
+
+    /// Add `delta` reductions on the owning consumer worker while preserving inline 20-bit `heap_bytes` units.
+    #[inline(always)]
+    pub fn add_reductions_relaxed(&self, delta: u64) {
+        let rt_cell = unsafe { &(*self.frame.get()).reductions_total };
+        let cur = rt_cell.load(Ordering::Relaxed);
+        let next_reds = (cur >> Self::INLINE_HEAP_SHIFT).wrapping_add(delta);
+        rt_cell.store(
+            (next_reds << Self::INLINE_HEAP_SHIFT) | (cur & Self::INLINE_HEAP_MASK),
+            Ordering::Relaxed,
+        );
     }
 
     #[inline(always)]
@@ -754,6 +1007,45 @@ impl ProcessSlot {
     #[inline(always)]
     pub fn save_skipped_len_relaxed(&self) -> u32 {
         unsafe { (*self.consumer.get()).save_skipped_len() }
+    }
+
+    #[inline]
+    pub fn heap_bytes_relaxed(&self) -> usize {
+        let units = unsafe {
+            (*self.frame.get()).reductions_total.load(Ordering::Relaxed) & Self::INLINE_HEAP_MASK
+        };
+        if units == 0 {
+            0
+        } else if units < Self::INLINE_HEAP_OVERFLOW {
+            (units as usize) * 16
+        } else {
+            self.cold_opt().map_or(
+                ((Self::INLINE_HEAP_OVERFLOW - 1) as usize) * 16,
+                |c| c.heap_bytes.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    #[inline]
+    pub fn set_heap_bytes_relaxed(&self, bytes: usize) {
+        let rt_cell = unsafe { &(*self.frame.get()).reductions_total };
+        let cur_hi = rt_cell.load(Ordering::Relaxed) & !Self::INLINE_HEAP_MASK;
+        if bytes == 0 {
+            rt_cell.store(cur_hi, Ordering::Relaxed);
+            if let Some(c) = self.cold_opt() {
+                c.heap_bytes.store(0, Ordering::Relaxed);
+            }
+        } else {
+            let units = bytes.div_ceil(16);
+            if (units as u64) < Self::INLINE_HEAP_OVERFLOW {
+                rt_cell.store(cur_hi | (units as u64), Ordering::Relaxed);
+            } else {
+                rt_cell.store(cur_hi | Self::INLINE_HEAP_OVERFLOW, Ordering::Relaxed);
+                if let Some(c) = self.get_or_init_cold() {
+                    c.heap_bytes.store(bytes, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Return `&ProcessCold` if already allocated on this slot (without allocating).
@@ -864,6 +1156,7 @@ impl ProcessSlot {
             }
             (false, parent_req) => {
                 let cold_ref = unsafe { &*existing_cold };
+                cold_ref.heap_bytes.store(0, Ordering::Relaxed);
                 let mut g = cold_ref.lock();
                 g.reset_for_spawn(next_gen, parent_req.flatten());
             }

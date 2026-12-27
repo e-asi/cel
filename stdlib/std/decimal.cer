@@ -6,7 +6,7 @@ export [Decimal, parse/1, format/1, add/2, subtract/2, multiply/2, compare/2, di
 struct Decimal { coefficient: bigint::BigInt, scale: u64 }
 const MAX_SCALE: u64 = 4096.
 
-/// 解析十进制小数文本（如 `"-0.1500"`）。
+/// 解析十进制小数文本（如 `"-0.1500"`），直接通过字节流进入 `bigint:parse_bytes` 免除二次 UTF-8 往返。
 parse(text: String): Result<Decimal, String> ->
     bytes = std::text::encode_utf8(text),
     digits = binary:new(),
@@ -27,51 +27,30 @@ parse(text: String): Result<Decimal, String> ->
         index = index + 1
     },
     if scale > MAX_SCALE -> return Err("decimal scale exceeds 4096") end,
-    integer = std::text::decode_utf8(digits)?,
-    coefficient = bigint:parse(integer)?,
+    coefficient = bigint:parse_bytes(digits)?,
     Ok(Decimal { coefficient, scale }).
 
-/// 将 `Decimal` 格式化为保留末尾零的小数字符串。
+/// 单趟将 `Decimal` 格式化为保留末尾零的小数字符串（零二次 UTF-8 转码）。
 format(value: Decimal): Result<String, String> ->
-    scale = value.scale,
-    integer = bigint:format(value.coefficient)?,
-    if scale == 0 -> return Ok(integer) end,
-    digits = std::text::encode_utf8(integer),
-    bytes = binary:new(),
-    index: u64 = 0,
-    if digits[0] == 45 ->
-        binary:push(bytes, 45),
-        index = 1
-     end,
-    count = len(digits) - index,
-    if count <= scale ->
-        binary:push(bytes, 48),
-        binary:push(bytes, 46),
-        zeros = scale - count,
-        while zeros > 0 {
-            binary:push(bytes, 48),
-            zeros = zeros - 1
-        }
-     end,
-    while index < len(digits) {
-        if count > scale andalso len(digits) - index == scale ->
-            binary:push(bytes, 46)
-        end,
-        binary:push(bytes, digits[index]),
-        index = index + 1
-    },
-    std::text::decode_utf8(bytes).
+    sc = value.scale,
+    bigint:format_scaled(value.coefficient, sc).
 
 align(left: Decimal, right: Decimal): {Decimal, Decimal} ->
-    if left.scale < right.scale ->
-        left.coefficient = bigint:shift_decimal(clone(left.coefficient), right.scale - left.scale),
-        left.scale = right.scale
+    l_scale = left.scale,
+    r_scale = right.scale,
+    if l_scale < r_scale ->
+        diff = r_scale - l_scale,
+        Decimal { coefficient: left_c, scale: _ } = left,
+        {Decimal { coefficient: bigint:shift_decimal(left_c, diff), scale: r_scale }, right}
     ;
-    left.scale > right.scale ->
-        right.coefficient = bigint:shift_decimal(clone(right.coefficient), left.scale - right.scale),
-        right.scale = left.scale
-     end,
-    {left, right}.
+    l_scale > r_scale ->
+        diff = l_scale - r_scale,
+        Decimal { coefficient: right_c, scale: _ } = right,
+        {left, Decimal { coefficient: bigint:shift_decimal(right_c, diff), scale: l_scale }}
+    ;
+    _ ->
+        {left, right}
+    end.
 
 /// 精确加法，结果保留两者中较大的刻度。
 add(left: Decimal, right: Decimal): Decimal ->
@@ -111,7 +90,7 @@ divide(left: Decimal, right: Decimal, scale: u64): Result<Decimal, String> ->
     _ ->
         b = bigint:shift_decimal(b, left_scale - difference)
     end,
-    {quotient, remainder} = bigint:divmod(a, b)?,
+    {quotient, remainder} = bigint:divmod(a, clone(b))?,
     odd = len(quotient.digits) > 0 andalso quotient.digits[0] % 2 == 1,
     twice_remainder = bigint:add(clone(remainder), remainder),
     order = bigint:compare(twice_remainder, b),

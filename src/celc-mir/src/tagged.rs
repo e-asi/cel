@@ -1000,8 +1000,6 @@ pub fn lower(program:&Program)->Result<Vec<FunctionMir>>{
   celc_parser::local_infer::normalize_program(program)
  };
  let program=specialized.as_ref().unwrap_or(program);
- let dce=celc_parser::dead_bindings::eliminate_program(program);
- let program=dce.as_ref().unwrap_or(program);
  let sigs=signatures(program)?;
  let mut result=Vec::new();
  for item in &program.items{

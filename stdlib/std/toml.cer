@@ -1,4 +1,4 @@
-//! 轻量级纯 `.cer` TOML 配置解析与序列化模块（支持 `[section]`、`#` 注释与键值表）。
+//! 轻量级纯 `.cer` TOML 配置解析与序列化模块（`byte_at` 零分配扫描 + 单趟构建器）。
 module toml.
 export [parse/1, get/2, stringify/1].
 
@@ -7,17 +7,19 @@ strip_comment(line: String): String ->
     n = len(line),
     i: u64 = 0,
     while i < n {
-        c = string:slice(line, i, i + 1),
-        if c == "\"" -> in_quote = not in_quote end,
-        if c == "#" andalso not in_quote -> return string:slice(line, 0, i) end,
+        b = std::text::byte_at(line, i),
+        if b == 34 -> in_quote = not in_quote end,
+        if b == 35 andalso not in_quote -> return string:slice(line, 0, i) end,
         i += 1
     },
-    line.
+    string:slice(line, 0, n).
 
 unquote(val: String): String ->
     t = string:trim(val),
-    if len(t) >= 2 andalso string:slice(t, 0, 1) == "\"" andalso string:slice(t, len(t) - 1, len(t)) == "\"" ->
-        inner = string:slice(t, 1, len(t) - 1),
+    nt = len(t),
+    if nt >= 2 andalso std::text::byte_at(t, 0) == 34 andalso std::text::byte_at(t, nt - 1) == 34 ->
+        inner = string:slice(t, 1, nt - 1),
+        if not string:contains(inner, "\\") -> return inner end,
         string:replace(string:replace(inner, "\\\"", "\"", 'all'), "\\n", "\n", 'all');
     _ -> t
     end.
@@ -27,23 +29,23 @@ parse(text: String): Result<Map<String, String>, String> ->
     out: Map<String, String> = maps:new(),
     section: String = "",
     lines = string:split(text, "\n", 'all'),
+    nlines = len(lines),
     i: u64 = 0,
-    while i < len(lines) {
-        clean = string:trim(strip_comment(clone(lines[i]))),
-        if len(clean) > 0 ->
-            if string:slice(clean, 0, 1) == "[" ->
-                if string:slice(clean, len(clean) - 1, len(clean)) != "]" ->
-                    return Err("unterminated TOML section header: ${clean}");
-                _ -> 0
+    while i < nlines {
+        clean = string:trim(strip_comment(lines[i])),
+        nc = len(clean),
+        if nc > 0 ->
+            if std::text::byte_at(clean, 0) == 91 ->
+                if std::text::byte_at(clean, nc - 1) != 93 ->
+                    return Err("unterminated TOML section header: ${clean}")
                 end,
-                section = string:trim(string:slice(clean, 1, len(clean) - 1));
+                section = string:trim(string:slice(clean, 1, nc - 1));
             _ ->
-                eq = string:find(clean, "="),
-                case eq of
+                case string:find(clean, "=") of
                     None -> return Err("invalid TOML line (missing '='): ${clean}");
                     Some(pos) ->
                         raw_k = string:trim(string:slice(clean, 0, pos)),
-                        raw_v = unquote(string:slice(clean, pos + 1, len(clean))),
+                        raw_v = unquote(string:slice(clean, pos + 1, nc)),
                         full_k = if len(section) > 0 -> "${section}.${raw_k}"; _ -> raw_k end,
                         maps:put(out, full_k, raw_v)
                 end
@@ -57,17 +59,20 @@ parse(text: String): Result<Map<String, String>, String> ->
 get(doc: Map<String, String>, key: String): Option<String> ->
     maps:get(doc, key).
 
-/// 将扁平键值对序列化为 TOML 文本。
+/// 将扁平键值对单趟序列化为 TOML 文本。
 stringify(doc: Map<String, String>): String ->
-    out: String = "",
-    keys = maps:keys(clone(doc)),
+    n = len(doc),
+    if n == 0 -> return "" end,
+    parts: Vec<String> = vec:with_capacity(n * 5),
     i: u64 = 0,
-    while i < len(keys) {
-        k = clone(keys[i]),
-        v = maps:get_or(doc, k, ""),
-        if i > 0 -> out = string:concat(out, "\n") end,
-        escaped = string:replace(v, "\"", "\\\"", 'all'),
-        out = string:concat(out, "${k} = \"${escaped}\""),
+    while i < n {
+        {k, v} = maps:at(doc, i),
+        if i > 0 -> vec:push(parts, "\n") end,
+        escaped = if string:contains(v, "\"") -> string:replace(v, "\"", "\\\"", 'all'); _ -> v end,
+        vec:push(parts, k),
+        vec:push(parts, " = \""),
+        vec:push(parts, escaped),
+        vec:push(parts, "\""),
         i += 1
     },
-    out.
+    std::text::join(parts, "").

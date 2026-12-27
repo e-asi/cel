@@ -155,6 +155,17 @@ value_builtins! {
  BinaryReadUtf16Char => "std::binary::read_utf16_char",
  BinaryEncodeUtf32Char => "std::binary::encode_utf32_char",
  BinaryReadUtf32Char => "std::binary::read_utf32_char",
+ TextByteAt => "std::text::byte_at",
+ TextJoin => "std::text::join",
+ BinaryBase64EncodeBytes => "std::binary::base64_encode_bytes",
+ BinaryBase64DecodeBytes => "std::binary::base64_decode_bytes",
+ UriPercentEncode => "std::uri::percent_encode",
+ UriPercentDecode => "std::uri::percent_decode",
+ UriComposeQuery => "std::uri::compose_query",
+ UriDissectQuery => "std::uri::dissect_query",
+ ReCompileId => "std::re::compile_id",
+ ReCapturesId => "std::re::captures_id",
+ ZipExtractFile => "std::zip::extract_file",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -328,6 +339,29 @@ impl ValueBuiltin{
   Self::BinaryReadUtf16Char | Self::BinaryReadUtf32Char => (
    vec![ty("Binary"), ty("u64"), ty("bool")],
    container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
+  ),
+  Self::TextByteAt => (vec![ty("String"), ty("u64")], ty("u64")),
+  Self::TextJoin => (vec![container("Vec", vec![ty("String")]), ty("String")], ty("String")),
+  Self::BinaryBase64EncodeBytes => (vec![ty("Binary")], ty("Binary")),
+  Self::BinaryBase64DecodeBytes => (vec![ty("Binary")], result(ty("Binary"))),
+  Self::UriPercentEncode => (vec![ty("String")], ty("String")),
+  Self::UriPercentDecode => (vec![ty("String")], result(ty("String"))),
+  Self::UriComposeQuery => (
+   vec![container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("String"), ty("String")])])],
+   ty("String"),
+  ),
+  Self::UriDissectQuery => (
+   vec![ty("String")],
+   result(container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("String"), ty("String")])])),
+  ),
+  Self::ReCompileId => (vec![ty("String")], result(ty("u64"))),
+  Self::ReCapturesId => (
+   vec![ty("String"), ty("u64"), ty("String"), ty("u64")],
+   result(container("Option", vec![container("Vec", vec![container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])])])])),
+  ),
+  Self::ZipExtractFile => (
+   vec![ty("Binary"), ty("String")],
+   result(option("Binary")),
   ),
  };
  (input,output)

@@ -141,15 +141,48 @@ select_count_filter(table: u64, filter: String): Result<u64, String> -> std::ets
 /// 删除满足过滤表达式的行并返回删除条数。
 select_delete_filter(table: u64, filter: String): Result<u64, String> -> std::ets::select_delete_filter(table, filter).
 
-/// 从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。
+/// 按分片游标流式累加全部行，免除 tab2list 全表一次性物化。表关闭或无权读取时返回 Err。
 foldl<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
-    rows = tab2list(table)?,
-    Ok(lists:foldl(rows, initial, f)).
+    acc: A = initial,
+    cursor: u64 = 0,
+    done: bool = false,
+    while not done {
+        page = select_page(table, "*", 64, cursor)?,
+        acc = lists:foldl(page.rows, acc, f),
+        case page.continuation of
+            Some(next_c) -> cursor = next_c;
+            None -> done = true
+        end
+    },
+    Ok(acc).
 
-/// 反向遍历 tab2list 返回的行，空表返回 initial。
+/// 反向遍历表中全部行，空表返回 initial。小表走单页流式，大表按分页逆序归约。
 foldr<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
-    rows = tab2list(table)?,
-    Ok(lists:foldr(rows, initial, f)).
+    first_page = select_page(table, "*", 64, 0)?,
+    case first_page.continuation of
+        None -> Ok(lists:foldr(first_page.rows, initial, f));
+        Some(next_c) -> {
+            pages: Vec<Vec<Term>> = vec:new(),
+            vec:push(pages, first_page.rows),
+            cursor: u64 = next_c,
+            done: bool = false,
+            while not done {
+                page = select_page(table, "*", 64, cursor)?,
+                vec:push(pages, page.rows),
+                case page.continuation of
+                    Some(nc) -> cursor = nc;
+                    None -> done = true
+                end
+            },
+            acc: A = initial,
+            p_idx: u64 = lists:length(clone(pages)),
+            while p_idx > 0 {
+                p_idx -= 1,
+                acc = lists:foldr(clone(pages[p_idx]), acc, f)
+            },
+            Ok(acc)
+        }
+    end.
 
 /// 行数、负载字节和表主。三个读数分别读取，并发写入时可能来自不同瞬间。
 struct Info { size: u64, used_bytes: u64, owner: u64 }
@@ -190,77 +223,90 @@ select_rows(cursor: Continuation): Result<Page, String> ->
     Ok(Page { rows: page.rows, next }).
 
 /// 在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。
-/// Map 模式只要求列出的键存在。返回完整行。
+/// Map 模式只要求列出的键存在。按分片游标流式扫描，仅收集匹配行。
 match_object(table: u64, pattern: Term): Result<Vec<Term>, String> ->
-    rows = tab2list(table)?,
     out: Vec<Term> = vec:new(),
-    for row in rows {
-        if matches_object(pattern, row)? -> vec:push(out,row) end
+    cursor: u64 = 0,
+    done: bool = false,
+    while not done {
+        page = select_page(table, "*", 64, cursor)?,
+        for row in page.rows {
+            if matches_object(clone(pattern), clone(row))? -> vec:push(out, row) end
+        },
+        case page.continuation of
+            Some(next_c) -> cursor = next_c;
+            None -> done = true
+        end
     },
     Ok(out).
 
 /// 判断一个动态值是否满足 match_object 的模式。
 matches_object(pattern: Term, value: Term): Result<bool, String> ->
-    bindings: Map<atom,Binary> = maps:new(),
-    Ok(option:is_some(bind_object(pattern,value,bindings)?)).
+    bindings: Map<atom, Term> = maps:new(),
+    Ok(option:is_some(bind_object(pattern, value, bindings)?)).
 
 /// OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 atom。
 is_match_variable(name: atom): bool ->
+    if name == '_' orelse name == 'nil' -> return false end,
     bytes = term:atom_to_binary(name), n = binary:length(bytes),
-    if n<2 orelse bytes[0]!=36 orelse (n>2 andalso bytes[1]==48) -> return false end,
-    i:u64=1,
-    while i<n {
-        if bytes[i]<48 orelse bytes[i]>57 -> return false end,
-        i+=1
+    if n < 2 orelse bytes[0] != 36 orelse (n > 2 andalso bytes[1] == 48) -> return false end,
+    i: u64 = 1,
+    while i < n {
+        if bytes[i] < 48 orelse bytes[i] > 57 -> return false end,
+        i += 1
     }, true.
 
-/// 递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。
-bind_object(pattern: Term, value: Term, bindings: Map<atom,Binary>): Result<Option<Map<atom,Binary>>,String> ->
-    name = term:as_atom(pattern) ?? 'nil',
-    if name=='_' -> return Ok(Some(bindings)) end,
-    if is_match_variable(name) ->
-        encoded=term:term_to_binary(value)?,
-        case maps:get(bindings,name) of
-            Some(saved) -> return if crypto:hash_equals(saved,encoded) -> Ok(Some(bindings)); _ -> Ok(None) end;
-            None -> maps:put(bindings,name,encoded), return Ok(Some(bindings))
-        end
+/// 递归匹配动态值并直接在竞技场槽上以 term:eq 判等，零序列化开销。
+bind_object(pattern: Term, value: Term, bindings: Map<atom, Term>): Result<Option<Map<atom, Term>>, String> ->
+    _ = case term:as_atom(clone(pattern)) of
+        Some(name) -> {
+            if name == '_' -> return Ok(Some(bindings)) end,
+            if is_match_variable(name) ->
+                case maps:get(clone(bindings), name) of
+                    Some(saved) -> return if term:eq(saved, value) -> Ok(Some(bindings)); _ -> Ok(None) end;
+                    None -> maps:put(bindings, name, value), return Ok(Some(bindings))
+                end
+            end,
+            0
+        };
+        None -> 0
     end,
-    if term:tag(pattern)!=term:tag(value) -> return Ok(None) end,
+    if term:tag(clone(pattern)) != term:tag(clone(value)) -> return Ok(None) end,
     case clone(pattern) of
-        Term::List(items) -> bind_sequence(items,value,bindings);
-        Term::Tuple(items) -> bind_sequence(items,value,bindings);
+        Term::List(items) -> bind_sequence(items, value, bindings);
+        Term::Tuple(items) -> bind_sequence(items, value, bindings);
         Term::Map(entries) -> {
-            pairs: Vec<{atom,Heap<Term>}> = [{key,item} || key := item <- entries],
-            for pair in pairs {
-                {key,item} = pair,
-                found = term:get(value,key)?,
-                case found of
+            mlen: u64 = maps:size(clone(entries)),
+            mi: u64 = 0,
+            while mi < mlen {
+                {key, item} = maps:at(clone(entries), mi),
+                case term:get(clone(value), key)? of
                     None -> return Ok(None);
-                    Some(v) -> case bind_object(heap_unbox(item)?,v,bindings)? of
-                        Some(next) -> bindings=next;
+                    Some(v) -> case bind_object(heap_unbox(item)?, v, bindings)? of
+                        Some(next) -> bindings = next;
                         None -> return Ok(None)
                     end
-                end
+                end,
+                mi += 1
             },
             Ok(Some(bindings))
         };
-        _ -> if crypto:hash_equals(term:term_to_binary(pattern)?,term:term_to_binary(value)?) ->
-                Ok(Some(bindings)); _ -> Ok(None) end
+        _ -> if term:eq(pattern, value) -> Ok(Some(bindings)); _ -> Ok(None) end
     end.
 
 /// 按字段顺序传递同一组变量绑定，遇到不匹配立即停止。
-bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom,Binary>): Result<Option<Map<atom,Binary>>,String> ->
-    n = lists:length(items),
-    if n != (term:size(value) ?? 0) -> return Ok(None) end,
-    i:u64=0,
-    while i<n {
+bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom, Term>): Result<Option<Map<atom, Term>>, String> ->
+    n: u64 = lists:length(clone(items)),
+    if n != (term:size(clone(value)) ?? 0) -> return Ok(None) end,
+    i: u64 = 0,
+    while i < n {
         expected: Term = heap_unbox(clone(items[i]))?,
-        case term:at(value,i)? of
-            Some(v) -> case bind_object(expected,v,bindings)? of
-                Some(next) -> bindings=next;
+        case term:at(clone(value), i)? of
+            Some(v) -> case bind_object(expected, v, bindings)? of
+                Some(next) -> bindings = next;
                 None -> return Ok(None)
             end;
             None -> return Ok(None)
         end,
-        i+=1
+        i += 1
     }, Ok(Some(bindings)).

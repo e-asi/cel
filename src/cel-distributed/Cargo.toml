@@ -19,6 +19,7 @@ mio = { version = "1", features = ["os-poll", "net"] }
 cel-runtime = { path = "../cel-runtime" }
 cel-wire = { path = "../cel-wire" }
 cel-mailbox = { path = "../cel-mailbox" }
+arc-swap = "=1.9.2"
 
 [dev-dependencies]
 cel-allocator = { path = "../cel-allocator" }

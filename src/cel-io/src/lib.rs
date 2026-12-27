@@ -78,10 +78,15 @@ struct Slot{
  // The OperationTable never aliases kernel-writable bytes through Arc.
  receive_capacity:Option<usize>,
 }
-struct Table{
- slots:Vec<Slot>,free:Vec<usize>,ready:VecDeque<OpToken>,
- active:usize,stopped:bool,
+use std::sync::atomic::{AtomicBool,AtomicU32,AtomicUsize,Ordering};
+
+struct ShardTable{
+ slots:Vec<Slot>,free:Vec<usize>,ready:VecDeque<OpToken>,stopped:bool,
 }
+
+#[repr(align(64))]
+struct AlignedOpShard(Mutex<ShardTable>);
+
 /// An independent stable, immutable allocation owned by the OS
 /// submission context until the final completion packet. Its Arc is
 /// separate from any short synchronous BufferLease.
@@ -91,8 +96,21 @@ impl KernelBuffer{
  pub fn len(&self)->usize{self.bytes.len()}
  pub fn is_empty(&self)->bool{self.bytes.is_empty()}
 }
+
+/// Sharded I/O OperationTable (#35): eliminates the single global `Mutex<Table>` by partitioning
+/// slots across up to 32 `CachePadded` shards while preserving bounded slot reuse (`free_mask`)
+/// and O(1) completion bitscan (`ready_mask`).
 pub struct OperationTable{
- table:Mutex<Table>,ready_wake:Condvar,capacity:usize
+ shards:Box<[AlignedOpShard]>,
+ shard_bits:u32,
+ shard_mask:usize,
+ active:AtomicUsize,
+ stopped:AtomicBool,
+ free_mask:AtomicU32,
+ ready_mask:AtomicU32,
+ ready_signal:Mutex<u64>,
+ ready_wake:Condvar,
+ capacity:usize,
 }
 /// Shutdown only requests cancellation; outstanding OS operations
 /// retain their buffers until authoritative completion.
@@ -127,14 +145,21 @@ struct BufferLease<'a>{
 }
 impl Drop for BufferLease<'_>{
  fn drop(&mut self){
-  let mut table=lock(&self.table.table);
-  if let Ok(slot)=OperationTable::get(&mut table,self.token){
-   debug_assert!(slot.inspections>0);
-   slot.inspections-=1;
-   if slot.inspections==0&&slot.pending_completion.is_some(){
-    table.ready.push_back(self.token);
-    self.table.ready_wake.notify_one();
-   }
+  let Some((s_idx,local_idx))=self.table.decode_slot(self.token.slot) else{return;};
+  let notify={
+   let mut shard=lock(&self.table.shards[s_idx].0);
+   if let Ok(slot)=OperationTable::get_in_shard(&mut shard,local_idx,self.token.generation){
+    debug_assert!(slot.inspections>0);
+    slot.inspections-=1;
+    if slot.inspections==0&&slot.pending_completion.is_some(){
+     shard.ready.push_back(self.token);
+     self.table.ready_mask.fetch_or(1u32<<s_idx,Ordering::Release);
+     true
+    }else{false}
+   }else{false}
+  };
+  if notify{
+   self.table.notify_ready_one();
   }
   // The mutex is dropped before the ImagePin field is destroyed.
  }
@@ -142,12 +167,56 @@ impl Drop for BufferLease<'_>{
 fn lock<T>(m:&Mutex<T>)->MutexGuard<'_,T>{
  m.lock().unwrap_or_else(|poisoned|poisoned.into_inner())
 }
+#[inline]
+fn thread_shard_hint(mask:usize)->usize{
+ thread_local!{
+  static HINT:usize={
+   static NEXT:AtomicUsize=AtomicUsize::new(0);
+   NEXT.fetch_add(1,Ordering::Relaxed)
+  };
+ }
+ HINT.try_with(|&h|h&mask).unwrap_or(0)
+}
+
 impl OperationTable{
  pub fn new(capacity:usize)->Self{
-  Self{table:Mutex::new(Table{
-   slots:Vec::new(),free:Vec::new(),ready:VecDeque::new(),
-   active:0,stopped:false
-  }),ready_wake:Condvar::new(),capacity}
+  let shard_count=if capacity<=4{1}else{(capacity/2).next_power_of_two().clamp(1,32)};
+  let shard_bits=shard_count.trailing_zeros();
+  let shards=(0..shard_count).map(|_|AlignedOpShard(Mutex::new(ShardTable{
+   slots:Vec::new(),free:Vec::new(),ready:VecDeque::new(),stopped:false,
+  }))).collect::<Vec<_>>().into_boxed_slice();
+  Self{
+   shards,
+   shard_bits,
+   shard_mask:shard_count-1,
+   active:AtomicUsize::new(0),
+   stopped:AtomicBool::new(false),
+   free_mask:AtomicU32::new(0),
+   ready_mask:AtomicU32::new(0),
+   ready_signal:Mutex::new(0),
+   ready_wake:Condvar::new(),
+   capacity,
+  }
+ }
+
+ #[inline(always)]
+ fn encode_slot(&self,shard_idx:usize,local_idx:usize)->u64{
+  ((local_idx as u64)<<self.shard_bits)|(shard_idx as u64)
+ }
+
+ #[inline(always)]
+ fn decode_slot(&self,raw_slot:u64)->Option<(usize,usize)>{
+  let s_idx=(raw_slot as usize)&self.shard_mask;
+  if s_idx>=self.shards.len(){return None;}
+  let local_idx=usize::try_from(raw_slot>>self.shard_bits).ok()?;
+  Some((s_idx,local_idx))
+ }
+
+ #[inline]
+ fn notify_ready_one(&self){
+  let mut epoch=lock(&self.ready_signal);
+  *epoch=epoch.wrapping_add(1);
+  self.ready_wake.notify_one();
  }
  /// Caller must arrange actual OS submission after acquiring this token.
  /// On a failed submission, call complete(token, Failed(...)) immediately.
@@ -182,17 +251,42 @@ impl OperationTable{
   &self,bytes:Vec<u8>,pin:Option<ImagePin>,phase:Phase,
   receive_capacity:Option<usize>
  )->Result<OpToken,OpError>{
-  let mut table=lock(&self.table);
-  if table.stopped{return Err(OpError::Closed);}
-  if table.active>=self.capacity{return Err(OpError::Capacity);}
-  // Arc<[u8]> is an immutable, stable allocation for synchronous
-  // nonblocking write calls, and can be retained outside the table mutex.
+  if self.stopped.load(Ordering::Acquire){return Err(OpError::Closed);}
+  let mut cur=self.active.load(Ordering::Acquire);
+  loop{
+   if cur>=self.capacity{return Err(OpError::Capacity);}
+   match self.active.compare_exchange_weak(cur,cur+1,Ordering::AcqRel,Ordering::Acquire){
+    Ok(_)=>break,
+    Err(actual)=>cur=actual,
+   }
+  }
   let buffer:Arc<[u8]>=Arc::from(bytes.into_boxed_slice());
-  let (slot,generation)=if let Some(&slot)=table.free.last(){
-   // Do not pop the free index if generation increment fails.
-   let next=table.slots[slot].generation.checked_add(1).ok_or(OpError::Capacity)?;
-   table.free.pop();
-   let entry=&mut table.slots[slot];
+  let home=thread_shard_hint(self.shard_mask);
+  let fm=self.free_mask.load(Ordering::Acquire);
+  let s_idx=if (fm&(1u32<<home))!=0{
+   home
+  }else if fm!=0{
+   (fm.trailing_zeros() as usize).min(self.shards.len()-1)
+  }else{
+   home
+  };
+  let mut shard=lock(&self.shards[s_idx].0);
+  if shard.stopped||self.stopped.load(Ordering::Acquire){
+   drop(shard);
+   self.active.fetch_sub(1,Ordering::AcqRel);
+   return Err(OpError::Closed);
+  }
+  let (local_slot,generation)=if let Some(&slot)=shard.free.last(){
+   let Some(next)=shard.slots[slot].generation.checked_add(1) else{
+    drop(shard);
+    self.active.fetch_sub(1,Ordering::AcqRel);
+    return Err(OpError::Capacity);
+   };
+   shard.free.pop();
+   if shard.free.is_empty(){
+    self.free_mask.fetch_and(!(1u32<<s_idx),Ordering::Release);
+   }
+   let entry=&mut shard.slots[slot];
    entry.generation=next;
    entry.buffer=Some(buffer);
    entry.code_pin=pin;
@@ -203,21 +297,19 @@ impl OperationTable{
    entry.receive_capacity=receive_capacity;
    (slot,next)
   }else{
-   let slot=table.slots.len();
-   table.slots.push(Slot{
+   let slot=shard.slots.len();
+   shard.slots.push(Slot{
     generation:1,buffer:Some(buffer),code_pin:pin,
     cancel_requested:false,inspections:0,phase,pending_completion:None,
     receive_capacity
    });
    (slot,1)
   };
-  table.active+=1;
-  Ok(OpToken{slot:slot as u64,generation})
+  Ok(OpToken{slot:self.encode_slot(s_idx,local_slot),generation})
  }
- fn get(table:&mut Table,token:OpToken)->Result<&mut Slot,OpError>{
-  let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
-  let slot=table.slots.get_mut(index).ok_or(OpError::InvalidToken)?;
-  if slot.generation!=token.generation{return Err(OpError::Stale);}
+ fn get_in_shard(shard:&mut ShardTable,local_idx:usize,generation:u64)->Result<&mut Slot,OpError>{
+  let slot=shard.slots.get_mut(local_idx).ok_or(OpError::InvalidToken)?;
+  if slot.generation!=generation{return Err(OpError::Stale);}
   if slot.buffer.is_none(){return Err(OpError::NotReady);}
   Ok(slot)
  }
@@ -226,9 +318,10 @@ impl OperationTable{
  /// submit call returns. A rejected submit must call submission_rejected()
  /// only when the OS guarantees no outstanding reference to the buffer.
  pub fn arm_async(&self,token:OpToken)->Result<(),OpError>{
-  let mut table=lock(&self.table);
-  if table.stopped{return Err(OpError::Closed);}
-  let entry=Self::get(&mut table,token)?;
+  let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+  let mut shard=lock(&self.shards[s_idx].0);
+  if shard.stopped||self.stopped.load(Ordering::Acquire){return Err(OpError::Closed);}
+  let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
   if entry.phase!=Phase::Prepared{return Err(OpError::WrongPhase);}
   if entry.cancel_requested{return Err(OpError::Cancelled);}
   entry.phase=Phase::Armed;
@@ -239,8 +332,9 @@ impl OperationTable{
  /// in the heap-stable OVERLAPPED context until the final completion;
  /// this method never lends a stack-scoped slice to the kernel.
  pub fn retain_kernel_buffer(&self,token:OpToken)->Result<KernelBuffer,OpError>{
-  let mut table=lock(&self.table);
-  let entry=Self::get(&mut table,token)?;
+  let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+  let mut shard=lock(&self.shards[s_idx].0);
+  let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
   if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
   if entry.receive_capacity.is_some(){return Err(OpError::WrongPhase);}
   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
@@ -251,27 +345,27 @@ impl OperationTable{
  /// Cancel is only an intent, even for a PREPARED operation. The caller
  /// must still release a never-submitted token explicitly.
  pub fn cancel(&self,token:OpToken)->Result<bool,OpError>{
-  let mut table=lock(&self.table);
-  let entry=Self::get(&mut table,token)?;
+  let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+  let mut shard=lock(&self.shards[s_idx].0);
+  let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
   let first=!entry.cancel_requested;
   entry.cancel_requested=true;
-  // Deliberately no buffer release here.
   Ok(first)
  }
- /// Snapshot a native I/O cancellation flag without releasing its
- /// buffer or its original signed CodeImage residency pin.
  pub fn cancelled(&self,token:OpToken)->Result<bool,OpError>{
-  let mut table=lock(&self.table);
-  Ok(Self::get(&mut table,token)?.cancel_requested)
+  let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+  let mut shard=lock(&self.shards[s_idx].0);
+  Ok(Self::get_in_shard(&mut shard,local_idx,token.generation)?.cancel_requested)
  }
  pub fn with_buffer<R>(
   &self,token:OpToken,inspect:impl FnOnce(&[u8])->R
  )->Result<R,OpError>{
   let lease={
-   let mut table=lock(&self.table);
-   let stopped=table.stopped;
-   let entry=Self::get(&mut table,token)?;
+   let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+   let mut shard=lock(&self.shards[s_idx].0);
+   let stopped=shard.stopped||self.stopped.load(Ordering::Acquire);
+   let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
    if stopped&&entry.phase==Phase::Prepared{return Err(OpError::Closed);}
    if entry.receive_capacity.is_some(){return Err(OpError::WrongPhase);}
    if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
@@ -307,8 +401,9 @@ impl OperationTable{
   &self,token:OpToken,inspect:impl FnOnce(&[u8])->R
  )->Result<PinnedResource<R>,OpError>{
   let pin={
-   let mut table=lock(&self.table);
-   let entry=Self::get(&mut table,token)?;
+   let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+   let mut shard=lock(&self.shards[s_idx].0);
+   let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
    if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
    entry.code_pin.clone().ok_or(OpError::InvalidPinReason)?
   };
@@ -364,10 +459,10 @@ impl OperationTable{
  }
  fn finish(&self,token:OpToken,result:IoResult,how:Finish)
  ->Result<(Completion,Option<ImagePin>),OpError>{
+  let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
   let (cancelled,pin)={
-   let mut table=lock(&self.table);
-   let index=usize::try_from(token.slot).map_err(|_|OpError::InvalidToken)?;
-   let entry=Self::get(&mut table,token)?;
+   let mut shard=lock(&self.shards[s_idx].0);
+   let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
    if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
    match (entry.phase,how){
     (Phase::Synchronous,Finish::Synchronous)|
@@ -390,12 +485,11 @@ impl OperationTable{
    let cancelled=entry.cancel_requested;
    let pin=entry.code_pin.take();
    entry.buffer=None;
-   table.free.push(index);table.active-=1;
+   shard.free.push(local_idx);
+   self.free_mask.fetch_or(1u32<<s_idx,Ordering::Release);
+   self.active.fetch_sub(1,Ordering::AcqRel);
    (cancelled,pin)
   };
-  // The pin leaves the table mutex without being destroyed. A caller
-  // either drops it outside the lock or transfers it to the completion
-  // callback lifetime with no unprotected unload interval.
   Ok((Completion{result,cancel_requested:cancelled},pin))
  }
  /// Store exactly one definitive kernel completion per armed slot.
@@ -407,171 +501,184 @@ impl OperationTable{
  pub unsafe fn acknowledge_async(
   &self,token:OpToken,result:IoResult
  )->Result<(),OpError>{
-  let mut table=lock(&self.table);
-  let entry=Self::get(&mut table,token)?;
-  if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
-  if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
-  if let IoResult::Bytes(n)=result{
-   let max=entry.receive_capacity.unwrap_or(
-    entry.buffer.as_ref().expect("live slot has buffer").len()
-   );
-   if n>max{return Err(OpError::InvalidToken);}
-  }
-  let cancelled=entry.cancel_requested;
-  let ready=entry.inspections==0;
-  entry.pending_completion=Some(Completion{result,cancel_requested:cancelled});
+  let (s_idx,local_idx)=self.decode_slot(token.slot).ok_or(OpError::InvalidToken)?;
+  let ready={
+   let mut shard=lock(&self.shards[s_idx].0);
+   let entry=Self::get_in_shard(&mut shard,local_idx,token.generation)?;
+   if entry.phase!=Phase::Armed{return Err(OpError::WrongPhase);}
+   if entry.pending_completion.is_some(){return Err(OpError::CompletionPending);}
+   if let IoResult::Bytes(n)=result{
+    let max=entry.receive_capacity.unwrap_or(
+     entry.buffer.as_ref().expect("live slot has buffer").len()
+    );
+    if n>max{return Err(OpError::InvalidToken);}
+   }
+   let cancelled=entry.cancel_requested;
+   let ready=entry.inspections==0;
+   entry.pending_completion=Some(Completion{result,cancel_requested:cancelled});
+   if ready{
+    shard.ready.push_back(token);
+    self.ready_mask.fetch_or(1u32<<s_idx,Ordering::Release);
+   }
+   ready
+  };
   if ready{
-   table.ready.push_back(token);
-   self.ready_wake.notify_one();
+   self.notify_ready_one();
   }
   Ok(())
  }
- /// Collect a final kernel acknowledgement when no short buffer lease
- /// remains. Completion and all returned guest-owned values remain
- /// guarded by the exact old image via a Callback-classified pin.
  pub fn try_take_ready_async(&self)->Option<(OpToken,ConfirmedCompletion)>{
-  let (token,outcome,pin)={
-   let mut table=lock(&self.table);
-   let token=table.ready.pop_front()?;
-   let index=usize::try_from(token.slot).expect("queued token index");
-   let entry=Self::get(&mut table,token).expect("queued live generation");
-   debug_assert_eq!(entry.inspections,0);
-   let outcome=entry.pending_completion.take().expect("queued ack");
-   let pin=entry.code_pin.take().expect("async native image pin");
-   entry.buffer=None;
-   table.free.push(index);
-   table.active-=1;
-   (token,outcome,pin)
-  };
-  let callback_pin=pin.reclassify(RetainReason::Callback);
-  drop(pin);
-  Some((token,ConfirmedCompletion{outcome,callback_pin}))
+  let mut mask=self.ready_mask.load(Ordering::Acquire);
+  while mask!=0{
+   let s_idx=mask.trailing_zeros() as usize;
+   let bit=1u32<<s_idx;
+   mask&=!bit;
+   if s_idx>=self.shards.len(){continue;}
+   let taken={
+    let mut shard=lock(&self.shards[s_idx].0);
+    if let Some(token)=shard.ready.pop_front(){
+     if shard.ready.is_empty(){
+      self.ready_mask.fetch_and(!bit,Ordering::Release);
+     }
+     let (_,local_idx)=self.decode_slot(token.slot).expect("queued token index");
+     let entry=Self::get_in_shard(&mut shard,local_idx,token.generation).expect("queued live generation");
+     debug_assert_eq!(entry.inspections,0);
+     let outcome=entry.pending_completion.take().expect("queued ack");
+     let pin=entry.code_pin.take().expect("async native image pin");
+     entry.buffer=None;
+     shard.free.push(local_idx);
+     self.free_mask.fetch_or(bit,Ordering::Release);
+     self.active.fetch_sub(1,Ordering::AcqRel);
+     Some((token,outcome,pin))
+    }else{
+     self.ready_mask.fetch_and(!bit,Ordering::Release);
+     None
+    }
+   };
+   if let Some((token,outcome,pin))=taken{
+    let callback_pin=pin.reclassify(RetainReason::Callback);
+    drop(pin);
+    return Some((token,ConfirmedCompletion{outcome,callback_pin}));
+   }
+  }
+  None
  }
- /// Wait for at least one finalized entry to become ready, without
- /// CLAIMING it. The Windows full-duplex driver must atomically claim
- /// its matching direction/receive-payload metadata afterwards; it
- /// cannot use wait_ready_async() because that consumes the token.
  pub fn wait_for_ready_signal(&self,timeout:Duration)->bool{
-  let state=lock(&self.table);
-  let (state,_)=self.ready_wake.wait_timeout_while(
-   state,timeout,|table|table.ready.is_empty()
+  if self.ready_mask.load(Ordering::Acquire)!=0{return true;}
+  let guard=lock(&self.ready_signal);
+  let (_guard,_)=self.ready_wake.wait_timeout_while(
+   guard,timeout,|_|self.ready_mask.load(Ordering::Acquire)==0
   ).unwrap_or_else(|poisoned|poisoned.into_inner());
-  !state.ready.is_empty()
+  self.ready_mask.load(Ordering::Acquire)!=0
  }
- /// Block only the Host/OS completion management thread, never an Actor
- /// scheduler worker. None represents timeout, not kernel completion.
  pub fn wait_ready_async(
   &self,timeout:Duration
  )->Option<(OpToken,ConfirmedCompletion)>{
   let started=Instant::now();
   loop{
-   let mut table=lock(&self.table);
-   if !table.ready.is_empty(){
-    drop(table);
-    if let Some(event)=self.try_take_ready_async(){return Some(event);}
-    // Another consumer claimed the wakeup. Still wait until our
-    // OWN deadline expires; a stolen event is not a timeout.
+   if let Some(event)=self.try_take_ready_async(){return Some(event);}
+   let guard=lock(&self.ready_signal);
+   if self.ready_mask.load(Ordering::Acquire)!=0{
+    drop(guard);
     continue;
    }
    let remaining=timeout.saturating_sub(started.elapsed());
    if remaining.is_zero(){return None;}
-   let (next,_)=self.ready_wake.wait_timeout(
-    table,remaining
+   let (_next,_)=self.ready_wake.wait_timeout(
+    guard,remaining
    ).unwrap_or_else(|poisoned|poisoned.into_inner());
-   table=next;
-   drop(table);
   }
  }
- /// Stop new admission, request cancellation, retain ALL outstanding
- /// buffers/pins until their owners explicitly finalize them.
- /// Snapshot reports which OS operations require backend drain.
  pub fn shutdown(&self)->ShutdownPending{
-  let mut table=lock(&self.table);
-  table.stopped=true;
+  self.stopped.store(true,Ordering::Release);
   let mut pending=ShutdownPending::default();
-  for (slot,entry) in table.slots.iter_mut().enumerate(){
-   if entry.buffer.is_none(){continue;}
-   let token=OpToken{slot:slot as u64,generation:entry.generation};
-   if entry.pending_completion.is_none(){entry.cancel_requested=true;}
-   match entry.phase{
-    Phase::Synchronous=>pending.synchronous.push(token),
-    Phase::Prepared=>pending.prepared.push(token),
-    Phase::Armed=>pending.armed.push(token),
+  for (s_idx,s) in self.shards.iter().enumerate(){
+   let mut shard=lock(&s.0);
+   shard.stopped=true;
+   for (local_idx,entry) in shard.slots.iter_mut().enumerate(){
+    if entry.buffer.is_none(){continue;}
+    let token=OpToken{slot:self.encode_slot(s_idx,local_idx),generation:entry.generation};
+    if entry.pending_completion.is_none(){entry.cancel_requested=true;}
+    match entry.phase{
+     Phase::Synchronous=>pending.synchronous.push(token),
+     Phase::Prepared=>pending.prepared.push(token),
+     Phase::Armed=>pending.armed.push(token),
+    }
    }
   }
   pending
  }
- /// Once admission is sealed, prepared tokens have NOT touched the
- /// kernel. Reclaim them in one bounded pass outside native pins' Drop
- /// path. Prepared tokens with an outstanding inspection are skipped
- /// and can be reaped on a later call after that short lease ends.
  pub fn abort_prepared_after_shutdown(
   &self
  )->Result<Vec<(OpToken,Completion)>,OpError>{
-  let detached={
-   let mut table=lock(&self.table);
-   if !table.stopped{return Err(OpError::WrongPhase);}
-   let mut cleaned=Vec::new();
-   for (index,slot) in table.slots.iter_mut().enumerate(){
-    if slot.buffer.is_none()||slot.phase!=Phase::Prepared||
-       slot.inspections!=0{continue;}
-    let token=OpToken{slot:index as u64,generation:slot.generation};
+  if !self.stopped.load(Ordering::Acquire){return Err(OpError::WrongPhase);}
+  let mut detached=Vec::new();
+  for (s_idx,s) in self.shards.iter().enumerate(){
+   let mut shard=lock(&s.0);
+   if !shard.stopped{return Err(OpError::WrongPhase);}
+   let mut shard_cleaned=Vec::new();
+   for (local_idx,slot) in shard.slots.iter_mut().enumerate(){
+    if slot.buffer.is_none()||slot.phase!=Phase::Prepared||slot.inspections!=0{continue;}
+    let token=OpToken{slot:self.encode_slot(s_idx,local_idx),generation:slot.generation};
     let cancelled=slot.cancel_requested;
     let pin=slot.code_pin.take();
     slot.buffer=None;
-    cleaned.push((index,token,Completion{
+    shard_cleaned.push((local_idx,token,Completion{
      result:IoResult::Cancelled,cancel_requested:cancelled
     },pin));
    }
-   for (index,_,_,_) in &cleaned{table.free.push(*index);}
-   table.active-=cleaned.len();
-   cleaned
-  };
+   if !shard_cleaned.is_empty(){
+    for (local_idx,_,_,_) in &shard_cleaned{shard.free.push(*local_idx);}
+    self.free_mask.fetch_or(1u32<<s_idx,Ordering::Release);
+    self.active.fetch_sub(shard_cleaned.len(),Ordering::AcqRel);
+    detached.extend(shard_cleaned);
+   }
+  }
   let mut done=Vec::with_capacity(detached.len());
   for (_,token,result,pin) in detached{
-   drop(pin); // no release-state/operation-state mutex held
+   drop(pin);
    done.push((token,result));
   }
   Ok(done)
  }
  pub fn stats(&self)->OperationStats{
-  let table=lock(&self.table);
   let mut stats=OperationStats{
-   total:table.active,ready:table.ready.len(),
-   stopped:table.stopped,..OperationStats::default()
+   stopped:self.stopped.load(Ordering::Acquire),..OperationStats::default()
   };
-  for slot in &table.slots{
-   if slot.buffer.is_none(){continue;}
-   match slot.phase{
-    Phase::Synchronous=>stats.synchronous+=1,
-    Phase::Prepared=>stats.prepared+=1,
-    Phase::Armed if slot.pending_completion.is_none()=>
-     stats.armed_waiting_kernel+=1,
-    Phase::Armed if slot.inspections!=0=>
-     stats.deferred_by_inspections+=1,
-    Phase::Armed=>{},
+  for s in self.shards.iter(){
+   let shard=lock(&s.0);
+   stats.ready+=shard.ready.len();
+   for slot in &shard.slots{
+    if slot.buffer.is_none(){continue;}
+    stats.total+=1;
+    match slot.phase{
+     Phase::Synchronous=>stats.synchronous+=1,
+     Phase::Prepared=>stats.prepared+=1,
+     Phase::Armed if slot.pending_completion.is_none()=>
+      stats.armed_waiting_kernel+=1,
+     Phase::Armed if slot.inspections!=0=>
+      stats.deferred_by_inspections+=1,
+     Phase::Armed=>{},
+    }
    }
   }
   stats
  }
- pub fn is_stopped(&self)->bool{lock(&self.table).stopped}
- pub fn active(&self)->usize{lock(&self.table).active}
+ #[inline]
+ pub fn is_stopped(&self)->bool{self.stopped.load(Ordering::Acquire)}
+ #[inline]
+ pub fn active(&self)->usize{self.active.load(Ordering::Acquire)}
 }
-/// Safety fallback if a buggy Host abandons the table before a final
-/// OS acknowledgement. Armed, unacknowledged kernel operations may still
-/// hold pointers into their buffers, so freeing those allocations or native
-/// CodeImage could create use-after-free. Intentionally leak ONLY those
-/// particular allocations (not acknowledged, prepared or sync slots).
-/// Production backends MUST still retain `Arc<OperationTable>` and drain OS
-/// completions normally; this is an emergency fail-closed fallback.
 impl Drop for OperationTable{
  fn drop(&mut self){
-  let table=self.table.get_mut().unwrap_or_else(|p|p.into_inner());
-  for slot in &mut table.slots{
-   if slot.phase==Phase::Armed&&slot.buffer.is_some()&&
-      slot.pending_completion.is_none(){
-    if let Some(buffer)=slot.buffer.take(){std::mem::forget(buffer);}
-    if let Some(pin)=slot.code_pin.take(){std::mem::forget(pin);}
+  for s in self.shards.iter_mut(){
+   let shard=s.0.get_mut().unwrap_or_else(|p|p.into_inner());
+   for slot in &mut shard.slots{
+    if slot.phase==Phase::Armed&&slot.buffer.is_some()&&
+       slot.pending_completion.is_none(){
+     if let Some(buffer)=slot.buffer.take(){std::mem::forget(buffer);}
+     if let Some(pin)=slot.code_pin.take(){std::mem::forget(pin);}
+    }
    }
   }
  }

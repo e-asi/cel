@@ -7,8 +7,11 @@ get_value<K, V>(list: Vec<{K, V}>, key: K, default_val: V): V ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]),
-        if k == key -> return v end,
+        {k, _} = list[i],
+        if k == key ->
+            {_, v} = clone(list[i]),
+            return v
+        end,
         i += 1
     },
     default_val.
@@ -18,8 +21,8 @@ lookup<K, V>(list: Vec<{K, V}>, key: K): Option<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]),
-        if k == key -> return Some({k, v}) end,
+        {k, _} = list[i],
+        if k == key -> return Some(clone(list[i])) end,
         i += 1
     },
     None.
@@ -30,8 +33,8 @@ lookup_all<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]),
-        if k == key -> vec:push(out, {k, v}) end,
+        {k, _} = list[i],
+        if k == key -> vec:push(out, clone(list[i])) end,
         i += 1
     },
     out.
@@ -42,19 +45,39 @@ get_all_values<K, V>(list: Vec<{K, V}>, key: K): Vec<V> ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]),
-        if k == key -> vec:push(out, v) end,
+        {k, _} = list[i],
+        if k == key ->
+            {_, v} = clone(list[i]),
+            vec:push(out, v)
+        end,
+        i += 1
+    },
+    out.
+
+/// O(N) 哈希键去重特化入口（由单态化器对所有合法 Map 键类型自动路由至此）。
+get_keys_hash<K, V>(list: Vec<{K, V}>): Vec<K> ->
+    n = len(list),
+    out: Vec<K> = vec:with_capacity(n),
+    seen: Map<K, bool> = maps:new(),
+    i: u64 = 0,
+    while i < n {
+        {k, _} = list[i],
+        if not maps:has(seen, k) ->
+            kc = clone(k),
+            maps:put(seen, clone(kc), true),
+            vec:push(out, kc)
+        end,
         i += 1
     },
     out.
 
 /// 返回去重后的所有键列表，对应 Erlang `proplists:get_keys/1`。
 get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
-    out: Vec<K> = vec:new(),
     n = len(list),
+    out: Vec<K> = vec:with_capacity(n),
     i: u64 = 0,
     while i < n {
-        {k, _} = clone(list[i]),
+        {k, _} = list[i],
         found = false,
         m = len(out),
         j: u64 = 0,
@@ -65,7 +88,7 @@ get_keys<K, V>(list: Vec<{K, V}>): Vec<K> ->
             end end,
             j += 1
         },
-        if not found -> vec:push(out, k) end,
+        if not found -> vec:push(out, clone(k)) end,
         i += 1
     },
     out.
@@ -75,7 +98,7 @@ is_defined<K, V>(list: Vec<{K, V}>, key: K): bool ->
     n = len(list),
     i: u64 = 0,
     while i < n {
-        {k, _} = clone(list[i]),
+        {k, _} = list[i],
         if k == key -> return true end,
         i += 1
     },
@@ -83,12 +106,12 @@ is_defined<K, V>(list: Vec<{K, V}>, key: K): bool ->
 
 /// 删除属性列表中所有匹配 `key` 的条目，对应 Erlang `proplists:delete/2`。
 delete<K, V>(list: Vec<{K, V}>, key: K): Vec<{K, V}> ->
-    out: Vec<{K, V}> = vec:new(),
     n = len(list),
+    out: Vec<{K, V}> = vec:with_capacity(n),
     i: u64 = 0,
     while i < n {
-        {k, v} = clone(list[i]),
-        if k != key -> vec:push(out, {k, v}) end,
+        {k, _} = list[i],
+        if k != key -> vec:push(out, clone(list[i])) end,
         i += 1
     },
     out.
@@ -100,8 +123,14 @@ get_value<K, V>(xs: Vec<{K, V}>, key: K): Option<V> ->
 /// 转换为 Map，重复键沿用属性表中第一次出现的值。
 to_map<K, V>(xs: Vec<{K, V}>): Map<K, V> ->
     out: Map<K, V> = maps:new(),
-    for entry in xs {
-        {key, value} = entry,
-        if not maps:has(out, key) -> maps:put(out, key, value) end
+    n = len(xs),
+    i: u64 = 0,
+    while i < n {
+        {key, _} = xs[i],
+        if not maps:has(out, key) ->
+            {k, v} = clone(xs[i]),
+            maps:put(out, k, v)
+        end,
+        i += 1
     },
     out.

@@ -64,19 +64,41 @@ impl FlatConstTable {
             (ValueShape::Float(super::FloatKind::F64), super::Value::Float(celc_mir::sum_layout::FloatValue::F64(bits))) => {
                 out.push(*bits);
             }
+            (ValueShape::Array(elem, len), super::Value::Array(values))
+                if super::is_inline_array(elem, *len) && values.len() == *len =>
+            {
+                for v in values {
+                    Self::encode_copy_value(elem, v, out)?;
+                }
+            }
             (ValueShape::Struct { fields, .. }, super::Value::Record(values)) if fields.len() == values.len() => {
                 for ((_, fshape), fval) in fields.iter().zip(values) {
                     Self::encode_copy_value(fshape, fval, out)?;
                 }
             }
             (ValueShape::Option(inner), super::Value::None) => {
-                let inner_w = ShapeLayout::of(inner)?.slots.len();
-                out.push(0);
-                out.resize(out.len() + inner_w, 0);
+                if super::has_u64_max_niche(inner) {
+                    return None;
+                }
+                if super::is_niche_bool_option_inner(inner) {
+                    out.push(2);
+                } else {
+                    let inner_w = ShapeLayout::of(inner)?.slots.len();
+                    out.push(0);
+                    out.resize(out.len() + inner_w, 0);
+                }
             }
             (ValueShape::Option(inner), super::Value::Some(payload)) => {
-                out.push(1);
-                Self::encode_copy_value(inner, payload, out)?;
+                if super::has_u64_max_niche(inner) {
+                    return None;
+                }
+                if super::is_niche_bool_option_inner(inner) {
+                    let super::Value::Bool(b) = payload.as_ref() else { return None; };
+                    out.push(u64::from(*b));
+                } else {
+                    out.push(1);
+                    Self::encode_copy_value(inner, payload, out)?;
+                }
             }
             (ValueShape::Result(ok, err), super::Value::Ok(payload)) => {
                 let total = ShapeLayout::of(shape)?.slots.len();
@@ -99,6 +121,9 @@ impl FlatConstTable {
                 }
             }
             (ValueShape::Enum { variants, .. }, super::Value::Variant { tag, payload }) => {
+                if super::has_indirect_enum_variant(shape) {
+                    return None;
+                }
                 let total = ShapeLayout::of(shape)?.slots.len();
                 let start = out.len();
                 out.push(u64::from(*tag));
@@ -280,6 +305,7 @@ enum FastTableOp {
     EtsMemberU64,
     EtsDeleteU64,
     EtsTab2List { term_shape_id: Option<u32> },
+    EtsSelectFilterPage { term_shape_id: Option<u32> },
     CacheGet,
     CachePut,
     CacheRemove,
@@ -362,6 +388,7 @@ impl FastTableOp {
             "std::ets::member_u64" => Self::EtsMemberU64,
             "std::ets::delete_u64" => Self::EtsDeleteU64,
             "std::ets::tab2list" => Self::EtsTab2List { term_shape_id: None },
+            "std::ets::select_filter_page" => Self::EtsSelectFilterPage { term_shape_id: None },
             "std::cache_table::get" => Self::CacheGet,
             "std::cache_table::put" => Self::CachePut,
             "std::cache_table::remove" => Self::CacheRemove,
@@ -451,6 +478,13 @@ pub(super) struct Call {
 
 // NIF argument and reply shapes are determined independently at each call site.
 pub(super) type Calls = Vec<Call>;
+
+#[inline]
+pub(super) fn calls_have_resumable_bridge(calls: &Calls) -> bool {
+    calls
+        .iter()
+        .any(|c| matches!(c.target, Target::ResumableBridge { .. }))
+}
 
 /// Derive exact pool requirements for an interned host call from its target kind
 /// and typed argument/result shapes (never blindly setting all 4 pools).
@@ -632,7 +666,7 @@ fn compute_inline_scalars(arguments: &[(ValueShape, Range<usize>)]) -> Option<(u
         [] => None,
         [(shape, range)] => {
             if let ValueShape::Struct { fields, .. } = shape {
-                if !super::is_heap_carrier(shape) && !fields.is_empty() && fields.len() <= 4 && range.len() == fields.len() {
+                if !super::is_heap_carrier(shape) && !super::is_json_shape(shape) && !fields.is_empty() && fields.len() <= 4 && range.len() == fields.len() {
                     let mut meta = (fields.len() as u32) | (1u32 << 3);
                     for (i, (_, fs)) in fields.iter().enumerate() {
                         let tag = inline_scalar_tag(fs)?;
@@ -695,7 +729,7 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
                     .iter()
                     .map(|(_, p)| match p {
                         None => Some(1u16),
-                        Some(ps) => u16::try_from(1 + ShapeLayout::of(ps)?.slots.len()).ok(),
+                        Some(ps) => u16::try_from(1 + super::enum_variant_inline_slots_in(variants, ps)?).ok(),
                     })
                     .collect::<Option<Vec<u16>>>()
                     .map(Vec::into_boxed_slice)
@@ -706,7 +740,7 @@ pub(super) fn intern(calls: &mut Calls, name: &str, function: &Function,
                     .iter()
                     .map(|(_, p)| match p {
                         None => Some(2u16),
-                        Some(ps) => u16::try_from(2 + ShapeLayout::of(ps)?.slots.len()).ok(),
+                        Some(ps) => u16::try_from(2 + super::enum_variant_inline_slots_in(variants, ps)?).ok(),
                     })
                     .collect::<Option<Vec<u16>>>()
                     .map(Vec::into_boxed_slice)
@@ -812,7 +846,7 @@ pub(super) fn bind_uct_term_shapes(
 ) {
     for call in calls.iter_mut() {
         match &mut call.target {
-            Target::Pattern { op, uct_term_shape_id } if op.operation_code() == 12 => {
+            Target::Pattern { op, uct_term_shape_id } if matches!(op.operation_code(), 11 | 12) => {
                 if let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() {
                     if super::host_heap::is_std_term_shape(ok_shape) {
                         *uct_term_shape_id = Some(super::host_heap::intern_shape_id(ops, ok_shape));
@@ -827,6 +861,20 @@ pub(super) fn bind_uct_term_shapes(
                     if let ValueShape::Vector(elem_shape) = ok_shape.as_ref() {
                         if super::host_heap::is_std_term_shape(elem_shape) {
                             *term_shape_id = Some(super::host_heap::intern_shape_id(ops, elem_shape));
+                        }
+                    }
+                }
+            }
+            Target::TablePoint {
+                fast: FastTableOp::EtsSelectFilterPage { term_shape_id },
+                ..
+            } => {
+                if let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() {
+                    if let ValueShape::Struct { fields, .. } = ok_shape.as_ref() {
+                        if let Some((_, ValueShape::Vector(elem_shape))) = fields.first() {
+                            if super::host_heap::is_std_term_shape(elem_shape) {
+                                *term_shape_id = Some(super::host_heap::intern_shape_id(ops, elem_shape));
+                            }
                         }
                     }
                 }
@@ -1400,586 +1448,65 @@ fn try_fast_uct_pattern(
     op_code: u8,
     uct_term_shape_id: Option<u32>,
 ) -> Option<Result<(), u8>> {
-    let max_bytes = celc_mir::codecs::max_codec_bytes();
-    if op_code == 10 {
-        // UctEncode: Term ([tag, w0, w1]) -> Result<Binary, String> ([0, bin_h])
-        if call.arguments.len() != 1 || call.arguments[0].1 != (0..3) || ctx.ret_slots.len() < 2 {
-            return None;
-        }
-        let tag = ctx.arg_slots[0];
-        let w0 = ctx.arg_slots[1];
-        let w1 = ctx.arg_slots[2];
-        let push_encoded = |ctx: &mut JitContext<'_>, view: super::binary::CowBinary, total_len: usize| -> Result<(), u8> {
-            if !super::map::check_mem(ctx, total_len) {
-                return Err(FAULT_MEMORY as u8);
-            }
-            let Some(bin_h) = super::binary::push_view(ctx, view) else {
-                return Err(FAULT_MEMORY as u8);
-            };
-            ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = bin_h;
-            ctx.slice_fuel -= 1 + (total_len as i64 >> 6);
-            if ctx.slice_fuel <= 0 {
-                let st = super::jit_safepoint(ctx);
-                if st != 0 {
-                    return Err(st);
-                }
-            }
-            Ok(())
-        };
-        let mut inline_buf = [0u8; super::binary::INLINE_BIN_CAP];
-        inline_buf[..4].copy_from_slice(b"UCT\x01");
-        let inline_len: Option<usize> = match tag {
-            0 => {
-                inline_buf[4] = 0;
-                Some(5)
-            }
-            1 => {
-                inline_buf[4] = 1;
-                inline_buf[5] = u8::from(w0 != 0);
-                Some(6)
-            }
-            2..=4 => {
-                inline_buf[4] = tag as u8;
-                inline_buf[5..13].copy_from_slice(&w0.to_le_bytes());
-                Some(13)
-            }
-            11 => {
-                let v = i8::try_from(w0 as i64).ok()?;
-                inline_buf[4] = 11;
-                inline_buf[5] = v as u8;
-                Some(6)
-            }
-            12 => {
-                let v = u8::try_from(w0).ok()?;
-                inline_buf[4] = 12;
-                inline_buf[5] = v;
-                Some(6)
-            }
-            13 => {
-                let v = i16::try_from(w0 as i64).ok()?;
-                inline_buf[4] = 13;
-                inline_buf[5..7].copy_from_slice(&v.to_le_bytes());
-                Some(7)
-            }
-            14 => {
-                let v = u16::try_from(w0).ok()?;
-                inline_buf[4] = 14;
-                inline_buf[5..7].copy_from_slice(&v.to_le_bytes());
-                Some(7)
-            }
-            15 => {
-                let v = i32::try_from(w0 as i64).ok()?;
-                inline_buf[4] = 15;
-                inline_buf[5..9].copy_from_slice(&v.to_le_bytes());
-                Some(9)
-            }
-            16 => {
-                let v = u32::try_from(w0).ok()?;
-                inline_buf[4] = 16;
-                inline_buf[5..9].copy_from_slice(&v.to_le_bytes());
-                Some(9)
-            }
-            17 | 18 => {
-                inline_buf[4] = tag as u8;
-                inline_buf[5..13].copy_from_slice(&w0.to_le_bytes());
-                inline_buf[13..21].copy_from_slice(&w1.to_le_bytes());
-                Some(21)
-            }
-            19 => {
-                inline_buf[4] = 19;
-                inline_buf[5..9].copy_from_slice(&(w0 as u32).to_le_bytes());
-                Some(9)
-            }
-            20 => {
-                let c = char::from_u32(u32::try_from(w0).ok()?)?;
-                inline_buf[4] = 20;
-                inline_buf[5..9].copy_from_slice(&u32::from(c).to_le_bytes());
-                Some(9)
-            }
-            _ => None,
-        };
-        if let Some(total_len) = inline_len {
-            if total_len > max_bytes {
+    match op_code {
+        10 => {
+            if call.arguments.len() != 1 || call.arguments[0].1 != (0..3) || ctx.ret_slots.len() < 2 {
                 return None;
             }
-            return Some(push_encoded(
+            super::term_arena::try_encode_uct_arena(
                 ctx,
-                super::binary::CowBinary::Inline {
-                    len: total_len as u8,
-                    buf: inline_buf,
-                },
-                total_len,
-            ));
+                [ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2]],
+            )
         }
-        if matches!(tag, 5..=7) {
-            let atom_val;
-            let payload: &[u8] = match tag {
-                5 => {
-                    atom_val = super::lookup_atom(w0)?;
-                    let b = atom_val.as_bytes();
-                    if b.len() > celc_mir::sum_layout::MAX_ATOM_BYTES {
-                        return None;
-                    }
-                    b
-                }
-                6 => super::text::resolve_str(ctx, w0)?.as_bytes(),
-                7 => ctx.binaries.get(w0 as usize)?.as_slice(),
-                _ => unreachable!(),
-            };
-            let plen = u32::try_from(payload.len()).ok()?;
-            let total_len = 9usize.checked_add(payload.len())?;
-            if total_len > max_bytes {
+        11 => {
+            if call.arguments.len() != 2
+                || call.arguments[0].1 != (0..1)
+                || call.arguments[1].1 != (1..2)
+                || ctx.ret_slots.len() < 4
+            {
                 return None;
             }
-            let view = if total_len <= super::binary::INLINE_BIN_CAP {
-                inline_buf[4] = tag as u8;
-                inline_buf[5..9].copy_from_slice(&plen.to_le_bytes());
-                inline_buf[9..total_len].copy_from_slice(payload);
-                super::binary::CowBinary::Inline {
-                    len: total_len as u8,
-                    buf: inline_buf,
-                }
-            } else if total_len <= 128 {
-                let mut stack = [0u8; 128];
-                stack[..4].copy_from_slice(b"UCT\x01");
-                stack[4] = tag as u8;
-                stack[5..9].copy_from_slice(&plen.to_le_bytes());
-                stack[9..total_len].copy_from_slice(payload);
-                let shared = celc_mir::sum_layout::SharedBytes::from_slice_pooled(&stack[..total_len]);
-                super::binary::CowBinary::from_owned_shared(shared)
-            } else {
-                let mut vec = Vec::with_capacity(total_len);
-                vec.extend_from_slice(b"UCT\x01");
-                vec.push(tag as u8);
-                vec.extend_from_slice(&plen.to_le_bytes());
-                vec.extend_from_slice(payload);
-                super::binary::CowBinary::from_vec(vec)
-            };
-            return Some(push_encoded(ctx, view, total_len));
+            let ts_id = uct_term_shape_id?;
+            super::term_arena::try_decode_uct_arena(
+                ctx,
+                ctx.arg_slots[0],
+                Some(ctx.arg_slots[1]),
+                ts_id,
+            )
         }
-        if matches!(tag, 8 | 9) {
-            super::host_heap::sync_host_cells_len(ctx);
-            let v_idx = w0 as usize;
-            let v = ctx.vecs.get(v_idx)?;
-            let vlen = ctx.vec_headers.get(v_idx).map_or(v.len(), |h| h.len as usize);
-            if v.elem_slots == 1 && vlen <= 64 && vlen <= v.data.readable_cap() {
-                let mut total_len = 9usize;
-                let mut items_buf = [[0u64; 3]; 64];
-                let mut items_len = 0usize;
-                let slice = &v.data.as_slice()[..vlen];
-                for &cell_slot in slice {
-                    let cw = super::host_heap::read_local_term(ctx, cell_slot)?;
-                    let ctag = cw[0];
-                    let elem_bytes = match ctag {
-                        0 => 1,
-                        1 | 11 | 12 => 2,
-                        13 | 14 => 3,
-                        15 | 16 | 19 => 5,
-                        20 => {
-                            let _ = char::from_u32(u32::try_from(cw[1]).ok()?)?;
-                            5
-                        }
-                        2..=4 => 9,
-                        17 | 18 => 17,
-                        5 => {
-                            let a = super::lookup_atom(cw[1])?;
-                            let bl = a.as_bytes().len();
-                            if bl > celc_mir::sum_layout::MAX_ATOM_BYTES {
-                                return None;
-                            }
-                            5 + bl
-                        }
-                        6 => 5 + super::text::resolve_str(ctx, cw[1])?.len(),
-                        7 => 5 + ctx.binaries.get(cw[1] as usize)?.len(),
-                        _ => return None,
-                    };
-                    total_len = total_len.checked_add(elem_bytes)?;
-                    if total_len > max_bytes {
-                        return None;
-                    }
-                    items_buf[items_len] = cw;
-                    items_len += 1;
-                }
-                let mut out = Vec::with_capacity(total_len);
-                out.extend_from_slice(b"UCT\x01");
-                out.push(tag as u8);
-                out.extend_from_slice(&(vlen as u32).to_le_bytes());
-                for &[ct, cw0, cw1] in &items_buf[..items_len] {
-                    out.push(ct as u8);
-                    match ct {
-                        0 => {}
-                        1 => out.push(u8::from(cw0 != 0)),
-                        2..=4 => out.extend_from_slice(&cw0.to_le_bytes()),
-                        5 => {
-                            let a = super::lookup_atom(cw0)?;
-                            let b = a.as_bytes();
-                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                            out.extend_from_slice(b);
-                        }
-                        6 => {
-                            let b = super::text::resolve_str(ctx, cw0)?.as_bytes();
-                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                            out.extend_from_slice(b);
-                        }
-                        7 => {
-                            let b = ctx.binaries.get(cw0 as usize)?.as_slice();
-                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                            out.extend_from_slice(b);
-                        }
-                        11 => out.push(i8::try_from(cw0 as i64).ok()? as u8),
-                        12 => out.push(u8::try_from(cw0).ok()?),
-                        13 => out.extend_from_slice(&i16::try_from(cw0 as i64).ok()?.to_le_bytes()),
-                        14 => out.extend_from_slice(&u16::try_from(cw0).ok()?.to_le_bytes()),
-                        15 => out.extend_from_slice(&i32::try_from(cw0 as i64).ok()?.to_le_bytes()),
-                        16 => out.extend_from_slice(&u32::try_from(cw0).ok()?.to_le_bytes()),
-                        17 | 18 => {
-                            out.extend_from_slice(&cw0.to_le_bytes());
-                            out.extend_from_slice(&cw1.to_le_bytes());
-                        }
-                        19 => out.extend_from_slice(&(cw0 as u32).to_le_bytes()),
-                        20 => out.extend_from_slice(&u32::from(char::from_u32(cw0 as u32)?).to_le_bytes()),
-                        _ => return None,
-                    }
-                }
-                return Some(push_encoded(ctx, super::binary::CowBinary::from_vec(out), total_len));
+        12 => {
+            if call.arguments.len() != 1 || call.arguments[0].1 != (0..1) || ctx.ret_slots.len() < 4 {
+                return None;
             }
+            let ts_id = uct_term_shape_id?;
+            super::term_arena::try_decode_uct_arena(ctx, ctx.arg_slots[0], None, ts_id)
         }
-        return None;
+        13 => {
+            if call.arguments.len() != 2
+                || call.arguments[0].1 != (0..3)
+                || call.arguments[1].1 != (3..6)
+                || ctx.ret_slots.is_empty()
+            {
+                return None;
+            }
+            super::term_arena::try_term_eq_arena(
+                ctx,
+                [ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2]],
+                [ctx.arg_slots[3], ctx.arg_slots[4], ctx.arg_slots[5]],
+            )
+        }
+        14 | 15 => {
+            if call.arguments.len() != 1 || call.arguments[0].1 != (0..3) || ctx.ret_slots.len() < 2 {
+                return None;
+            }
+            super::term_arena::try_iolist_arena(
+                ctx,
+                [ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2]],
+                op_code == 15,
+            )
+        }
+        _ => None,
     }
-
-    if op_code == 12 {
-        // UctDecodeDefault: Binary -> Result<Term, String> ([0, tag, w0, w1])
-        if call.arguments.len() != 1 || call.arguments[0].1 != (0..1) || ctx.ret_slots.len() < 4 {
-            return None;
-        }
-        let bin_idx = ctx.arg_slots[0] as usize;
-        let bin = ctx.binaries.get(bin_idx)?;
-        let raw = bin.as_slice();
-        let raw_len = raw.len();
-        if raw_len < 5 || raw_len > max_bytes || &raw[..4] != b"UCT\x01" {
-            return None;
-        }
-        let tag = raw[4];
-        let (t, w0, w1): (u64, u64, u64) = match tag {
-            0 if raw.len() == 5 => (0, 0, 0),
-            1 if raw.len() == 6 && raw[5] <= 1 => (1, u64::from(raw[5]), 0),
-            2..=4 if raw.len() == 13 => (
-                u64::from(tag),
-                u64::from_le_bytes(raw[5..13].try_into().unwrap()),
-                0,
-            ),
-            5 if raw.len() >= 9 => {
-                let n = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
-                if raw.len() != 9usize.checked_add(n)? {
-                    return None;
-                }
-                let name = match &raw[9..] {
-                    b"nil" => "nil",
-                    b"true" => "true",
-                    b"false" => "false",
-                    b"ok" => "ok",
-                    b"error" => "error",
-                    b"undefined" => "undefined",
-                    _ => return None,
-                };
-                let aid = celc_mir::atom::AtomId::try_intern(name).ok()?;
-                (5, aid.raw(), 0)
-            }
-            6 if raw.len() >= 9 => {
-                let n = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
-                if raw.len() != 9usize.checked_add(n)? {
-                    return None;
-                }
-                let s = std::str::from_utf8(&raw[9..]).ok()?;
-                let owned = s.to_owned();
-                if !super::map::check_mem(ctx, owned.capacity()) {
-                    return Some(Err(FAULT_MEMORY as u8));
-                }
-                let th = ctx.texts.len() as u64;
-                ctx.texts.push(owned);
-                (6, th, 0)
-            }
-            7 if raw.len() >= 9 => {
-                let n = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
-                if raw.len() != 9usize.checked_add(n)? {
-                    return None;
-                }
-                let sub = bin.slice_view(9, 9 + n)?;
-                if !super::map::check_mem(ctx, std::mem::size_of::<super::vec::VecHeader<u8>>()) {
-                    return Some(Err(FAULT_MEMORY as u8));
-                }
-                let Some(bh) = super::binary::push_view(ctx, sub) else {
-                    return Some(Err(FAULT_MEMORY as u8));
-                };
-                (7, bh, 0)
-            }
-            11 if raw.len() == 6 => (11, ((raw[5] as i8) as i64) as u64, 0),
-            12 if raw.len() == 6 => (12, u64::from(raw[5]), 0),
-            13 if raw.len() == 7 => (
-                13,
-                (i16::from_le_bytes([raw[5], raw[6]]) as i64) as u64,
-                0,
-            ),
-            14 if raw.len() == 7 => (14, u64::from(u16::from_le_bytes([raw[5], raw[6]])), 0),
-            15 if raw.len() == 9 => (
-                15,
-                (i32::from_le_bytes(raw[5..9].try_into().unwrap()) as i64) as u64,
-                0,
-            ),
-            16 if raw.len() == 9 => (
-                16,
-                u64::from(u32::from_le_bytes(raw[5..9].try_into().unwrap())),
-                0,
-            ),
-            17 | 18 if raw.len() == 21 => (
-                u64::from(tag),
-                u64::from_le_bytes(raw[5..13].try_into().unwrap()),
-                u64::from_le_bytes(raw[13..21].try_into().unwrap()),
-            ),
-            19 if raw.len() == 9 => (
-                19,
-                u64::from(u32::from_le_bytes(raw[5..9].try_into().unwrap())),
-                0,
-            ),
-            20 if raw.len() == 9 => {
-                let c = char::from_u32(u32::from_le_bytes(raw[5..9].try_into().unwrap()))?;
-                (20, u64::from(c as u32), 0)
-            }
-            8 | 9 if raw_len >= 9 => {
-                let count = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
-                if count > 64 {
-                    return None;
-                }
-                let term_shape_id = uct_term_shape_id?;
-                let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() else {
-                    return None;
-                };
-                let term_shape = ok_shape.as_ref();
-                let ValueShape::Enum { variants, .. } = term_shape else {
-                    return None;
-                };
-                let Some((_, Some(ValueShape::Vector(heap_term_shape)))) = variants.get(tag as usize) else {
-                    return None;
-                };
-                #[derive(Clone, Copy)]
-                enum ParsedElem {
-                    Words(u64, u64, u64),
-                    Str(usize, usize),
-                    Bin(usize, usize),
-                }
-                let mut parsed_buf = [ParsedElem::Words(0, 0, 0); 64];
-                let mut parsed_len = 0usize;
-                let mut cur = 9usize;
-                for _ in 0..count {
-                    if cur >= raw_len {
-                        return None;
-                    }
-                    let ct = raw[cur];
-                    cur += 1;
-                    let elem = match ct {
-                        0 => ParsedElem::Words(0, 0, 0),
-                        1 => {
-                            if cur >= raw_len || raw[cur] > 1 {
-                                return None;
-                            }
-                            let b = raw[cur];
-                            cur += 1;
-                            ParsedElem::Words(1, u64::from(b), 0)
-                        }
-                        2..=4 => {
-                            let end = cur.checked_add(8)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let v = u64::from_le_bytes(raw[cur..end].try_into().unwrap());
-                            cur = end;
-                            ParsedElem::Words(u64::from(ct), v, 0)
-                        }
-                        5 => {
-                            let hdr_end = cur.checked_add(4)?;
-                            if hdr_end > raw_len {
-                                return None;
-                            }
-                            let n = u32::from_le_bytes(raw[cur..hdr_end].try_into().unwrap()) as usize;
-                            let end = hdr_end.checked_add(n)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let name = match &raw[hdr_end..end] {
-                                b"nil" => "nil",
-                                b"true" => "true",
-                                b"false" => "false",
-                                b"ok" => "ok",
-                                b"error" => "error",
-                                b"undefined" => "undefined",
-                                _ => return None,
-                            };
-                            cur = end;
-                            let aid = celc_mir::atom::AtomId::try_intern(name).ok()?;
-                            ParsedElem::Words(5, aid.raw(), 0)
-                        }
-                        6 => {
-                            let hdr_end = cur.checked_add(4)?;
-                            if hdr_end > raw_len {
-                                return None;
-                            }
-                            let n = u32::from_le_bytes(raw[cur..hdr_end].try_into().unwrap()) as usize;
-                            let end = hdr_end.checked_add(n)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let _ = std::str::from_utf8(&raw[hdr_end..end]).ok()?;
-                            cur = end;
-                            ParsedElem::Str(hdr_end, end)
-                        }
-                        7 => {
-                            let hdr_end = cur.checked_add(4)?;
-                            if hdr_end > raw_len {
-                                return None;
-                            }
-                            let n = u32::from_le_bytes(raw[cur..hdr_end].try_into().unwrap()) as usize;
-                            let end = hdr_end.checked_add(n)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            cur = end;
-                            ParsedElem::Bin(hdr_end, end)
-                        }
-                        11 => {
-                            if cur >= raw_len {
-                                return None;
-                            }
-                            let v = ((raw[cur] as i8) as i64) as u64;
-                            cur += 1;
-                            ParsedElem::Words(11, v, 0)
-                        }
-                        12 => {
-                            if cur >= raw_len {
-                                return None;
-                            }
-                            let v = u64::from(raw[cur]);
-                            cur += 1;
-                            ParsedElem::Words(12, v, 0)
-                        }
-                        13 => {
-                            let end = cur.checked_add(2)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let v = (i16::from_le_bytes([raw[cur], raw[cur + 1]]) as i64) as u64;
-                            cur = end;
-                            ParsedElem::Words(13, v, 0)
-                        }
-                        14 => {
-                            let end = cur.checked_add(2)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let v = u64::from(u16::from_le_bytes([raw[cur], raw[cur + 1]]));
-                            cur = end;
-                            ParsedElem::Words(14, v, 0)
-                        }
-                        15 => {
-                            let end = cur.checked_add(4)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let v = (i32::from_le_bytes(raw[cur..end].try_into().unwrap()) as i64) as u64;
-                            cur = end;
-                            ParsedElem::Words(15, v, 0)
-                        }
-                        16 | 19 => {
-                            let end = cur.checked_add(4)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let v = u64::from(u32::from_le_bytes(raw[cur..end].try_into().unwrap()));
-                            cur = end;
-                            ParsedElem::Words(u64::from(ct), v, 0)
-                        }
-                        17 | 18 => {
-                            let end = cur.checked_add(16)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let lo = u64::from_le_bytes(raw[cur..cur + 8].try_into().unwrap());
-                            let hi = u64::from_le_bytes(raw[cur + 8..end].try_into().unwrap());
-                            cur = end;
-                            ParsedElem::Words(u64::from(ct), lo, hi)
-                        }
-                        20 => {
-                            let end = cur.checked_add(4)?;
-                            if end > raw_len {
-                                return None;
-                            }
-                            let c = char::from_u32(u32::from_le_bytes(raw[cur..end].try_into().unwrap()))?;
-                            cur = end;
-                            ParsedElem::Words(20, u64::from(c as u32), 0)
-                        }
-                        _ => return None,
-                    };
-                    parsed_buf[parsed_len] = elem;
-                    parsed_len += 1;
-                }
-                if cur != raw_len {
-                    return None;
-                }
-                let src_bin = bin.clone();
-                if !super::map::check_mem(ctx, raw_len.saturating_add(count * 40)) {
-                    return Some(Err(FAULT_MEMORY as u8));
-                }
-                let mut handles = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
-                for &elem in &parsed_buf[..parsed_len] {
-                    let words = match elem {
-                        ParsedElem::Words(et, ew0, ew1) => [et, ew0, ew1],
-                        ParsedElem::Str(s, e) => {
-                            let text_str = unsafe { std::str::from_utf8_unchecked(&src_bin.as_slice()[s..e]) }.to_owned();
-                            let th = ctx.texts.len() as u64;
-                            ctx.texts.push(text_str);
-                            [6, th, 0]
-                        }
-                        ParsedElem::Bin(s, e) => {
-                            let sub = src_bin.slice_view(s, e)?;
-                            let Some(bh) = super::binary::push_view(ctx, sub) else {
-                                return Some(Err(FAULT_MEMORY as u8));
-                            };
-                            [7, bh, 0]
-                        }
-                    };
-                    handles.push(super::host_heap::store_local_term(ctx, term_shape_id, words));
-                }
-                let elem_shape_id = super::register_runtime_clone_plan(ctx, heap_term_shape);
-                let max_len = celc_mir::sum_layout::max_container_items();
-                let vec_h = super::vec::push_vec(
-                    ctx,
-                    super::vec::JitVec {
-                        elem_slots: 1,
-                        elem_shape_id,
-                        max_len,
-                        capacity: count,
-                        data: super::vec::VecStorage::Owned(handles),
-                    },
-                );
-                (u64::from(tag), vec_h, 0)
-            }
-            _ => return None,
-        };
-        ctx.ret_slots[0] = 0;
-        ctx.ret_slots[1] = t;
-        ctx.ret_slots[2] = w0;
-        ctx.ret_slots[3] = w1;
-        ctx.slice_fuel -= 1 + (raw_len as i64 >> 6);
-        if ctx.slice_fuel <= 0 {
-            let st = super::jit_safepoint(ctx);
-            if st != 0 {
-                return Some(Err(st));
-            }
-        }
-        return Some(Ok(()));
-    }
-
-    None
 }
 
 #[inline]
@@ -2044,8 +1571,7 @@ fn finish_result_opt_small_bytes(
     match res {
         Ok(None) => {
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 0;
-            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[1] = u64::MAX;
         }
         Ok(Some(bytes)) => {
             let len = bytes.len();
@@ -2056,8 +1582,7 @@ fn finish_result_opt_small_bytes(
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 1;
-            ctx.ret_slots[2] = handle;
+            ctx.ret_slots[1] = handle;
         }
         Err(msg) => {
             if !super::map::check_mem(ctx, msg.capacity()) {
@@ -2065,7 +1590,6 @@ fn finish_result_opt_small_bytes(
             }
             ctx.ret_slots[0] = 1;
             ctx.ret_slots[1] = ctx.texts.len() as u64;
-            ctx.ret_slots[2] = 0;
             ctx.texts.push(msg);
         }
     }
@@ -2234,8 +1758,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             return Some(FAULT_MEMORY as u8);
                         };
                         ctx.ret_slots[0] = 0;
-                        ctx.ret_slots[1] = 1;
-                        ctx.ret_slots[2] = h;
+                        ctx.ret_slots[1] = h;
                         ctx.slice_fuel -= 2;
                         return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
                     }
@@ -2244,8 +1767,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                     None => {
                         drop(dict_ref);
                         ctx.ret_slots[0] = 0;
-                        ctx.ret_slots[1] = 0;
-                        ctx.ret_slots[2] = 0;
+                        ctx.ret_slots[1] = u64::MAX;
                         ctx.slice_fuel -= 2;
                         return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
                     }
@@ -2262,8 +1784,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                 };
                 drop(dict_ref);
                 ctx.ret_slots[0] = 0;
-                ctx.ret_slots[1] = 1;
-                ctx.ret_slots[2] = found_handle;
+                ctx.ret_slots[1] = found_handle;
                 ctx.slice_fuel -= 2;
                 return Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 });
             }
@@ -3041,19 +2562,17 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
             }
             let heap_elem_shape_id = super::register_runtime_clone_plan(ctx, heap_term_shape);
             let term_elem_shape_id = super::register_runtime_clone_plan(ctx, term_shape);
-            super::host_heap::reserve_local_terms(ctx, total_cells);
+            let _ = ctx.term_nodes.try_reserve(total_cells.saturating_mul(4)); ctx.sync_term_nodes_view();
             ctx.vecs.reserve(nrows + 1);
             ctx.vec_headers.reserve(nrows + 1);
             let Some(mut outer) = super::vec::try_alloc_words(ctx, nrows.checked_mul(3)?) else {
                 return Some(FAULT_MEMORY as u8);
             };
-            let meta = (u64::from(ts_id) << 32) | super::host_heap::META_LOCAL_TERM_LOW;
             let max_len = celc_mir::sum_layout::max_container_items()
                 .max(nrows)
                 .max(ncols);
             for row in &rows {
                 let Some(mut tuple_handles) = super::vec::try_alloc_words(ctx, ncols) else {
-                    super::host_heap::finish_local_terms_batch(ctx);
                     return Some(FAULT_MEMORY as u8);
                 };
                 for desc in &schema_cols {
@@ -3074,16 +2593,12 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             match kind {
                                 VarKind::String => {
                                     let Ok(s) = std::str::from_utf8(sb.as_slice()) else {
-                                        super::host_heap::finish_local_terms_batch(ctx);
                                         return None;
                                     };
-                                    let owned = s.to_owned();
-                                    if !super::map::check_mem(ctx, owned.capacity()) {
-                                        super::host_heap::finish_local_terms_batch(ctx);
+                                    if s.len() > 23 && !super::map::check_mem(ctx, s.len()) {
                                         return Some(FAULT_MEMORY as u8);
                                     }
-                                    let th = ctx.texts.len() as u64;
-                                    ctx.texts.push(owned);
+                                    let th = ctx.texts.push_str_slice(s);
                                     [6, th, 0]
                                 }
                                 VarKind::Binary | VarKind::Encoded => {
@@ -3091,11 +2606,9 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                     let extra = (if slice.len() > 23 { slice.len() } else { 0 })
                                         + size_of::<super::vec::VecHeader<u8>>();
                                     if !super::map::check_mem(ctx, extra) {
-                                        super::host_heap::finish_local_terms_batch(ctx);
                                         return Some(FAULT_MEMORY as u8);
                                     }
                                     let Some(bh) = super::binary::push_small_bytes(ctx, sb.clone()) else {
-                                        super::host_heap::finish_local_terms_batch(ctx);
                                         return Some(FAULT_MEMORY as u8);
                                     };
                                     [7, bh, 0]
@@ -3104,7 +2617,9 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             }
                         }
                     };
-                    let cell_h = super::host_heap::push_local_term_reserved(ctx, meta, words);
+                    let Some(cell_h) = super::term_arena::push_term_node(ctx, ts_id, words) else {
+                        return Some(FAULT_MEMORY as u8);
+                    };
                     tuple_handles.push(cell_h);
                 }
                 let row_vec_h = super::vec::push_vec(
@@ -3121,7 +2636,6 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                 outer.push(row_vec_h);
                 outer.push(0);
             }
-            super::host_heap::finish_local_terms_batch(ctx);
             let outer_vec_h = super::vec::push_vec(
                 ctx,
                 super::vec::JitVec {
@@ -3134,6 +2648,162 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
             );
             ctx.ret_slots[0] = 0;
             ctx.ret_slots[1] = outer_vec_h;
+            ctx.slice_fuel -= 2 + (nrows as i64);
+            Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
+        }
+        FastTableOp::EtsSelectFilterPage { term_shape_id } => {
+            use cel_table::ets::{ColSlot, ScalarKind, VarKind};
+            let ts_id = term_shape_id?;
+            let ValueShape::Result(ok_shape, _) = call.result.as_ref()? else {
+                return None;
+            };
+            let ValueShape::Struct { fields, .. } = ok_shape.as_ref() else {
+                return None;
+            };
+            let ValueShape::Vector(term_shape) = &fields.first()?.1 else {
+                return None;
+            };
+            let ValueShape::Enum { variants, .. } = term_shape.as_ref() else {
+                return None;
+            };
+            let (_, Some(ValueShape::Vector(heap_term_shape))) = variants.get(9)? else {
+                return None;
+            };
+            let (owner, reg) = ctx.table_registry?;
+            let id = ctx.arg_slots[0];
+            let filter_spec = super::text::resolve_str(ctx, ctx.arg_slots[1])?.to_owned();
+            let limit = usize::try_from(ctx.arg_slots[2]).unwrap_or(usize::MAX);
+            let cursor = ctx.arg_slots[3];
+            let slot = get_or_cache_table_slot(&mut ctx.cached_table, reg, id)?;
+            let crate::concurrent::Resource::Table(entry) = slot.value() else {
+                return None;
+            };
+            let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+            if !entry.check_access_fast(owner, creator, false) {
+                return None;
+            }
+            let page_res = entry.ets_select_page(&filter_spec, limit, cursor)?;
+            let (schema, page) = match page_res {
+                Ok(pair) => pair,
+                Err(_) => return None,
+            };
+            if schema
+                .cols
+                .iter()
+                .any(|c| matches!(c.slot, ColSlot::Var { kind: VarKind::Term, .. }))
+            {
+                return None;
+            }
+            let schema_cols = schema.cols.clone();
+            let rows = page.rows;
+            let nrows = rows.len();
+            let ncols = schema_cols.len();
+            let total_cells = nrows.checked_mul(ncols)?;
+            let base_bytes = nrows
+                .saturating_mul(ncols.saturating_mul(32).saturating_add(48))
+                .saturating_add(32);
+            if !super::map::check_mem(ctx, base_bytes) {
+                return Some(FAULT_MEMORY as u8);
+            }
+            let heap_elem_shape_id = super::register_runtime_clone_plan(ctx, heap_term_shape);
+            let term_elem_shape_id = super::register_runtime_clone_plan(ctx, term_shape);
+            let _ = ctx.term_nodes.try_reserve(total_cells.saturating_mul(4)); ctx.sync_term_nodes_view();
+            ctx.vecs.reserve(nrows + 1);
+            ctx.vec_headers.reserve(nrows + 1);
+            let Some(mut outer) = super::vec::try_alloc_words(ctx, nrows.checked_mul(3)?) else {
+                return Some(FAULT_MEMORY as u8);
+            };
+            let max_len = celc_mir::sum_layout::max_container_items()
+                .max(nrows)
+                .max(ncols);
+            for row in &rows {
+                let Some(mut tuple_handles) = super::vec::try_alloc_words(ctx, ncols) else {
+                    return Some(FAULT_MEMORY as u8);
+                };
+                for desc in &schema_cols {
+                    let words = match desc.slot {
+                        ColSlot::Fixed { slot: fslot, kind } => {
+                            let w = row.fixed_at(fslot as usize);
+                            match kind {
+                                ScalarKind::U64 => [3, w, 0],
+                                ScalarKind::I64 => [2, w, 0],
+                                ScalarKind::F64 => [4, w, 0],
+                                ScalarKind::Bool => [1, u64::from(w != 0), 0],
+                                ScalarKind::Atom => [5, w, 0],
+                                ScalarKind::Char => [20, w, 0],
+                            }
+                        }
+                        ColSlot::Var { slot: vslot, kind } => {
+                            let sb = row.var_at(vslot as usize);
+                            match kind {
+                                VarKind::String => {
+                                    let Ok(s) = std::str::from_utf8(sb.as_slice()) else {
+                                        return None;
+                                    };
+                                    if s.len() > 23 && !super::map::check_mem(ctx, s.len()) {
+                                        return Some(FAULT_MEMORY as u8);
+                                    }
+                                    let th = ctx.texts.push_str_slice(s);
+                                    [6, th, 0]
+                                }
+                                VarKind::Binary | VarKind::Encoded => {
+                                    let slice = sb.as_slice();
+                                    let extra = (if slice.len() > 23 { slice.len() } else { 0 })
+                                        + size_of::<super::vec::VecHeader<u8>>();
+                                    if !super::map::check_mem(ctx, extra) {
+                                        return Some(FAULT_MEMORY as u8);
+                                    }
+                                    let Some(bh) = super::binary::push_small_bytes(ctx, sb.clone()) else {
+                                        return Some(FAULT_MEMORY as u8);
+                                    };
+                                    [7, bh, 0]
+                                }
+                                VarKind::Term => unreachable!(),
+                            }
+                        }
+                    };
+                    let Some(cell_h) = super::term_arena::push_term_node(ctx, ts_id, words) else {
+                        return Some(FAULT_MEMORY as u8);
+                    };
+                    tuple_handles.push(cell_h);
+                }
+                let row_vec_h = super::vec::push_vec(
+                    ctx,
+                    super::vec::JitVec {
+                        elem_slots: 1,
+                        elem_shape_id: heap_elem_shape_id,
+                        max_len,
+                        capacity: ncols,
+                        data: super::vec::VecStorage::Owned(tuple_handles),
+                    },
+                );
+                outer.push(9);
+                outer.push(row_vec_h);
+                outer.push(0);
+            }
+            let outer_vec_h = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 3,
+                    elem_shape_id: term_elem_shape_id,
+                    max_len,
+                    capacity: nrows,
+                    data: super::vec::VecStorage::Owned(outer),
+                },
+            );
+            // Result< { Vec<Term>, Option<u64> }, String > -> [0, outer_vec_h, cont_tag, cont_val]
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = outer_vec_h;
+            match page.continuation {
+                Some(next_c) => {
+                    ctx.ret_slots[2] = 1;
+                    ctx.ret_slots[3] = next_c;
+                }
+                None => {
+                    ctx.ret_slots[2] = 0;
+                    ctx.ret_slots[3] = 0;
+                }
+            }
             ctx.slice_fuel -= 2 + (nrows as i64);
             Some(if ctx.slice_fuel <= 0 { super::jit_safepoint(ctx) } else { 0 })
         }
@@ -3782,11 +3452,14 @@ fn finish_tcp_read_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoR
         super::fiber::FiberIoReply::DirectReadBytes(bytes) => {
             finish_result_shared_bytes(ctx, Ok(bytes), reuse_slot)
         }
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectBytesRes(res) => {
+            finish_result_shared_bytes(ctx, res, reuse_slot)
+        }
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Bytes(bytes) => finish_result_shared_bytes(ctx, Ok(bytes), reuse_slot),
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_shared_bytes(ctx, Err(msg), reuse_slot),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -3796,11 +3469,12 @@ fn finish_tcp_read_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoR
 
 fn finish_tcp_write_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoReply) -> u8 {
     match reply {
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectU64(res) => finish_result_u64(ctx, res),
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::U64(n) => finish_result_u64(ctx, Ok(n)),
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_u64(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -3893,11 +3567,12 @@ fn finish_result_bool(ctx: &mut JitContext<'_>, res: Result<bool, String>) -> u8
 
 fn finish_tcp_bool_reply(ctx: &mut JitContext<'_>, reply: super::fiber::FiberIoReply) -> u8 {
     match reply {
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectBool(res) => finish_result_bool(ctx, res),
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Bool(b) => finish_result_bool(ctx, Ok(b)),
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_bool(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -4035,8 +3710,7 @@ fn finish_result_opt_shared_bytes(
     match res {
         Ok(None) => {
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 0;
-            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[1] = u64::MAX;
             0
         }
         Ok(Some(bytes)) => {
@@ -4049,8 +3723,7 @@ fn finish_result_opt_shared_bytes(
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 1;
-            ctx.ret_slots[2] = handle;
+            ctx.ret_slots[1] = handle;
             0
         }
         Err(msg) => {
@@ -4059,7 +3732,6 @@ fn finish_result_opt_shared_bytes(
             }
             ctx.ret_slots[0] = 1;
             ctx.ret_slots[1] = ctx.texts.len() as u64;
-            ctx.ret_slots[2] = 0;
             ctx.texts.push(msg);
             0
         }
@@ -4071,7 +3743,8 @@ fn finish_store_opt_bytes_reply(
     reply: super::fiber::FiberIoReply,
 ) -> u8 {
     match reply {
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectOptBytes(res) => finish_result_opt_shared_bytes(ctx, res),
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::None => finish_result_opt_shared_bytes(ctx, Ok(None)),
             super::Value::Some(b) => match crate::unbox_value(b) {
                 super::Value::Bytes(bytes) => finish_result_opt_shared_bytes(ctx, Ok(Some(bytes))),
@@ -4079,7 +3752,7 @@ fn finish_store_opt_bytes_reply(
             },
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_opt_shared_bytes(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -4137,7 +3810,8 @@ fn finish_dns_resolve_reply(
     reply: super::fiber::FiberIoReply,
 ) -> u8 {
     match reply {
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectVecStrings(res) => finish_result_vec_strings(ctx, res),
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Vector { elements, .. } => {
                 let mut out = Vec::with_capacity(elements.len());
                 for elem in elements.iter() {
@@ -4150,7 +3824,7 @@ fn finish_dns_resolve_reply(
             }
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_vec_strings(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -4159,7 +3833,7 @@ fn finish_dns_resolve_reply(
 }
 
 fn finish_result_single_str(ctx: &mut JitContext<'_>, s: &str) -> u8 {
-    let th = if !ctx.texts.is_empty() && ctx.texts[ctx.texts.len() - 1].as_str() == s {
+    let th = if !ctx.texts.is_empty() && &ctx.texts[ctx.texts.len() - 1] == s {
         ctx.texts.clone_slot(ctx.texts.len() - 1).unwrap_or_else(|| {
             let id = ctx.texts.len() as u64;
             ctx.texts.push(s.to_owned());
@@ -4486,7 +4160,8 @@ fn finish_udp_recv_reply(
     reply: super::fiber::FiberIoReply,
 ) -> u8 {
     match reply {
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectUdpPacket(res) => finish_result_udp_recv(ctx, res),
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Record(mut fields) if fields.len() == 3 => {
                 let bytes = match fields.pop() {
                     Some(super::Value::Bytes(b)) => b,
@@ -4504,7 +4179,7 @@ fn finish_udp_recv_reply(
             }
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_udp_recv(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -4678,7 +4353,8 @@ fn finish_ws_recv_reply(
     reply: super::fiber::FiberIoReply,
 ) -> u8 {
     match reply {
-        super::fiber::FiberIoReply::Value(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::DirectVecBytes(res) => finish_result_vec_binaries(ctx, res),
+        super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Vector { elements, .. } => {
                 let mut out = Vec::with_capacity(elements.len());
                 for elem in elements.iter() {
@@ -4691,7 +4367,7 @@ fn finish_ws_recv_reply(
             }
             _ => FAULT_INVALID_VALUE as u8,
         },
-        super::fiber::FiberIoReply::Value(super::Value::Err(inner)) => match crate::unbox_value(inner) {
+        super::fiber::FiberIoReply::HostPayload(super::Value::Err(inner)) => match crate::unbox_value(inner) {
             super::Value::Text(msg) => finish_result_vec_binaries(ctx, Err(msg)),
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -5080,14 +4756,15 @@ fn try_fast_direct_proc_words(
                     ctx.ret_slots[..n].copy_from_slice(&words[..n]);
                     0
                 }
-                Ok(super::fiber::FiberIoReply::Value(val)) => {
-                    let Some(shape) = call.result.as_ref() else {
-                        return Some(FAULT_INVALID_VALUE as u8);
-                    };
-                    finish_generic_value_reply(ctx, shape, val)
+                Ok(reply) => {
+                    if matches!(reply, super::fiber::FiberIoReply::None) && call.result.is_none() {
+                        0
+                    } else if let (Some(shape), Some(val)) = (call.result.as_ref(), reply.into_fallback_value()) {
+                        finish_generic_value_reply(ctx, shape, val)
+                    } else {
+                        FAULT_INVALID_VALUE as u8
+                    }
                 }
-                Ok(super::fiber::FiberIoReply::None) if call.result.is_none() => 0,
-                Ok(_) => FAULT_INVALID_VALUE as u8,
                 Err(code) => code,
             };
             Some(status)
@@ -5185,7 +4862,7 @@ fn fast_direct_proc_value_fallback(
                     ctx.ret_slots[..n].copy_from_slice(&words[..n]);
                     0
                 }
-                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                Ok(super::fiber::FiberIoReply::HostPayload(val)) => {
                     let Some(shape) = call.result.as_ref() else {
                         return FAULT_INVALID_VALUE as u8;
                     };
@@ -5219,7 +4896,7 @@ fn fast_direct_proc_value_fallback(
                     ctx.ret_slots[..n].copy_from_slice(&words[..n]);
                     0
                 }
-                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                Ok(super::fiber::FiberIoReply::HostPayload(val)) => {
                     let Some(shape) = call.result.as_ref() else {
                         return FAULT_INVALID_VALUE as u8;
                     };
@@ -5292,7 +4969,7 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
                 ctx,
                 super::fiber::FiberYieldKind::AwaitDirectTcp { ticket, is_read: true },
             ) {
-                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                Ok(super::fiber::FiberIoReply::HostPayload(val)) => {
                     finish_generic_value_reply(ctx, result_shape_ref, val)
                 }
                 Ok(_) => FAULT_INVALID_VALUE as u8,
@@ -5315,7 +4992,7 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
                     partial_write: None,
                 },
             ) {
-                Ok(super::fiber::FiberIoReply::Value(val)) => {
+                Ok(super::fiber::FiberIoReply::HostPayload(val)) => {
                     finish_generic_value_reply(ctx, result_shape_ref, val)
                 }
                 Ok(_) => FAULT_INVALID_VALUE as u8,
@@ -5676,6 +5353,7 @@ fn write_closed_handle_err(ctx: &mut JitContext) -> u8 {
     write_err_unmetered(ctx, "closed, foreign or incorrect shared resource handle".into())
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn write_result_unit_unmetered(ctx: &mut JitContext, res: Result<(), String>) -> u8 {
     match res {
@@ -5707,8 +5385,7 @@ fn write_result_opt_small_bytes_unmetered(
     match res {
         Ok(None) => {
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 0;
-            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[1] = u64::MAX;
             0
         }
         Ok(Some(bytes)) => {
@@ -5720,8 +5397,7 @@ fn write_result_opt_small_bytes_unmetered(
                 return FAULT_MEMORY as u8;
             };
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 1;
-            ctx.ret_slots[2] = handle;
+            ctx.ret_slots[1] = handle;
             0
         }
         Err(msg) => write_err_unmetered(ctx, msg),
@@ -5824,7 +5500,14 @@ fn jit_pdict_put_slow(raw: *mut JitContext, key: &[u8], val: &[u8], discard_ok: 
             r.map(|_| ())
         };
         let ctx = unsafe { &mut *raw };
-        return write_result_unit_unmetered(ctx, res);
+        return match res {
+            Ok(()) => {
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = u64::MAX;
+                0
+            }
+            Err(msg) => write_err_unmetered(ctx, msg),
+        };
     }
     let res = {
         let ctx_ro = unsafe { &*raw };
@@ -5866,6 +5549,7 @@ pub(super) extern "C" fn jit_pdict_put_bytes(
             ctx.set_pdict_fast(guard.as_deref_mut());
             drop(guard);
             ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = u64::MAX;
             return 0;
         }
     }
@@ -5887,7 +5571,14 @@ fn jit_pdict_erase_slow(raw: *mut JitContext, key: &[u8], discard_ok: u8) -> u8 
             r.map(|_| ())
         };
         let ctx = unsafe { &mut *raw };
-        return write_result_unit_unmetered(ctx, res);
+        return match res {
+            Ok(()) => {
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = u64::MAX;
+                0
+            }
+            Err(msg) => write_err_unmetered(ctx, msg),
+        };
     }
     let res = {
         let ctx_ro = unsafe { &*raw };
@@ -5926,6 +5617,7 @@ pub(super) extern "C" fn jit_pdict_erase_bytes(
             ctx.set_pdict_fast(guard.as_deref_mut());
             drop(guard);
             ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = u64::MAX;
             return 0;
         }
     }
@@ -6407,14 +6099,14 @@ fn write_result_opt_u64_unmetered(
     match res {
         Ok(None) => {
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[1] = u64::MAX;
             ctx.ret_slots[2] = 0;
             ctx.ret_slots[3] = 0;
             0
         }
         Ok(Some((len, val))) => {
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[1] = 0;
             ctx.ret_slots[2] = val;
             ctx.ret_slots[3] = len;
             0
@@ -6475,11 +6167,11 @@ pub(super) extern "C" fn jit_pdict_get_u64_bytes(
         let ctx = unsafe { &mut *raw };
         ctx.ret_slots[0] = 0;
         if let Some((len, val)) = found {
-            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[1] = 0;
             ctx.ret_slots[2] = val;
             ctx.ret_slots[3] = len;
         } else {
-            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[1] = u64::MAX;
             ctx.ret_slots[2] = 0;
             ctx.ret_slots[3] = 0;
         }
@@ -6501,7 +6193,7 @@ pub(super) extern "C" fn jit_pdict_get_k8_u64(
                 let val = if little != 0 { u64::from_le(v_ne) } else { u64::from_be(v_ne) };
                 let ctx = unsafe { &mut *raw };
                 ctx.ret_slots[0] = 0;
-                ctx.ret_slots[1] = 1;
+                ctx.ret_slots[1] = 0;
                 ctx.ret_slots[2] = val;
                 ctx.ret_slots[3] = 8;
                 return 0;
@@ -6519,7 +6211,7 @@ pub(super) extern "C" fn jit_pdict_get_k8_u64(
                     drop(dict_ref);
                     let ctx = unsafe { &mut *raw };
                     ctx.ret_slots[0] = 0;
-                    ctx.ret_slots[1] = 1;
+                    ctx.ret_slots[1] = 0;
                     ctx.ret_slots[2] = val;
                     ctx.ret_slots[3] = len;
                     return 0;
@@ -6529,7 +6221,7 @@ pub(super) extern "C" fn jit_pdict_get_k8_u64(
         drop(dict_ref);
         let ctx = unsafe { &mut *raw };
         ctx.ret_slots[0] = 0;
-        ctx.ret_slots[1] = 0;
+        ctx.ret_slots[1] = u64::MAX;
         ctx.ret_slots[2] = 0;
         ctx.ret_slots[3] = 0;
         return 0;
@@ -6549,6 +6241,7 @@ pub(super) extern "C" fn jit_pdict_put_k8_v8_discard(
         ctx.set_pdict_fast(guard.as_deref_mut());
         drop(guard);
         ctx.ret_slots[0] = 0;
+        ctx.ret_slots[1] = u64::MAX;
         return 0;
     }
     jit_pdict_put_slow(raw, &k_ne.to_ne_bytes(), &v_ne.to_ne_bytes(), 1)
@@ -6565,9 +6258,27 @@ pub(super) extern "C" fn jit_pdict_erase_k8_discard(
         ctx.set_pdict_fast(guard.as_deref_mut());
         drop(guard);
         ctx.ret_slots[0] = 0;
+        ctx.ret_slots[1] = u64::MAX;
         return 0;
     }
     jit_pdict_erase_slow(raw, &k_ne.to_ne_bytes(), 1)
+}
+
+#[inline(always)]
+fn write_result_opt_handle_unmetered(ctx: &mut JitContext, res: Result<Option<u64>, String>) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = u64::MAX;
+            0
+        }
+        Ok(Some(v)) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = v;
+            0
+        }
+        Err(msg) => write_err_unmetered(ctx, msg),
+    }
 }
 
 #[cold]
@@ -6584,7 +6295,7 @@ fn jit_table_get_len_host_slow(
     let Some(r) = host.table_get_raw(ordered, id, key) else {
         return FAULT_HOST_CALL as u8;
     };
-    write_result_opt_scalar_unmetered(ctx, r.map(|opt| opt.map(|b| b.len() as u64)))
+    write_result_opt_handle_unmetered(ctx, r.map(|opt| opt.map(|b| b.len() as u64)))
 }
 
 pub(super) extern "C" fn jit_table_get_len_bytes(
@@ -6616,7 +6327,7 @@ pub(super) extern "C" fn jit_table_get_len_bytes(
         };
         crate::concurrent::Registry::table_get_len_on_slot(slot, owner, ordered, key)
     };
-    write_result_opt_scalar_unmetered(ctx, res)
+    write_result_opt_handle_unmetered(ctx, res)
 }
 
 #[cold]
@@ -7228,6 +6939,29 @@ pub(super) extern "C" fn jit_pterm_get_bytes(
     write_result_opt_small_bytes_unmetered(ctx, Ok(found))
 }
 
+pub(super) extern "C" fn jit_pterm_get_len_bytes(
+    raw: *mut JitContext,
+    kptr: *const u8,
+    klen: usize,
+) -> u8 {
+    let Some(key) = (unsafe { raw_bytes(kptr, klen) }) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    let found = {
+        let ctx_ro = unsafe { &*raw };
+        let Some(reg) = ctx_ro
+            .table_registry
+            .map(|(_, r)| r)
+            .or_else(|| ctx_ro.table_point_host.and_then(|h| h.atomic_registry()))
+        else {
+            return FAULT_HOST_CALL as u8;
+        };
+        reg.pterm_get_len(key)
+    };
+    let ctx = unsafe { &mut *raw };
+    write_result_opt_handle_unmetered(ctx, Ok(found))
+}
+
 pub(super) extern "C" fn jit_pterm_get_u64_bytes(
     raw: *mut JitContext,
     kptr: *const u8,
@@ -7251,11 +6985,11 @@ pub(super) extern "C" fn jit_pterm_get_u64_bytes(
     let ctx = unsafe { &mut *raw };
     ctx.ret_slots[0] = 0;
     if let Some((len, val)) = found {
-        ctx.ret_slots[1] = 1;
+        ctx.ret_slots[1] = 0;
         ctx.ret_slots[2] = val;
         ctx.ret_slots[3] = len;
     } else {
-        ctx.ret_slots[1] = 0;
+        ctx.ret_slots[1] = u64::MAX;
         ctx.ret_slots[2] = 0;
         ctx.ret_slots[3] = 0;
     }

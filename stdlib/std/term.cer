@@ -1,7 +1,7 @@
 //! 动态纯数据模块，可在容器中混放数值、字符、atom、字符串、Binary 和嵌套 Term。
 //! [UCT v1 二进制格式](../language/Term二进制格式.md)
 module term.
-export [Term, nil/0, bool/1, int/1, uint/1, float/1, atom/1, str/1, bin/1, empty_list/0, empty_tuple/0, empty_map/0, box_term/1, unbox_term/1, push/2, tuple_push/2, at/2, size/1, put/3, get/2, tag/1, is_nil/1, as_bool/1, as_int/1, as_uint/1, as_float/1, as_atom/1, as_str/1, as_bin/1, term_to_binary/1, binary_to_term/1, binary_to_term_with_atoms/2, i8/1, as_i8/1, u8/1, as_u8/1, i16/1, as_i16/1, u16/1, as_u16/1, i32/1, as_i32/1, u32/1, as_u32/1, i128/1, as_i128/1, u128/1, as_u128/1, f32/1, as_f32/1, char/1, as_char/1, tuple_to_list/1, list_to_tuple/1, atom_to_binary/1, binary_to_existing_atom/1, iolist_size/1, iolist_to_binary/1].
+export [Term, nil/0, bool/1, int/1, uint/1, float/1, atom/1, str/1, bin/1, empty_list/0, empty_tuple/0, empty_map/0, box_term/1, unbox_term/1, push/2, tuple_push/2, at/2, size/1, put/3, get/2, tag/1, is_nil/1, as_bool/1, as_int/1, as_uint/1, as_float/1, as_atom/1, as_str/1, as_bin/1, term_to_binary/1, binary_to_term/1, binary_to_term_with_atoms/2, i8/1, as_i8/1, u8/1, as_u8/1, i16/1, as_i16/1, u16/1, as_u16/1, i32/1, as_i32/1, u32/1, as_u32/1, i128/1, as_i128/1, u128/1, as_u128/1, f32/1, as_f32/1, char/1, as_char/1, tuple_to_list/1, list_to_tuple/1, atom_to_binary/1, binary_to_existing_atom/1, iolist_size/1, iolist_to_binary/1, eq/2].
 
 /// 通用动态值枚举，递归容器通过 `Heap<Term>` 托管存储。
 enum Term {
@@ -288,84 +288,9 @@ char(value: char): Term -> Term::Char(value).
 as_char(term: Term): Option<char> ->
     case term of Term::Char(value) -> Some(value); _ -> None end.
 
-type BaseToken = {u64, u64, i64, f64, atom, String, Binary}.
-type NarrowToken = {u64, i8, u8, i16, u16, i32, u32}.
-type WideToken = {u64, i128, u128, f32, char}.
-type WireToken = Result<BaseToken, Result<NarrowToken, WideToken>>.
-
-base_token(fields: BaseToken): WireToken -> Ok(fields).
-narrow_token(fields: NarrowToken): WireToken -> Err(Ok(fields)).
-wide_token(fields: WideToken): WireToken -> Err(Err(fields)).
-
-token(tag: u64, n: u64): WireToken -> base_token({tag, n, 0, 0.0, 'nil', "", <<>>}).
-
-enum WireNode { Scalar(WireToken), Container(Term) }
-
-split_term(value: Term): WireNode ->
-    case value of
-        Term::Nil -> WireNode::Scalar(token(0, 0));
-        Term::Bool(v) -> WireNode::Scalar(token(1, if v -> 1; _ -> 0 end));
-        Term::Int(v) -> WireNode::Scalar(base_token({2, 0, v, 0.0, 'nil', "", <<>>}));
-        Term::UInt(v) -> WireNode::Scalar(token(3, v));
-        Term::Float(v) -> WireNode::Scalar(base_token({4, 0, 0, v, 'nil', "", <<>>}));
-        Term::Atom(v) -> WireNode::Scalar(base_token({5, 0, 0, 0.0, v, "", <<>>}));
-        Term::Str(v) -> WireNode::Scalar(base_token({6, 0, 0, 0.0, 'nil', v, <<>>}));
-        Term::Bin(v) -> WireNode::Scalar(base_token({7, 0, 0, 0.0, 'nil', "", v}));
-        Term::I8(v) -> WireNode::Scalar(narrow_token({11, v, 0, 0, 0, 0, 0}));
-        Term::U8(v) -> WireNode::Scalar(narrow_token({12, 0, v, 0, 0, 0, 0}));
-        Term::I16(v) -> WireNode::Scalar(narrow_token({13, 0, 0, v, 0, 0, 0}));
-        Term::U16(v) -> WireNode::Scalar(narrow_token({14, 0, 0, 0, v, 0, 0}));
-        Term::I32(v) -> WireNode::Scalar(narrow_token({15, 0, 0, 0, 0, v, 0}));
-        Term::U32(v) -> WireNode::Scalar(narrow_token({16, 0, 0, 0, 0, 0, v}));
-        Term::I128(v) -> WireNode::Scalar(wide_token({17, v, 0, 0.0, c'\0'}));
-        Term::U128(v) -> WireNode::Scalar(wide_token({18, 0, v, 0.0, c'\0'}));
-        Term::F32(v) -> WireNode::Scalar(wide_token({19, 0, 0, v, c'\0'}));
-        Term::Char(v) -> WireNode::Scalar(wide_token({20, 0, 0, 0.0, v}));
-        Term::List(items) -> WireNode::Container(Term::List(items));
-        Term::Tuple(items) -> WireNode::Container(Term::Tuple(items));
-        Term::Map(entries) -> WireNode::Container(Term::Map(entries))
-    end.
-
-// A growing prefix stays in the caller. Only a container starts another subtree.
-flatten_container(term: Term): Result<Vec<WireToken>, String> ->
-    case term of
-        Term::List(items) -> flatten_sequence(8, items);
-        Term::Tuple(items) -> flatten_sequence(9, items);
-        Term::Map(entries) -> {
-            tokens: Vec<WireToken> = vec:new(),
-            vec:push(tokens, token(10, len(entries))),
-            pairs: Vec<{atom, Heap<Term>}> = [{key, child} || key := child <- entries],
-            for pair in pairs {
-                {key, boxed} = pair,
-                vec:push(tokens, base_token({5, 0, 0, 0.0, key, "", <<>>})),
-                item: Term = heap_unbox(boxed)?,
-                case split_term(item) of
-                    WireNode::Scalar(t) -> vec:push(tokens, t);
-                    WireNode::Container(container) -> {
-                        sub = flatten_container(container)?,
-                        vec_extend(tokens, sub)
-                    }
-                end
-            },
-            Ok(tokens)
-        };
-        _ -> Err("expected Term container")
-    end.
-
-flatten_sequence(kind: u64, items: Vec<Heap<Term>>): Result<Vec<WireToken>, String> ->
-    tokens: Vec<WireToken> = vec:new(),
-    vec:push(tokens, token(kind, len(items))),
-    for child in items {
-        item: Term = heap_unbox(child)?,
-        case split_term(item) of
-            WireNode::Scalar(t) -> vec:push(tokens, t);
-            WireNode::Container(container) -> {
-                sub = flatten_container(container)?,
-                vec_extend(tokens, sub)
-            }
-        end
-    },
-    Ok(tokens).
+/// 在竞技场槽位上直接递归结构判等，零序列化开销。
+eq(left: Term, right: Term): bool ->
+    __cel_codec_term_eq(left, right).
 
 /// 将纯数据 Term 编码成 UCT v1（受配置化的 codec 字节、节点与深度预算约束）。
 term_to_binary(value: Term): Result<Binary, String> ->
@@ -393,17 +318,10 @@ atom_to_binary(value: atom): Binary -> std::binary::atom_to_binary(value).
 /// 查找已经存在的 atom，不创建新 atom。名字未知或编码无效则返回 Err。
 binary_to_existing_atom(value: Binary): Result<atom, String> -> std::binary::binary_to_existing_atom(value).
 
-iodata_tokens(value: Term): Result<Vec<WireToken>, String> ->
-    case value of
-        Term::List(items) -> flatten_sequence(8, items);
-        Term::Bin(bytes) ->
-            out: Vec<WireToken> = vec:new(),
-            vec:push(out, base_token({7, 0, 0, 0.0, 'nil', "", bytes})), Ok(out);
-        _ -> Err("iodata root must be a list or binary")
-    end.
-
 /// 计算嵌套动态列表中 Binary 和整数字节的总长度。合法整数字节为 0 到 255。
-iolist_size(value: Term): Result<u64, String> -> std::term::iolist_size(iodata_tokens(value)?).
+iolist_size(value: Term): Result<u64, String> ->
+    __cel_codec_iolist_size(value).
 
 /// 按出现顺序将嵌套 iodata 合并为一个 Binary，超出运行时的字节预算返回 Err。
-iolist_to_binary(value: Term): Result<Binary, String> -> std::term::iolist_to_binary(iodata_tokens(value)?).
+iolist_to_binary(value: Term): Result<Binary, String> ->
+    __cel_codec_iolist_to_binary(value).

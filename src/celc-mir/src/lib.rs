@@ -27,6 +27,7 @@ pub mod simplify_cfg;
 pub mod inline;
 pub mod clone_elision;
 pub mod effect_summary;
+pub mod perf_telemetry;
 mod cleanup_merge;
 mod tail_calls;
 use celc_parser::{Expr,Function,Item,Program,Statement,Type,Pattern};
@@ -48,7 +49,7 @@ pub fn needs_recursive_values(program:&Program)->bool{
     matches!(n.as_str(),"assert"|"clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
      "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
      "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
-     "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+     "map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
      "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")||n.starts_with("vec_"))||
      expr(callee)||arguments.iter().any(expr),
    Expr::Unary{operator,operand}=>operator=="bnot"||celc_parser::list_patterns::pack_word_endian(operator).is_some()||celc_parser::narrow::checked_cast_target(operator).is_some()||celc_parser::narrow::typed_int_literal_target(operator).is_some_and(|t|!matches!(t,"i64"|"u64"))||expr(operand),
@@ -846,8 +847,6 @@ pub fn lower_functions(program:&Program)->Result<Vec<MirFunction>>{
   celc_parser::local_infer::normalize_program(program)
  };
  let program=expanded.as_ref().unwrap_or(program);
- let dce=celc_parser::dead_bindings::eliminate_program(program);
- let program=dce.as_ref().unwrap_or(program);
  let mut signatures=HashMap::new();
  // Built-in output. The HIR checker already treats `print` as a
  // compiler-known unit function over any argument; the scalar MIR fixes

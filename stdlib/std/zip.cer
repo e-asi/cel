@@ -29,12 +29,12 @@ table(archive: Binary): Result<Vec<{String, u64, u64, u64}>, String> ->
 /// 返回 ZIP 归档中所有条目的文件名列表。
 entry_names(archive: Binary): Result<Vec<String>, String> ->
     entries = std::zip::list_dir(archive)?,
-    out: Vec<String> = vec:new(),
     n = len(entries),
+    out: Vec<String> = vec:with_capacity(n),
     i: u64 = 0,
     while i < n {
-        {entry_name, _, _, _} = clone(entries[i]),
-        vec:push(out, entry_name),
+        {entry_name, _, _, _} = entries[i],
+        vec:push(out, clone(entry_name)),
         i += 1
     },
     Ok(out).
@@ -45,24 +45,15 @@ contains(archive: Binary, name: String): Result<bool, String> ->
     n = len(entries),
     i: u64 = 0,
     while i < n {
-        {entry_name, _, _, _} = clone(entries[i]),
+        {entry_name, _, _, _} = entries[i],
         if string:eq(entry_name, name) -> return Ok(true) end,
         i += 1
     },
     Ok(false).
 
-/// 从 ZIP 归档中按文件名提取单个条目内容，不存在返回 `Ok(None)`。
+/// 从 ZIP 归档中央目录按文件名直接解压单个目标条目，不存在返回 `Ok(None)`（零整包解压浪费）。
 extract_file(archive: Binary, name: String): Result<Option<Binary>, String> ->
-    entries = std::zip::extract(archive)?,
-    n = len(entries),
-    i: u64 = 0,
-    while i < n {
-        entry = clone(entries[i]),
-        {entry_name, entry_data} = entry,
-        if string:eq(entry_name, name) -> return Ok(Some(entry_data)) end,
-        i += 1
-    },
-    Ok(None).
+    std::zip::extract_file(archive, name).
 
 /// 从 ZIP 归档中按文件名提取单个条目并按 UTF-8 解码为 `String`。
 extract_text(archive: Binary, name: String): Result<Option<String>, String> ->

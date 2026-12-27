@@ -44,32 +44,50 @@ uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String> ->
 
 /// 计算链表长度，时间复杂度 O(n)。
 length<T>(xs: List<T>): Result<u64, String> ->
-    cur = xs,
-    n: u64 = 0,
-    while true {
-        case cur of
-            List::Empty -> return Ok(n);
-            List::Cons(link) ->
-                n += 1,
-                cur = heap_unbox(link.tail)?
-        end
-    },
-    Ok(n).
+    case xs of
+        List::Empty -> return Ok(0);
+        List::Cons(first) ->
+            n: u64 = 1,
+            tail_h = first.tail,
+            while true {
+                cur: List<T> = heap_unbox(tail_h)?,
+                case cur of
+                    List::Empty -> return Ok(n);
+                    List::Cons(link) ->
+                        n += 1,
+                        tail_h = link.tail
+                end
+            }
+    end,
+    Ok(0).
 
 /// 在 `{K, V}` 键值链表中按首元查找匹配项，对齐 Erlang `lists:keyfind/3`。
 keyfind<K, V>(xs: List<{K, V}>, key: K): Result<Option<{K, V}>, String> ->
-    cur = xs,
-    while true {
-        case cur of
-            List::Empty -> return Ok(None);
-            List::Cons(link) ->
-                {k, v} = link.head,
-                if k == clone(key) ->
-                    return Ok(Some({k, v}))
-                end,
-                cur = heap_unbox(link.tail)?
-        end
-    },
+    case xs of
+        List::Empty -> return Ok(None);
+        List::Cons(first) ->
+            {fk, fv} = first.head,
+            if fk == clone(key) ->
+                return Ok(Some({fk, fv}))
+            end,
+            tail_h = first.tail,
+            while true {
+                cur: List<{K, V}> = heap_unbox(clone(tail_h))?,
+                case cur of
+                    List::Empty -> return Ok(None);
+                    List::Cons(link) ->
+                        {k, _} = link.head,
+                        if k == clone(key) ->
+                            owned_node: List<{K, V}> = heap_unbox(tail_h)?,
+                            case owned_node of
+                                List::Cons(owned_link) -> return Ok(Some(owned_link.head));
+                                List::Empty -> return Ok(None)
+                            end
+                        end,
+                        tail_h = link.tail
+                end
+            }
+    end,
     Ok(None).
 
 /// 在 `{K, V}` 键值链表中替换首个键等于 `key` 的项为 `{key, new_value}`，未命中则原样返回。
@@ -236,10 +254,28 @@ foldl<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String> ->
 foldr<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String> ->
     Ok(lists:foldr(to_vec(xs)?, initial, f)).
 
-/// 转换链表元素并按原顺序构造结果链表。
+/// 转换链表元素并按原顺序构造结果链表（单趟收集零双 `Vec` 物化）。
 map<T, U>(xs: List<T>, f: Fn<T, U>): Result<List<U>, String> ->
-    from_vec(lists:map(to_vec(xs)?, f)).
+    mapped: Vec<U> = vec:new(),
+    rest = xs,
+    while true {
+        case uncons(rest)? of
+            Some({x, tail}) -> vec:push(mapped, f(x)), rest = tail;
+            None -> break
+        end
+    },
+    from_vec(mapped).
 
-/// 返回满足谓词的元素组成的链表。
+/// 返回满足谓词的元素组成的链表（单趟过滤零双 `Vec` 物化）。
 filter<T>(xs: List<T>, pred: Fn<T, bool>): Result<List<T>, String> ->
-    from_vec(lists:filter(to_vec(xs)?, pred)).
+    kept: Vec<T> = vec:new(),
+    rest = xs,
+    while true {
+        case uncons(rest)? of
+            Some({x, tail}) ->
+                if pred(clone(x)) -> vec:push(kept, x) end,
+                rest = tail;
+            None -> break
+        end
+    },
+    from_vec(kept).

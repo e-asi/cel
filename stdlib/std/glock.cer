@@ -92,10 +92,15 @@ holder(pool: LockPool, bytes: Binary): Result<Option<u64>, String> ->
     return mutex:holder(slot(pool, bytes)?)
 .
 
-/// 按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。
+/// 按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None（JIT 编译期自动消去只读克隆）。
 holders(pool: LockPool, keys: Vec<Binary>): Result<Vec<Option<u64>>, String> ->
-    owners: Vec<Option<u64>> = vec_with_capacity(len(keys)),
-    for bytes in keys { vec_push(owners, holder(clone(pool), bytes)?) },
+    n = len(keys),
+    owners: Vec<Option<u64>> = vec_with_capacity(n),
+    i: u64 = 0,
+    while i < n {
+        vec_push(owners, holder(clone(pool), clone(keys[i]))?),
+        i += 1
+    },
     return Ok(owners)
 .
 
@@ -259,22 +264,79 @@ lock_get(pool: LockPool, reads: Vec<LockRead>, timeout_ms: u64): Result<Vec<Opti
 /// 在锁保护下按请求顺序读取可选值，缺键时使用对应的 fallback，默认等锁 5000 毫秒。
 lock_get(pool: LockPool, reads: Vec<LockRead>): Result<Vec<Option<Binary>>, String> -> return lock_get(pool, reads, 5000) .
 
+hash_lock_bytes(bytes: Binary): u64 ->
+    hash: u64 = 2166136261,
+    i: u64 = 0,
+    n = len(bytes),
+    while i < n {
+        hash = ((hash bxor bytes[i]) * 16777619) band 4294967295,
+        i += 1
+    },
+    hash.
+
+same_table_opt(a: Option<u64>, b: Option<u64>): bool ->
+    case {a, b} of
+        {Some(ta), Some(tb)} -> ta == tb;
+        {None, None} -> true;
+        _ -> false
+    end.
+
+same_bin_bytes(a: Binary, b: Binary): bool ->
+    len(a) == len(b) andalso binary:starts_with(a, b).
+
 write_allowed(reads: Vec<LockRead>, target: LockKey): bool ->
-    table = clone(target).table,
-    bytes = target.bytes,
-    for item in reads {
-        this_table = clone(item.target).table,
-        this_bytes = item.target.bytes,
-        same_table = case {table, this_table} of
-            {Some(a), Some(b)} -> a == b;
-            {None, None} -> true;
-            _ -> false
+    t_tab = target.table,
+    n = len(reads),
+    i: u64 = 0,
+    while i < n {
+        if same_table_opt(reads[i].target.table, t_tab)
+            andalso same_bin_bytes(reads[i].target.bytes, target.bytes) ->
+            return true
         end,
-        if same_table andalso len(this_bytes) == len(bytes)
-            andalso binary:starts_with(this_bytes, bytes) -> begin return true end end
+        i += 1
     },
     return false
 .
+
+write_allowed_indexed(reads: Vec<LockRead>, buckets: Map<{bool, u64, u64}, Vec<u64>>, target: LockKey): bool ->
+    t_tab = target.table,
+    z_tid: u64 = 0,
+    {has_t, tid} = case t_tab of Some(t) -> {true, t}; None -> {false, z_tid} end,
+    h = hash_lock_bytes(target.bytes),
+    case maps:get(buckets, {has_t, tid, h}) of
+        None -> false;
+        Some(idxs) ->
+            m = len(idxs),
+            j: u64 = 0,
+            while j < m {
+                ridx = idxs[j],
+                if same_table_opt(reads[ridx].target.table, t_tab)
+                    andalso same_bin_bytes(reads[ridx].target.bytes, target.bytes) ->
+                    return true
+                end,
+                j += 1
+            },
+            false
+    end.
+
+build_read_index(reads: Vec<LockRead>): Map<{bool, u64, u64}, Vec<u64>> ->
+    buckets: Map<{bool, u64, u64}, Vec<u64>> = maps:new(),
+    n = len(reads),
+    i: u64 = 0,
+    while i < n {
+        z_tid: u64 = 0,
+        {has_t, tid} = case reads[i].target.table of Some(t) -> {true, t}; None -> {false, z_tid} end,
+        h = hash_lock_bytes(reads[i].target.bytes),
+        bkey = {has_t, tid, h},
+        list = case maps:get(buckets, bkey) of
+            Some(existing) -> existing;
+            None -> vec:new()
+        end,
+        vec:push(list, i),
+        maps:put(buckets, bkey, list),
+        i += 1
+    },
+    buckets.
 
 update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, String>>): Result<T, String> ->
     snapshot = read_all(clone(reads))?,
@@ -282,19 +344,36 @@ update<T>(reads: Vec<LockRead>, action: Fn<Vec<Option<Binary>>, Result<Txn<T>, S
         Txn::Keep(value) -> begin return Ok(value) end;
         Txn::Write(batch) -> begin
             {value, writes} = batch,
-            for write in clone(writes) {
-                if not write_allowed(reads, write.target) -> begin return Err("transaction write requires a locked key") end end
-            },
+            nw = len(writes),
+            nr = len(reads),
+            if nw * nr > 16 ->
+                buckets = build_read_index(reads),
+                wi: u64 = 0,
+                while wi < nw {
+                    if not write_allowed_indexed(reads, buckets, writes[wi].target) ->
+                        return Err("transaction write requires a locked key")
+                    end,
+                    wi += 1
+                };
+            _ ->
+                wi: u64 = 0,
+                while wi < nw {
+                    if not write_allowed(reads, writes[wi].target) ->
+                        return Err("transaction write requires a locked key")
+                    end,
+                    wi += 1
+                }
+            end,
             for write in writes {
-                target = clone(write.target),
-                table_id = clone(target).table,
-                bytes = target.bytes,
-                case table_id of
-                    None -> _ = 0;
-                    Some(table) -> case write.value of
-                        None -> _ = table:remove(table, bytes)?;
-                        Some(value_bytes) -> _ = table:put(table, bytes, value_bytes)?
-                    end
+                case write of
+                    LockWrite { target: LockKey { table: t_opt, bytes }, value: v_opt } ->
+                        case t_opt of
+                            None -> _ = 0;
+                            Some(table) -> case v_opt of
+                                None -> _ = table:remove(table, bytes)?;
+                                Some(value_bytes) -> _ = table:put(table, bytes, value_bytes)?
+                            end
+                        end
                 end
             },
             return Ok(value)

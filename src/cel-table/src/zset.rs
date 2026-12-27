@@ -710,8 +710,12 @@ fn zset_inner_pool() -> &'static Mutex<Vec<ZSetInner>> {
 
 pub type ZSetEntry = (Arc<[u8]>, f64);
 
+const ZSET_SCORE_SHARDS: usize = 64;
+
 pub struct ZSetTable {
     inner: RwLock<ZSetInner>,
+    score_hasher: FastBuildHasher,
+    score_shards: Box<[CachePadded<RwLock<HashTable<(SmallBytes, f64)>>>]>,
     max_entries: usize,
     max_bytes: usize,
     used_bytes: CachePadded<AtomicUsize>,
@@ -756,16 +760,61 @@ impl Drop for ZSetTable {
 
 impl ZSetTable {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        let inner = {
+        let mut inner = {
             let mut pool = zset_inner_pool().lock().unwrap_or_else(|e| e.into_inner());
             pool.pop().unwrap_or_else(ZSetInner::new)
         };
+        let score_hasher = inner.hasher;
+        inner.hasher = score_hasher;
+        let score_shards = (0..ZSET_SCORE_SHARDS)
+            .map(|_| CachePadded(RwLock::new(HashTable::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             inner: RwLock::new(inner),
+            score_hasher,
+            score_shards,
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
             used_bytes: CachePadded(AtomicUsize::new(0)),
             entry_count: CachePadded(AtomicUsize::new(0)),
+        }
+    }
+
+    #[inline(always)]
+    fn score_shard_idx(hash: u64) -> usize {
+        ((hash >> 32) as usize) & (ZSET_SCORE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn upsert_score_shard(&self, hash: u64, member: &[u8], score: f64) {
+        let hasher = self.score_hasher;
+        let mut shard = self.score_shards[Self::score_shard_idx(hash)]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match shard.entry(
+            hash,
+            |(k, _)| k.eq_slice(member),
+            |(k, _)| hasher.hash_bytes(k.as_slice()),
+        ) {
+            HashTableEntry::Occupied(mut occ) => {
+                occ.get_mut().1 = score;
+            }
+            HashTableEntry::Vacant(vac) => {
+                vac.insert((SmallBytes::from_slice(member), score));
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_score_shard(&self, hash: u64, member: &[u8]) {
+        let mut shard = self.score_shards[Self::score_shard_idx(hash)]
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(occ) = shard.find_entry(hash, |(k, _)| k.eq_slice(member)) {
+            occ.remove();
         }
     }
 
@@ -822,6 +871,7 @@ impl ZSetTable {
                 let idx = *occ.get();
                 let old = nodes[idx as usize].score;
                 guard.move_score(idx, member, old, ord);
+                self.upsert_score_shard(hash, member, ord.0);
                 Ok(false)
             }
             HashTableEntry::Vacant(vac) => {
@@ -858,6 +908,7 @@ impl ZSetTable {
                 vac.insert(new_idx);
                 *payload_bytes = new_bytes;
                 let new_len = cur_len + 1;
+                self.upsert_score_shard(hash, member, ord.0);
                 self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
                 self.entry_count.0.store(new_len, AtomicOrdering::Release);
                 Ok(true)
@@ -894,6 +945,7 @@ impl ZSetTable {
                 let old = nodes[idx as usize].score;
                 let updated = OrderedScore::new(old.0 + delta)?;
                 guard.move_score(idx, member, old, updated);
+                self.upsert_score_shard(hash, member, updated.0);
                 Ok(updated.0)
             }
             HashTableEntry::Vacant(vac) => {
@@ -932,6 +984,7 @@ impl ZSetTable {
                 vac.insert(new_idx);
                 *payload_bytes = new_bytes;
                 let new_len = cur_len + 1;
+                self.upsert_score_shard(hash, member, new_ord.0);
                 self.used_bytes.0.store(new_bytes, AtomicOrdering::Release);
                 self.entry_count.0.store(new_len, AtomicOrdering::Release);
                 Ok(new_ord.0)
@@ -939,13 +992,17 @@ impl ZSetTable {
         }
     }
 
+    /// Sharded O(1) point score lookup (#33): reads only one of 64 `CachePadded` score shards
+    /// without contending on the global Treap `inner` `RwLock`.
     pub fn zscore(&self, member: &[u8]) -> Option<f64> {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let hash = guard.hasher.hash_bytes(member);
-        let &idx = guard
-            .scores
-            .find(hash, |&i| guard.nodes[i as usize].member.eq_slice(member))?;
-        Some(guard.nodes[idx as usize].score.0)
+        let hash = self.score_hasher.hash_bytes(member);
+        let shard = self.score_shards[Self::score_shard_idx(hash)]
+            .0
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        shard
+            .find(hash, |(k, _)| k.eq_slice(member))
+            .map(|&(_, s)| s)
     }
 
     pub fn zrem(&self, member: &[u8]) -> bool {
@@ -970,6 +1027,7 @@ impl ZSetTable {
                 let ZSetInner { scores, nodes, .. } = &mut *guard;
                 scores.shrink_to_fit(|&i| hasher.hash_bytes(nodes[i as usize].member.as_slice()));
             }
+            self.remove_score_shard(hash, member);
             let bytes_delta = freed_member.len().saturating_add(8);
             guard.payload_bytes -= bytes_delta;
             self.used_bytes
@@ -1141,6 +1199,9 @@ impl ZSetTable {
             let free_list = std::mem::take(&mut guard.free_list);
             guard.root = NONE;
             guard.payload_bytes = 0;
+            for s in self.score_shards.iter() {
+                s.0.write().unwrap_or_else(|e| e.into_inner()).clear();
+            }
             self.used_bytes.0.store(0, AtomicOrdering::Release);
             self.entry_count.0.store(0, AtomicOrdering::Release);
             (scores, nodes, free_list, removed)

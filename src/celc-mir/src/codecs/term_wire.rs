@@ -725,6 +725,209 @@ where
     Ok(root)
 }
 
+/// Direct structural equality for `std::term::Term` values without UCT serialization.
+pub(crate) fn term_value_eq<C, F>(left: &Value, right: &Value, unbox_child: &F) -> Result<bool, String>
+where
+    C: std::ops::Deref<Target = Value>,
+    F: Fn(&Value) -> Result<C, String>,
+{
+    let max_depth = super::max_codec_depth();
+    let max_nodes = super::max_codec_nodes();
+    let mut nodes = 0usize;
+
+    fn eq_node<C, F>(
+        a: &Value,
+        b: &Value,
+        depth: usize,
+        nodes: &mut usize,
+        max_depth: usize,
+        max_nodes: usize,
+        unbox_child: &F,
+    ) -> Result<bool, String>
+    where
+        C: std::ops::Deref<Target = Value>,
+        F: Fn(&Value) -> Result<C, String>,
+    {
+        if depth > max_depth {
+            return Err("Term exceeds maximum nesting depth".into());
+        }
+        *nodes += 1;
+        if *nodes > max_nodes {
+            return Err("Term exceeds maximum node budget".into());
+        }
+        let (Value::Variant { tag: ta, payload: pa }, Value::Variant { tag: tb, payload: pb }) = (a, b) else {
+            return Err("expected Term value".into());
+        };
+        if ta != tb {
+            return Ok(false);
+        }
+        match (*ta as u8, pa.as_deref(), pb.as_deref()) {
+            (0, None, None) => Ok(true),
+            (1, Some(Value::Bool(x)), Some(Value::Bool(y))) => Ok(x == y),
+            (2 | 11 | 13 | 15, Some(Value::I64(x)), Some(Value::I64(y))) => Ok(x == y),
+            (3 | 12 | 14 | 16, Some(Value::U64(x)), Some(Value::U64(y))) => Ok(x == y),
+            (4, Some(Value::Float(FloatValue::F64(x))), Some(Value::Float(FloatValue::F64(y)))) => Ok(x == y),
+            (5, Some(Value::Atom(x)), Some(Value::Atom(y))) => Ok(x == y),
+            (6, Some(Value::Text(x)), Some(Value::Text(y))) => Ok(x == y),
+            (7, Some(Value::Bytes(x)), Some(Value::Bytes(y))) => Ok(x == y),
+            (8 | 9, Some(Value::Vector { elements: xa, .. }), Some(Value::Vector { elements: xb, .. })) => {
+                if xa.len() != xb.len() {
+                    return Ok(false);
+                }
+                for (ca, cb) in xa.iter().zip(xb.iter()) {
+                    let ua = unbox_child(ca)?;
+                    let ub = unbox_child(cb)?;
+                    if !eq_node(&ua, &ub, depth + 1, nodes, max_depth, max_nodes, unbox_child)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (10, Some(Value::Map(ma)), Some(Value::Map(mb))) => {
+                if ma.len() != mb.len() {
+                    return Ok(false);
+                }
+                for (k, va) in ma.iter() {
+                    let Some(vb) = mb.get(k) else {
+                        return Ok(false);
+                    };
+                    let ua = unbox_child(va)?;
+                    let ub = unbox_child(vb)?;
+                    if !eq_node(&ua, &ub, depth + 1, nodes, max_depth, max_nodes, unbox_child)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (17, Some(Value::Wide(WideValue::I128(x))), Some(Value::Wide(WideValue::I128(y)))) => Ok(x == y),
+            (18, Some(Value::Wide(WideValue::U128(x))), Some(Value::Wide(WideValue::U128(y)))) => Ok(x == y),
+            (19, Some(Value::Float(FloatValue::F32(x))), Some(Value::Float(FloatValue::F32(y)))) => Ok(x == y),
+            (20, Some(Value::Char(x)), Some(Value::Char(y))) => Ok(x == y),
+            _ => Err("invalid Term tag or payload".into()),
+        }
+    }
+
+    eq_node(left, right, 0, &mut nodes, max_depth, max_nodes, unbox_child)
+}
+
+/// Direct `iolist_size` / `iolist_to_binary` over `std::term::Term` without `WireToken` flattening.
+pub(crate) fn iolist_term_value<C, F>(root: &Value, flatten: bool, unbox_child: &F) -> Result<Value, String>
+where
+    C: std::ops::Deref<Target = Value>,
+    F: Fn(&Value) -> Result<C, String>,
+{
+    let max_bytes = super::max_codec_bytes();
+    let max_depth = super::max_codec_depth();
+    let max_nodes = super::max_codec_nodes();
+    let mut nodes = 0usize;
+    let mut size = 0usize;
+    let mut out = Vec::new();
+
+    let Value::Variant { tag, payload } = root else {
+        return Err("expected Term value".into());
+    };
+    if !matches!(*tag, 7 | 8) {
+        return Err("iodata root must be a list or binary".into());
+    }
+    let _ = payload;
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_io<C, F>(
+        val: &Value,
+        depth: usize,
+        nodes: &mut usize,
+        size: &mut usize,
+        out: &mut Vec<u8>,
+        flatten: bool,
+        max_bytes: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        unbox_child: &F,
+    ) -> Result<(), String>
+    where
+        C: std::ops::Deref<Target = Value>,
+        F: Fn(&Value) -> Result<C, String>,
+    {
+        if depth > max_depth {
+            return Err("Term exceeds maximum nesting depth".into());
+        }
+        *nodes += 1;
+        if *nodes > max_nodes {
+            return Err("Term exceeds maximum node budget".into());
+        }
+        let Value::Variant { tag, payload } = val else {
+            return Err("expected Term value".into());
+        };
+        match (*tag as u8, payload.as_deref()) {
+            (7, Some(Value::Bytes(b))) => {
+                *size = size.checked_add(b.len()).ok_or("iodata size overflow")?;
+                if flatten {
+                    if *size > max_bytes {
+                        return Err("iodata exceeds byte budget".into());
+                    }
+                    out.extend_from_slice(b);
+                }
+                Ok(())
+            }
+            (8, Some(Value::Vector { elements, .. })) => {
+                for elem in elements.iter() {
+                    let child = unbox_child(elem)?;
+                    walk_io(&child, depth + 1, nodes, size, out, flatten, max_bytes, max_depth, max_nodes, unbox_child)?;
+                }
+                Ok(())
+            }
+            (2 | 11 | 13 | 15, Some(Value::I64(n))) => {
+                let byte = u8::try_from(*n).map_err(|_| "iodata byte outside 0..255")?;
+                *size = size.checked_add(1).ok_or("iodata size overflow")?;
+                if flatten {
+                    if *size > max_bytes {
+                        return Err("iodata exceeds byte budget".into());
+                    }
+                    out.push(byte);
+                }
+                Ok(())
+            }
+            (3 | 12 | 14 | 16, Some(Value::U64(n))) => {
+                let byte = u8::try_from(*n).map_err(|_| "iodata byte outside 0..255")?;
+                *size = size.checked_add(1).ok_or("iodata size overflow")?;
+                if flatten {
+                    if *size > max_bytes {
+                        return Err("iodata exceeds byte budget".into());
+                    }
+                    out.push(byte);
+                }
+                Ok(())
+            }
+            (17, Some(Value::Wide(WideValue::I128(n)))) => {
+                let byte = u8::try_from(*n).map_err(|_| "iodata byte outside 0..255")?;
+                *size = size.checked_add(1).ok_or("iodata size overflow")?;
+                if flatten {
+                    if *size > max_bytes {
+                        return Err("iodata exceeds byte budget".into());
+                    }
+                    out.push(byte);
+                }
+                Ok(())
+            }
+            (18, Some(Value::Wide(WideValue::U128(n)))) => {
+                let byte = u8::try_from(*n).map_err(|_| "iodata byte outside 0..255")?;
+                *size = size.checked_add(1).ok_or("iodata size overflow")?;
+                if flatten {
+                    if *size > max_bytes {
+                        return Err("iodata exceeds byte budget".into());
+                    }
+                    out.push(byte);
+                }
+                Ok(())
+            }
+            _ => Err("expected byte, binary or list".into()),
+        }
+    }
+
+    walk_io(root, 0, &mut nodes, &mut size, &mut out, flatten, max_bytes, max_depth, max_nodes, unbox_child)?;
+    Ok(if flatten { Value::bytes(out) } else { Value::U64(size as u64) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,7 +20,7 @@ use celc_mir::sum_layout::{FloatKind, FloatValue, Value, ValueShape};
 
 use super::map::JitMap;
 use super::text::{self, BORROWED_TEXT_TAG};
-use super::{decode_value, is_heap_carrier, slot_count, JitContext};
+use super::{decode_value, is_heap_carrier, is_json_shape, slot_count, JitContext};
 use crate::owned_async::DirectArgs;
 
 pub(crate) const FLAT_MAX_WORDS: usize = 24;
@@ -94,6 +94,7 @@ impl FlatText {
 pub(crate) enum FlatShapeWalk {
     NoTexts,
     TextAt(u16),
+    OptionalTextAt(u16),
     FixedTexts(Box<[u16]>),
     Tagged {
         tag_offset: u16,
@@ -114,7 +115,7 @@ impl FlatShapeWalk {
             | ValueShape::Char
             | ValueShape::Atom => Some(Self::NoTexts),
             ValueShape::Text | ValueShape::HeapText => Some(Self::TextAt(base)),
-            ValueShape::Struct { fields, .. } if !is_heap_carrier(shape) => {
+            ValueShape::Struct { fields, .. } if !is_heap_carrier(shape) && !is_json_shape(shape) => {
                 let mut cursor = base;
                 let mut fixed = Vec::new();
                 let mut dynamic = Vec::new();
@@ -146,7 +147,48 @@ impl FlatShapeWalk {
                     Some(Self::Seq(dynamic.into_boxed_slice()))
                 }
             }
+            ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+                let w = slot_count(elem)?;
+                let mut cursor = base;
+                let mut fixed = Vec::new();
+                let mut dynamic = Vec::new();
+                for _ in 0..*len {
+                    let sub = Self::compile(elem, cursor)?;
+                    match sub {
+                        Self::NoTexts => {}
+                        Self::TextAt(off) => fixed.push(off),
+                        Self::FixedTexts(offs) => fixed.extend_from_slice(&offs),
+                        other => dynamic.push(other),
+                    }
+                    cursor = cursor.checked_add(u16::try_from(w).ok()?)?;
+                }
+                if dynamic.is_empty() {
+                    match fixed.len() {
+                        0 => Some(Self::NoTexts),
+                        1 => Some(Self::TextAt(fixed[0])),
+                        _ => Some(Self::FixedTexts(fixed.into_boxed_slice())),
+                    }
+                } else {
+                    if !fixed.is_empty() {
+                        if fixed.len() == 1 {
+                            dynamic.push(Self::TextAt(fixed[0]));
+                        } else {
+                            dynamic.push(Self::FixedTexts(fixed.into_boxed_slice()));
+                        }
+                    }
+                    Some(Self::Seq(dynamic.into_boxed_slice()))
+                }
+            }
             ValueShape::Option(inner) => {
+                if super::has_u64_max_niche(inner) {
+                    return match inner.as_ref() {
+                        ValueShape::Text | ValueShape::HeapText => Some(Self::OptionalTextAt(base)),
+                        _ => None,
+                    };
+                }
+                if super::is_niche_bool_option_inner(inner) {
+                    return Some(Self::NoTexts);
+                }
                 let some_walk = Self::compile(inner, base.checked_add(1)?)?;
                 if matches!(some_walk, Self::NoTexts) {
                     Some(Self::NoTexts)
@@ -170,6 +212,9 @@ impl FlatShapeWalk {
                 }
             }
             ValueShape::Enum { variants, .. } => {
+                if super::has_indirect_enum_variant(shape) {
+                    return None;
+                }
                 let mut compiled = Vec::with_capacity(variants.len());
                 let mut any_text = false;
                 for (_, payload) in variants {
@@ -209,6 +254,22 @@ impl FlatShapeWalk {
             Self::TextAt(off) => {
                 let slot_idx = base + *off as usize;
                 let handle = *words.get(slot_idx)?;
+                let s = text::resolve_str(ctx, handle)?;
+                let tidx = *texts_len as usize;
+                if tidx >= FLAT_MAX_TEXTS {
+                    return None;
+                }
+                texts[tidx].set_str(s);
+                *texts_len = (tidx + 1) as u8;
+                words[slot_idx] = BORROWED_TEXT_TAG | (tidx as u64);
+                Some(())
+            }
+            Self::OptionalTextAt(off) => {
+                let slot_idx = base + *off as usize;
+                let handle = *words.get(slot_idx)?;
+                if handle == u64::MAX {
+                    return Some(());
+                }
                 let s = text::resolve_str(ctx, handle)?;
                 let tidx = *texts_len as usize;
                 if tidx >= FLAT_MAX_TEXTS {
@@ -302,7 +363,7 @@ pub(crate) fn shape_fingerprint(shape: &ValueShape) -> u64 {
             ValueShape::Struct { fields, .. } => {
                 mix(h, 17);
                 mix(h, fields.len() as u64);
-                mix(h, u64::from(is_heap_carrier(shape)));
+                mix(h, u64::from(is_heap_carrier(shape)) | (u64::from(is_json_shape(shape)) << 1));
                 for (name, fs) in fields {
                     for &b in name.as_bytes() {
                         mix(h, u64::from(b));
@@ -355,6 +416,9 @@ pub(crate) enum FlatDescKind {
         val_slots: u16,
         walk: FlatShapeWalk,
     },
+    Envelope {
+        total_slots: u16,
+    },
 }
 
 pub(crate) struct FlatMsgDesc {
@@ -400,60 +464,74 @@ impl FlatMsgDesc {
         let arg_shapes: Vec<ValueShape> = payload_args.iter().map(|(s, _)| s.clone()).collect();
         let arg_hashes: Vec<u64> = arg_shapes.iter().map(shape_fingerprint).collect();
 
-        // Single container argument fast paths: Vec<T> or Map<scalar, T>
+        // Single container argument fast paths: Vec<T> or Map<scalar, T>, falling through to
+        // unified `FlatEnvelope` (`#8`, `P0-10`) for rich / zero-copy `Arc` maps and vectors!
         if let [(shape, _)] = payload_args {
             if let ValueShape::Vector(elem) = shape {
                 let elem_slots = slot_count(elem)?;
                 if (1..=8).contains(&elem_slots) {
-                    let walk = FlatShapeWalk::compile(elem, 0)?;
-                    return Some(Arc::new(Self {
-                        arg_shapes,
-                        arg_hashes,
-                        kind: FlatDescKind::Vec {
-                            elem_slots: elem_slots as u16,
-                            walk,
-                        },
-                    }));
-                }
-                return None;
-            }
-            if let ValueShape::Map(_) = shape {
-                let (k_shape, v_shape) = shape.map_parts().ok()?;
-                if is_pure_scalar_key(k_shape) && slot_count(k_shape)? == 1 {
-                    let val_slots = slot_count(v_shape)?;
-                    // val_slots > 1 uses JitMap::Multi (e.g. Map<atom, Term>, Map<u64, Struct>)
-                    if val_slots > 1 && val_slots <= 4 {
-                        let walk = FlatShapeWalk::compile(v_shape, 0)?;
+                    if let Some(walk) = FlatShapeWalk::compile(elem, 0) {
                         return Some(Arc::new(Self {
                             arg_shapes,
                             arg_hashes,
-                            kind: FlatDescKind::Map {
-                                val_slots: val_slots as u16,
+                            kind: FlatDescKind::Vec {
+                                elem_slots: elem_slots as u16,
                                 walk,
                             },
                         }));
                     }
                 }
-                return None;
+            }
+            if let ValueShape::Map(_) = shape {
+                let (k_shape, v_shape) = shape.map_parts().ok()?;
+                if is_pure_scalar_key(k_shape) && slot_count(k_shape)? == 1 {
+                    let val_slots = slot_count(v_shape)?;
+                    if val_slots > 1 && val_slots <= 4 {
+                        if let Some(walk) = FlatShapeWalk::compile(v_shape, 0) {
+                            return Some(Arc::new(Self {
+                                arg_shapes,
+                                arg_hashes,
+                                kind: FlatDescKind::Map {
+                                    val_slots: val_slots as u16,
+                                    walk,
+                                },
+                            }));
+                        }
+                    }
+                }
             }
         }
 
-        // General flat argument list (e.g. Struct+String, Tuple+String, Enum+String)
+        // General flat argument list (e.g. Struct+String, Tuple+String, Enum+String, or mixed
+        // Struct/Binary/Vec/Slice/Map/ColdEnum via unified `FlatEnvelope`, `#8`, `P0-10`).
         let mut cursor = 0u16;
         let mut walks = Vec::new();
+        let mut needs_envelope = false;
         for (shape, range) in payload_args {
             let w = slot_count(shape)?;
             if range.len() != w {
                 return None;
             }
-            let sub = FlatShapeWalk::compile(shape, cursor)?;
-            if !matches!(sub, FlatShapeWalk::NoTexts) {
-                walks.push(sub);
+            if !needs_envelope {
+                match FlatShapeWalk::compile(shape, cursor) {
+                    Some(FlatShapeWalk::NoTexts) => {}
+                    Some(sub) => walks.push(sub),
+                    None => needs_envelope = true,
+                }
             }
             cursor = cursor.checked_add(u16::try_from(w).ok()?)?;
         }
         if cursor == 0 || (cursor as usize) > FLAT_OVERFLOW_MAX_WORDS {
             return None;
+        }
+        if needs_envelope {
+            return Some(Arc::new(Self {
+                arg_shapes,
+                arg_hashes,
+                kind: FlatDescKind::Envelope {
+                    total_slots: cursor,
+                },
+            }));
         }
         let walk = match walks.len() {
             0 => FlatShapeWalk::NoTexts,
@@ -483,6 +561,7 @@ pub(crate) enum FlatKind {
         val_slots: u16,
         len: u32,
     },
+    Envelope,
 }
 
 pub(crate) struct FlatJitPayload {
@@ -494,6 +573,7 @@ pub(crate) struct FlatJitPayload {
     pub(crate) words: [u64; FLAT_MAX_WORDS],
     pub(crate) words_overflow: Option<Vec<u64>>,
     pub(crate) texts: [FlatText; FLAT_MAX_TEXTS],
+    pub(crate) envelope: Option<Box<super::proc_stackless::FlatEnvelope>>,
 }
 
 const FLAT_POOL_CAP: usize = 512;
@@ -698,6 +778,7 @@ impl FlatJitPayload {
                 ov.clear();
             }
         }
+        self.envelope = None;
         self.words_len = 0;
         self.texts_len = 0;
         self.next_free = None;
@@ -734,6 +815,7 @@ impl FlatJitPayload {
                 words: [0u64; FLAT_MAX_WORDS],
                 words_overflow: None,
                 texts: [const { FlatText::EMPTY }; FLAT_MAX_TEXTS],
+                envelope: None,
                 next_free: None,
             })
         }
@@ -756,7 +838,7 @@ impl FlatJitPayload {
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn pack(
-        ctx: &JitContext,
+        ctx: &mut JitContext,
         desc: &Arc<FlatMsgDesc>,
         payload_args: &[(ValueShape, Range<usize>)],
     ) -> Option<Box<Self>> {
@@ -764,7 +846,7 @@ impl FlatJitPayload {
     }
 
     pub(crate) fn pack_with_refill(
-        ctx: &JitContext,
+        ctx: &mut JitContext,
         desc: &Arc<FlatMsgDesc>,
         payload_args: &[(ValueShape, Range<usize>)],
         refill: impl FnOnce() -> Option<Box<Self>>,
@@ -811,8 +893,15 @@ impl FlatJitPayload {
                     return None;
                 }
                 let mut boxed = Self::take_pooled_with(desc, refill);
-                let src = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), total_words) };
-                boxed.prepare_words_mut(total_words).copy_from_slice(src);
+                let dst_words = boxed.prepare_words_mut(total_words);
+                if v.data.is_packed() {
+                    for i in 0..vlen {
+                        dst_words[i] = v.data.read_packed_elem(i)?;
+                    }
+                } else {
+                    let src = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), total_words) };
+                    dst_words.copy_from_slice(src);
+                }
                 let mut texts_len = 0u8;
                 if !matches!(walk, FlatShapeWalk::NoTexts) {
                     let words = if total_words <= FLAT_MAX_WORDS { &mut boxed.words[..total_words] } else { &mut boxed.words_overflow.as_mut().unwrap()[..total_words] };
@@ -902,6 +991,19 @@ impl FlatJitPayload {
                 boxed.texts_len = texts_len;
                 Some(boxed)
             }
+            FlatDescKind::Envelope { total_slots } => {
+                let env = super::proc_stackless::FlatEnvelope::pack_args_from_ctx(
+                    ctx,
+                    payload_args,
+                    *total_slots as usize,
+                )?;
+                let mut boxed = Self::take_pooled_with(desc, refill);
+                boxed.kind = FlatKind::Envelope;
+                boxed.words_len = *total_slots;
+                boxed.texts_len = 0;
+                boxed.envelope = Some(Box::new(env));
+                Some(boxed)
+            }
         }
     }
 
@@ -910,6 +1012,16 @@ impl FlatJitPayload {
         let words = self.words_slice();
         let texts = &self.texts[..self.texts_len as usize];
         match self.kind {
+            FlatKind::Envelope => {
+                let env = self.envelope.expect("verified FlatKind::Envelope payload");
+                let mut vals = env
+                    .decode_args_to_values(&self.desc.arg_shapes)
+                    .expect("verified FlatEnvelope values");
+                if vals.len() == 1 {
+                    return DirectArgs::One(vals.pop().unwrap());
+                }
+                return DirectArgs::Many(vals);
+            }
             FlatKind::Slots => {
                 if let [shape] = self.desc.arg_shapes.as_slice() {
                     let (v, _) = decode_flat_value(shape, words, texts)
@@ -989,6 +1101,16 @@ fn decode_flat_value(shape: &ValueShape, slots: &[u64], texts: &[FlatText]) -> O
         ValueShape::Float(FloatKind::F64) => {
             Some((Value::Float(FloatValue::F64(*slots.first()?)), 1))
         }
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            let mut cursor = 0;
+            let mut out = Vec::with_capacity(*len);
+            for _ in 0..*len {
+                let (v, used) = decode_flat_value(elem, &slots[cursor..], texts)?;
+                cursor += used;
+                out.push(v);
+            }
+            Some((Value::Array(out), cursor))
+        }
         ValueShape::Struct { fields, .. } => {
             let mut cursor = 0;
             let mut out = Vec::with_capacity(fields.len());
@@ -1001,6 +1123,25 @@ fn decode_flat_value(shape: &ValueShape, slots: &[u64], texts: &[FlatText]) -> O
         }
         ValueShape::Option(inner) => {
             let width = slot_count(shape)?;
+            if super::has_u64_max_niche(inner) {
+                let raw = *slots.first()?;
+                let val = if raw == u64::MAX {
+                    Value::None
+                } else {
+                    let (v, _) = decode_flat_value(inner, &slots[..1], texts)?;
+                    Value::Some(Box::new(v))
+                };
+                return Some((val, 1));
+            }
+            if super::is_niche_bool_option_inner(inner) {
+                let val = match *slots.first()? as u8 {
+                    0 => Value::Some(Box::new(Value::Bool(false))),
+                    1 => Value::Some(Box::new(Value::Bool(true))),
+                    2 => Value::None,
+                    _ => return None,
+                };
+                return Some((val, 1));
+            }
             let tag = *slots.first()? as u8;
             let val = if tag == 0 {
                 Value::None

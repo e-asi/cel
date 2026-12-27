@@ -733,6 +733,8 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                     Value::Bytes(vec![0, 255].into())
                 } else if name == "std::zip::create" {
                     Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(vec![1, 2].into())])
+                } else if name == "std::uri::compose_query" {
+                    Value::Record(vec![Value::Text("a".into()), Value::Text("1&2".into())])
                 } else {
                     json(r#"{"k":1}"#)
                 };
@@ -4706,4 +4708,778 @@ fn batch4_multi_handle_atomic_cache_1024_handles_close_and_reuse_safety() {
         ctx.clear_atomic_cache();
         ctx.table_registry = None;
     });
+}
+
+
+#[test]
+fn wave4_json_tape_anti_pinning_compaction_and_subnode_export() {
+    use super::json_tape::{JsonArena, JsonNodeKind, JsonTapeDoc, pack_json_handle, unpack_json_handle};
+    let big_pad = "x".repeat(6000);
+    let src = format!(r#"{{"small":[10,20,30],"huge":"{big_pad}","key":"hello\nworld"}}"#);
+    let doc = JsonTapeDoc::parse_canonical(&src).expect("canonical parse");
+    let mut arena = JsonArena::new();
+    let root = arena.push_handle(doc, 0).expect("push_handle");
+    assert_ne!(root, u64::MAX);
+    let (doc0, root_node) = arena.get_node(root).unwrap();
+    assert_eq!(root_node.kind, JsonNodeKind::Object);
+    let entries = &doc0.obj_entries[root_node.children_off as usize..(root_node.children_off + root_node.count) as usize];
+    let pos = entries.binary_search_by(|e| e.key.as_ref().cmp("small")).unwrap();
+    let arr_node = &doc0.nodes[entries[pos].val_node as usize];
+    let elem1_nidx = doc0.arr_children[arr_node.children_off as usize + 1];
+    let elem1 = pack_json_handle(0, elem1_nidx);
+    let (d_ref, n_ref) = arena.get_node(elem1).unwrap();
+    assert_eq!(&d_ref.raw[n_ref.start as usize..n_ref.end as usize], "20");
+    let (d_old, n_old) = unpack_json_handle(elem1);
+    let (remap, live_bytes) = arena.compact_from_live_handles(&[(d_old as u32, n_old as u32)], true);
+    let remapped = remap[&(d_old as u32, n_old as u32)];
+    let (d_after, n_after) = arena.get_node(remapped).unwrap();
+    assert_eq!(&d_after.raw[n_after.start as usize..n_after.end as usize], "20");
+    assert!(live_bytes < 512, "anti-pinning failed to drop 6 KiB parent doc: live_bytes={live_bytes}");
+}
+
+
+#[test]
+fn wave5a_p0_5_chained_lvalue_per_hop_uniqueness_and_lazy_map_cow() {
+    let program = build_program(r#"
+        struct Item { name: String, tags: Vec<u64> }
+
+        // Scenario 1: Exclusive outer Vec holds a SHARED inner `tags` Vec!
+        // Chained write `items[0].tags[2] = 999` must detach `tags` without touching `shared_tags`!
+        exclusive_parent_shared_child(): {u64, u64} ->
+            t0: Vec<u64> = vec_from([10, 20, 30, 40, 50, 60]),
+            shared_tags = clone(t0),
+            items: Vec<Item> = vec_new(),
+            vec_push(items, Item { name: "alpha", tags: t0 }),
+            items[0].tags[2] = 999,
+            return {shared_tags[2], items[0].tags[2]}
+        .
+
+        // Scenario 2: SHARED outer Vec holds an inner `tags` Vec that was exclusive before outer clone!
+        // Chained write `items2[0].tags[1] = 777` must detach `items2` first and never write through to `items1`!
+        shared_parent_exclusive_child(): {u64, u64} ->
+            t0: Vec<u64> = vec_from([1, 2, 3, 4, 5, 6]),
+            items1: Vec<Item> = vec_new(),
+            vec_push(items1, Item { name: "beta", tags: t0 }),
+            vec_push(items1, Item { name: "gamma", tags: vec_from([7, 8, 9, 10, 11]) }),
+            items2 = clone(items1),
+            items2[0].tags[1] = 777,
+            return {items1[0].tags[1], items2[0].tags[1]}
+        .
+
+        // Scenario 3: Lazy Map<u64, Item> CoW + Demote-on-Extract isolation
+        lazy_map_cow_isolation(): {u64, u64} ->
+            m1: Map<u64, Item> = map_new(),
+            map_put(m1, 1, Item { name: "first_long_string_payload_12345", tags: vec_from([100, 200, 300, 400, 500]) }),
+            m2 = clone(m1),
+            extracted = case map_get(m2, 1) of Some(it) -> it; None -> Item { name: "", tags: vec_new() } end,
+            t_mut = extracted.tags,
+            t_mut[0] = 888,
+            orig = case map_get(m1, 1) of Some(it) -> it.tags[0]; None -> 0 end,
+            return {orig, t_mut[0]}
+        .
+    "#);
+    assert_matches_mir(&program, "exclusive_parent_shared_child", &[]);
+    assert_matches_mir(&program, "shared_parent_exclusive_child", &[]);
+    assert_matches_mir(&program, "lazy_map_cow_isolation", &[]);
+}
+
+#[test]
+fn wave5b_p0_6_hundred_thousand_iter_eight_arena_rewind_zero_delta() {
+    // Runs 100,000 iterations WITH live outer `Map` and `Vec` while churning all 8 arenas:
+    // binaries, texts, vecs, maps, dynamic map_strings keys, term_nodes, JSON documents, and heap cells
+    // inside a strict 96 KiB memory ceiling! Without 8-arena + heap_bytes rewind, this OOMs around iter ~60!
+    let program = build_program(r#"
+        struct ConsNode { v: u64, next: Heap<MyList> }
+        enum MyList { Nil, Cons(ConsNode) }
+
+        eight_arena_loop(n: u64, json_src: String): Result<u64, String> ->
+            outer_map: Map<String, u64> = #{"seed" => 7, "base" => 11},
+            outer_vec: Vec<u64> = vec_from([1, 2, 3, 4, 5]),
+            i: u64 = 0,
+            acc: u64 = 0,
+            while i < n {
+                s_dyn = str_concat("dyn_key_prefix_long_enough_for_heap_", "suffix_payload"),
+                b_seed: Binary = <<"0123456789abcdef0123456789abcdef">>,
+                b_tmp = <<b_seed/binary, b_seed/binary>>,
+                v_tmp: Vec<u64> = vec_from([i, i + 1, i + 2, i + 3, i + 4, i + 5]),
+                m_tmp: Map<String, u64> = map_new(),
+                map_put(m_tmp, s_dyn, v_tmp[2]),
+                t_ok: u64 = 1,
+                j_res = std::json::parse(clone(json_src)),
+                j_v = case j_res of
+                    Ok(doc) -> case std::json::get(doc, "a") of
+                        Some(arr) -> case std::json::at(arr, 1) of
+                            Some(n_node) -> std::json::as_u64(n_node) ?? 0;
+                            None -> 0
+                        end;
+                        None -> 0
+                    end;
+                    Err(_) -> 0
+                end,
+                lst = MyList::Cons(ConsNode { v: j_v, next: heap_new(MyList::Nil)? }),
+                l_val = case lst of
+                    MyList::Cons(node) -> node.v;
+                    MyList::Nil -> 0
+                end,
+                hit_outer = map_get(outer_map, "seed") ?? 0,
+                acc += len(b_tmp) + hit_outer + outer_vec[0] + l_val + len(m_tmp) + t_ok,
+                i += 1
+            },
+            return Ok(acc)
+        .
+    "#);
+    let tight = Options {
+        max_memory_bytes: 96 * 1024,
+        ..Options::default()
+    };
+    let out = program.run_with_engine("eight_arena_loop", &[Value::U64(100_000), Value::Text(r#"{"a":[10,20,30]}"#.into())], tight, Engine::CraneliftJit);
+    assert_eq!(out.stats.backend, "cranelift-jit");
+    assert_eq!(out.error, None, "10^5 8-arena loop must run in bounded memory without OOM: {:?}", out.error);
+    // Each iter adds: 64 (b_tmp) + 7 (seed) + 1 (outer_vec[0]) + 20 (j_v) + 1 (len(m_tmp)) + 1 (t_ok) = 94
+    assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::U64(100_000 * 94)))));
+
+    // Direct 8-arena watermark + rewind verification including `term_nodes` and `host_cells`: exact Delta == 0!
+    super::with_test_ctx(|ctx| {
+        let raw_ctx = ctx as *mut super::JitContext<'_>;
+        let pre_term = super::term_arena::push_term_node(ctx, 0, [2, 42, 0]).unwrap();
+        ctx.heap_bytes += 32;
+        let pre_bytes = ctx.heap_bytes;
+        let pre_term_len = ctx.term_nodes.len();
+        let pre_host_len = ctx.host_cells.len();
+        let mut mark = std::mem::MaybeUninit::<super::binary::LoopArenaMark8>::zeroed();
+        for iter in 0..10_000u64 {
+            super::binary::jit_loop_arena_mark8(raw_ctx, mark.as_mut_ptr());
+            let _ = super::term_arena::push_term_node(ctx, 0, [2, pre_term ^ iter, 0]).unwrap();
+            ctx.heap_bytes += 32;
+            let _ = super::host_heap::store_local_term(ctx, 0, [2, iter, 0]);
+            super::binary::jit_loop_arena_rewind8(raw_ctx, mark.as_mut_ptr());
+        }
+        assert_eq!(ctx.term_nodes.len(), pre_term_len);
+        assert_eq!(ctx.host_cells.len(), pre_host_len);
+        assert_eq!(ctx.heap_bytes, pre_bytes, "8-arena rewind must preserve exact heap_bytes (Delta == 0)");
+    });
+}
+
+#[test]
+fn wave5c_captured_closures_recoverable_actor_captures_and_binary_push_wide_float() {
+    // 1. First-class captured closures (capturing both scalar threshold and shared Vec<u64> handle)
+    //    defunctionalized via `callables::prepare_synchronous` compile 100% into Cranelift JIT and enforce P0-9!
+    let closure_ast = celc_parser::parse(r#"
+        above_with_weights(weights: Vec<u64>, min_score: u64, idx: u64): bool ->
+            return weights[idx] >= min_score
+        .
+
+        apply_filter(pred: Fn<u64, bool>, n: u64): u64 ->
+            hits: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                if pred(i) -> begin hits += 1 end end,
+                i += 1
+            },
+            return hits
+        .
+
+        closure_entry(min_score: u64): {u64, u64} ->
+            w: Vec<u64> = vec_from([10, 25, 40, 5, 60, 80]),
+            pred: Fn<u64, bool> = fn_ref(above_with_weights, clone(w), min_score),
+            // Mutate original `w` after capture: P0-9 write-cap zeroing must isolate captured snapshot!
+            w[0] = 999,
+            count = apply_filter(pred, 6),
+            return {count, w[0]}
+        .
+    "#).expect("parse closure source");
+    let prepped = celc_async_mir::callables::prepare_synchronous(&closure_ast).expect("prepare callables");
+    let closure_prog = Program::new(nested::lower(&prepped).expect("lower closure MIR")).expect("closure Program");
+    assert!(closure_prog.supports_cranelift_jit("closure_entry"), "captured closure must compile to Cranelift JIT");
+    assert_matches_mir(&closure_prog, "closure_entry", &[Value::U64(30)]);
+
+    // 2. Recoverable Actor handler with 10 captured state fields (> 8!) including Map & Vec:
+    //    compiles directly to Cranelift JIT and preserves transactional state on arithmetic fault!
+    let actor_ast = celc_parser::parse(r#"
+        step_actor(
+            s0: u64, s1: u64, s2: u64, s3: u64, s4: u64,
+            s5: u64, s6: u64, s7: u64,
+            items: Vec<u64>,
+            kv: Map<String, u64>,
+            delta: u64
+        ): u64 ->
+            s0 = s0 + delta,
+            s7 = s7 + 1,
+            vec_push(items, s0),
+            map_put(kv, "latest", s0),
+            return s0 + s7 + len(items)
+        .
+    "#).expect("parse actor source");
+    let cap_map = std::collections::HashMap::from([(
+        "step_actor".to_owned(),
+        vec![
+            "s0".into(), "s1".into(), "s2".into(), "s3".into(), "s4".into(),
+            "s5".into(), "s6".into(), "s7".into(), "items".into(), "kv".into(),
+        ],
+    )]);
+    let actor_fns = nested::lower_with_captures(&actor_ast, &cap_map).expect("lower_with_captures");
+    assert!(actor_fns[0].recoverable && actor_fns[0].captures.len() == 10);
+    let compiled = super::CompiledProgram::compile(&actor_fns[0], |name| {
+        actor_fns.iter().find(|f| f.name == name)
+    }).expect("compile recoverable actor handler on Cranelift JIT");
+    let mut state = vec![
+        Value::U64(100), Value::U64(1), Value::U64(2), Value::U64(3), Value::U64(4),
+        Value::U64(5), Value::U64(6), Value::U64(7),
+        Value::Vector { elements: vec![Value::U64(10)].into(), capacity: 1 },
+        Value::Map(vec![(Value::Text("init".into()), Value::U64(1))].into()),
+    ];
+    let out_ok = compiled
+        .run_captured("step_actor", &mut state, &[Value::U64(25)], &Options::default(), None, true, None, || unreachable!())
+        .expect("run_captured ok");
+    assert_eq!(out_ok.error, None);
+    assert_eq!(out_ok.reply, Some(Value::U64(125 + 8 + 2)));
+    assert_eq!(state[0], Value::U64(125));
+    assert_eq!(state[7], Value::U64(8));
+
+    // Overflow fault must leave `state` completely untouched (transactional Actor state)!
+    let snapshot_before_fault = state.clone();
+    let out_ovf = compiled
+        .run_captured("step_actor", &mut state, &[Value::U64(u64::MAX)], &Options::default(), None, true, None, || unreachable!())
+        .expect("run_captured fault");
+    assert_eq!(out_ovf.error, Some(Error::Runtime(Fault::Arithmetic)));
+    assert_eq!(state, snapshot_before_fault, "faulting recoverable handler must not publish partial state");
+
+    // 3. Bitstring float/utf8 encoding fast paths & wide integer binary_push on Cranelift JIT!
+    let bit_prog = build_program(r#"
+        pack_float_utf_and_wide(x: f64, cp: u64, w_byte: u128): Binary ->
+            b: Binary = <<x:64/float, x:32/float-little, cp/utf8>>,
+            return b
+        .
+    "#);
+    assert_matches_mir(
+        &bit_prog,
+        "pack_float_utf_and_wide",
+        &[
+            Value::Float(FloatValue::F64(3.25f64.to_bits())),
+            Value::U64(0x03BB),
+            Value::Wide(WideValue::U128(200)),
+        ],
+    );
+}
+
+#[test]
+fn wave5d_inline_array_64b_packed_scalar_p0_2_and_stride_vec_swap() {
+    use super::{CompiledProgram, FloatKind, ValueShape};
+    use celc_parser::narrow::NarrowInt;
+
+    // 1. Inline Array (`<= 64B` / `<= 8` slots) uses 0 `ctx.vecs` allocations (`uses_vecs == false`)
+    //    and matches reference MIR across dynamic Index, WithIndex, Equal, VecFrom, Slice, and OOB trap.
+    let arr4 = ValueShape::Array(Box::new(ValueShape::U64), 4);
+    let arr2x4 = ValueShape::Array(
+        Box::new(ValueShape::Array(Box::new(ValueShape::U64), 2)),
+        4,
+    );
+    let arr9 = ValueShape::Array(Box::new(ValueShape::U64), 9);
+    assert!(super::is_inline_array(&ValueShape::U64, 4));
+    assert_eq!(super::slot_count(&arr4), Some(4));
+    assert_eq!(super::slot_count(&arr2x4), Some(8));
+    assert!(!super::is_inline_array(&ValueShape::U64, 9));
+    assert_eq!(super::slot_count(&arr9), Some(1));
+
+    let inline_src = r#"
+        inline_array_ops(i: u64, v: u64): u64 ->
+            a: [u64; 4] = [10, 20, 30, 40],
+            b: [u64; 4] = a,
+            b[i] = v,
+            c: [u64; 4] = b,
+            c[1] = 99,
+            same: bool = a[2] == b[2],
+            extra: u64 = if same -> 1000; _ -> 0 end,
+            return c[i] + c[1] + a[i] + len(c) + extra
+        .
+    "#;
+    let inline_fns = nested::lower(&celc_parser::parse(inline_src).unwrap()).unwrap();
+    let inline_prog = Program::new(inline_fns.clone()).unwrap();
+    let compiled_inline = CompiledProgram::compile(&inline_fns[0], |n| inline_fns.iter().find(|f| f.name == n))
+        .expect("compile inline_array_ops");
+    let entry_info = compiled_inline.get_entry("inline_array_ops").expect("entry info");
+    assert!(
+        !entry_info.uses_vecs,
+        "pure <=64B inline [u64; 4] function must allocate zero VecArena handles"
+    );
+    assert_matches_mir(&inline_prog, "inline_array_ops", &[Value::U64(2), Value::U64(77)]);
+    assert_matches_mir(&inline_prog, "inline_array_ops", &[Value::U64(2), Value::U64(30)]);
+    // Dynamic OOB index must trap cleanly with InvalidValue (no SIGSEGV or silent clobber).
+    let oob_out = inline_prog.run_with_engine(
+        "inline_array_ops",
+        &[Value::U64(4), Value::U64(77)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert!(matches!(oob_out.error, Some(Error::InvalidValue(_))));
+
+    // 2. PackedScalar (`Vec<i8>`, `Vec<u16>`, `Vec<i32>`, `Vec<f32>`, `Vec<char>`) 1/2/4B stride:
+    //    push, signed negative index load, WithIndex, VecPop, VecSwap, Slice CoW, and 4x memory savings!
+    assert_eq!(super::packed_stride_info(&ValueShape::Narrow(NarrowInt::I8)), Some((1, true)));
+    assert_eq!(super::packed_stride_info(&ValueShape::Narrow(NarrowInt::U16)), Some((2, false)));
+    assert_eq!(super::packed_stride_info(&ValueShape::Float(FloatKind::F32)), Some((4, false)));
+    assert_eq!(super::packed_stride_info(&ValueShape::Char), Some((4, false)));
+
+    let packed_prog = build_program(r#"
+        packed_signed_and_swap(): i8 ->
+            v: Vec<i8> = vec_with_capacity(8),
+            vec_push(v, -100),
+            vec_push(v, -5),
+            vec_push(v, 42),
+            vec_push(v, 127),
+            vec_swap(v, 0, 3),
+            s = v[1..3],
+            v[1] = -20,
+            p: i8 = case vec_pop(v) of Some(x) -> x; None -> 0 end,
+            return v[0] + v[1] + s[0] + p
+        .
+    "#);
+    assert_matches_mir(&packed_prog, "packed_signed_and_swap", &[]);
+
+    // 4x physical density check: 1,024 elements of Vec<u16> fit inside a tight 5,120B memory cap
+    // (1,024 * 2B = 2,048B packed vs 8,192B if 8B-unpacked!).
+    let density_prog = build_program(r#"
+        fill_u16_1024(): u16 ->
+            v: Vec<u16> = vec_with_capacity(1024),
+            i: u64 = 0,
+            while i < 1024 {
+                vec_push(v, 7),
+                i += 1
+            },
+            return v[0] + v[1023]
+        .
+    "#);
+    let mut tight_opts = Options::default();
+    tight_opts.max_memory_bytes = 5120;
+    let out_density = density_prog
+        .run_with_engine("fill_u16_1024", &[], tight_opts, Engine::CraneliftJit);
+    assert_eq!(out_density.error, None, "1024 x u16 (2048B packed) must fit inside 5120B cap");
+    assert_eq!(out_density.reply, Some(Value::U64(14)));
+
+    // 3. P0-2 (1) External byte-slice alignment check: misaligned stride=4 view falls back to 8B-aligned copy!
+    let mut raw_buf = [0u64; 4];
+    let raw_bytes: &mut [u8] = unsafe {
+        std::slice::from_raw_parts_mut(raw_buf.as_mut_ptr() as *mut u8, 32)
+    };
+    for (idx, val) in [0x1122_3344u32, 0x5566_7788u32, 0x99AA_BBCCu32].iter().enumerate() {
+        raw_bytes[1 + idx * 4..1 + (idx + 1) * 4].copy_from_slice(&val.to_ne_bytes());
+    }
+    let misaligned_slice = &raw_bytes[1..13];
+    assert_ne!((misaligned_slice.as_ptr() as usize) % 4, 0);
+
+    super::with_test_ctx(|ctx| {
+        let (was_aligned, h_mis) =
+            super::vec::import_packed_from_external_bytes(ctx, misaligned_slice, 4, false, 16)
+                .expect("import misaligned external bytes");
+        assert!(!was_aligned, "misaligned stride=4 slice must copy into 8B-aligned PackedOwned");
+        assert_eq!((ctx.vec_headers[h_mis as usize].ptr as usize) % 8, 0);
+        assert_eq!(ctx.vecs[h_mis as usize].data.read_packed_elem(0), Some(0x1122_3344));
+        assert_eq!(ctx.vecs[h_mis as usize].data.read_packed_elem(2), Some(0x99AA_BBCC));
+
+        let aligned_slice = &raw_bytes[0..12];
+        assert_eq!((aligned_slice.as_ptr() as usize) % 4, 0);
+        let (was_aligned_ok, _h_ok) =
+            super::vec::import_packed_from_external_bytes(ctx, aligned_slice, 4, false, 16)
+                .expect("import aligned external bytes");
+        assert!(was_aligned_ok);
+    });
+}
+#[test]
+fn wave5e_single_slot_option_cold_enum_p0_3_and_dual_word_slice_p0_4() {
+    use celc_mir::sum_layout::ValueShape;
+    // 1. Slot layout invariants:
+    //    - Option<handle> and Option<bool> occupy 1 slot;
+    //    - Option<Option<handle>> and Option<Option<bool>> remain strictly non-recursive (2 slots),
+    //      distinguishing Some(None) from None;
+    //    - Asymmetric Enum with a 6-slot cold variant occupies 2 slots (1 tag + 1 VecArena handle, P0-3);
+    //    - Slice<T> occupies 2 slots (base_vec_handle, (start << 32) | len).
+    assert_eq!(super::slot_count(&ValueShape::Option(Box::new(ValueShape::HeapText))), Some(1));
+    assert_eq!(super::slot_count(&ValueShape::Option(Box::new(ValueShape::Binary))), Some(1));
+    assert_eq!(
+        super::slot_count(&ValueShape::Option(Box::new(ValueShape::Vector(Box::new(ValueShape::U64))))),
+        Some(1)
+    );
+    assert_eq!(super::slot_count(&ValueShape::Option(Box::new(ValueShape::Bool))), Some(1));
+    assert_eq!(
+        super::slot_count(&ValueShape::Option(Box::new(ValueShape::Option(Box::new(
+            ValueShape::HeapText
+        ))))),
+        Some(2)
+    );
+    assert_eq!(
+        super::slot_count(&ValueShape::Option(Box::new(ValueShape::Option(Box::new(
+            ValueShape::Bool
+        ))))),
+        Some(2)
+    );
+    assert_eq!(
+        super::slot_count(&ValueShape::Slice(Box::new(ValueShape::U64))),
+        Some(2)
+    );
+
+    let cold_payload = ValueShape::Struct {
+        name: "Big6".into(),
+        fields: (0..6).map(|i| (format!("f{i}"), ValueShape::U64)).collect(),
+    };
+    let asym_enum = ValueShape::Enum {
+        name: "Asym".into(),
+        variants: vec![
+            ("Hot".into(), Some(ValueShape::U64)),
+            ("Cold".into(), Some(cold_payload.clone())),
+        ],
+    };
+    assert_eq!(super::slot_count(&asym_enum), Some(2));
+
+    // 2. Non-recursive Option<Option<String>> / Option<Option<bool>> + cold Enum P0-3 round-trip vs MIR!
+    let opt_enum_prog = build_program(r#"
+        struct Big6 { a: u64, b: u64, c: u64, d: u64, e: u64, s: String }
+        enum Packet {
+            Fast(u64),
+            Heavy(Big6),
+            Empty
+        }
+
+        classify_nested_opts(mode: u64): u64 ->
+            os: Option<Option<String>> = if mode == 0 -> None; mode == 1 -> Some(None); _ -> Some(Some("hello")) end,
+            ob: Option<Option<bool>> = if mode == 0 -> None; mode == 1 -> Some(None); _ -> Some(Some(false)) end,
+            a: u64 = case os of
+                None -> 10;
+                Some(inner) -> case inner of
+                    None -> 20;
+                    Some(txt) -> 30 + len(txt)
+                end
+            end,
+            b: u64 = case ob of
+                None -> 1;
+                Some(ib) -> case ib of
+                    None -> 2;
+                    Some(flag) -> if flag -> 4; _ -> 3 end
+                end
+            end,
+            return a * 10 + b
+        .
+
+        cold_enum_roundtrip(x: u64): u64 ->
+            p1: Packet = Packet::Heavy(Big6 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4, s: "payload" }),
+            p2: Packet = p1,
+            val1: u64 = case p1 of
+                Packet::Fast(v) -> v;
+                Packet::Heavy(b) -> b.a + b.e;
+                Packet::Empty -> 0
+            end,
+            val2: u64 = case p2 of
+                Packet::Fast(v) -> v;
+                Packet::Heavy(b) -> b.a + b.b + b.c + b.d + b.e + len(b.s);
+                Packet::Empty -> 0
+            end,
+            return val1 * 100 + val2
+        .
+    "#);
+    for m in 0..3 {
+        assert_matches_mir(&opt_enum_prog, "classify_nested_opts", &[Value::U64(m)]);
+    }
+    assert_matches_mir(&opt_enum_prog, "cold_enum_roundtrip", &[Value::U64(10)]);
+
+    // 3. P0-1 x P0-4 Dual-word Slice<T> empty-slice Cranelift IR guardrails:
+    //    - Passing an empty Slice<u64> `(u64::MAX, 0)` to a readonly `entry_vec_hdrs` function and
+    //      4x unrolled loop when `ctx.vec_headers` is completely empty MUST NOT dereference
+    //      `vec_headers[u64::MAX]` (`0x8 - 16` -> SIGSEGV);
+    //    - Unhoisted OOB `s[0]` on an empty Slice<u64> MUST trap cleanly before touching `vec_headers`;
+    //    - Chained sub-slicing `s[1..5][1..3]`, empty sub-slice `s[2..2]`, VecFrom(Slice), and
+    //      source Vec mutation isolation all match MIR!
+    let slice_prog = build_program(r#"
+        sum_readonly_slice(s: Slice<u64>): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            n = len(s),
+            while i < n {
+                total += s[i],
+                i += 1
+            },
+            return total
+        .
+
+        oob_empty_slice(s: Slice<u64>): u64 ->
+            return s[0]
+        .
+
+        chained_slice_ops(): u64 ->
+            arr: [u64; 6] = [10, 20, 30, 40, 50, 60],
+            s1: Slice<u64> = arr[1..5],
+            s2: Slice<u64> = s1[1..3],
+            s_empty: Slice<u64> = s2[1..1],
+            v: Vec<u64> = vec_from(s2),
+            vec_push(v, 99),
+            s_from_v = v[0..2],
+            v[0] = 777,
+            eq0: bool = s_from_v[0] == s2[0],
+            eq1: bool = s_from_v[1] == s2[1],
+            is_sub_eq: bool = if eq0 -> eq1; _ -> false end,
+            same_sub: u64 = if is_sub_eq -> 10000; _ -> 0 end,
+            s_mut: Slice<u64> = s2,
+            s_mut[0] = 555,
+            s_alias: Slice<u64> = s_mut,
+            s_mut[1] = 666,
+            return sum_readonly_slice(s2) + sum_readonly_slice(s_empty) + sum_readonly_slice(s_mut) + sum_readonly_slice(s_alias) + v[0] + v[2] + same_sub
+        .
+    "#);
+    assert_matches_mir(&slice_prog, "sum_readonly_slice", &[Value::Slice(vec![])]);
+    assert_matches_mir(
+        &slice_prog,
+        "sum_readonly_slice",
+        &[Value::Slice((1..=9).map(Value::U64).collect())],
+    );
+    let oob_slice_out = slice_prog.run_with_engine(
+        "oob_empty_slice",
+        &[Value::Slice(vec![])],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert!(matches!(oob_slice_out.error, Some(Error::InvalidValue(_))));
+    assert_matches_mir(&slice_prog, "chained_slice_ops", &[]);
+
+    // Direct MIR Op::Equal test on 2-word Slice<u64> and cold Enum (>4-slot variant)!
+    {
+        use celc_mir::nested::{BasicBlock, Exit, Function, Op, Reg, Signature};
+        let slice_ty = ValueShape::Slice(Box::new(ValueShape::U64));
+        let eq_fn = Function {
+            name: "mir_slice_and_cold_enum_eq".into(),
+            file: None,
+            locations: Vec::new(),
+            const_tables: Vec::new(),
+            borrowed_params: Vec::new(),
+            signature: Signature {
+                parameters: vec![slice_ty.clone(), slice_ty.clone(), asym_enum.clone(), asym_enum.clone()],
+                result: Some(ValueShape::Bool),
+            },
+            parameters: vec![Reg(0), Reg(1), Reg(2), Reg(3)],
+            kinds: vec![slice_ty.clone(), slice_ty, asym_enum.clone(), asym_enum.clone(), ValueShape::Bool, ValueShape::Bool, ValueShape::Bool],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Equal { dest: Reg(4), left: Reg(0), right: Reg(1) },
+                    Op::Equal { dest: Reg(5), left: Reg(2), right: Reg(3) },
+                    Op::Equal { dest: Reg(6), left: Reg(4), right: Reg(5) },
+                ],
+                exit: Some(Exit::Return(Reg(6))),
+            }],
+            captures: Vec::new(),
+            recoverable: false,
+        };
+        let compiled_eq = super::CompiledProgram::compile(&eq_fn, |_| None)
+            .expect("compile mir_slice_and_cold_enum_eq");
+        let cold_val = Value::Variant {
+            tag: 1,
+            payload: Some(Box::new(Value::Record((1..=6).map(Value::U64).collect()))),
+        };
+        let out_true = compiled_eq
+            .run(
+                "mir_slice_and_cold_enum_eq",
+                &[
+                    Value::Slice(vec![Value::U64(10), Value::U64(20)]),
+                    Value::Slice(vec![Value::U64(10), Value::U64(20)]),
+                    cold_val.clone(),
+                    cold_val,
+                ],
+                &Options::default(),
+                || panic!("unexpected stackless fallback"),
+            )
+            .expect("run compiled_eq true");
+        assert_eq!(out_true.error, None);
+        assert_eq!(out_true.reply, Some(Value::Bool(true)));
+
+        let out_false = compiled_eq
+            .run(
+                "mir_slice_and_cold_enum_eq",
+                &[
+                    Value::Slice(vec![]),
+                    Value::Slice(vec![]),
+                    Value::Variant { tag: 0, payload: Some(Box::new(Value::U64(7))) },
+                    Value::Variant { tag: 0, payload: Some(Box::new(Value::U64(8))) },
+                ],
+                &Options::default(),
+                || panic!("unexpected stackless fallback"),
+            )
+            .expect("run compiled_eq false");
+        assert_eq!(out_false.error, None);
+        assert_eq!(out_false.reply, Some(Value::Bool(false)));
+
+        // Regression test: a function allocating temporary Binary data and returning a >4-slot
+        // cold-payload Enum (whose payload fields are pure scalars/texts) must NOT rewind `ctx.vecs`
+        // via `jit_binary_rewind` before `host_heap::check_result` / `decode_entry_value` decodes the
+        // indirect `ctx.vecs` payload handle.
+        let cold_ret_fn = Function {
+            name: "mir_cold_enum_after_temp_binary".into(),
+            file: None,
+            locations: Vec::new(),
+            const_tables: Vec::new(),
+            borrowed_params: Vec::new(),
+            signature: Signature {
+                parameters: vec![ValueShape::U64],
+                result: Some(asym_enum.clone()),
+            },
+            parameters: vec![Reg(0)],
+            kinds: vec![
+                ValueShape::U64,
+                ValueShape::Binary,
+                ValueShape::U64,
+                cold_payload,
+                asym_enum,
+            ],
+            blocks: vec![BasicBlock {
+                operations: vec![
+                    Op::Const {
+                        dest: Reg(1),
+                        value: Value::Bytes(vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10].into()),
+                    },
+                    Op::Len {
+                        dest: Reg(2),
+                        source: Reg(1),
+                    },
+                    Op::Record {
+                        dest: Reg(3),
+                        fields: vec![Reg(0), Reg(2), Reg(0), Reg(2), Reg(0), Reg(2)],
+                    },
+                    Op::Make {
+                        dest: Reg(4),
+                        variant: celc_mir::sum_layout::SumVariant::Named(1),
+                        payload: Some(Reg(3)),
+                    },
+                ],
+                exit: Some(Exit::Return(Reg(4))),
+            }],
+            captures: Vec::new(),
+            recoverable: false,
+        };
+        let compiled_cold_ret = super::CompiledProgram::compile(&cold_ret_fn, |_| None)
+            .expect("compile mir_cold_enum_after_temp_binary");
+        let out_cold = compiled_cold_ret
+            .run(
+                "mir_cold_enum_after_temp_binary",
+                &[Value::U64(42)],
+                &Options::default(),
+                || panic!("unexpected stackless fallback"),
+            )
+            .expect("run mir_cold_enum_after_temp_binary");
+        assert_eq!(out_cold.error, None);
+        assert_eq!(
+            out_cold.reply,
+            Some(Value::Variant {
+                tag: 1,
+                payload: Some(Box::new(Value::Record(vec![
+                    Value::U64(42),
+                    Value::U64(10),
+                    Value::U64(42),
+                    Value::U64(10),
+                    Value::U64(42),
+                    Value::U64(10),
+                ]))),
+            })
+        );
+    }
+}
+
+#[test]
+fn cold_enum_x_arena_rewinds_and_inline_leaves_orthogonality() {
+    // Orthogonal matrix covering Wave 1C (>4-slot cold Enum out-of-line `ctx.vecs` boxing)
+    // combined with:
+    // 1. Function-exit `jit_binary_rewind`, `jit_text_rewind`, and `jit_heap_rewind` (pure-scalar
+    //    >4-slot cold Enum returned after allocating temporary non-escaping Binary, String, and List cells);
+    // 2. 8-arena natural-loop back-edge rewind (`jit_loop_arena_rewind8`) constructing/extracting
+    //    cold Enum variants inside a loop alongside temporary Binary/String allocations, then
+    //    returning a cold Enum on loop exit;
+    // 3. Candidate inline copy/match leaves (`is_pure_copy_leaf`, `inline_match_leaf`,
+    //    `cached_inline_frame`) constructing, cloning, matching, and returning pure-scalar >4-slot
+    //    cold Enum values inside a tight loop.
+    let prog = build_program(
+        r#"
+        struct Pure6 { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 }
+        enum ColdRes {
+            Small(u64),
+            Big(Pure6)
+        }
+
+        enum PairList {
+            Nil,
+            Cons({u64, Heap<PairList>})
+        }
+
+        make_cold_leaf(x: u64, big: bool): ColdRes ->
+            if big ->
+                r = ColdRes::Big(Pure6 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4, f: x + 5 }),
+                return clone(r)
+            ; _ ->
+                return ColdRes::Small(x)
+            end
+        .
+
+        score_cold_leaf(v: ColdRes): u64 ->
+            case v of
+                ColdRes::Small(n) -> n;
+                ColdRes::Big(p) -> p.a + p.b + p.c + p.d + p.e + p.f
+            end
+        .
+
+        cold_after_temp_bin_text_and_heap(x: u64, take_big: bool): ColdRes ->
+            // Non-escaping temporary Binary -> triggers `can_rewind_binaries` candidate check
+            b1 = binary_new(),
+            binary_push(b1, (x % 200) + 1),
+            binary_push(b1, 10),
+            b2 = binary_concat(b1, <<7, 8, 9>>),
+            blen = len(b2),
+
+            // Non-escaping temporary String concat -> triggers `can_rewind_texts` candidate check
+            s1 = str_concat("pre_", "suf"),
+            slen = len(s1),
+
+            // Non-escaping temporary Heap cell -> triggers `can_rewind_heap_cells` candidate check
+            hlen: u64 = case heap_new(PairList::Nil) of
+                Ok(tail_h) ->
+                    case PairList::Cons({x + blen, tail_h}) of
+                        PairList::Nil -> 0;
+                        PairList::Cons({v, _}) -> v
+                    end;
+                Err(_) -> 0
+            end,
+
+            if take_big ->
+                return ColdRes::Big(Pure6 {
+                    a: x,
+                    b: blen,
+                    c: slen,
+                    d: hlen,
+                    e: x * 2,
+                    f: blen + slen + hlen
+                })
+            ; _ ->
+                return ColdRes::Small(blen + slen + hlen)
+            end
+        .
+
+        cold_inside_and_after_arena8_loop(iters: u64): ColdRes ->
+            acc: u64 = 0,
+            i: u64 = 0,
+            while i < iters {
+                tb = binary_concat(<<1, 2>>, <<3, 4, 5>>),
+                ts = str_concat("k", "v"),
+                ce = make_cold_leaf(i + len(tb) + len(ts), (i % 2) == 0),
+                c2 = clone(ce),
+                acc += score_cold_leaf(ce) + score_cold_leaf(c2),
+                i += 1
+            },
+            return ColdRes::Big(Pure6 {
+                a: acc,
+                b: iters,
+                c: acc + 1,
+                d: acc + 2,
+                e: acc + 3,
+                f: acc + 4
+            })
+        .
+        "#,
+    );
+
+    assert_matches_mir(&prog, "cold_after_temp_bin_text_and_heap", &[Value::U64(17), Value::Bool(true)]);
+    assert_matches_mir(&prog, "cold_after_temp_bin_text_and_heap", &[Value::U64(17), Value::Bool(false)]);
+    assert_matches_mir(&prog, "cold_inside_and_after_arena8_loop", &[Value::U64(0)]);
+    assert_matches_mir(&prog, "cold_inside_and_after_arena8_loop", &[Value::U64(64)]);
 }

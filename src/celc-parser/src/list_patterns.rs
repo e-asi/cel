@@ -2148,7 +2148,7 @@ fn is_pure_guard_binding(expr: &Expr) -> bool {
             matches!(callee.as_ref(), Expr::Variable(name) if matches!(
                 name.as_str(),
                 CASE_BIND | MATCH_BIND | MATCH_INDEXED_ITEM | MATCH_INDEXED_TAIL | MATCH_UNWRAP | SEQUENCE_ITEM
-                | "binary_slice" | "len" | "clone" | "str_slice" | "map_get"
+                | "binary_slice" | "len" | "clone" | "str_slice" | "map_get" | "map_at"
             )) && arguments.iter().all(is_pure_guard_binding)
         }
         _ => false,
@@ -2198,7 +2198,7 @@ fn test_element(element: &ListElement, subject: Expr) -> Option<Expr> {
 fn test_member(element: &ListElement, subject: Expr, sizes: &mut PatternSizes) -> Option<Expr> {
     Some(match element {
             ListElement::Binding(name) => return sizes.store(name, || subject).map(|store| scoped(vec![store], Expr::Boolean(true))),
-            ListElement::Pinned(name) => call(MATCH_EQUAL, vec![subject, call("clone", vec![Expr::Variable(name.clone())])]),
+            ListElement::Pinned(name) => call(MATCH_EQUAL, vec![subject, Expr::Variable(name.clone())]),
             ListElement::String(text) => call("str_eq", vec![subject, Expr::String(text.clone())]),
             ListElement::Char(character) => binary("==", subject, Expr::Char(*character)),
             ListElement::Binary(bytes) => bytes.test(subject, sizes),
@@ -2313,7 +2313,7 @@ impl<'a> Capture<'a> {
                 self.body.push(binding(cmp_local.clone(), value));
                 self.tests.push(call(
                     MATCH_EQUAL,
-                    vec![call("clone", vec![Expr::Variable(first.clone())]), Expr::Variable(cmp_local)],
+                    vec![Expr::Variable(first.clone()), Expr::Variable(cmp_local)],
                 ));
             }
             return;

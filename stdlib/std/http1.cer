@@ -48,31 +48,35 @@ line(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String> 
     case raw of Some(value) -> Ok(value); None -> Err("unexpected EOF in chunk framing") end.
 
 chunks(socket: u64, limit: u64, start: u64, timeout: u64): Result<Binary, String> ->
-    parts: Vec<Binary> = vec:new(),
+    data_parts: Vec<Binary> = vec:new(),
     metadata = std::http::max_header_bytes(),
     left = limit,
     while true {
         size_line = line(socket, metadata, start, timeout)?,
         metadata -= len(size_line),
         n = http:chunk_size(size_line)?,
-        vec:push(parts, size_line),
         if n == 0 -> break end,
         if n > left -> return Err("HTTP body exceeds limit") end,
         left -= n,
-        vec:push(parts, tcp:recv_exact_timeout(socket, n, remaining(start, timeout)?)?),
+        vec:push(data_parts, tcp:recv_exact_timeout(socket, n, remaining(start, timeout)?)?),
         crlf = tcp:recv_exact_timeout(socket, 2, remaining(start, timeout)?)?,
-        if not crypto:hash_equals(crlf, <<13,10>>) -> return Err("invalid chunk terminator") end,
-        vec:push(parts, crlf)
+        if len(crlf) != 2 orelse crlf[0] != 13 orelse crlf[1] != 10 -> return Err("invalid chunk terminator") end
     },
     trailer_limit = std::http::max_header_bytes(),
+    trailer_parts: Vec<Binary> = vec:new(),
     while true {
         trailer = line(socket, trailer_limit, start, timeout)?,
         trailer_limit -= len(trailer),
-        last = crypto:hash_equals(trailer, <<13,10>>),
-        vec:push(parts, trailer),
-        if last -> break end
+        last = len(trailer) == 2 andalso trailer[0] == 13 andalso trailer[1] == 10,
+        if last -> break end,
+        if len(trailer_parts) == 0 -> vec:push(trailer_parts, <<48,13,10>>) end,
+        vec:push(trailer_parts, trailer)
     },
-    http:decode_chunked(binary:concat_parts(parts)?, limit).
+    if len(trailer_parts) > 0 ->
+        vec:push(trailer_parts, <<13,10>>),
+        _ = http:decode_chunked(binary:concat_parts(trailer_parts)?, 0)?
+    end,
+    binary:concat_parts(data_parts).
 
 body(socket: u64, head: Json, until_eof: bool, limit: u64, start: u64, timeout: u64): Result<Binary, String> ->
     case http:header(head, "transfer-encoding") of

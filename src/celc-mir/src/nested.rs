@@ -398,7 +398,7 @@ fn signature_table(program:&Program,cache:&ShapeCache)->Result<HashMap<String,Si
     "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
     "vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|"vec_capacity"|"vec_push"|"vec_insert"|
     "vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|"vec_extend"|"vec_truncate"|
-    "vec_reverse"|"vec_swap"|"vec_is_empty"|"map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+    "vec_reverse"|"vec_swap"|"vec_is_empty"|"map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
     "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear"){
    return fail("nested native constructors and output names are reserved");
   }
@@ -1476,6 +1476,26 @@ impl<'program> Lower<'program>{
       let start=self.index_expr(start)?;let end=self.index_expr(end)?;let dest=self.reg(ValueShape::Binary)?;
       self.op(Op::Slice{dest,source,start,end})?;return Ok(dest);
      }
+     ("map_at",[value,index])=>{
+      let source_kind=self.infer(value)?;
+      let (k_ref,v_ref)=source_kind.map_parts().map_err(|e|Error(e.0))?;
+      let k_kind=k_ref.clone();let v_kind=v_ref.clone();
+      let tuple_kind=ValueShape::Struct{
+       name:celc_parser::TUPLE_TYPE.into(),
+       fields:vec![
+        (celc_parser::tuple_field(2,0),k_kind.clone()),
+        (celc_parser::tuple_field(2,1),v_kind.clone()),
+       ],
+      };
+      if &tuple_kind!=expected{return fail("Map entry index has wrong result type");}
+      let entry_kind=source_kind.sequence_element().map_err(|e|Error(e.0))?.clone();
+      let source=self.expr(value,&source_kind)?;let index=self.index_expr(index)?;
+      let raw_entry=self.reg(entry_kind)?;self.op(Op::Index{dest:raw_entry,source,index})?;
+      let k_reg=self.reg(k_kind)?;self.op(Op::Field{dest:k_reg,source:raw_entry,index:0})?;
+      let v_reg=self.reg(v_kind)?;self.op(Op::Field{dest:v_reg,source:raw_entry,index:1})?;
+      let dest=self.reg(tuple_kind)?;self.op(Op::Record{dest,fields:vec![k_reg,v_reg]})?;
+      return Ok(dest);
+     }
      ("map_get"|"map_has",[value,key])=>{
       let source_kind=self.infer(value)?;let (key_kind,value_kind)=source_kind.map_parts().map_err(|e|Error(e.0))?;
       let option=ValueShape::Option(Box::new(value_kind.clone()));
@@ -1801,6 +1821,18 @@ impl<'program> Lower<'program>{
      "map_new"=>return fail("Map construction requires an expected Map<K,V> type"),
      "binary_new"=>{
       if !arguments.is_empty(){return fail("binary_new requires no arguments");}return Ok(ValueShape::Binary);
+     }
+     "map_at"=>{
+      if arguments.len()!=2{return fail("map_at requires two arguments");}
+      let source=self.infer(&arguments[0])?;
+      let (k,v)=source.map_parts().map_err(|e|Error(e.0))?;
+      return Ok(ValueShape::Struct{
+       name:celc_parser::TUPLE_TYPE.into(),
+       fields:vec![
+        (celc_parser::tuple_field(2,0),k.clone()),
+        (celc_parser::tuple_field(2,1),v.clone()),
+       ],
+      });
      }
      "map_get"|"map_has"|"map_remove"=>{
       if arguments.len()!=2{return fail(format!("{name} requires two arguments"));}
@@ -2916,7 +2948,7 @@ impl<'program> Lower<'program>{
     }
     if matches!(name.as_str(),"len"|"clone"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
       "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
-      "vec_from"|"vec_clone"|"vec_capacity"|"vec_is_empty"|"map_get"|"map_has"|"map_is_empty"|"binary_new"|"binary_concat"|"binary_slice"){
+      "vec_from"|"vec_clone"|"vec_capacity"|"vec_is_empty"|"map_get"|"map_at"|"map_has"|"map_is_empty"|"binary_new"|"binary_concat"|"binary_slice"){
      let expression=Expr::Call{callee:callee.clone(),arguments:arguments.clone()};
      let expected=self.infer(&expression)?;self.expr(&expression,&expected)?;return Ok(());
     }
@@ -3630,6 +3662,7 @@ fn lower_profiles(
  };
  let program=expanded.as_ref().unwrap_or(program);
  if expanded.is_some(){celc_parser::ast_budget::validate_program(program).map_err(|e|Error(e.message))?;}
+ let pre_dce_program=program;
  let dce=celc_parser::dead_bindings::eliminate_program_with_retained(program,retained);
  let program=dce.as_ref().unwrap_or(program);
  let shape_cache=ShapeCache::default();
@@ -3653,6 +3686,17 @@ fn lower_profiles(
   }
  };
  let mut result=Vec::new();let mut returns=Vec::new();
+ if dce.is_some(){
+  for item in &pre_dce_program.items{
+   let Item::Function(orig_f)=item else{continue;};
+   if orig_f.name==CODE_APPLY{continue;}
+   if let Some(dce_f)=functions.iter().copied().find(|df|df.name==orig_f.name){
+    if orig_f.body!=dce_f.body{
+     let _=lower_entry(orig_f,pre_dce_program,(&signatures,&shape_cache),captures.get(&orig_f.name).map(Vec::as_slice),retains(&orig_f.name),actor_vm,&[],vec![false;orig_f.params.len()])?;
+    }
+   }
+  }
+ }
  for f in &functions{
   let bp=borrowed_for(&f.name,f.params.len());
   let (lowered,sites)=lower_entry(f,program,(&signatures,&shape_cache),captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[],bp)?;

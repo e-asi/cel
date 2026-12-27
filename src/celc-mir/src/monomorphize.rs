@@ -569,6 +569,9 @@ impl State{
    Expr::Typed{ty,expression}=>{
     if let Expr::Call{callee,..}=expression.as_ref(){
      if let Expr::Variable(name)=callee.as_ref(){
+      if name=="__cel_codec_term_eq"{return Some("bool".into());}
+      if name=="__cel_codec_iolist_size"{return Some("Result<u64,String>".into());}
+      if name=="__cel_codec_iolist_to_binary"||name=="__cel_codec_uct_encode"{return Some("Result<Binary,String>".into());}
       if matches!(name.as_str(),"__cel_codec_from_json"|"__cel_codec_from_term"|"__cel_codec_uct_decode"|"__cel_codec_uct_decode_default"){
        return type_name(ty).ok().map(|t|format!("Result<{t},String>"));
       }
@@ -675,7 +678,9 @@ impl State{
     };
     if name=="to_string"||name=="__cel_codec_to_json"{return Some("String".into());}
     if name=="__cel_codec_to_term"{return Some("Binary".into());}
-    if name=="__cel_codec_uct_encode"{return Some("Result<Binary,String>".into());}
+    if name=="__cel_codec_uct_encode"||name=="__cel_codec_iolist_to_binary"{return Some("Result<Binary,String>".into());}
+    if name=="__cel_codec_iolist_size"{return Some("Result<u64,String>".into());}
+    if name=="__cel_codec_term_eq"{return Some("bool".into());}
     if let Some(owner)=name.strip_suffix("::from_json").or_else(||name.strip_suffix("::from_term")){
      return Some(format!("Result<{owner},String>"));
     }
@@ -724,6 +729,11 @@ impl State{
     });}
     if matches!(name.as_str(),"binary_new"|"binary_concat"|"binary_slice"){return Some("Binary".into());}
     if matches!(name.as_str(),"map_has"|"map_is_empty"){return Some("bool".into());}
+    if name=="map_at"{
+     let source=concrete(&self.infer(arguments.first()?,locals)?).ok()?;
+     if source.name!="Map"||source.arguments.len()!=2{return None;}
+     return type_name(&Type{name:celc_parser::TUPLE_TYPE.into(),arguments:source.arguments}).ok();
+    }
     if matches!(name.as_str(),"map_get"|"map_remove"){
      let source=concrete(&self.infer(arguments.first()?,locals)?).ok()?;
      if source.name!="Map"{return None;}
@@ -1259,6 +1269,68 @@ impl State{
        }
       }
      }
+     if arguments.len() == 1 {
+      let hash_target = if name == "dedup" || name.ends_with("__dedup") {
+       Some(("dedup", "dedup_hash", false))
+      } else if name == "uniq" || name.ends_with("__uniq") {
+       Some(("uniq", "uniq_hash", false))
+      } else if name == "get_keys" || name.ends_with("__get_keys") {
+       Some(("get_keys", "get_keys_hash", true))
+      } else {
+       None
+      };
+      if let Some((base_suffix, hash_suffix, pair_first_key)) = hash_target {
+       let prefix = &name[..name.len() - base_suffix.len()];
+       let target_name = format!("{prefix}{hash_suffix}");
+       if self.templates.contains_key(&target_name) {
+        let key_ty = if !explicit_type_args.is_empty() {
+         explicit_type_args.first().cloned()
+        } else {
+         self.infer(&arguments[0], locals)
+          .and_then(|s| concrete(&s).ok())
+          .filter(|t| t.name == "Vec" && t.arguments.len() == 1)
+          .and_then(|mut t| {
+           let elem = t.arguments.pop()?;
+           if pair_first_key {
+            (elem.name == celc_parser::TUPLE_TYPE && elem.arguments.len() == 2)
+             .then(|| elem.arguments.into_iter().next())
+             .flatten()
+           } else {
+            Some(elem)
+           }
+          })
+        };
+        if let Some(kty) = key_ty {
+         let map_probe = Type {
+          name: "Map".into(),
+          arguments: vec![callable_placeholder(&kty), typ("bool")],
+         };
+         let defs = self.types.iter().cloned().map(|mut d| {
+          match &mut d {
+           TypeDecl::Struct(s) => for p in &mut s.fields { p.ty = callable_placeholder(&p.ty); },
+           TypeDecl::Enum(e) => for v in &mut e.variants { v.payload = v.payload.as_ref().map(callable_placeholder); },
+          }
+          d
+         }).collect::<Vec<_>>();
+         if super::sum_layout::ValueShape::parse_with_defs(&map_probe, &defs).is_ok() {
+          let inner_callee = if explicit_type_args.is_empty() {
+           Expr::Variable(target_name)
+          } else {
+           Expr::Typed {
+            ty: Type { name: target_name.clone(), arguments: explicit_type_args.to_vec() },
+            expression: Box::new(Expr::Variable(target_name)),
+           }
+          };
+          let inner_call = Expr::Call {
+           callee: Box::new(inner_callee),
+           arguments: vec![arguments[0].clone()],
+          };
+          return self.expr(&inner_call, locals, expected);
+         }
+        }
+       }
+      }
+     }
     }
     let inferred_list=if call_name==Some(LINKED_BUILD)&&expected.is_none(){
      Some(self.infer_list_link(arguments,locals).ok_or_else(||Error(
@@ -1551,7 +1623,7 @@ fn builtin_inherent_target(receiver:&str,name:&str)->Option<&'static str>{
    "truncate"=>Some("vec_truncate"),"reverse"=>Some("vec_reverse"),"swap"=>Some("vec_swap"),_=>None,
   },
   "Map"=>match name{
-   "len"=>Some("len"),"is_empty"=>Some("map_is_empty"),"get"=>Some("map_get"),"put"=>Some("map_put"),
+   "len"=>Some("len"),"is_empty"=>Some("map_is_empty"),"get"=>Some("map_get"),"at"=>Some("map_at"),"put"=>Some("map_put"),
    "has"=>Some("map_has"),"remove"=>Some("map_remove"),"clear"=>Some("map_clear"),_=>None,
   },
   "String"=>match name{
@@ -1584,6 +1656,7 @@ fn builtin_inherent_return(receiver:&str,name:&str)->Option<String>{
   "Map"=>match name{
    "len"=>Some("u64".into()),
    "has"|"is_empty"=>Some("bool".into()),
+   "at"=>(ty.arguments.len()==2).then(||type_name(&Type{name:celc_parser::TUPLE_TYPE.into(),arguments:ty.arguments}).ok()).flatten(),
    "get"|"remove"=>ty.arguments.get(1).and_then(|t|type_name(t).ok()).map(|t|format!("Option<{t}>")),
    _=>None,
   },

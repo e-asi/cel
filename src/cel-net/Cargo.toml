@@ -8,6 +8,7 @@ license.workspace = true
 cel-tls = { path = "../cel-tls" }
 mio = { version = "1", features = ["os-poll", "net"] }
 cel-io = { path = "../cel-io" }
+cel-memory = { path = "../cel-memory" }
 cel-lifecycle = { path = "../cel-lifecycle" }
 cel-runtime = { path = "../cel-runtime" }
 cel-timer = { path = "../cel-timer" }

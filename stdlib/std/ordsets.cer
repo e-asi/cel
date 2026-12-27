@@ -83,7 +83,7 @@ from_list<T>(xs: Vec<T>): Vec<T> ->
         i += 1
     },
     if sorted_already ->
-        out: Vec<T> = vec:new(),
+        out: Vec<T> = vec:with_capacity(n),
         j: u64 = 0,
         while j < n {
             if j == 0 orelse xs[j] != xs[j - 1] ->
@@ -97,7 +97,7 @@ from_list<T>(xs: Vec<T>): Vec<T> ->
     if n > 16 ->
         width: u64 = 1,
         while width < n {
-            merged: Vec<T> = vec:new(),
+            merged: Vec<T> = vec:with_capacity(n),
             lo: u64 = 0,
             while lo < n {
                 mid = if width < n - lo -> lo + width; _ -> n end,
@@ -128,7 +128,7 @@ from_list<T>(xs: Vec<T>): Vec<T> ->
             k += 1
         }
     end,
-    out: Vec<T> = vec:new(),
+    out: Vec<T> = vec:with_capacity(n),
     m: u64 = 0,
     while m < n {
         if m == 0 orelse work[m] != work[m - 1] ->
@@ -143,9 +143,9 @@ to_list<T>(s: Vec<T>): Vec<T> -> s.
 
 /// 线性归并求并集，对应 Erlang `ordsets:union/2`。
 union<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     na = len(a),
     nb = len(b),
+    out: Vec<T> = vec:with_capacity(na + nb),
     i: u64 = 0,
     j: u64 = 0,
     while i < na andalso j < nb {
@@ -167,9 +167,10 @@ union<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
 
 /// 线性归并求交集，对应 Erlang `ordsets:intersection/2`。
 intersection<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     na = len(a),
     nb = len(b),
+    cap = if na < nb -> na; _ -> nb end,
+    out: Vec<T> = vec:with_capacity(cap),
     i: u64 = 0,
     j: u64 = 0,
     while i < na andalso j < nb {
@@ -186,9 +187,9 @@ intersection<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
 
 /// 线性归并求差集（`a \ b`），对应 Erlang `ordsets:subtract/2`。
 subtract<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     na = len(a),
     nb = len(b),
+    out: Vec<T> = vec:with_capacity(na),
     i: u64 = 0,
     j: u64 = 0,
     while i < na andalso j < nb {

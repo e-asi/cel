@@ -111,12 +111,15 @@ pad4(v: i64): String ->
     a = if v < 0 -> 0 - v; _ -> v end,
     string:concat(pad2(a / 100), pad2(a % 100)).
 
-/// 格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`，公元前负年份带前导 `-`）。
+/// 格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`，20–21B 落入 `CowText::Inline` 单趟构建零堆重分配）。
 rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): String ->
-    y_str = if year < 0 -> string:concat("-", pad4(0 - year)); _ -> pad4(year) end,
-    date = string:concat(y_str, string:concat("-", string:concat(pad2(month), string:concat("-", pad2(day))))),
-    time = string:concat(pad2(hour), string:concat(":", string:concat(pad2(minute), string:concat(":", pad2(second))))),
-    string:concat(date, string:concat("T", string:concat(time, "Z"))).
+    y_str = if year < 0 -> "-${pad4(0 - year)}"; _ -> pad4(year) end,
+    m_str = pad2(month),
+    d_str = pad2(day),
+    hh = pad2(hour),
+    mm = pad2(minute),
+    ss = pad2(second),
+    "${y_str}-${m_str}-${d_str}T${hh}:${mm}:${ss}Z".
 
 /// 将 Unix 秒级时间戳格式化为 UTC RFC 3339 字符串，对应 Erlang `calendar:system_time_to_rfc3339/1`。
 unix_seconds_to_rfc3339(secs: i64): String ->

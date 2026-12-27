@@ -116,6 +116,7 @@ pub struct ProcessInfo {
     pub reductions_total: u64,
     pub home_worker: u16,
     pub save_skipped_len: u32,
+    pub heap_bytes: usize,
 }
 
 struct WorkerRemoteQueues {
@@ -552,9 +553,7 @@ impl SharedRuntime {
             }
             target_parent = g.parent;
             if from_link {
-                if let Some(pos) = g.links.iter().position(|&p| p == from) {
-                    g.links.swap_remove(pos);
-                }
+                g.links.remove(from);
             }
         }
 
@@ -603,13 +602,7 @@ impl SharedRuntime {
             if !g.is_live_for(obs_gen) {
                 return;
             }
-            if let Some(pos) = g
-                .monitors_out
-                .iter()
-                .position(|&(id, _)| id == mref.raw())
-            {
-                g.monitors_out.swap_remove(pos);
-            } else {
+            if g.monitors_out.remove(mref.raw()).is_none() {
                 return;
             }
         }
@@ -1254,13 +1247,7 @@ impl<'a> ProcContext<'a> {
         match outcome {
             StepOutcome::Exited { reason, reds_used } => {
                 let spent = reds_used.max(1);
-                unsafe {
-                    let rt_cell = &dst.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
-                        Ordering::Relaxed,
-                    );
-                }
+                dst.add_reductions_relaxed(spent as u64);
                 self.reds_left -= spent;
                 let broadcast_r = reason.broadcast_reason();
                 let is_kill = matches!(reason, ExitReason::Kill);
@@ -1287,13 +1274,7 @@ impl<'a> ProcContext<'a> {
             }
             StepOutcome::Yielded { reds_used } => {
                 let spent = reds_used.max(1);
-                unsafe {
-                    let rt_cell = &dst.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
-                        Ordering::Relaxed,
-                    );
-                }
+                dst.add_reductions_relaxed(spent as u64);
                 self.reds_left -= spent;
                 dst.sched_hops.store(0, Ordering::Relaxed);
                 dst.flags
@@ -1311,11 +1292,7 @@ impl<'a> ProcContext<'a> {
             StepOutcome::Hibernate { reds_used } => {
                 let spent = reds_used.max(1);
                 unsafe {
-                    let rt_cell = &dst.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
-                        Ordering::Relaxed,
-                    );
+                    dst.add_reductions_relaxed(spent as u64);
                     dst.hibernate_shrink();
                     let cz = dst.consumer_mut();
                     let owner_w = cz.wait_timer_worker();
@@ -1343,11 +1320,7 @@ impl<'a> ProcContext<'a> {
                 let spent = reds_used.max(1);
                 let should_restub = self.shared.table.live_count() >= RESTUB_LIVE_WATERMARK;
                 unsafe {
-                    let rt_cell = &dst.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
-                        Ordering::Relaxed,
-                    );
+                    dst.add_reductions_relaxed(spent as u64);
                     if should_restub {
                         dst.restub_if_drained();
                     }
@@ -1809,6 +1782,7 @@ impl<'a> ProcContext<'a> {
             reductions_total: slot.reductions_total_relaxed(),
             home_worker: slot.home_worker.load(Ordering::Relaxed),
             save_skipped_len: slot.save_skipped_len_relaxed(),
+            heap_bytes: slot.heap_bytes_relaxed(),
         })
     }
 
@@ -2016,12 +1990,8 @@ fn link_between(shared: &SharedRuntime, a: Pid, b: Pid) -> bool {
         shared.deliver_exit_signal(b, a, ExitReason::Noproc, false);
         return false;
     }
-    if !ga.links.contains(&b) {
-        ga.links.push(b);
-    }
-    if !gb.links.contains(&a) {
-        gb.links.push(a);
-    }
+    ga.links.insert(b);
+    gb.links.insert(a);
     true
 }
 
@@ -2034,9 +2004,7 @@ fn unlink_between(shared: &SharedRuntime, a: Pid, b: Pid) {
             if let Some(cold_a) = slot_a.cold_opt() {
                 let mut ga = cold_a.lock();
                 if ga.is_live_for(a.generation()) {
-                    if let Some(pos) = ga.links.iter().position(|&p| p == b) {
-                        ga.links.swap_remove(pos);
-                    }
+                    ga.links.remove(b);
                 }
             }
         }
@@ -2048,14 +2016,10 @@ fn unlink_between(shared: &SharedRuntime, a: Pid, b: Pid) {
     let (mut ga, gb_opt) = lock_two_cold(a.slot_index(), cold_a, b.slot_index(), cold_b);
     let mut gb = gb_opt.expect("a != b");
     if ga.is_live_for(a.generation()) {
-        if let Some(pos) = ga.links.iter().position(|&p| p == b) {
-            ga.links.swap_remove(pos);
-        }
+        ga.links.remove(b);
     }
     if gb.is_live_for(b.generation()) {
-        if let Some(pos) = gb.links.iter().position(|&p| p == a) {
-            gb.links.swap_remove(pos);
-        }
+        gb.links.remove(a);
     }
 }
 
@@ -2089,8 +2053,8 @@ fn monitor_between(shared: &SharedRuntime, observer: Pid, target: Pid) -> Monito
     if observer == target {
         let mut g = cold_obs.lock();
         if g.is_live_for(obs_gen) {
-            g.monitors_out.push((mref.raw(), target));
-            g.monitors_in.push((mref.raw(), observer));
+            g.monitors_out.insert(mref.raw(), target);
+            g.monitors_in.insert(mref.raw(), observer);
         }
         return mref;
     }
@@ -2125,8 +2089,8 @@ fn monitor_between(shared: &SharedRuntime, observer: Pid, target: Pid) -> Monito
         }
         return mref;
     }
-    go.monitors_out.push((mref.raw(), target));
-    gt.monitors_in.push((mref.raw(), observer));
+    go.monitors_out.insert(mref.raw(), target);
+    gt.monitors_in.insert(mref.raw(), observer);
     mref
 }
 
@@ -2142,10 +2106,7 @@ fn demonitor_between(shared: &SharedRuntime, observer: Pid, mref: MonitorRef) ->
         if !go.is_live_for(observer.generation()) {
             return false;
         }
-        go.monitors_out
-            .iter()
-            .position(|&(id, _)| id == mref.raw())
-            .map(|pos| go.monitors_out.swap_remove(pos).1)
+        go.monitors_out.remove(mref.raw())
     };
     let Some(target) = target else {
         return false;
@@ -2154,13 +2115,7 @@ fn demonitor_between(shared: &SharedRuntime, observer: Pid, mref: MonitorRef) ->
         if let Some(cold_tgt) = tgt_slot.cold_opt() {
             let mut gt = cold_tgt.lock();
             if gt.is_live_for(target.generation()) {
-                if let Some(pos) = gt
-                    .monitors_in
-                    .iter()
-                    .position(|&(id, _)| id == mref.raw())
-                {
-                    gt.monitors_in.swap_remove(pos);
-                }
+                gt.monitors_in.remove(mref.raw());
             }
         }
     }
@@ -2305,9 +2260,9 @@ fn reap_process_on_worker(
 
     unsafe { slot.seal_and_cleanup_on_exit() };
 
-    let mut links = smallvec::SmallVec::<[Pid; 2]>::new();
-    let mut monitors_in = smallvec::SmallVec::<[(u64, Pid); 2]>::new();
-    let mut monitors_out = smallvec::SmallVec::<[(u64, Pid); 2]>::new();
+    let mut links = crate::pcb::ColdLinkSet::new();
+    let mut monitors_in = crate::pcb::ColdMonitorMap::new();
+    let mut monitors_out = crate::pcb::ColdMonitorMap::new();
     let mut owned_resources = smallvec::SmallVec::<[OwnedResource; 2]>::new();
     let mut reg_name = None;
     let mut groups = smallvec::SmallVec::<[(u32, String); 1]>::new();
@@ -2341,9 +2296,7 @@ fn reap_process_on_worker(
             if let Some(ct) = tgt_slot.cold_opt() {
                 let mut gt = ct.lock();
                 if gt.is_live_for(tgt_pid.generation()) {
-                    if let Some(pos) = gt.monitors_in.iter().position(|&(id, _)| id == mref_raw) {
-                        gt.monitors_in.swap_remove(pos);
-                    }
+                    gt.monitors_in.remove(mref_raw);
                 }
             }
         }
@@ -2974,24 +2927,12 @@ fn proc_worker_loop(
 
         match outcome {
             StepOutcome::Exited { reason, reds_used } => {
-                unsafe {
-                    let rt_cell = &slot.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(reds_used.max(1) as u64),
-                        Ordering::Relaxed,
-                    );
-                }
+                slot.add_reductions_relaxed(reds_used.max(1) as u64);
                 reds_since_tick += reds_used.max(1);
                 reap_process_on_worker(slot_idx, reason, worker_idx, &mut recv_wheel, &shared);
             }
             StepOutcome::Yielded { reds_used } => {
-                unsafe {
-                    let rt_cell = &slot.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(reds_used.max(1) as u64),
-                        Ordering::Relaxed,
-                    );
-                }
+                slot.add_reductions_relaxed(reds_used.max(1) as u64);
                 reds_since_tick += reds_used.max(1);
                 slot.sched_hops.store(0, Ordering::Relaxed);
                 slot.flags
@@ -3016,11 +2957,7 @@ fn proc_worker_loop(
             }
             StepOutcome::Hibernate { reds_used } => {
                 unsafe {
-                    let rt_cell = &slot.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(reds_used.max(1) as u64),
-                        Ordering::Relaxed,
-                    );
+                    slot.add_reductions_relaxed(reds_used.max(1) as u64);
                     slot.hibernate_shrink();
                     let cz = slot.consumer_mut();
                     let owner_w = cz.wait_timer_worker();
@@ -3052,11 +2989,7 @@ fn proc_worker_loop(
                 let should_restub =
                     !is_hot_repeat && shared.table.live_count() >= RESTUB_LIVE_WATERMARK;
                 unsafe {
-                    let rt_cell = &slot.frame_mut().reductions_total;
-                    rt_cell.store(
-                        rt_cell.load(Ordering::Relaxed).wrapping_add(spent as u64),
-                        Ordering::Relaxed,
-                    );
+                    slot.add_reductions_relaxed(spent as u64);
                     if should_restub {
                         slot.restub_if_drained();
                     }
@@ -4087,6 +4020,7 @@ impl ProcHandle {
             reductions_total: slot.reductions_total_relaxed(),
             home_worker: slot.home_worker.load(Ordering::Relaxed),
             save_skipped_len: slot.save_skipped_len_relaxed(),
+            heap_bytes: slot.heap_bytes_relaxed(),
         })
     }
 

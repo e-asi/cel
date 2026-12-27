@@ -45,12 +45,12 @@ pub(super) fn index_views(f: &Function, functions: &HashMap<&str, &Function>) ->
                 continue;
             };
             if !matches!(
-                f.kinds[source.0],
+                &f.kinds[source.0],
                 ValueShape::Vector(_)
-                    | ValueShape::Array(_, _)
                     | ValueShape::Slice(_)
                     | ValueShape::Binary
-            ) {
+            ) && !matches!(&f.kinds[source.0], ValueShape::Array(e, n) if !super::is_inline_array(e, *n))
+            {
                 continue;
             }
             let owner = root(*source);

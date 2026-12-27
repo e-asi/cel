@@ -2630,7 +2630,7 @@ impl Parser<'_>{
        ("vec", "len") | ("maps", "len") | ("binary", "len") => Some("len".to_owned()),
        ("vec", "new" | "from" | "with_capacity" | "push" | "pop" | "insert" | "remove" |
         "clear" | "reverse" | "extend" | "truncate" | "swap" | "reserve" | "capacity" | "is_empty" | "clone") => Some(format!("vec_{member}")),
-       ("maps", "new" | "get" | "put" | "has" | "remove" | "clear" | "is_empty") => Some(format!("map_{member}")),
+       ("maps", "new" | "get" | "at" | "put" | "has" | "remove" | "clear" | "is_empty") => Some(format!("map_{member}")),
        ("string", "len" | "eq" | "concat" | "slice" | "clone" | "push" | "insert" |
         "remove_range" | "replace_range" | "truncate" | "clear" |
         "contains" | "starts_with" | "ends_with" | "find" | "is_empty") => Some(format!("str_{member}")),

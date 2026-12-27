@@ -268,12 +268,32 @@ pub(super) fn codec_functions(kind: &str, name: &str, ty: &Type, types: &[TypeDe
             Type { name: "Result".into(), arguments: vec![ty.clone(), typ("String")] },
             Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
         ),
+        "term_eq" => (
+            ty.clone(),
+            typ("bool"),
+            Expr::Boolean(false),
+        ),
+        "iolist_size" => (
+            ty.clone(),
+            Type { name: "Result".into(), arguments: vec![typ("u64"), typ("String")] },
+            Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
+        ),
+        "iolist_to_binary" => (
+            ty.clone(),
+            Type { name: "Result".into(), arguments: vec![typ("Binary"), typ("String")] },
+            Expr::Call { callee: Box::new(Expr::Variable("Err".into())), arguments: vec![Expr::String(String::new())] },
+        ),
         _ => return fail("unknown codec kind"),
     };
     let params = if kind == "uct_decode" {
         vec![
             Parameter { name: "value".into(), ty: param_ty },
             Parameter { name: "allowed".into(), ty: Type { name: "Vec".into(), arguments: vec![typ("atom")] } },
+        ]
+    } else if kind == "term_eq" {
+        vec![
+            Parameter { name: "left".into(), ty: param_ty.clone() },
+            Parameter { name: "right".into(), ty: param_ty },
         ]
     } else {
         vec![Parameter { name: "value".into(), ty: param_ty }]

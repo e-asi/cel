@@ -321,16 +321,26 @@ impl Handle {
         })
     }
     fn snapshot_actor(a: &Arc<super::ScheduledActor>, reg_name: Option<String>) -> ActorInfo {
+        use std::sync::atomic::Ordering::Relaxed;
+        let atomic_stats = crate::eval::Stats {
+            fuel_used: a.obs_fuel_used.load(Relaxed),
+            steps: a.obs_steps.load(Relaxed),
+            max_depth: a.obs_max_depth.load(Relaxed),
+            peak_memory_bytes: a.obs_peak_memory_bytes.load(Relaxed),
+            jit_unaccounted: false,
+            backend: "lockfree-atomic",
+            jit_frames: "",
+        };
         let mut row = ActorInfo {
             id: a.id,
             actor_type: a.actor_type,
-            name: None,
+            name: Some(Arc::clone(&a.obs_name)),
             registered_name: reg_name,
             status: "busy",
             pending: None,
             mailbox: None,
-            version: None,
-            stats: None,
+            version: Some(a.obs_version.load(Relaxed)),
+            stats: Some(atomic_stats),
         };
         if let Ok(s) = a.state.try_lock() {
             let pending = a.pending_locked(&s);

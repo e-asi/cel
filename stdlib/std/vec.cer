@@ -3,10 +3,6 @@
 //! 基础原语 `vec:new()`、`vec:from([...])`、`vec:push(v, x)`、`vec:pop(v)`、`vec:len(v)`
 //! 由编译器直接内建支持；本模块补齐高频 0 基索引查询、切片、组合与高阶变换接口，
 //! 所有函数统一以 `xs: Vec<T>` 为第一参数。
-//!
-//! `Vec<T>` 同时原生支持模式匹配与解构，例如：
-//!   `[head | tail] = xs`
-//!   `case xs of [] -> ...; [a, b] -> ...; [h | t] -> ... end`
 module vec.
 export_all.
 
@@ -43,18 +39,12 @@ index_of<T>(xs: Vec<T>, target: T): Option<u64> ->
     },
     None.
 
-/// 按 0 基半开区间 `[start, stop)` 截取新 `Vec<T>`（自动钳制越界边界）。
+/// 按 0 基半开区间 `[start, stop)` 截取共享切片 `Vec<T>`（O(1) `VecStorage::Shared`，自动钳制越界边界）。
 slice<T>(xs: Vec<T>, start: u64, stop: u64): Vec<T> ->
-    out: Vec<T> = vec:new(),
     n = len(xs),
-    if start >= n orelse start >= stop -> return out end,
+    if start >= n orelse start >= stop -> return vec:new() end,
     end_idx = if stop > n -> n ; _ -> stop end,
-    i: u64 = start,
-    while i < end_idx {
-        vec:push(out, clone(xs[i])),
-        i += 1
-    },
-    out.
+    clone(xs)[start..end_idx].
 
 /// 取前 `count` 个元素组成新 `Vec<T>`。
 take<T>(xs: Vec<T>, count: u64): Vec<T> ->
@@ -67,7 +57,7 @@ drop<T>(xs: Vec<T>, count: u64): Vec<T> ->
 
 /// 重复 `value` 共 `count` 次生成 `Vec<T>`。
 repeat<T>(value: T, count: u64): Vec<T> ->
-    out: Vec<T> = vec:new(),
+    out: Vec<T> = vec:with_capacity(count),
     i: u64 = 0,
     while i < count {
         vec:push(out, clone(value)),
@@ -82,8 +72,14 @@ concat<T>(a: Vec<T>, b: Vec<T>): Vec<T> ->
 
 /// 展平一层 `Vec<Vec<T>>`。
 flatten<T>(xss: Vec<Vec<T>>): Vec<T> ->
-    out: Vec<T> = vec:new(),
     outer = len(xss),
+    total: u64 = 0,
+    k: u64 = 0,
+    while k < outer {
+        total += len(xss[k]),
+        k += 1
+    },
+    out: Vec<T> = vec:with_capacity(total),
     i: u64 = 0,
     while i < outer {
         inner = len(xss[i]),
@@ -96,16 +92,30 @@ flatten<T>(xss: Vec<Vec<T>>): Vec<T> ->
     },
     out.
 
-/// 保序去重，保留每个元素首次出现的位置。
-dedup<T>(xs: Vec<T>): Vec<T> ->
-    out: Vec<T> = vec:new(),
+/// O(N) 哈希去重特化入口（由单态化器对所有合法 Map 键类型自动路由至此）。
+dedup_hash<T>(xs: Vec<T>): Vec<T> ->
     n = len(xs),
+    out: Vec<T> = vec:with_capacity(n),
+    seen: Map<T, bool> = maps:new(),
     i: u64 = 0,
     while i < n {
-        item = clone(xs[i]),
-        if not contains(out, item) ->
+        if not maps:has(seen, xs[i]) ->
+            item = clone(xs[i]),
+            maps:put(seen, clone(item), true),
             vec:push(out, item)
-        ; _ -> _ = false
+        end,
+        i += 1
+    },
+    out.
+
+/// 保序去重，保留每个元素首次出现的位置（合法哈希键走 O(N) `dedup_hash`，非哈希键回退无预克隆扫描）。
+dedup<T>(xs: Vec<T>): Vec<T> ->
+    n = len(xs),
+    out: Vec<T> = vec:with_capacity(n),
+    i: u64 = 0,
+    while i < n {
+        if not contains(out, xs[i]) ->
+            vec:push(out, clone(xs[i]))
         end,
         i += 1
     },
@@ -113,10 +123,10 @@ dedup<T>(xs: Vec<T>): Vec<T> ->
 
 /// 将两个 `Vec` 按较短长度逐位配对为 `Vec<{A, B}>`。
 zip<A, B>(a: Vec<A>, b: Vec<B>): Vec<{A, B}> ->
-    out: Vec<{A, B}> = vec:new(),
     na = len(a),
     nb = len(b),
     n = if na < nb -> na ; _ -> nb end,
+    out: Vec<{A, B}> = vec:with_capacity(n),
     i: u64 = 0,
     while i < n {
         vec:push(out, {clone(a[i]), clone(b[i])}),
@@ -126,8 +136,8 @@ zip<A, B>(a: Vec<A>, b: Vec<B>): Vec<{A, B}> ->
 
 /// 为每个元素附带 0 基下标，返回 `Vec<{u64, T}>`。
 enumerate<T>(xs: Vec<T>): Vec<{u64, T}> ->
-    out: Vec<{u64, T}> = vec:new(),
     n = len(xs),
+    out: Vec<{u64, T}> = vec:with_capacity(n),
     i: u64 = 0,
     while i < n {
         vec:push(out, {i, clone(xs[i])}),
@@ -137,8 +147,8 @@ enumerate<T>(xs: Vec<T>): Vec<{u64, T}> ->
 
 /// 映射每个元素并构造新 `Vec<U>`。
 map<T, U>(xs: Vec<T>, f: Fn<T, U>): Vec<U> ->
-    out: Vec<U> = vec:new(),
     n = len(xs),
+    out: Vec<U> = vec:with_capacity(n),
     i: u64 = 0,
     while i < n {
         vec:push(out, f(xs[i])),
@@ -146,14 +156,13 @@ map<T, U>(xs: Vec<T>, f: Fn<T, U>): Vec<U> ->
     },
     out.
 
-/// 保留满足谓词 `pred` 的元素并构造新 `Vec<T>`。
+/// 保留满足谓词 `pred` 的元素并构造新 `Vec<T>`（先借用执行 `pred`，仅命中项克隆）。
 filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T> ->
     out: Vec<T> = vec:new(),
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        item = clone(xs[i]),
-        if pred(item) -> vec:push(out, item) ; _ -> _ = false end,
+        if pred(xs[i]) -> vec:push(out, clone(xs[i])) end,
         i += 1
     },
     out.
@@ -169,13 +178,12 @@ fold<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     },
     acc.
 
-/// 查找首个满足谓词 `pred` 的元素，未找到返回 `None`。
+/// 查找首个满足谓词 `pred` 的元素，未找到返回 `None`（未命中项零克隆）。
 find<T>(xs: Vec<T>, pred: Fn<T, bool>): Option<T> ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        item = clone(xs[i]),
-        if pred(item) -> return Some(item) end,
+        if pred(xs[i]) -> return Some(clone(xs[i])) end,
         i += 1
     },
     None.

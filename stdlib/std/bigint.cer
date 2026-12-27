@@ -1,17 +1,35 @@
-//! 任意精度十进制有符号大整数模块（低位在前的十进制数位数组表示）。
+//! 任意精度十进制有符号大整数模块（低位在前的 base-10^9 紧凑数位肢数组表示）。
 module bigint.
-export [BigInt, from_u64/1, parse/1, format/1, compare/2, add/2, subtract/2, multiply/2, shift_decimal/2, divmod/2].
+export [BigInt, from_u64/1, parse/1, parse_bytes/1, format/1, format_scaled/2, compare/2, add/2, subtract/2, multiply/2, shift_decimal/2, divmod/2].
 
-/// 任意精度十进制大整数。零值满足 `digits` 为空且 `negative` 为 `false`。
+/// 任意精度大整数。零值满足 `digits` 为空且 `negative` 为 `false`；
+/// 每个 `digits[i]` 存储一个 `0..999_999_999` 的 base-10^9 肢（`digits[0] % 2` 仍精确反映奇偶性）。
 struct BigInt { negative: bool, digits: Vec<u64> }
+
+const BASE: u64 = 1000000000.
+const LIMB_DIGITS: u64 = 9.
+
+pow10(exp: u64): u64 ->
+    case exp of
+        0 -> 1;
+        1 -> 10;
+        2 -> 100;
+        3 -> 1000;
+        4 -> 10000;
+        5 -> 100000;
+        6 -> 1000000;
+        7 -> 10000000;
+        8 -> 100000000;
+        _ -> 1000000000
+    end.
 
 /// 从无符号 64 位整数构造 `BigInt`。
 from_u64(value: u64): BigInt ->
     digits: Vec<u64> = vec:new(),
     remaining = value,
     while remaining > 0 {
-        vec:push(digits, remaining % 10),
-        remaining = remaining / 10
+        vec:push(digits, remaining % BASE),
+        remaining = remaining / BASE
     },
     BigInt { negative: false, digits }.
 
@@ -21,37 +39,139 @@ normalized(negative: bool, digits: Vec<u64>): BigInt ->
     },
     BigInt { negative: negative andalso len(digits) > 0, digits }.
 
-/// 解析可选 `+`/`-` 号的十进制整数字符串。
-parse(text: String): Result<BigInt, String> ->
-    bytes = std::text::encode_utf8(text),
+/// 直接从 ASCII 数字字节流解析可选 `+`/`-` 号的十进制整数（零额外 UTF-8 往返）。
+parse_bytes(bytes: Binary): Result<BigInt, String> ->
     start: u64 = 0,
     negative = false,
-    if len(bytes) > 0 andalso (bytes[0] == 45 orelse bytes[0] == 43) ->
+    n = len(bytes),
+    if n > 0 andalso (bytes[0] == 45 orelse bytes[0] == 43) ->
         negative = bytes[0] == 45,
         start = 1
-     end,
-    if len(bytes) == start -> return Err("expected a signed decimal integer") end,
-    digits: Vec<u64> = vec:new(),
-    index = len(bytes),
-    while index > start {
-        index = index - 1,
-        byte = bytes[index],
-        if byte < 48 orelse byte > 57 -> return Err("invalid decimal digit") end,
-        vec:push(digits, byte - 48)
+    end,
+    if n == start -> return Err("expected a signed decimal integer") end,
+    i = start,
+    while i < n {
+        b = bytes[i],
+        if b < 48 orelse b > 57 -> return Err("invalid decimal digit") end,
+        i = i + 1
+    },
+    while start < n andalso bytes[start] == 48 {
+        start = start + 1
+    },
+    if start == n ->
+        empty: Vec<u64> = vec:new(),
+        return Ok(BigInt { negative: false, digits: empty })
+    end,
+    total_digits = n - start,
+    limb_count = (total_digits + LIMB_DIGITS - 1) / LIMB_DIGITS,
+    digits: Vec<u64> = vec:with_capacity(limb_count),
+    end_pos = n,
+    while end_pos > start {
+        chunk_start = if end_pos - start >= LIMB_DIGITS -> end_pos - LIMB_DIGITS; _ -> start end,
+        acc: u64 = 0,
+        p = chunk_start,
+        while p < end_pos {
+            acc = acc * 10 + (bytes[p] - 48),
+            p = p + 1
+        },
+        vec:push(digits, acc),
+        end_pos = chunk_start
     },
     Ok(normalized(negative, digits)).
 
-/// 将 `BigInt` 格式化为十进制字符串。
-format(value: BigInt): Result<String, String> ->
+/// 解析可选 `+`/`-` 号的十进制整数字符串。
+parse(text: String): Result<BigInt, String> ->
+    parse_bytes(std::text::encode_utf8(text)).
+
+decimal_len_top(top: u64): u64 ->
+    if top >= 100000000 -> 9;
+       top >= 10000000 -> 8;
+       top >= 1000000 -> 7;
+       top >= 100000 -> 6;
+       top >= 10000 -> 5;
+       top >= 1000 -> 4;
+       top >= 100 -> 3;
+       top >= 10 -> 2;
+       _ -> 1
+    end.
+
+push_limb_digits(bytes: Binary, limb: u64, width: u64): Binary ->
+    d = width,
+    while d > 0 {
+        d = d - 1,
+        div = pow10(d),
+        digit = (limb / div) % 10,
+        binary:push(bytes, 48 + digit)
+    },
+    bytes.
+
+/// 单趟将 `BigInt` 按小数刻度 `scale` 格式化为十进制字符串（`scale == 0` 即整数格式化，消除双重 UTF-8 往返）。
+format_scaled(value: BigInt, scale: u64): Result<String, String> ->
+    n = len(value.digits),
     bytes = binary:new(),
     if value.negative -> binary:push(bytes, 45) end,
-    index = len(value.digits),
-    if index == 0 -> binary:push(bytes, 48) end,
-    while index > 0 {
-        index = index - 1,
-        binary:push(bytes, 48 + value.digits[index])
+    if n == 0 ->
+        binary:push(bytes, 48),
+        if scale > 0 ->
+            binary:push(bytes, 46),
+            z = scale,
+            while z > 0 {
+                binary:push(bytes, 48),
+                z = z - 1
+            }
+        end,
+        return std::text::decode_utf8(bytes)
+    end,
+    top = value.digits[n - 1],
+    top_w = decimal_len_top(top),
+    total_digits = top_w + (n - 1) * LIMB_DIGITS,
+    if scale == 0 ->
+        bytes = push_limb_digits(bytes, top, top_w),
+        idx = n - 1,
+        while idx > 0 {
+            idx = idx - 1,
+            bytes = push_limb_digits(bytes, value.digits[idx], LIMB_DIGITS)
+        },
+        return std::text::decode_utf8(bytes)
+    end,
+    if total_digits <= scale ->
+        binary:push(bytes, 48),
+        binary:push(bytes, 46),
+        zeros = scale - total_digits,
+        while zeros > 0 {
+            binary:push(bytes, 48),
+            zeros = zeros - 1
+        },
+        bytes = push_limb_digits(bytes, top, top_w),
+        idx = n - 1,
+        while idx > 0 {
+            idx = idx - 1,
+            bytes = push_limb_digits(bytes, value.digits[idx], LIMB_DIGITS)
+        },
+        return std::text::decode_utf8(bytes)
+    end,
+    rem_before_dot = total_digits - scale,
+    idx = n,
+    while idx > 0 {
+        idx = idx - 1,
+        limb = value.digits[idx],
+        w = if idx + 1 == n -> top_w; _ -> LIMB_DIGITS end,
+        d = w,
+        while d > 0 {
+            if rem_before_dot == 0 ->
+                binary:push(bytes, 46)
+            end,
+            d = d - 1,
+            digit = (limb / pow10(d)) % 10,
+            binary:push(bytes, 48 + digit),
+            rem_before_dot = if rem_before_dot > 0 -> rem_before_dot - 1; _ -> 18446744073709551615 end
+        }
     },
     std::text::decode_utf8(bytes).
+
+/// 将 `BigInt` 格式化为十进制字符串。
+format(value: BigInt): Result<String, String> ->
+    format_scaled(value, 0).
 
 compare_magnitude(left: Vec<u64>, right: Vec<u64>): i64 ->
     if len(left) < len(right) -> return -1; len(left) > len(right) -> return 1 end,
@@ -70,49 +190,58 @@ compare(left: BigInt, right: BigInt): i64 ->
     if negative -> -order; _ -> order end.
 
 add_magnitude(left: Vec<u64>, right: Vec<u64>): Vec<u64> ->
-    digits: Vec<u64> = vec:new(),
+    cap = (if len(left) > len(right) -> len(left); _ -> len(right) end) + 1,
+    digits: Vec<u64> = vec:with_capacity(cap),
     index: u64 = 0,
     carry: u64 = 0,
     while index < len(left) orelse index < len(right) {
         a = if index < len(left) -> left[index]; _ -> 0 end,
         b = if index < len(right) -> right[index]; _ -> 0 end,
         sum = a + b + carry,
-        vec:push(digits, sum % 10),
-        carry = sum / 10,
+        if sum >= BASE ->
+            vec:push(digits, sum - BASE),
+            carry = 1
+        ;
+        _ ->
+            vec:push(digits, sum),
+            carry = 0
+        end,
         index = index + 1
     },
     if carry > 0 -> vec:push(digits, carry) end,
     digits.
 
 subtract_magnitude(left: Vec<u64>, right: Vec<u64>): Vec<u64> ->
-    digits: Vec<u64> = vec:new(),
+    digits: Vec<u64> = vec:with_capacity(len(left)),
     index: u64 = 0,
     borrow: u64 = 0,
     while index < len(left) {
         a = left[index],
         b = (if index < len(right) -> right[index]; _ -> 0 end) + borrow,
         if a < b ->
-            vec:push(digits, a + 10 - b),
+            vec:push(digits, a + BASE - b),
             borrow = 1
         ;
         _ ->
             vec:push(digits, a - b),
             borrow = 0
-         end,
+        end,
         index = index + 1
     },
     digits.
 
 /// 计算两个 `BigInt` 之和。
 add(left: BigInt, right: BigInt): BigInt ->
-    if left.negative == right.negative ->
-        return normalized(left.negative, add_magnitude(left.digits, right.digits))
+    l_neg = left.negative,
+    r_neg = right.negative,
+    if l_neg == r_neg ->
+        return normalized(l_neg, add_magnitude(left.digits, right.digits))
     end,
-    order = compare_magnitude(left.digits, right.digits),
+    order = compare_magnitude(clone(left.digits), clone(right.digits)),
     if order >= 0 ->
-        normalized(left.negative, subtract_magnitude(left.digits, right.digits));
+        normalized(l_neg, subtract_magnitude(left.digits, right.digits));
     _ ->
-        normalized(right.negative, subtract_magnitude(right.digits, left.digits))
+        normalized(r_neg, subtract_magnitude(right.digits, left.digits))
     end.
 
 /// 计算 `left - right`。
@@ -120,23 +249,59 @@ subtract(left: BigInt, right: BigInt): BigInt ->
     right.negative = not right.negative andalso len(right.digits) > 0,
     add(left, right).
 
-/// 计算两个 `BigInt` 之积。
+mul_small(limbs: Vec<u64>, factor: u64): Vec<u64> ->
+    if len(limbs) == 0 orelse factor == 0 ->
+        empty: Vec<u64> = vec:new(),
+        return empty
+    end,
+    if factor == 1 -> return clone(limbs) end,
+    out: Vec<u64> = vec:with_capacity(len(limbs) + 1),
+    carry: u64 = 0,
+    i: u64 = 0,
+    while i < len(limbs) {
+        prod = limbs[i] * factor + carry,
+        vec:push(out, prod % BASE),
+        carry = prod / BASE,
+        i = i + 1
+    },
+    if carry > 0 -> vec:push(out, carry) end,
+    out.
+
+divmod_small(limbs: Vec<u64>, divisor: u64): {Vec<u64>, u64} ->
+    n = len(limbs),
+    q: Vec<u64> = vec:repeat(0, n),
+    rem: u64 = 0,
+    i = n,
+    while i > 0 {
+        i = i - 1,
+        cur = rem * BASE + limbs[i],
+        q[i] = cur / divisor,
+        rem = cur % divisor
+    },
+    while len(q) > 0 andalso q[len(q) - 1] == 0 {
+        vec:pop(q)
+    },
+    {q, rem}.
+
+/// 计算两个 `BigInt` 之积（base-10^9 肢乘法，基本运算次数降低 81 倍）。
 multiply(left: BigInt, right: BigInt): BigInt ->
-    digits: Vec<u64> = vec:new(),
     if len(left.digits) == 0 orelse len(right.digits) == 0 -> return from_u64(0) end,
     slots = len(left.digits) + len(right.digits),
-    while len(digits) < slots { vec:push(digits, 0) },
+    digits: Vec<u64> = vec:repeat(0, slots),
     i: u64 = 0,
     while i < len(left.digits) {
-        j: u64 = 0,
-        carry: u64 = 0,
-        while j < len(right.digits) {
-            sum = digits[i + j] + left.digits[i] * right.digits[j] + carry,
-            digits[i + j] = sum % 10,
-            carry = sum / 10,
-            j = j + 1
-        },
-        digits[i + j] = carry,
+        li = left.digits[i],
+        if li != 0 ->
+            j: u64 = 0,
+            carry: u64 = 0,
+            while j < len(right.digits) {
+                sum = digits[i + j] + li * right.digits[j] + carry,
+                digits[i + j] = sum % BASE,
+                carry = sum / BASE,
+                j = j + 1
+            },
+            digits[i + j] = digits[i + j] + carry
+        end,
         i = i + 1
     },
     normalized(left.negative != right.negative, digits).
@@ -144,33 +309,117 @@ multiply(left: BigInt, right: BigInt): BigInt ->
 /// 十进制左移 `places` 位（等价于乘以 `10^places`）。
 shift_decimal(value: BigInt, places: u64): BigInt ->
     if len(value.digits) == 0 orelse places == 0 -> return value end,
-    digits: Vec<u64> = vec:new(),
-    while len(digits) < places { vec:push(digits, 0) },
+    whole_limbs = places / LIMB_DIGITS,
+    rem_digits = places % LIMB_DIGITS,
     negative = value.negative,
-    vec_extend(digits, value.digits),
-    BigInt { negative, digits }.
+    scaled = if rem_digits == 0 -> value.digits; _ -> mul_small(value.digits, pow10(rem_digits)) end,
+    if whole_limbs == 0 -> return normalized(negative, scaled) end,
+    digits: Vec<u64> = vec:with_capacity(whole_limbs + len(scaled)),
+    z: u64 = 0,
+    while z < whole_limbs {
+        vec:push(digits, 0),
+        z = z + 1
+    },
+    vec_extend(digits, scaled),
+    normalized(negative, digits).
 
-/// 带余除法，返回 `Ok({商, 余数})`（商朝零截断，除数为零返回 `Err`）。
+/// 带余除法（归一化 Knuth Algorithm D 试商），返回 `Ok({商, 余数})`。
 divmod(numerator: BigInt, denominator: BigInt): Result<{BigInt, BigInt}, String> ->
-    if len(denominator.digits) == 0 -> return Err("division by zero") end,
+    m = len(denominator.digits),
+    if m == 0 -> return Err("division by zero") end,
     numerator_negative = numerator.negative,
     quotient_negative = numerator_negative != denominator.negative,
-    quotient: Vec<u64> = vec:new(),
-    remainder: Vec<u64> = vec:new(),
-    index = len(numerator.digits),
-    while index > 0 {
-        index = index - 1,
-        extended: Vec<u64> = vec:new(),
-        vec:push(extended, numerator.digits[index]),
-        vec_extend(extended, remainder),
-        remainder = normalized(false, extended).digits,
-
-        digit: u64 = 0,
-        while compare_magnitude(remainder, denominator.digits) >= 0 {
-            remainder = normalized(false, subtract_magnitude(remainder, denominator.digits)).digits,
-            digit = digit + 1
+    cmp = compare_magnitude(clone(numerator.digits), clone(denominator.digits)),
+    if cmp < 0 ->
+        return Ok({from_u64(0), numerator})
+    end,
+    if cmp == 0 ->
+        one = from_u64(1),
+        one.negative = quotient_negative,
+        return Ok({one, from_u64(0)})
+    end,
+    if m == 1 ->
+        {q_limbs, r_val} = divmod_small(numerator.digits, denominator.digits[0]),
+        rem_limbs: Vec<u64> = vec:new(),
+        if r_val > 0 -> vec:push(rem_limbs, r_val) end,
+        return Ok({normalized(quotient_negative, q_limbs), normalized(numerator_negative, rem_limbs)})
+    end,
+    // Knuth D1: normalize so top limb of v is >= BASE / 2
+    d_scale = BASE / (denominator.digits[m - 1] + 1),
+    u = mul_small(numerator.digits, d_scale),
+    v = mul_small(denominator.digits, d_scale),
+    n_u = len(u),
+    vec:push(u, 0),
+    q_len = n_u - m + 1,
+    q: Vec<u64> = vec:repeat(0, q_len),
+    v_top = v[m - 1],
+    v_next = v[m - 2],
+    j = q_len,
+    while j > 0 {
+        j = j - 1,
+        u_hi = u[j + m],
+        u_mid = u[j + m - 1],
+        u_lo = u[j + m - 2],
+        num2 = u_hi * BASE + u_mid,
+        qhat = num2 / v_top,
+        rhat = num2 % v_top,
+        if qhat >= BASE ->
+            qhat = BASE - 1,
+            rhat = num2 - qhat * v_top
+        end,
+        while rhat < BASE andalso qhat * v_next > rhat * BASE + u_lo {
+            qhat = qhat - 1,
+            rhat = rhat + v_top
         },
-        vec:push(quotient, digit)
+        if qhat > 0 ->
+            // Multiply and subtract qhat * v from u[j .. j + m + 1]
+            k: u64 = 0,
+            borrow: u64 = 0,
+            while k < m {
+                prod = qhat * v[k] + borrow,
+                sub_limb = prod % BASE,
+                borrow = prod / BASE,
+                cur_u = u[j + k],
+                if cur_u < sub_limb ->
+                    u[j + k] = cur_u + BASE - sub_limb,
+                    borrow = borrow + 1
+                ;
+                _ ->
+                    u[j + k] = cur_u - sub_limb
+                end,
+                k = k + 1
+            },
+            underflow = u[j + m] < borrow,
+            if underflow ->
+                // Knuth D6: add back once (probability < 2 / BASE)
+                u[j + m] = u[j + m] + BASE - borrow,
+                qhat = qhat - 1,
+                carry: u64 = 0,
+                ak: u64 = 0,
+                while ak < m {
+                    s = u[j + ak] + v[ak] + carry,
+                    if s >= BASE ->
+                        u[j + ak] = s - BASE,
+                        carry = 1
+                    ;
+                    _ ->
+                        u[j + ak] = s,
+                        carry = 0
+                    end,
+                    ak = ak + 1
+                },
+                u[j + m] = (u[j + m] + carry) % BASE
+            ;
+            _ ->
+                u[j + m] = u[j + m] - borrow
+            end
+        end,
+        q[j] = qhat
     },
-    vec_reverse(quotient),
-    Ok({normalized(quotient_negative, quotient), normalized(numerator_negative, remainder)}).
+    vec_truncate(u, m),
+    while len(u) > 0 andalso u[len(u) - 1] == 0 {
+        vec:pop(u)
+    },
+    z0: u64 = 0,
+    {rem_unscaled, _} = if d_scale == 1 -> {u, z0}; _ -> divmod_small(u, d_scale) end,
+    Ok({normalized(quotient_negative, q), normalized(numerator_negative, rem_unscaled)}).

@@ -28,7 +28,7 @@ fn pure_intrinsic(name: &str) -> bool {
         "vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|"vec_capacity"|"vec_is_empty"|
         "vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|
         "vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|
-        "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+        "map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
         "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear"|
         celc_parser::list_patterns::MATCH_INDEXED_ITEM|celc_parser::list_patterns::MATCH_INDEXED_TAIL|
         celc_parser::list_patterns::MATCH_UNWRAP)

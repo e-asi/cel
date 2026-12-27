@@ -17,14 +17,18 @@ postpone<S,E>(event: E, machine: Machine<S,E>): Machine<S,E> ->
 
 /// 改变状态，取消旧定时器并使已排队的旧超时失效。相同状态保留推迟队列和计时器。
 next_state<S,E>(next: S, machine: Machine<S,E>): Machine<S,E> ->
-    same = case {clone(next), clone(machine.phase)} of {phase,phase} -> true; _ -> false end,
-    if same -> return machine end,
+    if (case {clone(next), clone(machine.phase)} of {phase, phase} -> true; _ -> false end) -> return machine end,
     case machine.timer of Some(id) -> _ = cancel_timer(id); None -> {} end,
-    machine.phase = next, machine.timer = None, machine.generation += 1,
-    delayed = clone(machine.deferred), vec_reverse(delayed),
-    // ready 是由末端弹出的栈。更早释放的事件仍须先取出。
-    vec_extend(delayed,machine.ready), machine.ready = delayed,
-    vec_clear(machine.deferred), machine.
+    case machine of
+        Machine { phase: _, deferred, ready, generation, timer: _ } ->
+            if len(deferred) == 0 ->
+                return Machine { phase: next, deferred, ready, generation: generation + 1, timer: None }
+            end,
+            vec_reverse(deferred),
+            // ready 是由末端弹出的栈。更早释放的事件仍须先取出。
+            vec_extend(deferred, ready),
+            Machine { phase: next, deferred: vec:new(), ready: deferred, generation: generation + 1, timer: None }
+    end.
 
 /// 每次消费一个已释放事件，返回事件和更新后的机器。None 表示当前没有可重放事件。
 next_event<S,E>(machine: Machine<S,E>): {Option<E>,Machine<S,E>} ->

@@ -76,7 +76,7 @@ actor Controller {
         maps:put(state.catalog,name,definition), Ok(true).
 
     Ensure(name: String): Result<Vec<String>,String> ->
-        order = launch_order(name,clone(state.catalog),clone(state.running))?,
+        order = launch_order(name,state.catalog,state.running)?,
         started: Vec<String> = vec:new(),
         for item in order {
             def = maps:fetch(state.catalog,item)?,
@@ -103,9 +103,13 @@ actor Controller {
 
     Halt(name: String): Result<bool,String> ->
         if not maps:has(state.running,name) -> return Ok(false) end,
-        for other in maps:keys(state.running) {
-            def = maps:fetch(state.catalog,other)?,
-            if lists:member(def.dependencies,name) -> return Err("application is required by a running dependent") end
+        nr = len(state.running),
+        ri: u64 = 0,
+        while ri < nr {
+            {other, _} = maps:at(state.running, ri),
+            def = maps:fetch(state.catalog, other)?,
+            if lists:member(def.dependencies, name) -> return Err("application is required by a running dependent") end,
+            ri += 1
         },
         def = maps:fetch(state.catalog,name)?,
         halt = clone(def.shutdown),

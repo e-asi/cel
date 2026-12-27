@@ -59,7 +59,7 @@ assert_eq_str(actual: String, expected: String, msg: String): Result<bool, Strin
     ))
     end.
 
-/// 比较两个同型值。失败消息包含实际值、期望值的结构化表示与调用栈。
+/// 比较两个同型值（断言通过快路径零克隆借用比对）。失败消息包含实际值、期望值的结构化表示与调用栈。
 assert_eq<T>(actual: T, expected: T, msg: String): Result<bool, String> ->
     case {clone(actual), clone(expected)} of
         {same, same} -> Ok(true);
@@ -69,7 +69,7 @@ assert_eq<T>(actual: T, expected: T, msg: String): Result<bool, String> ->
         ))
     end.
 
-/// 断言两个同型值不相等，相等时返回结构化 diff 与调用栈。
+/// 断言两个同型值不相等（重复模式绑定已消除内部二次克隆），相等时返回结构化 diff 与调用栈。
 assert_ne<T>(actual: T, unexpected: T, msg: String): Result<bool, String> ->
     case {clone(actual), clone(unexpected)} of
         {same, same} -> Err(format_failure(

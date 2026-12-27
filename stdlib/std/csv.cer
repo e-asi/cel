@@ -1,4 +1,4 @@
-//! RFC 4180 风格纯 `.cer` CSV 解析与序列化模块。
+//! RFC 4180 风格纯 `.cer` CSV 解析与序列化模块（`byte_at` 零分配扫描 + `CowText` 子切片 + 单趟构建器）。
 module csv.
 export [parse/1, parse_line/1, stringify/1, stringify_row/1].
 
@@ -9,43 +9,62 @@ parse_line(line: String): Vec<String> ->
     i: u64 = 0,
     while true {
         if i >= n ->
-            if len(fields) == 0 -> return fields; _ -> 0 end,
+            if len(fields) == 0 -> return fields end,
             vec:push(fields, ""),
             return fields
         end,
-        ch = string:slice(line, i, i + 1),
-        if ch == "\"" ->
-            i = i + 1,
-            buf: String = "",
+        if std::text::byte_at(line, i) == 34 ->
+            i += 1,
+            seg_start = i,
+            parts: Vec<String> = vec:new(),
+            has_escaped = false,
+            closed = false,
             while i < n {
-                c = string:slice(line, i, i + 1),
-                if c == "\"" ->
-                    if i + 1 < n andalso string:slice(line, i + 1, i + 2) == "\"" ->
-                        buf = string:concat(buf, "\""),
-                        i = i + 2;
+                if std::text::byte_at(line, i) == 34 ->
+                    if i + 1 < n andalso std::text::byte_at(line, i + 1) == 34 ->
+                        has_escaped = true,
+                        vec:push(parts, string:slice(line, seg_start, i + 1)),
+                        i += 2,
+                        seg_start = i;
                     _ ->
-                        i = i + 1,
+                        closed = true,
+                        if has_escaped ->
+                            if i > seg_start ->
+                                vec:push(parts, string:slice(line, seg_start, i))
+                            end;
+                        _ ->
+                            vec:push(fields, string:slice(line, seg_start, i))
+                        end,
+                        i += 1,
                         break
                     end;
                 _ ->
-                    buf = string:concat(buf, c),
-                    i = i + 1
+                    i += 1
                 end
             },
-            vec:push(fields, buf),
-            if i < n andalso string:slice(line, i, i + 1) == "," ->
-                i = i + 1;
+            if has_escaped ->
+                if not closed andalso i > seg_start ->
+                    vec:push(parts, string:slice(line, seg_start, i))
+                end,
+                vec:push(fields, std::text::join(parts, ""));
+            _ ->
+                if not closed ->
+                    vec:push(fields, string:slice(line, seg_start, i))
+                end
+            end,
+            if i < n andalso std::text::byte_at(line, i) == 44 ->
+                i += 1;
             _ ->
                 return fields
             end;
         _ ->
             start = i,
-            while i < n andalso string:slice(line, i, i + 1) != "," {
-                i = i + 1
+            while i < n andalso std::text::byte_at(line, i) != 44 {
+                i += 1
             },
             vec:push(fields, string:slice(line, start, i)),
-            if i < n andalso string:slice(line, i, i + 1) == "," ->
-                i = i + 1;
+            if i < n andalso std::text::byte_at(line, i) == 44 ->
+                i += 1;
             _ ->
                 return fields
             end
@@ -56,50 +75,74 @@ parse_line(line: String): Vec<String> ->
 /// 解析多行 CSV 文本（自动处理 CRLF/LF，跳过末尾空行）。
 parse(text: String): Vec<Vec<String>> ->
     rows: Vec<Vec<String>> = vec:new(),
-    lines = string:split(text, "\n", 'all'),
-    i: u64 = 0,
-    while i < len(lines) {
-        raw = clone(lines[i]),
-        clean = if len(raw) > 0 andalso string:slice(raw, len(raw) - 1, len(raw)) == "\r" ->
-            string:slice(raw, 0, len(raw) - 1);
-        _ -> raw
+    n = len(text),
+    pos: u64 = 0,
+    while pos < n {
+        line_start = pos,
+        while pos < n andalso std::text::byte_at(text, pos) != 10 {
+            pos += 1
+        },
+        line_end = if pos > line_start andalso std::text::byte_at(text, pos - 1) == 13 ->
+            pos - 1;
+        _ -> pos
         end,
-        if len(clean) > 0 ->
-            vec:push(rows, parse_line(clean))
+        if line_end > line_start ->
+            vec:push(rows, parse_line(string:slice(text, line_start, line_end)))
         end,
-        i = i + 1
+        pos += 1
     },
     rows.
 
 needs_quoting(field: String): bool ->
-    string:contains(field, ",")
-    orelse string:contains(field, "\"")
-    orelse string:contains(field, "\n")
-    orelse string:contains(field, "\r").
+    n = len(field),
+    i: u64 = 0,
+    while i < n {
+        b = std::text::byte_at(field, i),
+        if b == 44 orelse b == 34 orelse b == 10 orelse b == 13 ->
+            return true
+        end,
+        i += 1
+    },
+    false.
 
-quote_field(field: String): String ->
-    if not needs_quoting(field) -> return field end,
-    escaped = string:replace(field, "\"", "\"\"", 'all'),
-    "\"${escaped}\"".
+append_quoted_field(parts: Vec<String>, field: String): Vec<String> ->
+    if not needs_quoting(field) ->
+        vec:push(parts, field),
+        return parts
+    end,
+    vec:push(parts, "\""),
+    vec:push(parts, string:replace(field, "\"", "\"\"", 'all')),
+    vec:push(parts, "\""),
+    parts.
 
-/// 序列化单行 CSV 字段。
+/// 序列化单行 CSV 字段（单趟缓冲构建）。
 stringify_row(row: Vec<String>): String ->
-    out: String = "",
+    n = len(row),
+    if n == 0 -> return "" end,
+    parts: Vec<String> = vec:with_capacity(n * 2),
     i: u64 = 0,
-    while i < len(row) {
-        if i > 0 -> out = string:concat(out, ",") end,
-        out = string:concat(out, quote_field(clone(row[i]))),
-        i = i + 1
+    while i < n {
+        if i > 0 -> vec:push(parts, ",") end,
+        parts = append_quoted_field(parts, clone(row[i])),
+        i += 1
     },
-    out.
+    std::text::join(parts, "").
 
-/// 序列化多行 CSV 表格。
+/// 序列化多行 CSV 表格（单趟缓冲构建，消除行内+行间双重 O(N^2) 拼接）。
 stringify(rows: Vec<Vec<String>>): String ->
-    out: String = "",
-    i: u64 = 0,
-    while i < len(rows) {
-        if i > 0 -> out = string:concat(out, "\n") end,
-        out = string:concat(out, stringify_row(rows[i])),
-        i = i + 1
+    nr = len(rows),
+    if nr == 0 -> return "" end,
+    parts: Vec<String> = vec:with_capacity(nr * 4),
+    r: u64 = 0,
+    while r < nr {
+        if r > 0 -> vec:push(parts, "\n") end,
+        ncols = len(rows[r]),
+        c: u64 = 0,
+        while c < ncols {
+            if c > 0 -> vec:push(parts, ",") end,
+            parts = append_quoted_field(parts, clone(rows[r][c])),
+            c += 1
+        },
+        r += 1
     },
-    out.
+    std::text::join(parts, "").

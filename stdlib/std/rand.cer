@@ -74,9 +74,7 @@ shuffle<T>(xs: Vec<T>, st: State): {Vec<T>, State} ->
     while i > 0 {
         {j, next} = uniform_below(i + 1, cur),
         cur = next,
-        tmp = clone(out[i]),
-        out[i] = clone(out[j]),
-        out[j] = tmp,
+        if i != j -> vec:swap(out, i, j) end,
         i -= 1
     },
     {out, cur}.

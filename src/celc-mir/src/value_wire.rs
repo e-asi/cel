@@ -4,7 +4,8 @@
 //! bytes enter this format. The expected full logical descriptor is checked
 //! before decoding. The existing inline codec remains a separate format.
 use std::collections::{HashMap,HashSet};
-use crate::sum_layout::{ValueShape,Value,AtomId,max_heap_bytes,max_container_items,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
+use crate::sum_layout::{ValueShape,Value,AtomId,FloatValue,WideInt,WideValue,narrow_value,max_heap_bytes,max_container_items,MAX_TEXT_BYTES,MAX_ATOM_BYTES};
+use celc_parser::float::FloatKind;
 use crate::owned_boundary;
 use celc_parser::Expr;
 
@@ -135,6 +136,14 @@ fn key(value:&Value)->Result<Key>{
 }
 trait ValueOutput{
  fn put(&mut self,bytes:&[u8])->Result<()>;
+ fn put_zero_counted(&mut self,byte_len:usize)->Result<()>{
+  let _=byte_len;
+  fail("put_zero_counted only supported in deferred sizing")
+ }
+ fn reserve_blit(&mut self,byte_len:usize)->Result<Option<&mut [u8]>>{
+  let _=byte_len;
+  Ok(None)
+ }
  fn number(&mut self,value:usize)->Result<()>{
   self.put(&u32::try_from(value).map_err(|_|Error("portable length overflow".into()))?.to_le_bytes())
  }
@@ -142,11 +151,23 @@ trait ValueOutput{
 }
 impl ValueOutput for Output{
  fn put(&mut self,bytes:&[u8])->Result<()>{Output::put(self,bytes)}
+ fn reserve_blit(&mut self,byte_len:usize)->Result<Option<&mut [u8]>>{
+  let old_len=self.bytes.len();
+  let new_len=old_len.checked_add(byte_len).ok_or_else(||Error("portable encoded byte limit exceeded".into()))?;
+  if new_len>self.limit{return fail("portable encoded byte limit exceeded");}
+  self.bytes.try_reserve(byte_len).map_err(|_|Error("portable allocation failed".into()))?;
+  self.bytes.resize(new_len,0);
+  Ok(Some(&mut self.bytes[old_len..new_len]))
+ }
 }
 struct EncodedSize{remaining:usize}
 impl ValueOutput for EncodedSize{
  fn put(&mut self,bytes:&[u8])->Result<()>{
   self.remaining=self.remaining.checked_sub(bytes.len()).ok_or_else(||Error("portable encoded byte limit exceeded".into()))?;
+  Ok(())
+ }
+ fn put_zero_counted(&mut self,byte_len:usize)->Result<()>{
+  self.remaining=self.remaining.checked_sub(byte_len).ok_or_else(||Error("portable encoded byte limit exceeded".into()))?;
   Ok(())
  }
  fn deferred(&self)->bool{true}
@@ -155,9 +176,43 @@ impl ValueOutput for EncodedSize{
 /// descriptor without copying its payload. Values whose storage changes at a
 /// portable boundary still take the eager path to preserve resource accounting.
 pub fn validate_deferred_value(shape:&ValueShape,value:&Value)->Result<()>{
+ crate::perf_telemetry::record_validate_deferred_value("value_wire::validate_deferred_value");
  let mut out=EncodedSize{remaining:max_wire_bytes()};
  out.put(&[0;28])?;
  write_value(shape,value,&mut out,&mut Budget::new(max_wire_nodes()),0)
+}
+
+#[inline]
+fn primitive_blit_width(shape:&ValueShape)->Option<usize>{
+ match shape{
+  ValueShape::Bool=>Some(1),
+  ValueShape::Narrow(kind)=>Some((kind.bits()/8) as usize),
+  ValueShape::Float(kind)=>Some((kind.bits()/8) as usize),
+  ValueShape::Char=>Some(4),
+  ValueShape::I64|ValueShape::U64=>Some(8),
+  ValueShape::Wide(_)=>Some(16),
+  _=>None,
+ }
+}
+
+#[inline]
+fn encode_primitive_elem(shape:&ValueShape,value:&Value,dst:&mut [u8])->Result<()>{
+ match (shape,value){
+  (ValueShape::I64,Value::I64(v))=>dst.copy_from_slice(&v.to_le_bytes()),
+  (ValueShape::U64,Value::U64(v))=>dst.copy_from_slice(&v.to_le_bytes()),
+  (ValueShape::Narrow(kind),v) if narrow_value(*kind,v)=>{
+   let n=match v{Value::I64(x)=>*x as u64,Value::U64(x)=>*x,_=>return fail("value does not match its portable shape")};
+   dst.copy_from_slice(&n.to_le_bytes()[..dst.len()]);
+  }
+  (ValueShape::Float(FloatKind::F32),Value::Float(FloatValue::F32(bits)))=>dst.copy_from_slice(&bits.to_le_bytes()),
+  (ValueShape::Float(FloatKind::F64),Value::Float(FloatValue::F64(bits)))=>dst.copy_from_slice(&bits.to_le_bytes()),
+  (ValueShape::Wide(WideInt::I128),Value::Wide(WideValue::I128(v)))=>dst.copy_from_slice(&v.to_le_bytes()),
+  (ValueShape::Wide(WideInt::U128),Value::Wide(WideValue::U128(v)))=>dst.copy_from_slice(&v.to_le_bytes()),
+  (ValueShape::Char,Value::Char(c))=>dst.copy_from_slice(&u32::from(*c).to_le_bytes()),
+  (ValueShape::Bool,Value::Bool(b))=>dst[0]=u8::from(*b),
+  _=>return fail("value does not match its portable shape"),
+ }
+ Ok(())
 }
 
 fn write_value(shape:&ValueShape,value:&Value,out:&mut impl ValueOutput,budget:&mut Budget,depth:usize)->Result<()>{
@@ -234,7 +289,30 @@ fn write_value(shape:&ValueShape,value:&Value,out:&mut impl ValueOutput,budget:&
   _=>fail("value does not match its portable shape"),
  }
 }
+/// BulkBlit (#24): fixed-width primitive numeric/boolean/char sequences serialize as a single
+/// contiguous little-endian block charging 1 node budget (plus byte quota) instead of `2 * N`
+/// recursive node visits and `N` per-element `Vec<u8>` allocations, while remaining 100%
+/// wire-identical to `CELVAL02`.
 fn write_sequence(child:&ValueShape,values:&[Value],out:&mut impl ValueOutput,budget:&mut Budget,depth:usize)->Result<()>{
+ if let Some(width)=primitive_blit_width(child){
+  if !values.is_empty(){budget.visit(depth+1)?;}
+  out.number(values.len())?;
+  let total_bytes=values.len().checked_mul(width).ok_or_else(||Error("portable encoded byte limit exceeded".into()))?;
+  if out.deferred(){
+   out.put_zero_counted(total_bytes)?;
+   let mut scratch=[0u8;16];
+   for v in values{encode_primitive_elem(child,v,&mut scratch[..width])?;}
+   return Ok(());
+  }
+  if let Some(dst)=out.reserve_blit(total_bytes)?{
+   if width>0{
+    for (v,slot) in values.iter().zip(dst.chunks_exact_mut(width)){
+     encode_primitive_elem(child,v,slot)?;
+    }
+   }
+   return Ok(());
+  }
+ }
  budget.count(values.len())?;out.number(values.len())?;
  for value in values{write_value(child,value,out,budget,depth+1)?;}Ok(())
 }
@@ -437,6 +515,7 @@ pub fn encode_digested(shape:&ValueShape,digest:&[u8;16],value:&Value)->Result<V
   }
   _=>{}
  }
+ crate::perf_telemetry::record_value_wire_encode("value_wire::encode_digested");
  let mut out=Output::new(max_wire_bytes());
  out.put(MAGIC2)?;out.number(0)?;out.put(digest)?;
  let payload=out.bytes.len();
@@ -491,17 +570,13 @@ fn validate_wire_value<'a>(shape:&ValueShape,input:&mut Input<'a>,budget:&mut Bu
   }
   ValueShape::Array(child,length)=>{
    let count=input.number()?;if count!=*length{return fail("portable array length mismatch");}
-   if count>input.remaining(){return fail("truncated portable collection");}
-   budget.count(count)?;
-   for _ in 0..count{validate_wire_value(child,input,budget,depth+1)?;}
+   validate_wire_sequence(child,count,input,budget,depth)?;
    Ok(None)
   }
   ValueShape::Slice(child)|ValueShape::Vector(child)=>{
    let count=input.number()?;
    if count>shape.sequence_capacity().map_err(|e|Error(e.0))?{return fail("portable collection exceeds capacity");}
-   if count>input.remaining(){return fail("truncated portable collection");}
-   budget.count(count)?;
-   for _ in 0..count{validate_wire_value(child,input,budget,depth+1)?;}
+   validate_wire_sequence(child,count,input,budget,depth)?;
    Ok(None)
   }
   ValueShape::Map(_)=>{
@@ -533,8 +608,86 @@ fn validate_wire_value<'a>(shape:&ValueShape,input:&mut Input<'a>,budget:&mut Bu
   }
  }
 }
+fn validate_wire_sequence<'a>(child:&ValueShape,count:usize,input:&mut Input<'a>,budget:&mut Budget,depth:usize)->Result<()>{
+ if let Some(width)=primitive_blit_width(child){
+  if count>0{budget.visit(depth+1)?;}
+  let total_bytes=count.checked_mul(width).ok_or_else(||Error("portable length overflow".into()))?;
+  let raw=input.take(total_bytes)?;
+  match child{
+   ValueShape::Bool=>{
+    if raw.iter().any(|&b|b>1){return fail("invalid portable bool");}
+   }
+   ValueShape::Char=>{
+    for chunk in raw.chunks_exact(4){
+     if char::from_u32(u32::from_le_bytes(chunk.try_into().unwrap())).is_none(){
+      return fail("invalid Unicode scalar value");
+     }
+    }
+   }
+   _=>{}
+  }
+  return Ok(());
+ }
+ if count>input.remaining(){return fail("truncated portable collection");}
+ budget.count(count)?;
+ for _ in 0..count{validate_wire_value(child,input,budget,depth+1)?;}
+ Ok(())
+}
 const NEEDS_ATOM_INTERN:&str="__cel_needs_atom_intern";
 fn values(child:&ValueShape,input:&mut Input<'_>,count:usize,budget:&mut Budget,depth:usize,atoms:AtomPolicy)->Result<Vec<Value>>{
+ if let Some(width)=primitive_blit_width(child){
+  if count>0{budget.visit(depth+1)?;}
+  let total_bytes=count.checked_mul(width).ok_or_else(||Error("portable length overflow".into()))?;
+  let raw=input.take(total_bytes)?;
+  let mut out=Vec::new();
+  out.try_reserve_exact(count).map_err(|_|Error("portable collection allocation failed".into()))?;
+  match child{
+   ValueShape::I64=>{
+    for c in raw.chunks_exact(8){out.push(Value::I64(i64::from_le_bytes(c.try_into().unwrap())));}
+   }
+   ValueShape::U64=>{
+    for c in raw.chunks_exact(8){out.push(Value::U64(u64::from_le_bytes(c.try_into().unwrap())));}
+   }
+   ValueShape::Bool=>{
+    for &b in raw{
+     out.push(Value::Bool(match b{0=>false,1=>true,_=>return fail("invalid portable bool")}));
+    }
+   }
+   ValueShape::Narrow(kind)=>{
+    let signed=kind.signed();
+    for c in raw.chunks_exact(width){
+     let mut buf=[0u8;8];
+     buf[..width].copy_from_slice(c);
+     if signed{
+      if c[width-1]&0x80!=0{buf[width..].fill(0xff);}
+      out.push(Value::I64(i64::from_le_bytes(buf)));
+     }else{
+      out.push(Value::U64(u64::from_le_bytes(buf)));
+     }
+    }
+   }
+   ValueShape::Float(FloatKind::F32)=>{
+    for c in raw.chunks_exact(4){out.push(Value::Float(FloatValue::F32(u32::from_le_bytes(c.try_into().unwrap()))));}
+   }
+   ValueShape::Float(FloatKind::F64)=>{
+    for c in raw.chunks_exact(8){out.push(Value::Float(FloatValue::F64(u64::from_le_bytes(c.try_into().unwrap()))));}
+   }
+   ValueShape::Wide(WideInt::I128)=>{
+    for c in raw.chunks_exact(16){out.push(Value::Wide(WideValue::I128(i128::from_le_bytes(c.try_into().unwrap()))));}
+   }
+   ValueShape::Wide(WideInt::U128)=>{
+    for c in raw.chunks_exact(16){out.push(Value::Wide(WideValue::U128(u128::from_le_bytes(c.try_into().unwrap()))));}
+   }
+   ValueShape::Char=>{
+    for c in raw.chunks_exact(4){
+     let ch=char::from_u32(u32::from_le_bytes(c.try_into().unwrap())).ok_or_else(||Error("invalid Unicode scalar value".into()))?;
+     out.push(Value::Char(ch));
+    }
+   }
+   _=>unreachable!(),
+  }
+  return Ok(out);
+ }
  if count>input.remaining(){return fail("truncated portable collection");}
  budget.count(count)?;let mut values=Vec::new();values.try_reserve_exact(count).map_err(|_|Error("portable collection allocation failed".into()))?;
  for _ in 0..count{values.push(read_value_with(child,input,budget,depth+1,atoms)?);}Ok(values)
@@ -1241,4 +1394,27 @@ mod wide_portable_descriptor_tests {
    }
   }
  }
+}
+
+#[cfg(test)]
+mod bulk_blit_tests {
+    use super::*;
+    use celc_parser::narrow::NarrowInt;
+
+    #[test]
+    fn one_megabyte_vec_u8_roundtrips_without_blowing_node_budget() {
+        let shape = ValueShape::Vector(Box::new(ValueShape::Narrow(NarrowInt::U8)));
+        let n = (MAX_NODES + 8_192).min(max_container_items());
+        assert!(n * 2 > MAX_NODES, "BulkBlit payload must exceed old 2*N node budget");
+        let elems: Vec<Value> = (0..n).map(|i| Value::U64((i & 0xFF) as u64)).collect();
+        let val = Value::Vector {
+            elements: elems.into(),
+            capacity: n,
+        };
+        assert!(validate_deferred_value(&shape, &val).is_ok());
+        let encoded = encode(&shape, &val).expect("BulkBlit 1 MiB Vec<u8> encode");
+        assert_eq!(encoded.len(), 28 + 4 + n);
+        let decoded = decode(&shape, &encoded).expect("BulkBlit 1 MiB Vec<u8> decode");
+        assert_eq!(decoded, val);
+    }
 }

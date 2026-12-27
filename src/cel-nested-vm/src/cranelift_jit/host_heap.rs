@@ -52,6 +52,7 @@ pub(super) struct HostHeapOp {
     is_std_term: bool,
     shape_id: u32,
     fast_len: u8,
+    clone_plan: Option<Arc<super::ClonePlan>>,
 }
 
 #[derive(Default)]
@@ -59,6 +60,13 @@ pub(super) struct Operations {
     entries: IndexMap<String, HostHeapOp>,
     shapes: Vec<ValueShape>,
     term_packs: Vec<Option<Arc<Prepared>>>,
+}
+
+impl Operations {
+    #[inline]
+    pub(in crate::cranelift_jit) fn get_shape(&self, shape_id: usize) -> Option<&ValueShape> {
+        self.shapes.get(shape_id)
+    }
 }
 
 fn shape_is_fast_carrier_only(shape: &ValueShape) -> bool {
@@ -78,9 +86,12 @@ fn shape_is_fast_carrier_only(shape: &ValueShape) -> bool {
         ValueShape::Result(ok, err) => {
             shape_is_fast_carrier_only(ok) && shape_is_fast_carrier_only(err)
         }
-        ValueShape::Enum { variants, .. } => variants
-            .iter()
-            .all(|(_, p)| p.as_ref().is_none_or(shape_is_fast_carrier_only)),
+        ValueShape::Enum { variants, .. } => {
+            !super::has_indirect_enum_variant(shape)
+                && variants
+                    .iter()
+                    .all(|(_, p)| p.as_ref().is_none_or(shape_is_fast_carrier_only))
+        }
         _ => false,
     }
 }
@@ -94,26 +105,40 @@ pub(super) fn is_compact_tag_shape(shape: &ValueShape) -> bool {
     }
     match shape {
         ValueShape::Enum { variants, .. } => variants.len() <= 255,
-        ValueShape::Option(_) | ValueShape::Result(_, _) => true,
+        ValueShape::Option(_) => !super::is_niche_option(shape),
+        ValueShape::Result(_, _) => true,
         _ => false,
     }
 }
 
-fn fast_slot_info(shape: &ValueShape) -> (u8, bool) {
-    if !shape_is_fast_carrier_only(shape) {
-        return (0, false);
+fn fast_slot_info(
+    shape: &ValueShape,
+    owned: bool,
+    is_std_term: bool,
+) -> (u8, bool, Option<Arc<super::ClonePlan>>) {
+    if is_std_term || super::has_indirect_enum_variant(shape) {
+        return (0, false, None);
     }
     let Some(layout) = ShapeLayout::of(shape) else {
-        return (0, false);
+        return (0, false, None);
     };
     let n = layout.slots.len();
-    if (1..=FAST_MAX_WORDS).contains(&n) {
+    let (fast_len, compact_tag) = if (1..=FAST_MAX_WORDS).contains(&n) {
         (n as u8, false)
     } else if n == FAST_MAX_WORDS + 1 && is_compact_tag_shape(shape) {
         (n as u8, true)
     } else {
-        (0, false)
+        return (0, false, None);
+    };
+    if shape_is_fast_carrier_only(shape) {
+        return (fast_len, compact_tag, None);
     }
+    if !owned {
+        if let Some(plan) = super::ClonePlan::new(shape) {
+            return (fast_len, compact_tag, Some(Arc::new(plan)));
+        }
+    }
+    (0, false, None)
 }
 
 #[inline]
@@ -147,8 +172,40 @@ pub(super) fn intern_shape_id(ops: &mut Operations, shape: &ValueShape) -> u32 {
 pub(super) fn intern_fast_pack(ops: &mut Operations, name: &str) -> Option<(u32, u32, u8, bool)> {
     let op_id = intern(ops, name).ok()?;
     let entry = ops.entries.get_index(op_id as usize)?.1;
-    if entry.fast_len > 0 && !entry.owned && entry.op_code == 0 {
+    if entry.fast_len > 0 && entry.clone_plan.is_none() && !entry.owned && entry.op_code == 0 {
         Some((op_id, entry.shape_id, entry.fast_len, entry.compact_tag))
+    } else {
+        None
+    }
+}
+
+pub(super) fn intern_fast_unpack_any(
+    ops: &mut Operations,
+    name: &str,
+) -> Option<(u32, u32, u8, bool, bool)> {
+    let op_id = intern(ops, name).ok()?;
+    let entry = ops.entries.get_index(op_id as usize)?.1;
+    if entry.fast_len > 0 && !entry.owned && entry.op_code == 1 {
+        Some((
+            op_id,
+            entry.shape_id,
+            entry.fast_len,
+            entry.compact_tag,
+            entry.clone_plan.is_some(),
+        ))
+    } else {
+        None
+    }
+}
+
+pub(super) fn intern_std_term_op(
+    ops: &mut Operations,
+    name: &str,
+) -> Option<(u32, u32, bool)> {
+    let op_id = intern(ops, name).ok()?;
+    let entry = ops.entries.get_index(op_id as usize)?.1;
+    if !entry.owned && entry.is_std_term && matches!(entry.op_code, 0 | 1) {
+        Some((op_id, entry.shape_id, entry.op_code == 0))
     } else {
         None
     }
@@ -163,8 +220,8 @@ pub(super) fn intern(ops: &mut Operations, name: &str) -> Result<u32, String> {
             let owned = matches!(op_code, 3 | 4);
             let shape = prepared.shape();
             let shape_id = intern_shape_id(ops, shape);
-            let (fast_len, compact_tag) = fast_slot_info(shape);
             let is_std_term = is_std_term_shape(shape);
+            let (fast_len, compact_tag, clone_plan) = fast_slot_info(shape, owned, is_std_term);
             ops.entries
                 .insert_full(
                     name.to_owned(),
@@ -176,6 +233,7 @@ pub(super) fn intern(ops: &mut Operations, name: &str) -> Result<u32, String> {
                         is_std_term,
                         shape_id,
                         fast_len,
+                        clone_plan,
                     },
                 )
                 .0
@@ -254,12 +312,14 @@ pub(super) fn import(ctx: &mut JitContext, value: &Value) -> Option<u64> {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(super) fn store_local_term(ctx: &mut JitContext, shape_id: u32, words: [u64; FAST_MAX_WORDS]) -> u64 {
     let meta = (u64::from(shape_id) << 32) | META_LOCAL_TERM_LOW;
     store_raw(ctx, words, meta, None)
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(super) fn reserve_local_terms(ctx: &mut JitContext, additional: usize) {
     sync_len(ctx);
     ctx.host_cells.reserve(additional);
@@ -268,6 +328,7 @@ pub(super) fn reserve_local_terms(ctx: &mut JitContext, additional: usize) {
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(super) fn push_local_term_reserved(ctx: &mut JitContext, meta: u64, words: [u64; FAST_MAX_WORDS]) -> u64 {
     let id = ctx.host_cells.len();
     ctx.host_cells.push(FastHostCell { meta, words });
@@ -276,6 +337,7 @@ pub(super) fn push_local_term_reserved(ctx: &mut JitContext, meta: u64, words: [
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(super) fn finish_local_terms_batch(ctx: &mut JitContext) {
     ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
     ctx.host_cells_len = ctx.host_cells.len();
@@ -292,6 +354,9 @@ pub(super) fn read_local_term(ctx: &JitContext, slot: u64) -> Option<[u64; FAST_
 }
 
 pub(super) fn cell_bytes(ctx: &JitContext, slot: u64) -> Option<usize> {
+    if super::term_arena::is_term_arena_handle(slot) {
+        return super::term_arena::term_node_bytes(ctx, slot, 0);
+    }
     let idx = slot as usize;
     if idx >= ctx.host_cells_len {
         return None;
@@ -317,10 +382,41 @@ pub(super) fn cell_bytes(ctx: &JitContext, slot: u64) -> Option<usize> {
     }
     let ops = unsafe { &*ctx.host_heap_ops };
     let entry = ops.entries.get_index(op_id as usize)?.1;
+    if entry.clone_plan.is_some() && entry.fast_len > 0 {
+        let cell = unsafe { *ctx.host_cells_ptr.add(idx) };
+        let mut unpacked = [0u64; FAST_MAX_WORDS + 1];
+        let len = entry.fast_len as usize;
+        if entry.compact_tag {
+            unpacked[0] = (cell.meta >> 24) & 0xFF;
+            unpacked[1..1 + FAST_MAX_WORDS].copy_from_slice(&cell.words);
+        } else {
+            unpacked[..len].copy_from_slice(&cell.words[..len]);
+        }
+        return codecs::measure(ctx, entry.prepared.shape(), &unpacked[..len])
+            .map(|(b, _)| b.saturating_add(16));
+    }
     Some(entry.fast_len as usize * 8 + 16)
 }
 
 pub(super) fn export(ctx: &JitContext, slot: u64) -> Option<Value> {
+    if super::term_arena::is_term_arena_handle(slot) {
+        let (shape_id_u32, words) = super::term_arena::read_term_node(ctx, slot)?;
+        let shape_id = shape_id_u32 as usize;
+        let ops = unsafe { &*ctx.host_heap_ops };
+        let term_shape = ops.shapes.get(shape_id)?;
+        let (decoded, _) = decode_entry_value(ctx, term_shape, &words)?;
+        let prepared = match ops.term_packs.get(shape_id).and_then(|p| p.as_ref()) {
+            Some(p) => Arc::clone(p),
+            None => {
+                let pack_name = heap_codec::name(term_shape, false).ok()?;
+                heap_codec::prepared(&pack_name).ok()?
+            }
+        };
+        return match prepared.execute_lazy(&[&decoded]).ok()? {
+            Value::Ok(field) => Some(*field),
+            _ => None,
+        };
+    }
     let idx = slot as usize;
     if idx >= ctx.host_cells_len {
         return None;
@@ -418,12 +514,73 @@ fn write_payload(
     Ok(())
 }
 
+#[inline]
+fn prepare_std_term_owned_word(ctx: &mut JitContext, tag: u64, w0: &mut u64) -> Result<(), u32> {
+    match tag {
+        6 => {
+            if (*w0 & super::text::BORROWED_TEXT_TAG) != 0 {
+                *w0 = super::text::jit_text_clone(ctx as *mut JitContext, *w0);
+                if ctx.fault != super::FAULT_NONE {
+                    return Err(ctx.fault);
+                }
+            } else {
+                if ctx.text_fast_handle == *w0 {
+                    ctx.sync_text_fast();
+                    ctx.text_fast_cap = 0;
+                }
+                if (*w0 & super::text::CONST_TEXT_TAG) == 0 && (*w0 as usize) >= ctx.texts.len() {
+                    return Err(FAULT_INVALID_VALUE);
+                }
+            }
+        }
+        7 => {
+            let idx = *w0 as usize;
+            if idx >= ctx.binaries.len() {
+                return Err(FAULT_INVALID_VALUE);
+            }
+            super::binary::invalidate_binary_cap(ctx, idx);
+        }
+        8 | 9 => {
+            let idx = *w0 as usize;
+            if idx >= ctx.vecs.len() {
+                return Err(FAULT_INVALID_VALUE);
+            }
+            super::vec::sync_vec_len(ctx, idx);
+            if let Some(hdr) = ctx.vec_headers.get_mut(idx) {
+                hdr.fast_cap = 0;
+            }
+        }
+        10 => {
+            let idx = *w0 as usize;
+            if idx >= ctx.maps.len() {
+                return Err(FAULT_INVALID_VALUE);
+            }
+            if let Some(hdr) = ctx.map_scalar_headers.get_mut(idx) {
+                hdr.writable_cap = 0;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn pack(ctx: &mut JitContext, id: u32, entry: &HostHeapOp) -> Result<(), u32> {
     if entry.fast_len > 0 {
         let len = entry.fast_len as usize;
         let bytes = len * 8 + 16;
         if !map::check_mem(ctx, bytes) {
             return Err(FAULT_MEMORY);
+        }
+        let mut unpacked = [0u64; FAST_MAX_WORDS + 1];
+        unpacked[..len].copy_from_slice(&ctx.arg_slots[..len]);
+        if let Some(plan) = &entry.clone_plan {
+            if !super::prepare_owned_slots_for_pack(ctx, plan, &mut unpacked[..len]) {
+                return Err(if ctx.fault != super::FAULT_NONE {
+                    ctx.fault
+                } else {
+                    FAULT_INVALID_VALUE
+                });
+            }
         }
         ctx.slice_fuel -= 1;
         if ctx.slice_fuel <= 0 {
@@ -434,10 +591,10 @@ fn pack(ctx: &mut JitContext, id: u32, entry: &HostHeapOp) -> Result<(), u32> {
         }
         let mut words = [0u64; FAST_MAX_WORDS];
         let tag_byte = if entry.compact_tag {
-            words.copy_from_slice(&ctx.arg_slots[1..1 + FAST_MAX_WORDS]);
-            ctx.arg_slots[0] as u8
+            words.copy_from_slice(&unpacked[1..1 + FAST_MAX_WORDS]);
+            unpacked[0] as u8
         } else {
-            words[..len].copy_from_slice(&ctx.arg_slots[..len]);
+            words[..len].copy_from_slice(&unpacked[..len]);
             0
         };
         let meta = encode_meta(id, entry.shape_id, entry.owned, entry.compact_tag, tag_byte);
@@ -446,36 +603,16 @@ fn pack(ctx: &mut JitContext, id: u32, entry: &HostHeapOp) -> Result<(), u32> {
         ctx.ret_slots[1] = cell_id;
         return Ok(());
     }
+    celc_mir::perf_telemetry::record_cell_alloc_owned("cell_alloc_owned");
     if !entry.owned && entry.op_code == 0 && entry.is_std_term {
         let tag = ctx.arg_slots[0];
-        if tag <= 7 || (11..=20).contains(&tag) {
+        if tag <= 20 {
             let mut w0 = ctx.arg_slots[1];
             let w1 = ctx.arg_slots[2];
-            let extra = match tag {
-                6 => {
-                    let s = super::text::resolve_str(ctx, w0).ok_or(FAULT_INVALID_VALUE)?.to_owned();
-                    let cap = s.capacity();
-                    if !map::check_mem(ctx, 32usize.saturating_add(cap)) {
-                        return Err(FAULT_MEMORY);
-                    }
-                    w0 = ctx.texts.len() as u64;
-                    ctx.texts.push(s);
-                    0
-                }
-                7 => {
-                    let b = ctx.binaries.get(w0 as usize).ok_or(FAULT_INVALID_VALUE)?.clone();
-                    let blen = b.len();
-                    if !map::check_mem(ctx, 32usize.saturating_add(blen)) {
-                        return Err(FAULT_MEMORY);
-                    }
-                    w0 = super::binary::push_view(ctx, b).ok_or(FAULT_MEMORY)?;
-                    0
-                }
-                _ => 32,
-            };
-            if extra > 0 && !map::check_mem(ctx, extra) {
+            if !map::check_mem(ctx, 32) {
                 return Err(FAULT_MEMORY);
             }
+            prepare_std_term_owned_word(ctx, tag, &mut w0)?;
             ctx.slice_fuel -= 1;
             if ctx.slice_fuel <= 0 {
                 let fault = jit_safepoint(ctx);
@@ -483,10 +620,10 @@ fn pack(ctx: &mut JitContext, id: u32, entry: &HostHeapOp) -> Result<(), u32> {
                     return Err(u32::from(fault));
                 }
             }
-            let meta = (u64::from(entry.shape_id) << 32) | META_LOCAL_TERM_LOW;
-            let cell_id = store_raw(ctx, [tag, w0, w1], meta, None);
+            let handle = super::term_arena::push_term_node(ctx, entry.shape_id, [tag, w0, w1])
+                .ok_or(FAULT_MEMORY)?;
             ctx.ret_slots[0] = 0;
-            ctx.ret_slots[1] = cell_id;
+            ctx.ret_slots[1] = handle;
             return Ok(());
         }
     }
@@ -520,8 +657,55 @@ fn pack(ctx: &mut JitContext, id: u32, entry: &HostHeapOp) -> Result<(), u32> {
 }
 
 fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
+    let raw_slot = ctx.arg_slots[0];
+    if !entry.owned && super::term_arena::is_term_arena_handle(raw_slot) {
+        let (shape_id, [tag, mut w0, w1]) =
+            super::term_arena::read_term_node(ctx, raw_slot).ok_or(FAULT_INVALID_VALUE)?;
+        if shape_id != entry.shape_id || ctx.ret_slots.len() < 4 {
+            return Err(FAULT_INVALID_VALUE);
+        }
+        match tag {
+            6 => {
+                w0 = super::text::jit_text_clone(ctx as *mut JitContext, w0);
+                if ctx.fault != super::FAULT_NONE {
+                    return Err(ctx.fault);
+                }
+            }
+            7 => {
+                w0 = super::binary::jit_binary_clone(ctx as *mut JitContext, w0);
+                if ctx.fault != super::FAULT_NONE {
+                    return Err(ctx.fault);
+                }
+            }
+            8 | 9 => {
+                w0 = super::vec::jit_vec_clone(ctx as *mut JitContext, w0);
+                if ctx.fault != super::FAULT_NONE {
+                    return Err(ctx.fault);
+                }
+            }
+            10 => {
+                w0 = super::map::jit_map_clone(ctx as *mut JitContext, w0);
+                if ctx.fault != super::FAULT_NONE {
+                    return Err(ctx.fault);
+                }
+            }
+            _ => {}
+        }
+        ctx.slice_fuel -= 1;
+        if ctx.slice_fuel <= 0 {
+            let fault = jit_safepoint(ctx);
+            if fault != 0 {
+                return Err(u32::from(fault));
+            }
+        }
+        ctx.ret_slots[0] = 0;
+        ctx.ret_slots[1] = tag;
+        ctx.ret_slots[2] = w0;
+        ctx.ret_slots[3] = w1;
+        return Ok(());
+    }
     sync_len(ctx);
-    let slot = ctx.arg_slots[0] as usize;
+    let slot = raw_slot as usize;
     if slot >= ctx.host_cells_len {
         return Err(FAULT_INVALID_VALUE);
     }
@@ -566,6 +750,26 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
     if meta != 0 && (meta & low_mask) == expected_meta_low(entry.shape_id, entry.owned, entry.compact_tag) {
         let len = entry.fast_len as usize;
         let words = ctx.host_cells[slot].words;
+        let needed = if entry.compact_tag { 2 + FAST_MAX_WORDS } else { 1 + len };
+        if ctx.ret_slots.len() < needed {
+            return Err(FAULT_INVALID_VALUE);
+        }
+        let mut unpacked = [0u64; FAST_MAX_WORDS + 1];
+        if entry.compact_tag {
+            unpacked[0] = (meta >> 24) & 0xFF;
+            unpacked[1..1 + FAST_MAX_WORDS].copy_from_slice(&words);
+        } else {
+            unpacked[..len].copy_from_slice(&words[..len]);
+        }
+        if let Some(plan) = &entry.clone_plan {
+            if !super::deep_clone_slots(ctx, plan, &mut unpacked[..len]) {
+                return Err(if ctx.fault != super::FAULT_NONE {
+                    ctx.fault
+                } else {
+                    FAULT_MEMORY
+                });
+            }
+        }
         ctx.slice_fuel -= 1;
         if ctx.slice_fuel <= 0 {
             let fault = jit_safepoint(ctx);
@@ -573,17 +777,8 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
                 return Err(u32::from(fault));
             }
         }
-        let needed = if entry.compact_tag { 2 + FAST_MAX_WORDS } else { 1 + len };
-        if ctx.ret_slots.len() < needed {
-            return Err(FAULT_INVALID_VALUE);
-        }
         ctx.ret_slots[0] = 0;
-        if entry.compact_tag {
-            ctx.ret_slots[1] = (meta >> 24) & 0xFF;
-            ctx.ret_slots[2..2 + FAST_MAX_WORDS].copy_from_slice(&words);
-        } else {
-            ctx.ret_slots[1..1 + len].copy_from_slice(&words[..len]);
-        }
+        ctx.ret_slots[1..1 + len].copy_from_slice(&unpacked[..len]);
         return Ok(());
     }
     if meta == 0 {
@@ -628,6 +823,94 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
         };
     }
     res
+}
+
+pub(super) extern "C" fn jit_term_box_fast(
+    raw: *mut JitContext,
+    shape_id: u32,
+    tag: u64,
+    mut w0: u64,
+    w1: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    if tag > 20 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return u64::MAX;
+    }
+    if !map::check_mem(ctx, 32) {
+        return u64::MAX;
+    }
+    if let Err(f) = prepare_std_term_owned_word(ctx, tag, &mut w0) {
+        ctx.fault = f;
+        return u64::MAX;
+    }
+    match super::term_arena::push_term_node(ctx, shape_id, [tag, w0, w1]) {
+        Some(h) => h,
+        None => {
+            ctx.fault = FAULT_MEMORY;
+            u64::MAX
+        }
+    }
+}
+
+pub(super) extern "C" fn jit_term_unbox_fast(
+    raw: *mut JitContext,
+    op_id: u32,
+    raw_slot: u64,
+    elide_clone: u8,
+) -> u8 {
+    let ctx = unsafe { &mut *raw };
+    let ops = unsafe { &*ctx.host_heap_ops };
+    let Some((_, entry)) = ops.entries.get_index(op_id as usize) else {
+        return FAULT_INVALID_VALUE as u8;
+    };
+    if super::term_arena::is_term_arena_handle(raw_slot) {
+        let Some((shape_id, [tag, mut w0, w1])) = super::term_arena::read_term_node(ctx, raw_slot) else {
+            return FAULT_INVALID_VALUE as u8;
+        };
+        if shape_id != entry.shape_id {
+            return FAULT_INVALID_VALUE as u8;
+        }
+        if elide_clone == 0 {
+            match tag {
+                6 => {
+                    w0 = super::text::jit_text_clone(ctx as *mut JitContext, w0);
+                    if ctx.fault != super::FAULT_NONE {
+                        return ctx.fault as u8;
+                    }
+                }
+                7 => {
+                    w0 = super::binary::jit_binary_clone(ctx as *mut JitContext, w0);
+                    if ctx.fault != super::FAULT_NONE {
+                        return ctx.fault as u8;
+                    }
+                }
+                8 | 9 => {
+                    w0 = super::vec::jit_vec_clone(ctx as *mut JitContext, w0);
+                    if ctx.fault != super::FAULT_NONE {
+                        return ctx.fault as u8;
+                    }
+                }
+                10 => {
+                    w0 = super::map::jit_map_clone(ctx as *mut JitContext, w0);
+                    if ctx.fault != super::FAULT_NONE {
+                        return ctx.fault as u8;
+                    }
+                }
+                _ => {}
+            }
+        }
+        ctx.ret_slots[0] = 0;
+        ctx.ret_slots[1] = tag;
+        ctx.ret_slots[2] = w0;
+        ctx.ret_slots[3] = w1;
+        return 0;
+    }
+    ctx.arg_slots[0] = raw_slot;
+    match unpack(ctx, entry) {
+        Ok(()) => 0,
+        Err(f) => f as u8,
+    }
 }
 
 pub(super) extern "C" fn jit_host_heap(raw: *mut JitContext, id: u32) -> u8 {

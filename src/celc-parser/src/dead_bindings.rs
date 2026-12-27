@@ -169,6 +169,7 @@ fn is_pure_builtin_call(name: &str, arity: usize, enum_owners: &HashSet<&str>) -
         "str_concat"
         | "binary_concat"
         | "map_get"
+        | "map_at"
         | "map_has"
         | "str_eq"
         | "str_contains"

@@ -97,6 +97,34 @@ impl TableEntry {
         }
     }
 
+    #[inline]
+    pub(crate) fn ets_select_page(
+        &self,
+        filter_spec: &str,
+        limit: usize,
+        cursor: u64,
+    ) -> Option<Result<(&cel_table::ets::RowSchema, cel_table::ets::SelectPage), String>> {
+        let schema = match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => t.schema(),
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.schema(),
+            reclaim::ManagedTable::EtsBag(t) => t.schema(),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => t.schema(),
+            _ => return None,
+        };
+        let filter = match ets_bridge::parse_row_filter(schema, filter_spec) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        let page = match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => t.select_page(&filter, limit, cursor),
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.select_page(&filter, limit, cursor),
+            reclaim::ManagedTable::EtsBag(t) => t.select_page(&filter, limit, cursor),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => t.select_page(&filter, limit, cursor),
+            _ => unreachable!(),
+        };
+        Some(Ok((schema, page)))
+    }
+
     #[inline(always)]
     pub(crate) fn check_access_fast(&self, caller: u64, creator: u64, is_write: bool) -> bool {
         if caller == creator {
@@ -225,21 +253,14 @@ struct NameShard {
 
 pub(crate) type TableSlot = Arc<slot_dir::SlotEntry<Resource>>;
 
-struct Constants {
-    hasher: cel_table::FastBuildHasher,
+const PTERM_SHARDS: usize = 256;
+const PTERM_SHARD_SHIFT: u32 = 56;
+
+#[derive(Clone, Default)]
+struct ConstantShard {
     values: cel_table::hashbrown::HashTable<(cel_table::SmallBytes, cel_table::SmallBytes)>,
-    bytes: usize,
 }
 
-impl Default for Constants {
-    fn default() -> Self {
-        Self {
-            hasher: cel_table::FastBuildHasher::new(),
-            values: cel_table::hashbrown::HashTable::new(),
-            bytes: 0,
-        }
-    }
-}
 struct LogHandler { minimum: u64, kind: u64, handle: u64 }
 
 /// W3-04: Sharded local Actor resource registry.
@@ -249,7 +270,13 @@ struct LogHandler { minimum: u64, kind: u64, handle: u64 }
 ///   3. `name_shards[hash_name_shard(name)]` (ascending index if two needed)
 ///   4. `quotas.slots`
 pub(crate) struct Registry {
-    constants: RwLock<Constants>,
+    /// Lock-free wait-free readers via 256-sharded `ArcSwap` (#32); mutations serialize on `constants_write`
+    /// and copy-on-write only the touched 1/256 shard while maintaining O(1) global `pterm_len`/`pterm_bytes`.
+    constants_hasher: cel_table::FastBuildHasher,
+    constants: Box<[arc_swap::ArcSwap<ConstantShard>; PTERM_SHARDS]>,
+    constants_write: Mutex<()>,
+    pterm_len: AtomicUsize,
+    pterm_bytes: AtomicUsize,
     log_handlers: RwLock<std::collections::BTreeMap<String, LogHandler>>,
     entry_shards: Box<[CachePadded<RwLock<EntryShard>>]>,
     owner_shards: Box<[CachePadded<RwLock<OwnerShard>>]>,
@@ -267,8 +294,16 @@ impl Default for Registry {
         let make_entries = || (0..n).map(|_| CachePadded::new(RwLock::new(EntryShard::default()))).collect::<Vec<_>>().into_boxed_slice();
         let make_owners = || (0..n).map(|_| CachePadded::new(RwLock::new(OwnerShard::default()))).collect::<Vec<_>>().into_boxed_slice();
         let make_names = || (0..n).map(|_| CachePadded::new(RwLock::new(NameShard::default()))).collect::<Vec<_>>().into_boxed_slice();
+        let empty_pterm = Arc::new(ConstantShard::default());
+        let constants = Box::new(std::array::from_fn(|_| {
+            arc_swap::ArcSwap::new(Arc::clone(&empty_pterm))
+        }));
         Self {
-            constants: RwLock::default(),
+            constants_hasher: cel_table::FastBuildHasher::new(),
+            constants,
+            constants_write: Mutex::new(()),
+            pterm_len: AtomicUsize::new(0),
+            pterm_bytes: AtomicUsize::new(0),
             log_handlers: RwLock::default(),
             entry_shards: make_entries(),
             owner_shards: make_owners(),
@@ -1725,21 +1760,36 @@ impl Registry {
         Some((slot, closed_ptr, ptr, len))
     }
 
+    #[inline(always)]
+    fn pterm_shard_idx(hash: u64) -> usize {
+        ((hash >> PTERM_SHARD_SHIFT) as usize) & (PTERM_SHARDS - 1)
+    }
+
     #[inline]
     pub(crate) fn pterm_get(&self, key: &[u8]) -> Option<cel_table::SmallBytes> {
-        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
-        let hash = state.hasher.hash_bytes(key);
-        state
+        let hash = self.constants_hasher.hash_bytes(key);
+        let shard = self.constants[Self::pterm_shard_idx(hash)].load();
+        shard
             .values
             .find(hash, |(k, _)| k.eq_slice(key))
             .map(|(_, v)| v.clone())
     }
 
     #[inline]
+    pub(crate) fn pterm_get_len(&self, key: &[u8]) -> Option<u64> {
+        let hash = self.constants_hasher.hash_bytes(key);
+        let shard = self.constants[Self::pterm_shard_idx(hash)].load();
+        shard
+            .values
+            .find(hash, |(k, _)| k.eq_slice(key))
+            .map(|(_, v)| v.len() as u64)
+    }
+
+    #[inline]
     pub(crate) fn pterm_get_u64(&self, key: &[u8], little: bool) -> Option<(u64, u64)> {
-        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
-        let hash = state.hasher.hash_bytes(key);
-        state.values.find(hash, |(k, _)| k.eq_slice(key)).map(|(_, v)| {
+        let hash = self.constants_hasher.hash_bytes(key);
+        let shard = self.constants[Self::pterm_shard_idx(hash)].load();
+        shard.values.find(hash, |(k, _)| k.eq_slice(key)).map(|(_, v)| {
             let s = v.as_slice();
             let val = if let Ok(arr) = <[u8; 8]>::try_from(s) {
                 if little { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) }
@@ -1753,56 +1803,88 @@ impl Registry {
     #[inline]
     pub(crate) fn pterm_put(&self, key: &[u8], value: &[u8]) -> Result<bool, String> {
         use cel_table::hashbrown::hash_table::Entry;
-        let mut state = self.constants.write().unwrap_or_else(|e| e.into_inner());
-        let hasher = state.hasher;
+        let hasher = self.constants_hasher;
         let hash = hasher.hash_bytes(key);
-        let cur_bytes = state.bytes;
-        let cur_len = state.values.len();
+        let sidx = Self::pterm_shard_idx(hash);
+        let _guard = self.constants_write.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_shard = self.constants[sidx].load();
+        let cur_bytes = self.pterm_bytes.load(Ordering::Relaxed);
+        let cur_len = self.pterm_len.load(Ordering::Relaxed);
         let max_bytes = celc_mir::sum_layout::max_heap_bytes();
-        match state.values.entry(
+        // Short-circuit identical value update without cloning the shard at all!
+        if let Some((_, existing_v)) = cur_shard.values.find(hash, |(k, _)| k.eq_slice(key)) {
+            if existing_v.eq_slice(value) {
+                return Ok(true);
+            }
+        }
+        let mut next_shard = (**cur_shard).clone();
+        let (next_len, next_bytes) = match next_shard.values.entry(
             hash,
             |(k, _)| k.eq_slice(key),
             |(k, _)| hasher.hash_bytes(k.as_slice()),
         ) {
             Entry::Occupied(mut occ) => {
                 let old_val_len = occ.get().1.len();
-                let next_bytes = cur_bytes
+                let nb = cur_bytes
                     .saturating_sub(old_val_len)
                     .saturating_add(value.len());
-                if next_bytes > max_bytes {
+                if nb > max_bytes {
                     return Err("persistent term budget exceeded".into());
                 }
                 let slot = &mut occ.get_mut().1;
                 if !slot.try_overwrite_in_place(value) {
                     *slot = cel_table::SmallBytes::from_slice(value);
                 }
-                state.bytes = next_bytes;
-                Ok(true)
+                (cur_len, nb)
             }
             Entry::Vacant(vac) => {
-                let next_bytes = cur_bytes
+                let nb = cur_bytes
                     .saturating_add(key.len())
                     .saturating_add(value.len());
-                if next_bytes > max_bytes || cur_len >= MAX_RESOURCES {
+                if nb > max_bytes || cur_len >= MAX_RESOURCES {
                     return Err("persistent term budget exceeded".into());
                 }
                 vac.insert((
                     cel_table::SmallBytes::from_slice(key),
                     cel_table::SmallBytes::from_slice(value),
                 ));
-                state.bytes = next_bytes;
-                Ok(true)
+                (cur_len + 1, nb)
             }
-        }
+        };
+        self.constants[sidx].store(Arc::new(next_shard));
+        self.pterm_len.store(next_len, Ordering::Release);
+        self.pterm_bytes.store(next_bytes, Ordering::Release);
+        Ok(true)
     }
 
     #[inline]
     pub(crate) fn pterm_erase(&self, key: &[u8]) -> bool {
-        let mut state = self.constants.write().unwrap_or_else(|e| e.into_inner());
-        let hash = state.hasher.hash_bytes(key);
-        if let Ok(occ) = state.values.find_entry(hash, |(k, _)| k.eq_slice(key)) {
+        let hash = self.constants_hasher.hash_bytes(key);
+        let sidx = Self::pterm_shard_idx(hash);
+        // Lock-free negative check before acquiring write lock!
+        if self.constants[sidx]
+            .load()
+            .values
+            .find(hash, |(k, _)| k.eq_slice(key))
+            .is_none()
+        {
+            return false;
+        }
+        let _guard = self.constants_write.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.constants[sidx].load();
+        if cur.values.find(hash, |(k, _)| k.eq_slice(key)).is_none() {
+            return false;
+        }
+        let mut next_shard = (**cur).clone();
+        if let Ok(occ) = next_shard.values.find_entry(hash, |(k, _)| k.eq_slice(key)) {
             let ((_, old_v), _) = occ.remove();
-            state.bytes = state.bytes.saturating_sub(key.len() + old_v.len());
+            let removed_bytes = key.len() + old_v.len();
+            let cur_bytes = self.pterm_bytes.load(Ordering::Relaxed);
+            let cur_len = self.pterm_len.load(Ordering::Relaxed);
+            self.constants[sidx].store(Arc::new(next_shard));
+            self.pterm_len.store(cur_len.saturating_sub(1), Ordering::Release);
+            self.pterm_bytes
+                .store(cur_bytes.saturating_sub(removed_bytes), Ordering::Release);
             true
         } else {
             false
@@ -1810,14 +1892,23 @@ impl Registry {
     }
 
     pub(crate) fn pterm_entries(&self) -> Vec<(cel_table::SmallBytes, cel_table::SmallBytes)> {
-        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
-        state.values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        let approx = self.pterm_len.load(Ordering::Acquire);
+        let mut out = Vec::with_capacity(approx);
+        for shard_swap in self.constants.iter() {
+            let shard = shard_swap.load();
+            if !shard.values.is_empty() {
+                out.extend(shard.values.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        out
     }
 
     #[inline]
     pub(crate) fn pterm_info(&self) -> (u64, u64) {
-        let state = self.constants.read().unwrap_or_else(|e| e.into_inner());
-        (state.values.len() as u64, state.bytes as u64)
+        (
+            self.pterm_len.load(Ordering::Acquire) as u64,
+            self.pterm_bytes.load(Ordering::Acquire) as u64,
+        )
     }
 
     #[inline]

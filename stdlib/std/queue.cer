@@ -159,9 +159,21 @@ member<T>(q: Queue<T>, item: T): bool ->
     },
     false.
 
-/// 按出队顺序累加，空队列返回 initial。
+/// 按出队顺序累加（双栈直接遍历，零 `to_list` 临时 `Vec` 物化），空队列返回 initial。
 fold<T, A>(q: Queue<T>, initial: A, f: Fn<A, T, A>): A ->
-    lists:foldl(to_list(q), initial, f).
+    acc = initial,
+    i = len(q.outgoing),
+    while i > 0 {
+        i -= 1,
+        acc = f(acc, q.outgoing[i])
+    },
+    ni = len(q.incoming),
+    j: u64 = 0,
+    while j < ni {
+        acc = f(acc, q.incoming[j]),
+        j += 1
+    },
+    acc.
 
 /// 按出队顺序拆成两队，n 大于长度时返回 Err。
 split<T>(q: Queue<T>, n: u64): Result<{Queue<T>, Queue<T>}, String> ->

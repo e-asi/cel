@@ -3,3 +3,7 @@ name = "cel-effects-executor"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+crossbeam-deque = "=0.8.8"
+crossbeam-utils = "=0.8.23"

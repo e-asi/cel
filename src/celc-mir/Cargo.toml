@@ -4,6 +4,9 @@ version = "0.0.1"
 edition.workspace = true
 license.workspace = true
 
+[features]
+perf-telemetry = []
+
 [dependencies]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 hmac = "0.12"

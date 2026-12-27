@@ -3,7 +3,7 @@
 //! CodeImage identity is rejected; it cannot be silently coalesced.
 //! This guarantees at-most-one local queue admission during retention,
 //! NOT durable exactly-once effects across process failures.
-use std::collections::{HashMap,HashSet};
+use std::collections::{HashMap,HashSet,VecDeque};
 use std::sync::{Arc,Mutex,MutexGuard};
 use std::time::{Duration,Instant};
 use sha2::{Digest,Sha256};
@@ -60,7 +60,7 @@ enum Status{
  Completed{receipt:Receipt,expires_at:Instant},
 }
 struct Entry{fingerprint:[u8;32],status:Status}
-struct Index{entries:HashMap<u128,Entry>}
+struct Index{entries:HashMap<u128,Entry>,expiries:VecDeque<(Instant,u128)>}
 pub struct DeduplicatedInbox{
  inbox:Arc<ActorInbox>,
  contract:Arc<ActorTypeContract>,
@@ -87,7 +87,7 @@ impl DeduplicatedInbox{
    ));
   }
   Ok(Self{
-   inbox,contract,index:Mutex::new(Index{entries:HashMap::new()}),
+   inbox,contract,index:Mutex::new(Index{entries:HashMap::new(),expiries:VecDeque::new()}),
    capacity,retention,
   })
  }
@@ -115,11 +115,19 @@ impl DeduplicatedInbox{
   }
   Ok(sha.finalize().into())
  }
+ /// Amortized O(1) ordered expiry eviction (#34): completed entries are pushed in monotonic
+ /// `Instant::now() + self.retention` order under `self.index`, avoiding full-table `retain`.
  fn purge(index:&mut Index,now:Instant){
-  index.entries.retain(|_,entry|match &entry.status{
-   Status::Pending=>true,
-   Status::Completed{expires_at,..}=>*expires_at>now,
-  });
+  while let Some(&(exp,id))=index.expiries.front(){
+   if exp>now{break;}
+   index.expiries.pop_front();
+   let should_remove=index.entries.get(&id).is_some_and(|entry|
+    matches!(&entry.status,Status::Completed{expires_at,..} if *expires_at<=now)
+   );
+   if should_remove{
+    index.entries.remove(&id);
+   }
+  }
  }
  /// Serializes reservation plus mailbox admission under one lock.
  /// Retries with identical typed payloads are merged, but their local
@@ -197,6 +205,7 @@ impl DeduplicatedInbox{
     entry.status=Status::Completed{
      receipt:receipt.clone(),expires_at:expiry
     };
+    index.expiries.push_back((expiry,receipt.request_id));
    }
   }
   Some(receipt)

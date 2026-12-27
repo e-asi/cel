@@ -2,8 +2,42 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use celc_mir::nested::Reg;
+use celc_mir::sum_layout::ValueShape;
 
 use super::{Function, ShapeLayout};
+
+fn max_scratch_width(kind: &ValueShape) -> Option<usize> {
+    let mut w = ShapeLayout::of(kind)?.slots.len();
+    match kind {
+        ValueShape::Option(inner)
+        | ValueShape::Vector(inner)
+        | ValueShape::Slice(inner)
+        | ValueShape::Array(inner, _) => {
+            w = w.max(max_scratch_width(inner)?);
+        }
+        ValueShape::Result(ok, err) => {
+            w = w.max(max_scratch_width(ok)?).max(max_scratch_width(err)?);
+        }
+        ValueShape::Map(_) => {
+            let (k, v) = kind.map_parts().ok()?;
+            w = w.max(max_scratch_width(k)?).max(max_scratch_width(v)?);
+        }
+        ValueShape::Struct { fields, .. } => {
+            for (_, f) in fields {
+                w = w.max(max_scratch_width(f)?);
+            }
+        }
+        ValueShape::Enum { variants, .. } => {
+            for (_, p) in variants {
+                if let Some(ps) = p {
+                    w = w.max(max_scratch_width(ps)?);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(w)
+}
 
 /// A C-layout view of one part of an invocation's scratch buffer. Generated
 /// code reads the first field. The backing slice cannot move or be aliased
@@ -64,6 +98,9 @@ impl ScratchLayout {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("invalid JIT value layout")?;
             value = value.max(widths.iter().copied().max().unwrap_or(0));
+            for kind in &function.kinds {
+                value = value.max(max_scratch_width(kind).ok_or("invalid JIT scratch layout")?);
+            }
             let span = |args: &[Reg]| {
                 args.iter()
                     .try_fold(0usize, |width, reg| width.checked_add(widths[reg.0]))

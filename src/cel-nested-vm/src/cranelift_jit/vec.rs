@@ -1,18 +1,67 @@
 //! Managed `Vec<T>` arena runtime helpers for Tier 1 Cranelift JIT.
 //!
-//! Each `Vec<T>` is a `u64` index into `JitContext::vecs`, storing flattened
-//! `u64` element slots in either an owned `ArenaVec<u64>` or a zero-copy
-//! `Rc<ArenaVec<u64>>` slice view (`VecStorage::Shared`). All buffers are
-//! dropped automatically when `JitContext` drops, enforcing `sequence_capacity`
-//! and `max_memory_bytes`.
+//! Each `Vec<T>` is a `u64` index into `JitContext::vecs`, storing either:
+//! - 8B-word element slots in `VecStorage::Owned(ArenaVec<u64>)` / `VecStorage::Shared`, or
+//! - `1/2/4 B` packed scalar elements (`Vec<u8..f32>`, P0-2 `PackedScalar`) in 8B-aligned
+//!   `VecStorage::PackedOwned` / `VecStorage::PackedShared`.
+//! All buffers are dropped automatically when `JitContext` drops, enforcing
+//! `sequence_capacity` and `max_memory_bytes` strictly by `elem_byte_stride`.
 
 use super::arena::{Arena, ArenaVec};
 use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY, FAULT_NONE};
 use std::ops::Range;
 use std::sync::Arc;
 
-const SLICE_VIEW_OVERHEAD_BYTES: usize =
+pub(super) const SLICE_VIEW_OVERHEAD_BYTES: usize =
     std::mem::size_of::<JitVec>() + std::mem::size_of::<JitVecHeader>();
+
+pub(super) const PACKED_STRIDE_SHIFT: u32 = 24;
+pub(super) const PACKED_SIGNED_BIT: u32 = 1u32 << 28;
+
+#[inline]
+pub(super) fn decode_slots_arg(raw: u32) -> (usize, Option<(u8, bool)>) {
+    let stride = ((raw >> PACKED_STRIDE_SHIFT) & 0xF) as u8;
+    let signed = (raw & PACKED_SIGNED_BIT) != 0;
+    let slots = (raw & 0x00FF_FFFF) as usize;
+    if matches!(stride, 1 | 2 | 4) {
+        (1, Some((stride, signed)))
+    } else {
+        (slots, None)
+    }
+}
+
+#[inline]
+pub(super) fn packed_words_for(elems: usize, stride: u8) -> Option<usize> {
+    let bytes = elems.checked_mul(stride as usize)?;
+    Some(bytes.div_ceil(8))
+}
+
+#[inline]
+pub(super) unsafe fn read_packed_at(base: *const u8, idx: usize, stride: u8, signed: bool) -> u64 {
+    unsafe {
+        match (stride, signed) {
+            (1, false) => u64::from(*base.add(idx)),
+            (1, true) => (*base.add(idx) as i8 as i64) as u64,
+            (2, false) => u64::from(*(base.add(idx * 2) as *const u16)),
+            (2, true) => (*(base.add(idx * 2) as *const i16) as i64) as u64,
+            (4, false) => u64::from(*(base.add(idx * 4) as *const u32)),
+            (4, true) => (*(base.add(idx * 4) as *const i32) as i64) as u64,
+            _ => 0,
+        }
+    }
+}
+
+#[inline]
+pub(super) unsafe fn write_packed_at(base: *mut u8, idx: usize, stride: u8, val: u64) {
+    unsafe {
+        match stride {
+            1 => *base.add(idx) = val as u8,
+            2 => *(base.add(idx * 2) as *mut u16) = val as u16,
+            4 => *(base.add(idx * 4) as *mut u32) = val as u32,
+            _ => {}
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -22,8 +71,9 @@ pub(super) struct VecHeader<T = u8> {
 }
 
 /// Packed 16-byte vector header shared between Rust and Cranelift JIT fast paths.
-/// `len` (+8) and `fast_cap` (+12) share the same cache line as `ptr` (+0), eliminating
-/// a separate capacity array load on `WithIndex`, `VecPop`, and `VecPush`.
+/// `ptr` (+0) is the byte-aligned base pointer (`*const u64` for 8B*K words, or 1/2/4B-aligned
+/// byte base cast to `*const u64` for `PackedScalar`), `len` (+8) is logical element count,
+/// and `fast_cap` (+12) is exclusive in-place element capacity (`0` when shared).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct JitVecHeader {
@@ -39,14 +89,52 @@ pub(super) enum VecStorage {
         start: usize,
         end: usize,
     },
+    PackedOwned {
+        buf: ArenaVec<u64>,
+        elem_len: usize,
+        stride: u8,
+        signed: bool,
+    },
+    PackedShared {
+        buf: Arc<ArenaVec<u64>>,
+        start_elem: usize,
+        end_elem: usize,
+        stride: u8,
+        signed: bool,
+    },
 }
 
 impl VecStorage {
+    #[inline]
+    pub(super) fn is_packed(&self) -> bool {
+        matches!(self, Self::PackedOwned { .. } | Self::PackedShared { .. })
+    }
+
+    #[inline]
+    pub(super) fn packed_info(&self) -> Option<(u8, bool)> {
+        match self {
+            Self::PackedOwned { stride, signed, .. }
+            | Self::PackedShared { stride, signed, .. } => Some((*stride, *signed)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn elem_byte_stride(&self, elem_slots: usize) -> usize {
+        match self {
+            Self::PackedOwned { stride, .. } | Self::PackedShared { stride, .. } => *stride as usize,
+            _ => elem_slots * 8,
+        }
+    }
+
+    /// Word length for 8B-word storage, or element length for `Packed*` (where `elem_slots == 1`).
     #[inline]
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Owned(v) => v.len(),
             Self::Shared { start, end, .. } => end - start,
+            Self::PackedOwned { elem_len, .. } => *elem_len,
+            Self::PackedShared { start_elem, end_elem, .. } => end_elem - start_elem,
         }
     }
 
@@ -54,8 +142,48 @@ impl VecStorage {
     pub(super) fn as_ptr(&self) -> *const u64 {
         match self {
             Self::Owned(v) => v.as_ptr(),
-            // Invariant: start <= end <= buf.len(), so add(start) stays in-bounds.
             Self::Shared { buf, start, .. } => unsafe { buf.as_ptr().add(*start) },
+            Self::PackedOwned { buf, .. } => buf.as_ptr(),
+            Self::PackedShared { buf, start_elem, stride, .. } => unsafe {
+                (buf.as_ptr() as *const u8).add(*start_elem * (*stride as usize)) as *const u64
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_byte_slice(&self, elem_len: usize) -> &[u8] {
+        match self {
+            Self::Owned(v) => unsafe {
+                std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8)
+            },
+            Self::Shared { buf, start, end } => unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().add(*start) as *const u8, (*end - *start) * 8)
+            },
+            Self::PackedOwned { buf, stride, .. } => unsafe {
+                std::slice::from_raw_parts(buf.as_ptr() as *const u8, elem_len * (*stride as usize))
+            },
+            Self::PackedShared { buf, start_elem, stride, .. } => unsafe {
+                let p = (buf.as_ptr() as *const u8).add(*start_elem * (*stride as usize));
+                std::slice::from_raw_parts(p, elem_len * (*stride as usize))
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn read_packed_elem(&self, idx: usize) -> Option<u64> {
+        match self {
+            Self::PackedOwned { buf, elem_len, stride, signed } => {
+                if idx >= *elem_len { return None; }
+                Some(unsafe { read_packed_at(buf.as_ptr() as *const u8, idx, *stride, *signed) })
+            }
+            Self::PackedShared { buf, start_elem, end_elem, stride, signed } => {
+                let len = end_elem.saturating_sub(*start_elem);
+                if idx >= len { return None; }
+                Some(unsafe {
+                    read_packed_at(buf.as_ptr() as *const u8, *start_elem + idx, *stride, *signed)
+                })
+            }
+            _ => None,
         }
     }
 
@@ -64,6 +192,11 @@ impl VecStorage {
         match self {
             Self::Owned(v) => v.as_slice(),
             Self::Shared { buf, start, end } => &buf[*start..*end],
+            Self::PackedOwned { buf, elem_len, stride, .. } => {
+                let words = (*elem_len * (*stride as usize)).div_ceil(8).min(buf.len());
+                &buf[..words]
+            }
+            Self::PackedShared { .. } => &[],
         }
     }
 
@@ -71,7 +204,17 @@ impl VecStorage {
     pub(super) fn owned_capacity(&self) -> usize {
         match self {
             Self::Owned(v) => v.capacity(),
-            Self::Shared { .. } => 0,
+            Self::PackedOwned { buf, stride, .. } => (buf.capacity() * 8) / (*stride as usize),
+            Self::Shared { .. } | Self::PackedShared { .. } => 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn owned_billed_bytes(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.capacity().saturating_mul(8),
+            Self::PackedOwned { buf, .. } => buf.capacity().saturating_mul(8),
+            Self::Shared { .. } | Self::PackedShared { .. } => SLICE_VIEW_OVERHEAD_BYTES,
         }
     }
 
@@ -80,30 +223,32 @@ impl VecStorage {
         match self {
             Self::Owned(v) => v.capacity(),
             Self::Shared { start, end, .. } => end - start,
+            Self::PackedOwned { buf, stride, .. } => (buf.capacity() * 8) / (*stride as usize),
+            Self::PackedShared { start_elem, end_elem, .. } => end_elem - start_elem,
         }
     }
 
     #[inline]
     pub(super) fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared { .. })
+        matches!(self, Self::Shared { .. } | Self::PackedShared { .. })
     }
 
     #[inline]
     pub(super) fn as_owned_mut(&mut self) -> Option<&mut ArenaVec<u64>> {
         match self {
             Self::Owned(v) => Some(v),
-            Self::Shared { .. } => None,
+            _ => None,
         }
     }
 
     #[inline]
     pub(super) fn take_owned(&mut self) -> Option<ArenaVec<u64>> {
-        if self.is_shared() {
+        if self.is_shared() || self.is_packed() {
             return None;
         }
         match std::mem::replace(self, Self::Owned(ArenaVec::new_in(Arena))) {
             Self::Owned(v) => Some(v),
-            Self::Shared { .. } => None,
+            _ => None,
         }
     }
 }
@@ -152,9 +297,10 @@ impl SavedSlots {
 fn fast_cap(v: &JitVec) -> u64 {
     match &v.data {
         VecStorage::Owned(buf) => v.max_len.min(buf.capacity() / v.elem_slots) as u64,
-        // Shared slice views report 0 fast capacity so inline push / WithIndex / VecPop
-        // always route through the CoW runtime helper before writing.
-        VecStorage::Shared { .. } => 0,
+        VecStorage::PackedOwned { buf, stride, .. } => {
+            v.max_len.min((buf.capacity() * 8) / (*stride as usize)) as u64
+        }
+        VecStorage::Shared { .. } | VecStorage::PackedShared { .. } => 0,
     }
 }
 
@@ -173,15 +319,13 @@ fn sync_logical_cap(mut cap: usize, len: usize, max_len: usize) -> usize {
 pub(super) fn sync_vec_len(ctx: &mut JitContext, idx: usize) {
     if let (Some(v), Some(h)) = (ctx.vecs.get_mut(idx), ctx.vec_headers.get(idx)) {
         let len = h.len as usize;
-        let Some(target) = len.checked_mul(v.elem_slots) else {
-            debug_assert!(false, "sync_vec_len overflow");
-            ctx.fault = FAULT_INVALID_VALUE;
-            return;
-        };
         match &mut v.data {
             VecStorage::Owned(buf) => {
+                let Some(target) = len.checked_mul(v.elem_slots) else {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return;
+                };
                 if buf.len() != target {
-                    debug_assert!(target <= buf.capacity());
                     if target <= buf.capacity() {
                         unsafe { buf.set_len(target); }
                     } else {
@@ -191,8 +335,33 @@ pub(super) fn sync_vec_len(ctx: &mut JitContext, idx: usize) {
                 }
             }
             VecStorage::Shared { start, end, .. } => {
+                let Some(target) = len.checked_mul(v.elem_slots) else {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return;
+                };
                 if *end - *start != target {
-                    debug_assert!(false, "sync_vec_len modified shared slice header");
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return;
+                }
+            }
+            VecStorage::PackedOwned { buf, elem_len, stride, .. } => {
+                let Some(req_words) = packed_words_for(len, *stride) else {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return;
+                };
+                if req_words > buf.capacity() {
+                    ctx.fault = FAULT_INVALID_VALUE;
+                    return;
+                }
+                if buf.len() < req_words {
+                    unsafe { buf.set_len(req_words); }
+                } else if req_words < buf.len() {
+                    buf.truncate(req_words);
+                }
+                *elem_len = len;
+            }
+            VecStorage::PackedShared { start_elem, end_elem, .. } => {
+                if *end_elem - *start_elem != len {
                     ctx.fault = FAULT_INVALID_VALUE;
                     return;
                 }
@@ -206,40 +375,21 @@ pub(super) fn sync_vec_len(ctx: &mut JitContext, idx: usize) {
 
 #[inline]
 pub(super) fn sync_all_vec_lens(ctx: &mut JitContext) {
-    let mut invalid = false;
-    for (v, h) in ctx.vecs.iter_mut().zip(ctx.vec_headers.iter()) {
-        let len = h.len as usize;
-        let Some(target) = len.checked_mul(v.elem_slots) else {
-            debug_assert!(false, "sync_all_vec_lens overflow");
-            invalid = true;
-            continue;
-        };
-        match &mut v.data {
-            VecStorage::Owned(buf) => {
-                if buf.len() != target {
-                    debug_assert!(target <= buf.capacity());
-                    if target <= buf.capacity() {
-                        unsafe { buf.set_len(target); }
-                    } else {
-                        invalid = true;
-                        continue;
-                    }
-                }
-            }
-            VecStorage::Shared { start, end, .. } => {
-                if *end - *start != target {
-                    debug_assert!(false, "sync_all_vec_lens modified shared slice header");
-                    invalid = true;
-                    continue;
-                }
-            }
-        }
-        if len > v.capacity {
-            v.capacity = sync_logical_cap(v.capacity, len, v.max_len);
-        }
+    if !ctx.vecs_len_dirty {
+        return;
     }
-    if invalid {
-        ctx.fault = FAULT_INVALID_VALUE;
+    for idx in 0..ctx.vecs.len() {
+        sync_vec_len(ctx, idx);
+    }
+    ctx.vecs_len_dirty = false;
+}
+
+#[inline]
+pub(super) fn shrink_vec_storage(v: &mut JitVec) {
+    match &mut v.data {
+        VecStorage::Owned(buf) => buf.shrink_to_fit(),
+        VecStorage::PackedOwned { buf, .. } => buf.shrink_to_fit(),
+        _ => {}
     }
 }
 
@@ -265,10 +415,14 @@ pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
     };
     let len = ctx.vecs.len();
     let cap = ctx.vecs.capacity();
-    if len == cap && cap < 4 {
-        let add = cap.max(1);
+    if len == cap {
+        let new_cap = if cap == 0 { 2 } else { cap.saturating_mul(2) };
+        let add = new_cap.saturating_sub(len).max(1);
         let _ = ctx.vecs.try_reserve_exact(add);
-        let _ = ctx.vec_headers.try_reserve_exact(add);
+        let target = ctx.vecs.capacity();
+        if ctx.vec_headers.capacity() < target {
+            let _ = ctx.vec_headers.try_reserve_exact(target - ctx.vec_headers.len());
+        }
     }
     let id = len as u64;
     ctx.vecs.push(v);
@@ -277,14 +431,155 @@ pub(super) fn push_vec(ctx: &mut JitContext, v: JitVec) -> u64 {
     id
 }
 
-/// Promote a flat-element `JitVec` to `VecStorage::Shared` (`fast_cap = 0` CoW) and return an
-/// `O(1)` shared `Arc<ArenaVec<u64>>` slice view without copying payload words.
-pub(super) type SharedFlatVecView = (usize, usize, Arc<ArenaVec<u64>>, usize, usize);
+/// P0-2 (1): Validate `(bytes.as_ptr() as usize) % (stride as usize) == 0` when importing external
+/// byte slices (`SharedBytes` / `BinaryPool` arbitrary byte offsets) into a `PackedScalar` `JitVec`.
+/// Copies into an 8B-aligned `ArenaVec<u64>` backing `PackedOwned` (guaranteeing 8B base alignment)
+/// and returns `(was_aligned, vec_handle)`.
+#[allow(dead_code)]
+pub(crate) fn import_packed_from_external_bytes(
+    ctx: &mut JitContext,
+    bytes: &[u8],
+    stride: u8,
+    signed: bool,
+    max_len: usize,
+) -> Option<(bool, u64)> {
+    if !matches!(stride, 1 | 2 | 4) || bytes.len() % (stride as usize) != 0 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return None;
+    }
+    let was_aligned = (bytes.as_ptr() as usize) % (stride as usize) == 0;
+    let elem_len = bytes.len() / (stride as usize);
+    if elem_len > max_len.min(u32::MAX as usize) {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return None;
+    }
+    let words = packed_words_for(elem_len, stride)?;
+    let mut buf = try_alloc_words(ctx, words)?;
+    if words > 0 {
+        buf.resize(words, 0);
+        debug_assert_eq!((buf.as_ptr() as usize) % 8, 0, "PackedOwned base must be 8B aligned");
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr() as *mut u8, bytes.len());
+        }
+    }
+    let handle = push_vec(
+        ctx,
+        JitVec {
+            elem_slots: 1,
+            elem_shape_id: u32::MAX,
+            max_len: max_len.min(u32::MAX as usize),
+            capacity: elem_len,
+            data: VecStorage::PackedOwned {
+                buf,
+                elem_len,
+                stride,
+                signed,
+            },
+        },
+    );
+    Some((was_aligned, handle))
+}
+
+pub(super) fn alloc_packed_from_words(
+    ctx: &mut JitContext,
+    words_src: &[u64],
+    stride: u8,
+    signed: bool,
+) -> Option<VecStorage> {
+    let elem_len = words_src.len();
+    let words = packed_words_for(elem_len, stride)?;
+    let mut buf = try_alloc_words(ctx, words)?;
+    if words > 0 {
+        buf.resize(words, 0);
+        let dst = buf.as_mut_ptr() as *mut u8;
+        for (i, &w) in words_src.iter().enumerate() {
+            unsafe { write_packed_at(dst, i, stride, w); }
+        }
+    }
+    Some(VecStorage::PackedOwned {
+        buf,
+        elem_len,
+        stride,
+        signed,
+    })
+}
+
+pub(super) fn alloc_packed_from_values(
+    ctx: &mut JitContext,
+    elem: &celc_mir::sum_layout::ValueShape,
+    stride: u8,
+    signed: bool,
+    elements: &[celc_mir::sum_layout::Value],
+) -> Option<VecStorage> {
+    use celc_mir::sum_layout::{FloatKind, FloatValue, Value, ValueShape};
+    let elem_len = elements.len();
+    let words = packed_words_for(elem_len, stride)?;
+    let mut buf = try_alloc_words(ctx, words)?;
+    if words > 0 {
+        buf.resize(words, 0);
+        let dst = buf.as_mut_ptr() as *mut u8;
+        match elem {
+            ValueShape::Narrow(kind) if kind.signed() => {
+                for (i, item) in elements.iter().enumerate() {
+                    let Value::I64(v) = item else { return None };
+                    if !kind.contains(i128::from(*v)) { return None; }
+                    unsafe { write_packed_at(dst, i, stride, *v as u64); }
+                }
+            }
+            ValueShape::Narrow(kind) => {
+                for (i, item) in elements.iter().enumerate() {
+                    let Value::U64(v) = item else { return None };
+                    if !kind.contains(i128::from(*v)) { return None; }
+                    unsafe { write_packed_at(dst, i, stride, *v); }
+                }
+            }
+            ValueShape::Float(FloatKind::F32) => {
+                for (i, item) in elements.iter().enumerate() {
+                    let Value::Float(FloatValue::F32(bits)) = item else { return None };
+                    unsafe { write_packed_at(dst, i, stride, u64::from(*bits)); }
+                }
+            }
+            ValueShape::Char => {
+                for (i, item) in elements.iter().enumerate() {
+                    let Value::Char(c) = item else { return None };
+                    unsafe { write_packed_at(dst, i, stride, u64::from(*c as u32)); }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(VecStorage::PackedOwned {
+        buf,
+        elem_len,
+        stride,
+        signed,
+    })
+}
+
+/// Promote a flat-element `JitVec` to `VecStorage::Shared` / `VecStorage::PackedShared` (`fast_cap = 0` CoW)
+/// and return an `O(1)` shared `Arc<ArenaVec<u64>>` view without copying payload bytes.
+pub(super) enum SharedVecExport {
+    Words {
+        elem_slots: usize,
+        capacity: usize,
+        buf: Arc<ArenaVec<u64>>,
+        start: usize,
+        end: usize,
+    },
+    Packed {
+        stride: u8,
+        signed: bool,
+        capacity: usize,
+        buf: Arc<ArenaVec<u64>>,
+        start_elem: usize,
+        end_elem: usize,
+    },
+}
 
 pub(super) fn share_flat_storage(
     ctx: &mut JitContext,
     idx: usize,
-) -> Option<SharedFlatVecView> {
+) -> Option<SharedVecExport> {
     sync_vec_len(ctx, idx);
     if ctx.fault != FAULT_NONE {
         return None;
@@ -292,8 +587,14 @@ pub(super) fn share_flat_storage(
     let v = ctx.vecs.get_mut(idx)?;
     let elem_slots = v.elem_slots;
     let logical_cap = v.cap_elems().max(v.len());
-    let (arc, start, end) = match &mut v.data {
-        VecStorage::Shared { buf, start, end } => (Arc::clone(buf), *start, *end),
+    let out = match &mut v.data {
+        VecStorage::Shared { buf, start, end } => SharedVecExport::Words {
+            elem_slots,
+            capacity: logical_cap,
+            buf: Arc::clone(buf),
+            start: *start,
+            end: *end,
+        },
         VecStorage::Owned(owned) => {
             let taken = std::mem::replace(owned, ArenaVec::new_in(Arena));
             let end = taken.len();
@@ -304,11 +605,48 @@ pub(super) fn share_flat_storage(
                 start: 0,
                 end,
             };
-            (cloned, 0, end)
+            SharedVecExport::Words {
+                elem_slots,
+                capacity: logical_cap,
+                buf: cloned,
+                start: 0,
+                end,
+            }
+        }
+        VecStorage::PackedShared { buf, start_elem, end_elem, stride, signed } => SharedVecExport::Packed {
+            stride: *stride,
+            signed: *signed,
+            capacity: logical_cap,
+            buf: Arc::clone(buf),
+            start_elem: *start_elem,
+            end_elem: *end_elem,
+        },
+        VecStorage::PackedOwned { buf, elem_len, stride, signed } => {
+            let elen = *elem_len;
+            let st = *stride;
+            let sg = *signed;
+            let taken = std::mem::replace(buf, ArenaVec::new_in(Arena));
+            let arc = Arc::new(taken);
+            let cloned = Arc::clone(&arc);
+            v.data = VecStorage::PackedShared {
+                buf: arc,
+                start_elem: 0,
+                end_elem: elen,
+                stride: st,
+                signed: sg,
+            };
+            SharedVecExport::Packed {
+                stride: st,
+                signed: sg,
+                capacity: logical_cap,
+                buf: cloned,
+                start_elem: 0,
+                end_elem: elen,
+            }
         }
     };
     sync_vec_header(ctx, idx);
-    Some((elem_slots, logical_cap, arc, start, end))
+    Some(out)
 }
 
 pub(super) fn sync_vec_header(ctx: &mut JitContext, idx: usize) {
@@ -328,10 +666,15 @@ impl JitVec {
         self.data.len() / self.elem_slots
     }
     #[inline]
+    pub(super) fn elem_byte_stride(&self) -> usize {
+        self.data.elem_byte_stride(self.elem_slots)
+    }
+    #[inline]
     pub(super) fn cap_elems(&self) -> usize {
         self.capacity
     }
     #[inline]
+    #[allow(dead_code)]
     pub(super) fn header(&self) -> JitVecHeader {
         let len = self.len();
         debug_assert!(len <= u32::MAX as usize, "JitVec length {len} exceeds u32::MAX");
@@ -343,16 +686,137 @@ impl JitVec {
     }
 }
 
+fn ensure_packed_owned(ctx: &mut JitContext, idx: usize, extra_elems: usize) -> bool {
+    let (can_unwrap, cur_elems, stride, signed) = match &ctx.vecs[idx].data {
+        VecStorage::PackedOwned { elem_len, stride, signed, .. } => {
+            let cur = *elem_len;
+            let st = *stride;
+            let _ = signed;
+            let Some(target_elems) = cur.checked_add(extra_elems) else {
+                ctx.fault = FAULT_MEMORY;
+                return false;
+            };
+            let Some(req_words) = packed_words_for(target_elems, st) else {
+                ctx.fault = FAULT_MEMORY;
+                return false;
+            };
+            let old_cap = match &mut ctx.vecs[idx].data {
+                VecStorage::PackedOwned { buf, .. } => {
+                    let oc = buf.capacity();
+                    if req_words <= oc {
+                        if buf.len() < req_words {
+                            buf.resize(req_words, 0);
+                        }
+                        return true;
+                    }
+                    oc
+                }
+                _ => unreachable!(),
+            };
+            ctx.sync_pure_heap_bytes();
+            let available = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) / 8;
+            if req_words - old_cap > available {
+                ctx.fault = FAULT_MEMORY;
+                return false;
+            }
+            let preferred = old_cap.saturating_mul(2).max(16).max(req_words);
+            let new_cap = if preferred - old_cap <= available { preferred } else { req_words };
+            if let VecStorage::PackedOwned { buf, .. } = &mut ctx.vecs[idx].data {
+                if buf.try_reserve_exact(new_cap - buf.len()).is_err() {
+                    ctx.fault = FAULT_MEMORY;
+                    return false;
+                }
+                if buf.len() < req_words {
+                    buf.resize(req_words, 0);
+                }
+                let final_cap = buf.capacity();
+                ctx.heap_bytes += (final_cap - old_cap) * 8;
+            }
+            sync_vec_header(ctx, idx);
+            return true;
+        }
+        VecStorage::PackedShared { buf, start_elem, end_elem, stride, signed } => {
+            let total_words = packed_words_for(*end_elem, *stride).unwrap_or(usize::MAX);
+            (
+                Arc::strong_count(buf) == 1 && *start_elem == 0 && total_words == buf.len(),
+                *end_elem - *start_elem,
+                *stride,
+                *signed,
+            )
+        }
+        _ => return false,
+    };
+    if can_unwrap && extra_elems == 0 {
+        let taken = std::mem::replace(
+            &mut ctx.vecs[idx].data,
+            VecStorage::Owned(ArenaVec::new_in(Arena)),
+        );
+        if let VecStorage::PackedShared { buf, .. } = taken {
+            if let Ok(owned) = Arc::try_unwrap(buf) {
+                ctx.vecs[idx].data = VecStorage::PackedOwned {
+                    buf: owned,
+                    elem_len: cur_elems,
+                    stride,
+                    signed,
+                };
+                sync_vec_header(ctx, idx);
+                return true;
+            }
+        }
+    }
+    let Some(target_elems) = cur_elems.checked_add(extra_elems) else {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    };
+    let max_elems = ctx.vecs[idx].max_len;
+    let alloc_elems = if extra_elems > 0 {
+        cur_elems.saturating_mul(2).max(target_elems).min(max_elems)
+    } else {
+        target_elems
+    };
+    let Some(req_words) = packed_words_for(target_elems, stride) else {
+        ctx.fault = FAULT_MEMORY;
+        return false;
+    };
+    let mut alloc_words = packed_words_for(alloc_elems, stride).unwrap_or(req_words);
+    if ctx.max_memory_bytes != usize::MAX {
+        let budget_words = ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes) / 8;
+        alloc_words = alloc_words.min(budget_words).max(req_words);
+    }
+    let Some(mut owned) = try_alloc_words(ctx, alloc_words) else {
+        return false;
+    };
+    if req_words > 0 {
+        owned.resize(req_words, 0);
+        let src_bytes = ctx.vecs[idx].data.as_byte_slice(cur_elems);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), owned.as_mut_ptr() as *mut u8, src_bytes.len());
+        }
+    }
+    ctx.vecs[idx].data = VecStorage::PackedOwned {
+        buf: owned,
+        elem_len: cur_elems,
+        stride,
+        signed,
+    };
+    sync_vec_header(ctx, idx);
+    true
+}
+
 /// Detach a `Shared` slice view into a uniquely owned `ArenaVec<u64>`,
 /// allocating room for `cur_len + extra_words` in a single allocation and
 /// cloning any owned child handles. Leaves `ctx.vecs[idx]` untouched on fault.
 fn ensure_owned(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bool {
+    if ctx.vecs[idx].data.is_packed() {
+        return ensure_packed_owned(ctx, idx, extra_words);
+    }
     let (can_unwrap, cur_len) = match &ctx.vecs[idx].data {
         VecStorage::Owned(_) => return true,
         VecStorage::Shared { buf, start, end } => (
             Arc::strong_count(buf) == 1 && *start == 0 && *end == buf.len(),
             *end - *start,
         ),
+        _ => unreachable!(),
     };
     if can_unwrap {
         let taken = std::mem::replace(
@@ -414,6 +878,33 @@ fn copy_elements(ctx: &mut JitContext, src: usize, range: Range<usize>, shape_id
     Some(data)
 }
 
+fn copy_packed_elements(ctx: &mut JitContext, src: usize, elem_range: Range<usize>) -> Option<VecStorage> {
+    let (stride, signed) = ctx.vecs[src].data.packed_info()?;
+    let count = elem_range.len();
+    let words = packed_words_for(count, stride)?;
+    let mut buf = try_alloc_words(ctx, words)?;
+    if words > 0 {
+        buf.resize(words, 0);
+        let total_len = ctx.vecs[src].len();
+        let src_bytes = ctx.vecs[src].data.as_byte_slice(total_len);
+        let b_start = elem_range.start * (stride as usize);
+        let b_len = count * (stride as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_bytes.as_ptr().add(b_start),
+                buf.as_mut_ptr() as *mut u8,
+                b_len,
+            );
+        }
+    }
+    Some(VecStorage::PackedOwned {
+        buf,
+        elem_len: count,
+        stride,
+        signed,
+    })
+}
+
 fn clone_children(ctx: &mut JitContext, data: &mut [u64], elem_slots: usize, shape_id: u32) -> Option<()> {
     if !super::deep_clone_slice_by_id(ctx, shape_id, data, elem_slots) {
         return None;
@@ -422,7 +913,6 @@ fn clone_children(ctx: &mut JitContext, data: &mut [u64], elem_slots: usize, sha
 }
 
 fn grown_capacity(capacity: usize, needed: usize, max_len: usize) -> Option<usize> {
-    // JitVecHeader stores `len` as `u32`; clamp `max_len` so growth faults cleanly instead of truncating.
     let max_len = max_len.min(u32::MAX as usize);
     if needed > max_len {
         return None;
@@ -493,6 +983,9 @@ pub(super) fn try_alloc_words(ctx: &mut JitContext, words: usize) -> Option<Aren
 }
 
 fn try_reserve_extra(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bool {
+    if ctx.vecs[idx].data.is_packed() {
+        return ensure_packed_owned(ctx, idx, extra_words);
+    }
     if !ensure_owned(ctx, idx, extra_words) {
         return false;
     }
@@ -532,7 +1025,7 @@ fn try_reserve_extra(ctx: &mut JitContext, idx: usize, extra_words: usize) -> bo
 
 pub(super) extern "C" fn jit_vec_new(
     ctx: *mut JitContext,
-    elem_slots: u32,
+    elem_slots_arg: u32,
     max_len: u64,
     cap_raw: u64,
     is_signed: u8,
@@ -547,7 +1040,31 @@ pub(super) extern "C" fn jit_vec_new(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
-    let slots = elem_slots as usize;
+    let (slots, packed) = decode_slots_arg(elem_slots_arg);
+    if let Some((stride, signed)) = packed {
+        let Some(words) = packed_words_for(cap, stride) else {
+            ctx.fault = FAULT_MEMORY;
+            return 0;
+        };
+        let Some(buf) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: 0,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
     let Some(words) = cap.checked_mul(slots) else {
         ctx.fault = FAULT_MEMORY;
         return 0;
@@ -585,18 +1102,254 @@ pub(super) extern "C" fn jit_vec_new(
     )
 }
 
+pub(super) extern "C" fn jit_vec_new_splat(
+    ctx: *mut JitContext,
+    elem_slots_arg: u32,
+    max_len: u64,
+    count_raw: u64,
+    elem_shape_id: u32,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let count = count_raw as usize;
+    let max_len = (max_len as usize).min(u32::MAX as usize);
+    if count > max_len {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let (slots, packed) = decode_slots_arg(elem_slots_arg);
+    if let Some((stride, signed)) = packed {
+        let Some(words) = packed_words_for(count, stride) else {
+            ctx.fault = FAULT_MEMORY;
+            return 0;
+        };
+        let Some(mut buf) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
+        if words > 0 {
+            buf.resize(words, 0);
+            let w0 = ctx.vec_tmp[0];
+            let dst = buf.as_mut_ptr() as *mut u8;
+            for i in 0..count {
+                unsafe { write_packed_at(dst, i, stride, w0); }
+            }
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: count,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: count,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
+    let Some(words) = count.checked_mul(slots) else {
+        ctx.fault = FAULT_MEMORY;
+        return 0;
+    };
+    if slots > ctx.vec_tmp.len() && count > 0 {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let Some(mut data) = try_alloc_words(ctx, words) else {
+        return 0;
+    };
+    if words > 0 {
+        if slots == 1 {
+            let w0 = ctx.vec_tmp[0];
+            data.resize(count, w0);
+        } else {
+            let mut tmpl = [0u64; 64];
+            if slots <= tmpl.len() {
+                tmpl[..slots].copy_from_slice(&ctx.vec_tmp[..slots]);
+                for _ in 0..count {
+                    data.extend_from_slice(&tmpl[..slots]);
+                }
+            } else {
+                let saved = ctx.vec_tmp[..slots].to_vec();
+                for _ in 0..count {
+                    data.extend_from_slice(&saved);
+                }
+            }
+        }
+        if elem_shape_id != u32::MAX && count > 1 {
+            if !super::deep_clone_slice_by_id(ctx, elem_shape_id, &mut data[slots..], slots) {
+                return 0;
+            }
+        }
+    }
+    push_vec(
+        ctx,
+        JitVec {
+            elem_slots: slots,
+            elem_shape_id,
+            max_len,
+            capacity: count,
+            data: VecStorage::Owned(data),
+        },
+    )
+}
+
+/// Materialize an inline `[T; N]` (`N * slot_count(T) <= 8`) from `ctx.vec_tmp[..N * elem_slots]`
+/// into a `JitVec` handle (for `Op::VecFrom` or `Op::Slice` on inline arrays).
+pub(super) extern "C" fn jit_vec_from_inline_tmp(
+    ctx: *mut JitContext,
+    elem_slots_arg: u32,
+    array_len: u64,
+    max_len: u64,
+    shape_id: u32,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let count = array_len as usize;
+    let max_len = (max_len as usize).min(u32::MAX as usize);
+    if count > max_len {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let (slots, packed) = decode_slots_arg(elem_slots_arg);
+    let Some(total_words) = count.checked_mul(slots) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if total_words > ctx.vec_tmp.len() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    if let Some((stride, signed)) = packed {
+        let mut src = [0u64; 8];
+        src[..count].copy_from_slice(&ctx.vec_tmp[..count]);
+        let Some(data) = alloc_packed_from_words(ctx, &src[..count], stride, signed) else {
+            return 0;
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: count,
+                data,
+            },
+        );
+    }
+    let saved = SavedSlots::copy_from(&ctx.vec_tmp[..total_words]);
+    let Some(mut data) = try_alloc_words(ctx, total_words) else {
+        return 0;
+    };
+    data.extend_from_slice(saved.as_slice());
+    if moved == 0 && shape_id != u32::MAX && !data.is_empty() {
+        if !super::deep_clone_slice_by_id(ctx, shape_id, &mut data, slots) {
+            return 0;
+        }
+    }
+    push_vec(
+        ctx,
+        JitVec {
+            elem_slots: slots,
+            elem_shape_id: shape_id,
+            max_len,
+            capacity: count,
+            data: VecStorage::Owned(data),
+        },
+    )
+}
+
+/// P0-5 (1): Ensure `handle` is an exclusive `VecStorage::Owned` / `VecStorage::PackedOwned` buffer before an in-place lens hop.
+pub(super) extern "C" fn jit_vec_ensure_owned_inplace(ctx: *mut JitContext, handle: u64) {
+    let ctx = unsafe { &mut *ctx };
+    let idx = handle as usize;
+    if idx >= ctx.vecs.len() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return;
+    }
+    sync_vec_len(ctx, idx);
+    let _ = ensure_owned(ctx, idx, 0);
+}
+
 pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let idx = handle as usize;
     sync_vec_len(ctx, idx);
-    let Some((words, elem_slots, elem_shape_id, max_len, capacity)) =
-        ctx.vecs.get(idx).map(|v| (v.data.len(), v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
+    let Some((elem_slots, elem_shape_id, max_len, capacity)) =
+        ctx.vecs.get(idx).map(|v| (v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    // W2-02: O(1) CoW Rc share for larger vectors (> 16 words); keep small vectors inline-owned.
-    if words > 16 {
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let elen = ctx.vecs[idx].len();
+        let words = packed_words_for(elen, stride).unwrap_or(0);
+        if words > 4 || (elen > 0 && ctx.vecs[idx].data.is_shared()) {
+            if !check_mem(ctx, SLICE_VIEW_OVERHEAD_BYTES) {
+                return 0;
+            }
+            let shared_storage = match &mut ctx.vecs[idx].data {
+                VecStorage::PackedShared { buf, start_elem, end_elem, .. } => VecStorage::PackedShared {
+                    buf: Arc::clone(buf),
+                    start_elem: *start_elem,
+                    end_elem: *end_elem,
+                    stride,
+                    signed,
+                },
+                slot @ VecStorage::PackedOwned { .. } => {
+                    let taken = match std::mem::replace(slot, VecStorage::Owned(ArenaVec::new_in(Arena))) {
+                        VecStorage::PackedOwned { buf, .. } => buf,
+                        _ => unreachable!(),
+                    };
+                    let rc = Arc::new(taken);
+                    *slot = VecStorage::PackedShared {
+                        buf: Arc::clone(&rc),
+                        start_elem: 0,
+                        end_elem: elen,
+                        stride,
+                        signed,
+                    };
+                    sync_vec_header(ctx, idx);
+                    VecStorage::PackedShared {
+                        buf: rc,
+                        start_elem: 0,
+                        end_elem: elen,
+                        stride,
+                        signed,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            return push_vec(
+                ctx,
+                JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: u32::MAX,
+                    max_len,
+                    capacity,
+                    data: shared_storage,
+                },
+            );
+        }
+        let Some(data) = copy_packed_elements(ctx, idx, 0..elen) else {
+            return 0;
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity,
+                data,
+            },
+        );
+    }
+
+    let words = ctx.vecs[idx].data.len();
+    if words > 4 || (words > 0 && ctx.vecs[idx].data.is_shared()) {
         if !check_mem(ctx, SLICE_VIEW_OVERHEAD_BYTES) {
             return 0;
         }
@@ -613,7 +1366,7 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
                 );
                 let owned = match taken {
                     VecStorage::Owned(v) => v,
-                    VecStorage::Shared { .. } => unreachable!(),
+                    _ => unreachable!(),
                 };
                 let rc = Arc::new(owned);
                 ctx.vecs[idx].data = VecStorage::Shared {
@@ -628,6 +1381,7 @@ pub(super) extern "C" fn jit_vec_clone(ctx: *mut JitContext, handle: u64) -> u64
                     end: words,
                 }
             }
+            _ => unreachable!(),
         };
         return push_vec(
             ctx,
@@ -683,7 +1437,7 @@ pub(super) extern "C" fn jit_vec_cap(ctx: *mut JitContext, handle: u64) -> u64 {
     }
 }
 
-/// Fast path for 1-slot element `Vec<u64>` / `Vec<i64>` / `Vec<f64>` push.
+/// Fast path for 1-slot element `Vec<T>` push (including 1/2/4B `PackedScalar`).
 pub(super) extern "C" fn jit_vec_push1(
     ctx: *mut JitContext,
     handle: u64,
@@ -697,11 +1451,56 @@ pub(super) extern "C" fn jit_vec_push1(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = vector.data.packed_info() {
+        let len = vector.len();
+        let max_len = vector.max_len;
+        let Some(new_logical_cap) = grown_capacity(vector.capacity, len + 1, max_len) else {
+            ctx.fault = FAULT_INVALID_VALUE;
+            return 0;
+        };
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, 1) {
+                return 0;
+            }
+            if let VecStorage::PackedOwned { buf, elem_len, .. } = &mut ctx.vecs[idx].data {
+                unsafe { write_packed_at(buf.as_mut_ptr() as *mut u8, len, stride, val); }
+                *elem_len = len + 1;
+            }
+            ctx.vecs[idx].capacity = new_logical_cap;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(words) = packed_words_for(len + 1, stride) else {
+            ctx.fault = FAULT_MEMORY;
+            return 0;
+        };
+        let Some(mut buf) = try_alloc_words(ctx, words) else {
+            return 0;
+        };
+        buf.resize(words, 0);
+        let src_bytes = ctx.vecs[idx].data.as_byte_slice(len);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), buf.as_mut_ptr() as *mut u8, src_bytes.len());
+            write_packed_at(buf.as_mut_ptr() as *mut u8, len, stride, val);
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: new_logical_cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: len + 1,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
     let len = vector.data.len();
     let max_len = vector.max_len;
-    // Both capacities already cover this append. A clone can have less
-    // physical storage than its language-visible capacity, so check both.
-    // Shared slice views report owned_capacity() == 0 and route to try_reserve_extra.
     if moved != 0 && len < vector.capacity && len < vector.data.owned_capacity() {
         if let VecStorage::Owned(buf) = &mut vector.data {
             buf.push(val);
@@ -758,8 +1557,6 @@ unsafe fn append_reserved_slots(data: &mut ArenaVec<u64>, scratch: &[u64], slots
     let words = &scratch[..slots];
     let len = data.len();
     debug_assert!(slots <= data.capacity() - len);
-    // The caller made room for all words and the ABI scratch is separate.
-    // Fixed lengths let LLVM emit loads/stores for common record widths.
     unsafe {
         let dest = data.as_mut_ptr().add(len);
         match slots {
@@ -786,12 +1583,17 @@ fn packed_appends_preserve_the_prefix_across_reallocation() {
     }
 }
 
-/// Exclusive packed append. Its new length is also the result of an immediately
-/// following Len. Zero is reserved for failure (a successful append is nonempty).
 pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    sync_vec_len(ctx, handle as usize);
+    let ctx_ref = unsafe { &mut *ctx };
     let idx = handle as usize;
+    if ctx_ref.vecs.get(idx).is_some_and(|v| v.data.is_packed()) {
+        let v0 = ctx_ref.vec_tmp[0];
+        let out = jit_vec_push1(ctx, handle, v0, 1);
+        if ctx_ref.fault != FAULT_NONE { return 0; }
+        return ctx_ref.vec_headers[out as usize].len as u64;
+    }
+    let ctx = ctx_ref;
+    sync_vec_len(ctx, handle as usize);
     let Some(vector) = ctx.vecs.get_mut(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -837,14 +1639,12 @@ pub(super) extern "C" fn jit_vec_push_tmp_len(ctx: *mut JitContext, handle: u64)
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
-    // try_reserve_extra checked the quota and ensured physical space.
     unsafe { append_reserved_slots(buf, scratch, slots); }
     vector.capacity = capacity;
     sync_vec_header(ctx, idx);
     next_len as u64
 }
 
-/// Fast register-argument push for 2-slot elements (e.g. `Vec<Term>`), avoiding `ctx.vec_tmp`.
 pub(super) extern "C" fn jit_vec_push2(
     ctx: *mut JitContext,
     handle: u64,
@@ -905,12 +1705,16 @@ pub(super) extern "C" fn jit_vec_push2(
     jit_vec_push_tmp(ctx, handle, moved)
 }
 
-/// Generic multi-slot push reading element slots from `ctx.vec_tmp[..elem_slots]`.
 pub(super) extern "C" fn jit_vec_push_tmp(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
+    let ctx_ref = unsafe { &mut *ctx };
+    if ctx_ref.vecs.get(handle as usize).is_some_and(|v| v.data.is_packed()) {
+        let v0 = ctx_ref.vec_tmp[0];
+        return jit_vec_push1(ctx, handle, v0, moved);
+    }
     if moved != 0 {
         return if jit_vec_push_tmp_len(ctx, handle) != 0 { handle } else { 0 };
     }
-    let ctx = unsafe { &mut *ctx };
+    let ctx = ctx_ref;
     sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
     let Some(vector) = ctx.vecs.get(idx) else {
@@ -954,7 +1758,7 @@ pub(super) extern "C" fn jit_vec_push_tmp(ctx: *mut JitContext, handle: u64, mov
     )
 }
 
-/// Fast path for 1-slot element `WithIndex`.
+/// Fast path for 1-slot element `WithIndex` (including 1/2/4B `PackedScalar`).
 pub(super) extern "C" fn jit_vec_set1(
     ctx: *mut JitContext,
     handle: u64,
@@ -970,7 +1774,7 @@ pub(super) extern "C" fn jit_vec_set1(
     };
     let idx = handle as usize;
     let Some((len, elem_shape_id, max_len, cap)) =
-        ctx.vecs.get(idx).map(|v| (v.data.len(), v.elem_shape_id, v.max_len, v.capacity))
+        ctx.vecs.get(idx).map(|v| (v.len(), v.elem_shape_id, v.max_len, v.capacity))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -978,6 +1782,33 @@ pub(super) extern "C" fn jit_vec_set1(
     if pos >= len {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
+    }
+    if let Some((stride, _)) = ctx.vecs[idx].data.packed_info() {
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, 0) {
+                return 0;
+            }
+            if let VecStorage::PackedOwned { buf, .. } = &mut ctx.vecs[idx].data {
+                unsafe { write_packed_at(buf.as_mut_ptr() as *mut u8, pos, stride, val); }
+            }
+            return handle;
+        }
+        let Some(mut data) = copy_packed_elements(ctx, idx, 0..len) else {
+            return 0;
+        };
+        if let VecStorage::PackedOwned { buf, .. } = &mut data {
+            unsafe { write_packed_at(buf.as_mut_ptr() as *mut u8, pos, stride, val); }
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data,
+            },
+        );
     }
     if moved != 0 {
         if !ensure_owned(ctx, idx, 0) {
@@ -1015,7 +1846,6 @@ pub(super) extern "C" fn jit_vec_set1(
     }
 }
 
-/// Generic multi-slot `WithIndex` reading element slots from `ctx.vec_tmp[..elem_slots]`.
 pub(super) extern "C" fn jit_vec_set_tmp(
     ctx: *mut JitContext,
     handle: u64,
@@ -1023,7 +1853,12 @@ pub(super) extern "C" fn jit_vec_set_tmp(
     is_signed: u8,
     moved: u8,
 ) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+    let ctx_ref = unsafe { &mut *ctx };
+    if ctx_ref.vecs.get(handle as usize).is_some_and(|v| v.data.is_packed()) {
+        let v0 = ctx_ref.vec_tmp[0];
+        return jit_vec_set1(ctx, handle, index_raw, is_signed, v0, moved);
+    }
+    let ctx = ctx_ref;
     sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
@@ -1088,7 +1923,6 @@ pub(super) extern "C" fn jit_vec_set_tmp(
     }
 }
 
-/// Fast path for 1-slot element `VecInsert`.
 pub(super) extern "C" fn jit_vec_insert1(
     ctx: *mut JitContext,
     handle: u64,
@@ -1104,7 +1938,7 @@ pub(super) extern "C" fn jit_vec_insert1(
     };
     let idx = handle as usize;
     let Some((len, elem_shape_id, max_len, cap)) =
-        ctx.vecs.get(idx).map(|v| (v.data.len(), v.elem_shape_id, v.max_len, v.capacity))
+        ctx.vecs.get(idx).map(|v| (v.len(), v.elem_shape_id, v.max_len, v.capacity))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
@@ -1117,6 +1951,54 @@ pub(super) extern "C" fn jit_vec_insert1(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let st = stride as usize;
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, 1) { return 0; }
+            if let VecStorage::PackedOwned { buf, elem_len, .. } = &mut ctx.vecs[idx].data {
+                let ptr = buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    if pos < len {
+                        std::ptr::copy(ptr.add(pos * st), ptr.add((pos + 1) * st), (len - pos) * st);
+                    }
+                    write_packed_at(ptr, pos, stride, val);
+                }
+                *elem_len = len + 1;
+            }
+            ctx.vecs[idx].capacity = new_logical_cap;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(words) = packed_words_for(len + 1, stride) else { ctx.fault = FAULT_MEMORY; return 0; };
+        let Some(mut buf) = try_alloc_words(ctx, words) else { return 0; };
+        buf.resize(words, 0);
+        let src_bytes = ctx.vecs[idx].data.as_byte_slice(len);
+        let dst = buf.as_mut_ptr() as *mut u8;
+        unsafe {
+            if pos > 0 {
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst, pos * st);
+            }
+            write_packed_at(dst, pos, stride, val);
+            if pos < len {
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr().add(pos * st), dst.add((pos + 1) * st), (len - pos) * st);
+            }
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: new_logical_cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: len + 1,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
     if moved != 0 {
         if !try_reserve_extra(ctx, idx, 1) { return 0; }
         let Some(buf) = ctx.vecs[idx].data.as_owned_mut() else {
@@ -1154,7 +2036,6 @@ pub(super) extern "C" fn jit_vec_insert1(
     }
 }
 
-/// Generic multi-slot `VecInsert` reading element slots from `ctx.vec_tmp[..elem_slots]`.
 pub(super) extern "C" fn jit_vec_insert_tmp(
     ctx: *mut JitContext,
     handle: u64,
@@ -1162,7 +2043,12 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
     is_signed: u8,
     moved: u8,
 ) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+    let ctx_ref = unsafe { &mut *ctx };
+    if ctx_ref.vecs.get(handle as usize).is_some_and(|v| v.data.is_packed()) {
+        let v0 = ctx_ref.vec_tmp[0];
+        return jit_vec_insert1(ctx, handle, index_raw, is_signed, v0, moved);
+    }
+    let ctx = ctx_ref;
     sync_vec_len(ctx, handle as usize);
     let Some(pos) = parse_index(ctx, index_raw, is_signed) else {
         return 0;
@@ -1230,14 +2116,58 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
     }
 }
 
-pub(super) extern "C" fn jit_vec_eq(ctx: *mut JitContext, left: u64, right: u64) -> u8 {
+pub(super) extern "C" fn jit_vec_eq(
+    ctx: *mut JitContext,
+    left: u64,
+    right: u64,
+    elem_plan_id: u32,
+) -> u8 {
+    if left == right {
+        return 1;
+    }
     let ctx = unsafe { &mut *ctx };
     sync_vec_len(ctx, left as usize);
     sync_vec_len(ctx, right as usize);
-    match (ctx.vecs.get(left as usize), ctx.vecs.get(right as usize)) {
-        (Some(a), Some(b)) => u8::from(a.elem_slots == b.elem_slots && a.data.as_slice() == b.data.as_slice()),
-        _ => 0,
+    let (Some(a), Some(b)) = (ctx.vecs.get(left as usize), ctx.vecs.get(right as usize)) else {
+        return 0;
+    };
+    let len = a.len();
+    if a.elem_slots != b.elem_slots || len != b.len() {
+        return 0;
     }
+    if a.data.is_packed() || b.data.is_packed() {
+        if elem_plan_id == u32::MAX && a.elem_byte_stride() == b.elem_byte_stride() {
+            return u8::from(a.data.as_byte_slice(len) == b.data.as_byte_slice(len));
+        }
+        let mut sa = Vec::with_capacity(len);
+        let mut sb = Vec::with_capacity(len);
+        for i in 0..len {
+            sa.push(a.data.read_packed_elem(i).unwrap_or(0));
+            sb.push(b.data.read_packed_elem(i).unwrap_or(0));
+        }
+        if elem_plan_id == u32::MAX {
+            return u8::from(sa == sb);
+        }
+        for (va, vb) in sa.into_iter().zip(sb) {
+            if va != vb && !super::slots_equal_by_id(ctx, elem_plan_id, &[va], &[vb]) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    if elem_plan_id == u32::MAX {
+        return u8::from(a.data.as_slice() == b.data.as_slice());
+    }
+    let elem_slots = a.elem_slots;
+    let total = len * elem_slots;
+    let sa: Vec<u64> = a.data.as_slice()[..total].to_vec();
+    let sb: Vec<u64> = b.data.as_slice()[..total].to_vec();
+    for (ca, cb) in sa.chunks_exact(elem_slots).zip(sb.chunks_exact(elem_slots)) {
+        if ca != cb && !super::slots_equal_by_id(ctx, elem_plan_id, ca, cb) {
+            return 0;
+        }
+    }
+    1
 }
 
 pub(super) extern "C" fn jit_vec_slice(
@@ -1272,6 +2202,65 @@ pub(super) extern "C" fn jit_vec_slice(
         return 0;
     }
     let slice_len = end - start;
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        if slice_len == 0 {
+            return push_vec(
+                ctx,
+                JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: u32::MAX,
+                    max_len,
+                    capacity: 0,
+                    data: VecStorage::PackedOwned {
+                        buf: ArenaVec::new_in(Arena),
+                        elem_len: 0,
+                        stride,
+                        signed,
+                    },
+                },
+            );
+        }
+        if !check_mem(ctx, SLICE_VIEW_OVERHEAD_BYTES) {
+            return 0;
+        }
+        let (buf, base_start) = match &mut ctx.vecs[idx].data {
+            VecStorage::PackedShared { buf, start_elem: s, .. } => (Arc::clone(buf), *s),
+            slot @ VecStorage::PackedOwned { .. } => {
+                let (taken, elen) = match std::mem::replace(slot, VecStorage::Owned(ArenaVec::new_in(Arena))) {
+                    VecStorage::PackedOwned { buf, elem_len, .. } => (buf, elem_len),
+                    _ => unreachable!(),
+                };
+                let rc = Arc::new(taken);
+                *slot = VecStorage::PackedShared {
+                    buf: Arc::clone(&rc),
+                    start_elem: 0,
+                    end_elem: elen,
+                    stride,
+                    signed,
+                };
+                sync_vec_header(ctx, idx);
+                (rc, 0)
+            }
+            _ => unreachable!(),
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: slice_len,
+                data: VecStorage::PackedShared {
+                    buf,
+                    start_elem: base_start + start,
+                    end_elem: base_start + end,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
+
     if slice_len == 0 {
         return push_vec(
             ctx,
@@ -1292,7 +2281,7 @@ pub(super) extern "C" fn jit_vec_slice(
         slot @ VecStorage::Owned(_) => {
             let taken = match std::mem::replace(slot, VecStorage::Owned(ArenaVec::new_in(Arena))) {
                 VecStorage::Owned(v) => v,
-                VecStorage::Shared { .. } => {
+                _ => {
                     ctx.fault = FAULT_INVALID_VALUE;
                     return 0;
                 }
@@ -1307,6 +2296,7 @@ pub(super) extern "C" fn jit_vec_slice(
             sync_vec_header(ctx, idx);
             (rc, 0)
         }
+        _ => unreachable!(),
     };
     let slice_start = base_start + start * elem_slots;
     let slice_end = base_start + end * elem_slots;
@@ -1326,6 +2316,339 @@ pub(super) extern "C" fn jit_vec_slice(
     )
 }
 
+/// Build a 2-word `Slice<T>` `(w0 = base_vec_handle, w1 = (start << 32) | len)` from a
+/// `Vec<T>` or heap `Array<T, N>`. Returns `w0` in `rax` and writes `w1` to `ctx.wide_tmp[0]`.
+/// Empty slices are canonicalized to `(u64::MAX, 0)` per `P0-4`.
+pub(super) extern "C" fn jit_slice_from_vec(
+    ctx: *mut JitContext,
+    handle: u64,
+    start_raw: u64,
+    start_signed: u8,
+    end_raw: u64,
+    end_signed: u8,
+    shape_id: u32,
+    moved: u8,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let idx = handle as usize;
+    sync_vec_len(ctx, idx);
+    if ctx.fault != FAULT_NONE {
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    }
+    let (Some(start), Some(end)) = (
+        parse_index(ctx, start_raw, start_signed),
+        parse_index(ctx, end_raw, end_signed),
+    ) else {
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    };
+    let Some((elem_slots, max_len, len)) =
+        ctx.vecs.get(idx).map(|v| (v.elem_slots, v.max_len, v.len()))
+    else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    };
+    if start > end || end > len {
+        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    }
+    let slice_len = end - start;
+    if slice_len == 0 {
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    }
+    let Some(meta) = super::pack_slice_meta(start, slice_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    };
+
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        if moved != 0 {
+            if let Some(hdr) = ctx.vec_headers.get_mut(idx) {
+                hdr.fast_cap = 0;
+            }
+            ctx.wide_tmp[0] = meta;
+            return handle;
+        }
+        if !check_mem(ctx, SLICE_VIEW_OVERHEAD_BYTES) {
+            ctx.wide_tmp[0] = 0;
+            return u64::MAX;
+        }
+        let (buf, base_start, base_end) = match &mut ctx.vecs[idx].data {
+            VecStorage::PackedShared { buf, start_elem: s, end_elem: e, .. } => {
+                (Arc::clone(buf), *s, *e)
+            }
+            slot @ VecStorage::PackedOwned { .. } => {
+                let (taken, elen) = match std::mem::replace(slot, VecStorage::Owned(ArenaVec::new_in(Arena))) {
+                    VecStorage::PackedOwned { buf, elem_len, .. } => (buf, elem_len),
+                    _ => unreachable!(),
+                };
+                let rc = Arc::new(taken);
+                *slot = VecStorage::PackedShared {
+                    buf: Arc::clone(&rc),
+                    start_elem: 0,
+                    end_elem: elen,
+                    stride,
+                    signed,
+                };
+                sync_vec_header(ctx, idx);
+                (rc, 0, elen)
+            }
+            _ => unreachable!(),
+        };
+        let frozen_h = push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: base_end - base_start,
+                data: VecStorage::PackedShared {
+                    buf,
+                    start_elem: base_start,
+                    end_elem: base_end,
+                    stride,
+                    signed,
+                },
+            },
+        );
+        ctx.wide_tmp[0] = meta;
+        return frozen_h;
+    }
+
+    if moved != 0 {
+        // Consumed source Vec: promote Owned -> Shared in place so `fast_cap == 0` and
+        // `Demote-on-Extract` protects any nested children without allocating a new JitVec!
+        if matches!(ctx.vecs[idx].data, VecStorage::Owned(_)) {
+            let taken = match std::mem::replace(
+                &mut ctx.vecs[idx].data,
+                VecStorage::Owned(ArenaVec::new_in(Arena)),
+            ) {
+                VecStorage::Owned(v) => v,
+                _ => unreachable!(),
+            };
+            let full_end = taken.len();
+            ctx.vecs[idx].data = VecStorage::Shared {
+                buf: Arc::new(taken),
+                start: 0,
+                end: full_end,
+            };
+            ctx.vecs[idx].elem_shape_id = shape_id;
+            sync_vec_header(ctx, idx);
+        } else if let Some(hdr) = ctx.vec_headers.get_mut(idx) {
+            hdr.fast_cap = 0;
+        }
+        ctx.wide_tmp[0] = meta;
+        return handle;
+    }
+
+    if !check_mem(ctx, SLICE_VIEW_OVERHEAD_BYTES) {
+        ctx.wide_tmp[0] = 0;
+        return u64::MAX;
+    }
+    let (buf, base_start, base_end) = match &mut ctx.vecs[idx].data {
+        VecStorage::Shared { buf, start: s, end: e } => (Arc::clone(buf), *s, *e),
+        slot @ VecStorage::Owned(_) => {
+            let taken = match std::mem::replace(slot, VecStorage::Owned(ArenaVec::new_in(Arena))) {
+                VecStorage::Owned(v) => v,
+                _ => unreachable!(),
+            };
+            let full_end = taken.len();
+            let rc = Arc::new(taken);
+            *slot = VecStorage::Shared {
+                buf: Arc::clone(&rc),
+                start: 0,
+                end: full_end,
+            };
+            sync_vec_header(ctx, idx);
+            (rc, 0, full_end)
+        }
+        _ => unreachable!(),
+    };
+    let frozen_h = push_vec(
+        ctx,
+        JitVec {
+            elem_slots,
+            elem_shape_id: shape_id,
+            max_len,
+            capacity: (base_end - base_start) / elem_slots,
+            data: VecStorage::Shared {
+                buf,
+                start: base_start,
+                end: base_end,
+            },
+        },
+    );
+    ctx.wide_tmp[0] = meta;
+    frozen_h
+}
+
+pub(super) extern "C" fn jit_slice_eq(
+    ctx: *mut JitContext,
+    lw0: u64,
+    lw1: u64,
+    rw0: u64,
+    rw1: u64,
+    elem_plan_id: u32,
+) -> u8 {
+    let (ls, llen) = super::unpack_slice_meta(lw1);
+    let (rs, rlen) = super::unpack_slice_meta(rw1);
+    if llen != rlen {
+        return 0;
+    }
+    if llen == 0 {
+        return 1;
+    }
+    if lw0 == rw0 && ls == rs {
+        return 1;
+    }
+    if lw0 == u64::MAX || rw0 == u64::MAX {
+        return 0;
+    }
+    let ctx = unsafe { &mut *ctx };
+    let (li, ri) = (lw0 as usize, rw0 as usize);
+    sync_vec_len(ctx, li);
+    sync_vec_len(ctx, ri);
+    let (Some(a), Some(b)) = (ctx.vecs.get(li), ctx.vecs.get(ri)) else {
+        return 0;
+    };
+    if a.elem_slots != b.elem_slots || ls + llen > a.len() || rs + rlen > b.len() {
+        return 0;
+    }
+    if a.data.is_packed() || b.data.is_packed() {
+        if elem_plan_id == u32::MAX && a.elem_byte_stride() == b.elem_byte_stride() {
+            let st = a.elem_byte_stride();
+            let ab = &a.data.as_byte_slice(ls + llen)[ls * st..(ls + llen) * st];
+            let bb = &b.data.as_byte_slice(rs + rlen)[rs * st..(rs + rlen) * st];
+            return u8::from(ab == bb);
+        }
+        let mut sa = Vec::with_capacity(llen);
+        let mut sb = Vec::with_capacity(rlen);
+        for i in 0..llen {
+            sa.push(a.data.read_packed_elem(ls + i).unwrap_or(0));
+            sb.push(b.data.read_packed_elem(rs + i).unwrap_or(0));
+        }
+        if elem_plan_id == u32::MAX {
+            return u8::from(sa == sb);
+        }
+        for (va, vb) in sa.into_iter().zip(sb) {
+            if va != vb && !super::slots_equal_by_id(ctx, elem_plan_id, &[va], &[vb]) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    let es = a.elem_slots;
+    let aslice = &a.data.as_slice()[ls * es..(ls + llen) * es];
+    let bslice = &b.data.as_slice()[rs * es..(rs + rlen) * es];
+    if elem_plan_id == u32::MAX {
+        return u8::from(aslice == bslice);
+    }
+    let sa = aslice.to_vec();
+    let sb = bslice.to_vec();
+    for (ca, cb) in sa.chunks_exact(es).zip(sb.chunks_exact(es)) {
+        if ca != cb && !super::slots_equal_by_id(ctx, elem_plan_id, ca, cb) {
+            return 0;
+        }
+    }
+    1
+}
+
+pub(super) extern "C" fn jit_vec_from_slice(
+    ctx: *mut JitContext,
+    w0: u64,
+    w1: u64,
+    max_len: u64,
+    encoded_slots: u32,
+    shape_id: u32,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (start, count) = super::unpack_slice_meta(w1);
+    if count > max_len as usize {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let max_len_clamped = (max_len as usize).min(u32::MAX as usize);
+    if count == 0 {
+        let stride = ((encoded_slots >> PACKED_STRIDE_SHIFT) & 0xF) as u8;
+        if matches!(stride, 1 | 2 | 4) {
+            let signed = (encoded_slots & PACKED_SIGNED_BIT) != 0;
+            return push_vec(
+                ctx,
+                JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: u32::MAX,
+                    max_len: max_len_clamped,
+                    capacity: 0,
+                    data: VecStorage::PackedOwned {
+                        buf: ArenaVec::new_in(Arena),
+                        elem_len: 0,
+                        stride,
+                        signed,
+                    },
+                },
+            );
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: (encoded_slots as usize).max(1),
+                elem_shape_id: shape_id,
+                max_len: max_len_clamped,
+                capacity: 0,
+                data: VecStorage::Owned(ArenaVec::new_in(Arena)),
+            },
+        );
+    }
+    if w0 == u64::MAX {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let idx = w0 as usize;
+    sync_vec_len(ctx, idx);
+    let Some(src) = ctx.vecs.get(idx) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let elem_slots = src.elem_slots;
+    if start.saturating_add(count) > src.len() {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    if src.data.is_packed() {
+        let Some(data) = copy_packed_elements(ctx, idx, start..start + count) else {
+            return 0;
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len: max_len_clamped,
+                capacity: count,
+                data,
+            },
+        );
+    }
+    let Some(data) = copy_elements(ctx, idx, start * elem_slots..(start + count) * elem_slots, shape_id) else {
+        return 0;
+    };
+    push_vec(
+        ctx,
+        JitVec {
+            elem_slots,
+            elem_shape_id: shape_id,
+            max_len: max_len_clamped,
+            capacity: count,
+            data: VecStorage::Owned(data),
+        },
+    )
+}
+
 pub(super) extern "C" fn jit_vec_from(
     ctx: *mut JitContext,
     handle: u64,
@@ -1333,8 +2656,9 @@ pub(super) extern "C" fn jit_vec_from(
     shape_id: u32,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    sync_vec_len(ctx, handle as usize);
-    let Some(src) = ctx.vecs.get(handle as usize) else {
+    let idx = handle as usize;
+    sync_vec_len(ctx, idx);
+    let Some(src) = ctx.vecs.get(idx) else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
@@ -1344,7 +2668,22 @@ pub(super) extern "C" fn jit_vec_from(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
-    let Some(data) = copy_elements(ctx, handle as usize, 0..count * elem_slots, shape_id) else {
+    if src.data.is_packed() {
+        let Some(data) = copy_packed_elements(ctx, idx, 0..count) else {
+            return 0;
+        };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len: (max_len as usize).min(u32::MAX as usize),
+                capacity: count,
+                data,
+            },
+        );
+    }
+    let Some(data) = copy_elements(ctx, idx, 0..count * elem_slots, shape_id) else {
         return 0;
     };
     push_vec(
@@ -1352,7 +2691,7 @@ pub(super) extern "C" fn jit_vec_from(
         JitVec {
             elem_slots,
             elem_shape_id: shape_id,
-            max_len: max_len as usize,
+            max_len: (max_len as usize).min(u32::MAX as usize),
             capacity: count,
             data: VecStorage::Owned(data),
         },
@@ -1369,12 +2708,51 @@ pub(super) extern "C" fn jit_vec_clear(ctx: *mut JitContext, handle: u64, moved:
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        if moved != 0 {
+            match &mut ctx.vecs[idx].data {
+                VecStorage::PackedOwned { elem_len, buf, .. } => {
+                    *elem_len = 0;
+                    buf.clear();
+                }
+                slot @ VecStorage::PackedShared { .. } => {
+                    *slot = VecStorage::PackedOwned {
+                        buf: ArenaVec::new_in(Arena),
+                        elem_len: 0,
+                        stride,
+                        signed,
+                    };
+                }
+                _ => {}
+            }
+            if reset_capacity != 0 { ctx.vecs[idx].capacity = 0; }
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let new_cap = if reset_capacity != 0 { 0 } else { cap };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: new_cap,
+                data: VecStorage::PackedOwned {
+                    buf: ArenaVec::new_in(Arena),
+                    elem_len: 0,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
     if moved != 0 {
         match &mut ctx.vecs[idx].data {
             VecStorage::Owned(buf) => buf.clear(),
             slot @ VecStorage::Shared { .. } => {
                 *slot = VecStorage::Owned(ArenaVec::new_in(Arena));
             }
+            _ => {}
         }
         if reset_capacity != 0 { ctx.vecs[idx].capacity = 0; }
         sync_vec_header(ctx, idx);
@@ -1421,6 +2799,41 @@ pub(super) extern "C" fn jit_vec_reserve(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, additional) {
+                return 0;
+            }
+            ctx.vecs[idx].capacity = new_logical_cap;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(words) = packed_words_for(needed, stride) else { ctx.fault = FAULT_MEMORY; return 0; };
+        let Some(mut buf) = try_alloc_words(ctx, words) else { return 0; };
+        let used_words = packed_words_for(len, stride).unwrap_or(0);
+        if used_words > 0 {
+            buf.resize(used_words, 0);
+            let src_bytes = ctx.vecs[idx].data.as_byte_slice(len);
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), buf.as_mut_ptr() as *mut u8, src_bytes.len());
+            }
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: new_logical_cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: len,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
     if moved != 0 {
         let Some(extra_words) = additional.checked_mul(slots) else {
             ctx.fault = FAULT_MEMORY;
@@ -1457,6 +2870,144 @@ pub(super) extern "C" fn jit_vec_reserve(
     }
 }
 
+pub(super) extern "C" fn jit_vec_extend_slice(
+    raw_ctx: *mut JitContext,
+    handle: u64,
+    w0: u64,
+    w1: u64,
+    moved: u8,
+    shape_id: u32,
+) -> u64 {
+    let ctx = unsafe { &mut *raw_ctx };
+    let idx = handle as usize;
+    sync_vec_len(ctx, idx);
+    let (ostart, olen) = super::unpack_slice_meta(w1);
+    if olen == 0 {
+        if moved != 0 {
+            return handle;
+        }
+        return jit_vec_clone(raw_ctx, handle);
+    }
+    if w0 == u64::MAX {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let oidx = w0 as usize;
+    sync_vec_len(ctx, oidx);
+    let (Some((len, max_len, slots, cap)), Some(ofull_len)) = (
+        ctx.vecs.get(idx).map(|v| (v.len(), v.max_len, v.elem_slots, v.capacity)),
+        ctx.vecs.get(oidx).map(JitVec::len),
+    ) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if ostart.saturating_add(olen) > ofull_len {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    }
+    let Some(total) = len.checked_add(olen) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    let Some(new_logical_cap) = grown_capacity(cap, total, max_len) else {
+        ctx.fault = FAULT_INVALID_VALUE;
+        return 0;
+    };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let st = stride as usize;
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, olen) {
+                return 0;
+            }
+            let src_bytes = ctx.vecs[oidx].data.as_byte_slice(ostart + olen)[ostart * st..(ostart + olen) * st].to_vec();
+            if let VecStorage::PackedOwned { buf, elem_len, .. } = &mut ctx.vecs[idx].data {
+                let ptr = buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), ptr.add(len * st), src_bytes.len());
+                }
+                *elem_len = total;
+            }
+            ctx.vecs[idx].capacity = new_logical_cap;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(words) = packed_words_for(total, stride) else { ctx.fault = FAULT_MEMORY; return 0; };
+        let Some(mut buf) = try_alloc_words(ctx, words) else { return 0; };
+        if words > 0 {
+            buf.resize(words, 0);
+            let a_bytes = ctx.vecs[idx].data.as_byte_slice(len);
+            let b_bytes = &ctx.vecs[oidx].data.as_byte_slice(ostart + olen)[ostart * st..(ostart + olen) * st];
+            let dst = buf.as_mut_ptr() as *mut u8;
+            unsafe {
+                if !a_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(a_bytes.as_ptr(), dst, a_bytes.len());
+                }
+                if !b_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(b_bytes.as_ptr(), dst.add(a_bytes.len()), b_bytes.len());
+                }
+            }
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: new_logical_cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: total,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
+    let Some(extra_words) = olen.checked_mul(slots) else {
+        ctx.fault = FAULT_MEMORY;
+        return 0;
+    };
+    let o_word_start = ostart * slots;
+    let o_word_end = o_word_start + extra_words;
+    if moved != 0 {
+        if !ensure_owned(ctx, idx, extra_words) {
+            return 0;
+        }
+        let mut tail = ctx.vecs[oidx].data.as_slice()[o_word_start..o_word_end].to_vec();
+        if clone_children(ctx, &mut tail, slots, shape_id).is_none() {
+            return 0;
+        }
+        if let Some(buf) = ctx.vecs[idx].data.as_owned_mut() {
+            buf.extend_from_slice(&tail);
+        }
+        ctx.vecs[idx].capacity = new_logical_cap;
+        sync_vec_header(ctx, idx);
+        return handle;
+    }
+    let Some(total_words) = total.checked_mul(slots) else {
+        ctx.fault = FAULT_MEMORY;
+        return 0;
+    };
+    let Some(mut data) = try_alloc_words(ctx, total_words) else {
+        return 0;
+    };
+    data.extend_from_slice(&ctx.vecs[idx].data.as_slice()[..len * slots]);
+    data.extend_from_slice(&ctx.vecs[oidx].data.as_slice()[o_word_start..o_word_end]);
+    if clone_children(ctx, &mut data, slots, shape_id).is_none() {
+        return 0;
+    }
+    push_vec(
+        ctx,
+        JitVec {
+            elem_slots: slots,
+            elem_shape_id: shape_id,
+            max_len,
+            capacity: new_logical_cap,
+            data: VecStorage::Owned(data),
+        },
+    )
+}
+
 pub(super) extern "C" fn jit_vec_extend(
     ctx: *mut JitContext,
     handle: u64,
@@ -1483,6 +3034,68 @@ pub(super) extern "C" fn jit_vec_extend(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let st = stride as usize;
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, olen) {
+                return 0;
+            }
+            if olen > 0 {
+                if idx == oidx {
+                    if let VecStorage::PackedOwned { buf, elem_len, .. } = &mut ctx.vecs[idx].data {
+                        let ptr = buf.as_mut_ptr() as *mut u8;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(ptr, ptr.add(len * st), olen * st);
+                        }
+                        *elem_len = total;
+                    }
+                } else {
+                    let src_bytes = ctx.vecs[oidx].data.as_byte_slice(olen).to_vec();
+                    if let VecStorage::PackedOwned { buf, elem_len, .. } = &mut ctx.vecs[idx].data {
+                        let ptr = buf.as_mut_ptr() as *mut u8;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), ptr.add(len * st), src_bytes.len());
+                        }
+                        *elem_len = total;
+                    }
+                }
+            }
+            ctx.vecs[idx].capacity = new_logical_cap;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(words) = packed_words_for(total, stride) else { ctx.fault = FAULT_MEMORY; return 0; };
+        let Some(mut buf) = try_alloc_words(ctx, words) else { return 0; };
+        if words > 0 {
+            buf.resize(words, 0);
+            let a_bytes = ctx.vecs[idx].data.as_byte_slice(len);
+            let b_bytes = ctx.vecs[oidx].data.as_byte_slice(olen);
+            let dst = buf.as_mut_ptr() as *mut u8;
+            unsafe {
+                if !a_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(a_bytes.as_ptr(), dst, a_bytes.len());
+                }
+                if !b_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(b_bytes.as_ptr(), dst.add(a_bytes.len()), b_bytes.len());
+                }
+            }
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: new_logical_cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: total,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
     if moved != 0 {
         let Some(extra_words) = olen.checked_mul(slots) else {
             ctx.fault = FAULT_MEMORY;
@@ -1566,12 +3179,41 @@ pub(super) extern "C" fn jit_vec_truncate(
         return 0;
     };
     let idx = handle as usize;
-    let Some((slots, elem_shape_id, max_len, cap)) =
-        ctx.vecs.get(idx).map(|v| (v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
+    let Some((slots, elem_shape_id, max_len, cap, cur_len)) =
+        ctx.vecs.get(idx).map(|v| (v.elem_slots, v.elem_shape_id, v.max_len, v.capacity, v.len()))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if ctx.vecs[idx].data.is_packed() {
+        let keep_elems = new_len.min(cur_len);
+        if moved != 0 {
+            match &mut ctx.vecs[idx].data {
+                VecStorage::PackedOwned { buf, elem_len, stride, .. } => {
+                    *elem_len = keep_elems;
+                    let req_words = packed_words_for(keep_elems, *stride).unwrap_or(0);
+                    buf.truncate(req_words);
+                }
+                VecStorage::PackedShared { start_elem, end_elem, .. } => {
+                    *end_elem = start_elem.saturating_add(keep_elems).min(*end_elem);
+                }
+                _ => {}
+            }
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(data) = copy_packed_elements(ctx, idx, 0..keep_elems) else { return 0; };
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data,
+            },
+        );
+    }
     let keep = new_len.saturating_mul(slots);
     if moved != 0 {
         match &mut ctx.vecs[idx].data {
@@ -1579,6 +3221,7 @@ pub(super) extern "C" fn jit_vec_truncate(
             VecStorage::Shared { start, end, .. } => {
                 *end = start.saturating_add(keep).min(*end);
             }
+            _ => {}
         }
         sync_vec_header(ctx, idx);
         handle
@@ -1602,12 +3245,46 @@ pub(super) extern "C" fn jit_vec_reverse(ctx: *mut JitContext, handle: u64, move
     let ctx = unsafe { &mut *ctx };
     sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
-    let Some((slots, elem_shape_id, max_len, cap)) =
-        ctx.vecs.get(idx).map(|v| (v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
+    let Some((slots, elem_shape_id, max_len, cap, len)) =
+        ctx.vecs.get(idx).map(|v| (v.elem_slots, v.elem_shape_id, v.max_len, v.capacity, v.len()))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let rev_packed = |ptr: *mut u8, count: usize| {
+            for i in 0..count / 2 {
+                let j = count - 1 - i;
+                unsafe {
+                    let a = read_packed_at(ptr, i, stride, signed);
+                    let b = read_packed_at(ptr, j, stride, signed);
+                    write_packed_at(ptr, i, stride, b);
+                    write_packed_at(ptr, j, stride, a);
+                }
+            }
+        };
+        if moved != 0 {
+            if !ensure_packed_owned(ctx, idx, 0) { return 0; }
+            if let VecStorage::PackedOwned { buf, .. } = &mut ctx.vecs[idx].data {
+                rev_packed(buf.as_mut_ptr() as *mut u8, len);
+            }
+            return handle;
+        }
+        let Some(mut data) = copy_packed_elements(ctx, idx, 0..len) else { return 0; };
+        if let VecStorage::PackedOwned { buf, .. } = &mut data {
+            rev_packed(buf.as_mut_ptr() as *mut u8, len);
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data,
+            },
+        );
+    }
     let rev = |data: &mut [u64]| {
         if slots == 1 {
             data.reverse();
@@ -1674,6 +3351,43 @@ pub(super) extern "C" fn jit_vec_swap(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let swap_packed = |ptr: *mut u8| {
+            if l != r {
+                unsafe {
+                    let a = read_packed_at(ptr, l, stride, signed);
+                    let b = read_packed_at(ptr, r, stride, signed);
+                    write_packed_at(ptr, l, stride, b);
+                    write_packed_at(ptr, r, stride, a);
+                }
+            }
+        };
+        if moved != 0 {
+            if l != r {
+                if !ensure_packed_owned(ctx, idx, 0) {
+                    return 0;
+                }
+                if let VecStorage::PackedOwned { buf, .. } = &mut ctx.vecs[idx].data {
+                    swap_packed(buf.as_mut_ptr() as *mut u8);
+                }
+            }
+            return handle;
+        }
+        let Some(mut data) = copy_packed_elements(ctx, idx, 0..len) else { return 0; };
+        if let VecStorage::PackedOwned { buf, .. } = &mut data {
+            swap_packed(buf.as_mut_ptr() as *mut u8);
+        }
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data,
+            },
+        );
+    }
     let do_swap = |data: &mut [u64]| {
         if l != r {
             for s in 0..slots {
@@ -1710,34 +3424,82 @@ pub(super) extern "C" fn jit_vec_swap(
     }
 }
 
-/// Pops last element into `ctx.vec_tmp[..elem_slots]`, sets `ctx.wide_tmp[0] = 1`
-/// (Some) or `0` (None), and returns the updated vector handle.
 pub(super) extern "C" fn jit_vec_pop(ctx: *mut JitContext, handle: u64, moved: u8) -> u64 {
     let ctx = unsafe { &mut *ctx };
     sync_vec_len(ctx, handle as usize);
     let idx = handle as usize;
-    if moved != 0 {
-        if let Some(vector) = ctx.vecs.get_mut(idx) {
-            if vector.elem_slots == 1 {
-                if let VecStorage::Owned(buf) = &mut vector.data {
-                    if let Some(val) = buf.pop() {
-                        ctx.vec_tmp[0] = val;
-                        ctx.wide_tmp[0] = 1;
-                        ctx.vec_headers[idx].len = buf.len() as u32;
-                    } else {
-                        ctx.wide_tmp[0] = 0;
-                    }
-                    return handle;
-                }
-            }
-        }
-    }
     let Some((len, slots, elem_shape_id, max_len, cap)) =
         ctx.vecs.get(idx).map(|v| (v.len(), v.elem_slots, v.elem_shape_id, v.max_len, v.capacity))
     else {
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     };
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        if len == 0 {
+            ctx.wide_tmp[0] = 0;
+            if moved != 0 {
+                return handle;
+            }
+            return push_vec(
+                ctx,
+                JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: u32::MAX,
+                    max_len,
+                    capacity: cap,
+                    data: VecStorage::PackedOwned {
+                        buf: ArenaVec::new_in(Arena),
+                        elem_len: 0,
+                        stride,
+                        signed,
+                    },
+                },
+            );
+        }
+        let val = ctx.vecs[idx].data.read_packed_elem(len - 1).unwrap_or(0);
+        if moved != 0 {
+            match &mut ctx.vecs[idx].data {
+                VecStorage::PackedOwned { buf, elem_len, .. } => {
+                    *elem_len = len - 1;
+                    let req_words = packed_words_for(len - 1, stride).unwrap_or(0);
+                    buf.truncate(req_words);
+                }
+                VecStorage::PackedShared { end_elem, .. } => {
+                    *end_elem -= 1;
+                }
+                _ => {}
+            }
+            ctx.vec_tmp[0] = val;
+            ctx.wide_tmp[0] = 1;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(data) = copy_packed_elements(ctx, idx, 0..(len - 1)) else { return 0; };
+        ctx.vec_tmp[0] = val;
+        ctx.wide_tmp[0] = 1;
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data,
+            },
+        );
+    }
+    if moved != 0 && slots == 1 {
+        if let VecStorage::Owned(buf) = &mut ctx.vecs[idx].data {
+            if let Some(val) = buf.pop() {
+                ctx.vec_tmp[0] = val;
+                ctx.wide_tmp[0] = 1;
+                ctx.vec_headers[idx].len = buf.len() as u32;
+            } else {
+                ctx.wide_tmp[0] = 0;
+            }
+            return handle;
+        }
+    }
     if len == 0 {
         ctx.wide_tmp[0] = 0;
         if moved != 0 {
@@ -1799,7 +3561,6 @@ pub(super) extern "C" fn jit_vec_pop(ctx: *mut JitContext, handle: u64, moved: u
     }
 }
 
-/// Removes element at `index` into `ctx.vec_tmp[..elem_slots]` and returns updated handle.
 pub(super) extern "C" fn jit_vec_remove(
     ctx: *mut JitContext,
     handle: u64,
@@ -1823,6 +3584,75 @@ pub(super) extern "C" fn jit_vec_remove(
         ctx.fault = FAULT_INVALID_VALUE;
         return 0;
     }
+    if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
+        let removed_val = ctx.vecs[idx].data.read_packed_elem(pos).unwrap_or(0);
+        let st = stride as usize;
+        if moved != 0 {
+            if (pos == 0 || pos + 1 == len)
+                && matches!(ctx.vecs[idx].data, VecStorage::PackedShared { .. })
+            {
+                ctx.vec_tmp[0] = removed_val;
+                if let VecStorage::PackedShared { start_elem, end_elem, .. } = &mut ctx.vecs[idx].data {
+                    if pos == 0 { *start_elem += 1; } else { *end_elem -= 1; }
+                }
+                sync_vec_header(ctx, idx);
+                return handle;
+            }
+            if !ensure_packed_owned(ctx, idx, 0) {
+                return 0;
+            }
+            if let VecStorage::PackedOwned { buf, elem_len, .. } = &mut ctx.vecs[idx].data {
+                let ptr = buf.as_mut_ptr() as *mut u8;
+                if pos + 1 < len {
+                    unsafe {
+                        std::ptr::copy(ptr.add((pos + 1) * st), ptr.add(pos * st), (len - 1 - pos) * st);
+                    }
+                }
+                *elem_len = len - 1;
+                let req_words = packed_words_for(len - 1, stride).unwrap_or(0);
+                buf.truncate(req_words);
+            }
+            ctx.vec_tmp[0] = removed_val;
+            sync_vec_header(ctx, idx);
+            return handle;
+        }
+        let Some(words) = packed_words_for(len - 1, stride) else { ctx.fault = FAULT_MEMORY; return 0; };
+        let Some(mut buf) = try_alloc_words(ctx, words) else { return 0; };
+        if words > 0 {
+            buf.resize(words, 0);
+            let src_bytes = ctx.vecs[idx].data.as_byte_slice(len);
+            let dst = buf.as_mut_ptr() as *mut u8;
+            unsafe {
+                if pos > 0 {
+                    std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst, pos * st);
+                }
+                if pos + 1 < len {
+                    std::ptr::copy_nonoverlapping(
+                        src_bytes.as_ptr().add((pos + 1) * st),
+                        dst.add(pos * st),
+                        (len - 1 - pos) * st,
+                    );
+                }
+            }
+        }
+        ctx.vec_tmp[0] = removed_val;
+        return push_vec(
+            ctx,
+            JitVec {
+                elem_slots: 1,
+                elem_shape_id: u32::MAX,
+                max_len,
+                capacity: cap,
+                data: VecStorage::PackedOwned {
+                    buf,
+                    elem_len: len - 1,
+                    stride,
+                    signed,
+                },
+            },
+        );
+    }
+
     let start = pos * slots;
     if moved != 0 {
         if (pos == 0 || pos + 1 == len)
@@ -1917,12 +3747,15 @@ pub(super) fn recycle_vecs(
     let mut spare = recycled.take();
     if spare.is_none() {
         for v in vecs.drain(..) {
-            if let VecStorage::Owned(mut d) = v.data {
-                if d.capacity() > 0 && d.capacity() <= 256 {
-                    d.clear();
-                    spare = Some(d);
-                    break;
+            match v.data {
+                VecStorage::Owned(mut d) | VecStorage::PackedOwned { buf: mut d, .. } => {
+                    if d.capacity() > 0 && d.capacity() <= 256 {
+                        d.clear();
+                        spare = Some(d);
+                        break;
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -1965,7 +3798,7 @@ mod slice_cow_tests {
 
         let rc = Arc::new(match owned.data {
             VecStorage::Owned(v) => v,
-            VecStorage::Shared { .. } => unreachable!(),
+            _ => unreachable!(),
         });
         let parent = JitVec {
             elem_slots: 1,
@@ -2020,7 +3853,6 @@ mod slice_cow_tests {
             assert_eq!(fast_cap(&ctx.vecs[orig_idx]), 0);
             assert_eq!(fast_cap(&ctx.vecs[cloned_idx]), 0);
 
-            // Real JIT write + push must trigger CoW detach on cloned without touching orig.
             let ctx_ptr: *mut JitContext<'_> = ctx;
             assert_ne!(jit_vec_set1(ctx_ptr, cloned_h, 5, 0, 9999, 1), u64::MAX);
             assert_eq!(ctx.fault, crate::cranelift_jit::FAULT_NONE);

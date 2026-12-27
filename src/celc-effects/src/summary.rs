@@ -151,7 +151,7 @@ fn builtin(name:&str)->Effects{
             SourceEffect::Disabled=>Effects::UNKNOWN.union(Effects::MAY_FAIL),
         },
         "clone"|"str_concat"|"str_slice"|"str_clone"|"vec_clone"|"vec_from"|
-        "vec_new"|"vec_with_capacity"|"map_new"|"binary_new"|"binary_concat"|"binary_slice"=>
+        "vec_new"|"vec_with_capacity"|"map_new"|"map_get"|"map_at"|"binary_new"|"binary_concat"|"binary_slice"=>
             Effects::ALLOCATE.union(Effects::MAY_FAIL),
         "vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|
         "vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"|"map_put"|"map_remove"|
