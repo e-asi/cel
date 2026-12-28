@@ -132,6 +132,7 @@ impl DeduplicatedInbox{
  /// Serializes reservation plus mailbox admission under one lock.
  /// Retries with identical typed payloads are merged, but their local
  /// deadline does not change the original in-flight request deadline.
+ #[allow(clippy::result_large_err)]
  pub fn submit(&self,call:QueuedCall)->Result<Admit,AdmissionError>{
   let signature=match self.fingerprint(&call){
    Ok(signature)=>signature,
@@ -505,7 +506,7 @@ mod tests{
   for _ in 0..16{
    let shared=Arc::clone(&dedup);
    let image=Arc::clone(&code);
-   joins.push(thread::spawn(move||
+   joins.push(thread::spawn(#[allow(clippy::result_large_err)] move||
     shared.submit(call(987,1,vec![Value::U64(42)],&image))
    ));
   }

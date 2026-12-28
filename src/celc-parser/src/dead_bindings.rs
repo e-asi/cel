@@ -1368,6 +1368,7 @@ pub fn eliminate_program_with_retained(
     elim.changed.then_some(cloned)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_warnings_in_block(
     fn_name: &str,
     stmts: &[Statement],

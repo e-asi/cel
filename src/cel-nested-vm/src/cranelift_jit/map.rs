@@ -3462,8 +3462,8 @@ pub(super) extern "C" fn jit_map_get_concat_text1(
                     unreachable!()
                 };
                 match entries.get(&key_id) {
-                    Some(&v) => { ctx.wide_tmp[0] = v; return 1; }
-                    None => { ctx.wide_tmp[0] = 0; return 0; }
+                    Some(&v) => { ctx.wide_tmp[0] = v; 1 }
+                    None => { ctx.wide_tmp[0] = 0; 0 }
                 }
             }
             Some(JitMap::ScalarPersistent { .. }) => {
@@ -3480,8 +3480,8 @@ pub(super) extern "C" fn jit_map_get_concat_text1(
                     unreachable!()
                 };
                 match entries.get(&key_id) {
-                    Some(&v) => { ctx.wide_tmp[0] = v; return 1; }
-                    None => { ctx.wide_tmp[0] = 0; return 0; }
+                    Some(&v) => { ctx.wide_tmp[0] = v; 1 }
+                    None => { ctx.wide_tmp[0] = 0; 0 }
                 }
             }
             _ => {

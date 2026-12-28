@@ -155,6 +155,7 @@ impl Driver{
             }
         }
     }
+    #[allow(clippy::result_large_err)]
     fn prepare(&self,queued:Queued)->Result<Active,(Queued,Fault)>{
         let code=lock(&self.code);
         let invocation=match &code.mode{

@@ -531,6 +531,35 @@ fn infer_non_faulting_functions(program:&Program)->HashSet<String>{
  safe
 }
 
+pub fn op_may_catchably_fault(op:&Op)->bool{
+ match op{
+  Op::Const{..}|Op::Phi{..}|Op::Test{..}|Op::Make{..}|Op::Record{..}|Op::Array{..}
+  |Op::Field{..}|Op::WithField{..}|Op::Len{..}|Op::Capacity{..}|Op::Equal{..}
+  |Op::Clone{..}|Op::VecClone{..}|Op::TextClone{..}|Op::VecNew{..}|Op::VecFrom{..}
+  |Op::VecPush{..}|Op::VecPop{..}|Op::VecClear{..}|Op::VecReserve{..}|Op::VecExtend{..}
+  |Op::VecTruncate{..}|Op::VecReverse{..}|Op::MapNew{..}|Op::MapPut{..}|Op::MapGet{..}
+  |Op::MapRemove{..}|Op::BinaryNew{..}|Op::BinaryConcat{..}
+  |Op::TextConcat{..}|Op::TextTruncate{..}|Op::TextQuery{..}=>false,
+  Op::BinaryPush{..}=>true,
+  Op::Unary{op:Unary::Neg|Unary::IntCast,..}=>true,
+  Op::Unary{..}=>false,
+  Op::Binary{op:Binary::Add|Binary::Subtract|Binary::Multiply|Binary::Divide|Binary::Remainder|Binary::Bits(_),..}=>true,
+  Op::Binary{..}=>false,
+  Op::Index{..}|Op::WithIndex{..}|Op::Slice{..}|Op::Extract{..}
+  |Op::VecInsert{..}|Op::VecRemove{..}|Op::VecSwap{..}|Op::TextSplice{..}=>true,
+  Op::Call{name,..}|Op::CallUnit{name,..}=>!matches!(
+   name.as_str(),
+   EXC_CLASS_INTRINSIC
+    |EXC_REASON_INTRINSIC
+    |EXC_TRACE_INTRINSIC
+    |EXC_SAVED_TRACE_INTRINSIC
+    |"print"
+    |"print_i64"
+    |"print_u64"
+    |"print_bool"
+  ),
+ }
+}
 fn op_can_fault(op:&Op,non_faulting:&HashSet<String>)->bool{
  match op{
   Op::Const{..}|Op::Phi{..}|Op::Test{..}|Op::Make{..}|Op::Record{..}|Op::Array{..}
@@ -642,6 +671,16 @@ impl<'program> Lower<'program>{
  fn split_if_faulted(&mut self)->Result<()>{
   if self.current_fault_frame.is_some()
    &&self.block_can_fault[self.current.0]
+   &&self.blocks[self.current.0].exit.is_none()
+  {
+   let next=self.block()?;
+   self.exit(Exit::Jump(next))?;
+   self.current=next;
+  }
+  Ok(())
+ }
+ fn split_if_nonempty(&mut self)->Result<()>{
+  if !self.blocks[self.current.0].operations.is_empty()
    &&self.blocks[self.current.0].exit.is_none()
   {
    let next=self.block()?;
@@ -3119,7 +3158,9 @@ impl<'program> Lower<'program>{
    self.try_cleanups=cleanups[..idx].to_vec();
    self.current_fault_frame=c.outer_fault_target;
    if !c.after_body.is_empty(){
-    self.split_if_faulted()?;
+    if self.block_can_fault[self.current.0]{
+     self.split_if_nonempty()?;
+    }
     let outer=self.locals.clone();
     self.body(&c.after_body)?;
     let inner=self.locals.clone();
@@ -3238,7 +3279,11 @@ impl<'program> Lower<'program>{
   let has_catch=t.catch_matcher.is_some();
   let has_after=!t.after_body.is_empty();
 
-  self.split_if_faulted()?;
+  if has_catch||has_after{
+   self.split_if_nonempty()?;
+  }else{
+   self.split_if_faulted()?;
+  }
 
   let after_ff=if has_after{
    Some(self.push_fault_frame(outer_names.clone()))
@@ -3298,7 +3343,7 @@ impl<'program> Lower<'program>{
   let (normal_open,normal_end_bb,normal_end_locals,normal_val)=if let Some((of_var,of_expr))=&t.of_matcher{
    if body_open{
     if body_ff!=after_ff{
-     self.split_if_faulted()?;
+     self.split_if_nonempty()?;
     }
     self.current_fault_frame=after_ff;
     self.locals=post_body_locals;

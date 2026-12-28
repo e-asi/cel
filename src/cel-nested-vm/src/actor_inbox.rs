@@ -131,6 +131,7 @@ impl ActorInbox{
  /// Admit only messages with complete recursive parameter shapes and
  /// the currently installed Actor contract. Backpressure returns the
  /// ORIGINAL owned request, including its pinned CodeImage.
+ #[allow(clippy::result_large_err)]
  pub fn try_send(&self,call:QueuedCall)->Result<(),IngressError>{
   if call.deadline.is_some_and(|at|Instant::now()>=at){
    return Err(IngressError::Invalid(Fault::DeadlineExceeded,call));

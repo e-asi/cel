@@ -531,3 +531,184 @@ fn owned_async_try_catch_after_and_defer_across_await_segments() {
     assert_eq!(final_val, Some(Value::U64(37)));
     assert_eq!(String::from_utf8_lossy(frame.output()), "500,defer_root");
 }
+
+#[test]
+fn fault_edge_binary_slice_uaf_cow_clone_elision_and_block_split_differential() {
+    let prog = compile_cer(
+        r#"
+        struct SnapCheck { hp: i64, vlen: u64, v0: i64, blen: u64, b0: u64 }
+
+        fill_bytes(b: Binary, byte_val: u64, n: u64): Binary ->
+            case n == 0 of
+                true -> b;
+                false ->
+                    binary_push(b, byte_val),
+                    fill_bytes(b, byte_val, n - 1)
+            end.
+
+        spray_bins(k: u64): u64 ->
+            case k == 0 of
+                true -> 0;
+                false ->
+                    tmp = fill_bytes(binary_new(), 90, 32),
+                    len(tmp) + spray_bins(k - 1)
+            end.
+
+        // P0-1: Multi-block ephemeral binary slice across `fault_target` where `catch`
+        // reallocates the source `Binary` buffer and sprays freed heap chunks.
+        p0_1_multi_block_slice_across_catch_realloc(zero: i64): u64 ->
+            case zero == 999 of
+                true -> 0;
+                false ->
+                    buf = fill_bytes(binary_new(), 65, 32),
+                    snap = clone(buf),
+                    sub = binary_slice(snap, 0, 8),
+                    case zero == 998 of
+                        true -> 0;
+                        false ->
+                            _ = try
+                                100 / zero
+                            catch
+                                'error':'badarith' ->
+                                    buf = fill_bytes(buf, 90, 512),
+                                    _ = spray_bins(64),
+                                    _ = len(buf),
+                                    0
+                            end,
+                            sub[0]
+                    end
+            end.
+
+        // P0-2 & P0-3B: Explicit read-only `clone(m)` / `clone(v)` / `clone(b)` snapshots
+        // defined in the unsplit pre-`try` entry block and read only in `catch`/`after` + post-`try`.
+        p0_2_and_3b_cow_snapshots_and_entry_ssa(zero: i64): SnapCheck ->
+            m = #{"hp" => 500},
+            m_snap = clone(m),
+            v = vec_from([10, 20, 30]),
+            v_snap = clone(v),
+            b = fill_bytes(binary_new(), 77, 4),
+            b_snap = clone(b),
+            caught_hp = try
+                map_put(m, "hp", 0),
+                vec_push(v, 999),
+                v[0] = -1,
+                binary_push(b, 88),
+                _ = 100 / zero,
+                -99
+            catch
+                'error':'badarith' ->
+                    case map_get(m_snap, "hp") of
+                        Some(h) -> h;
+                        None -> -1
+                    end
+            after
+                print_u64(len(v_snap)),
+                print(","),
+                print_u64(len(b_snap))
+            end,
+            SnapCheck {
+                hp: caught_hp,
+                vlen: len(v_snap),
+                v0: v_snap[0],
+                blen: len(b_snap),
+                b0: b_snap[0]
+            }.
+
+        // P0-3A: Fault BEFORE top-level `try` or `defer` must NOT be retroactively caught or run cleanup.
+        p0_3a_pre_try_fault_uncaught(zero: i64): i64 ->
+            _pre = 100 / zero,
+            defer print("BUG_post_fault_defer"),
+            try
+                zero + 1
+            catch
+                'error':'badarith' -> begin print("BUG_retro_catch"), 777 end
+            end.
+
+        // P0-3C: `run_cleanups_slice` on early `return` when top-level `after` faults must run `after` ONCE.
+        inner_early_return_faulting_after(one: i64, zero: i64): i64 ->
+            try
+                _ = 100 / one,
+                return 42
+            after
+                print("AFTER_ONCE,"),
+                _ = 100 / zero
+            end.
+
+        p0_3c_early_return_after_faults_once(one: i64, zero: i64): i64 ->
+            try
+                inner_early_return_faulting_after(one, zero)
+            catch
+                'error':'badarith' -> 77
+            end.
+
+        // P0-3D: Consecutive non-catchable container allocations reassigning an outer variable
+        // inside `try` before a catchable fault must dominate `local_fb -> catch_bb` in Cranelift SSA.
+        p0_3d_consecutive_in_try_container_reassign_ssa(zero: i64): u64 ->
+            x = vec_from([1]),
+            try
+                x = vec_from([10, 20]),
+                x = vec_from([40, 50, 60, 70]),
+                _ = 100 / zero,
+                len(x)
+            catch
+                'error':'badarith' -> len(x)
+            end.
+        "#,
+    );
+
+    let r1 = run_all_engines(
+        &prog,
+        "p0_1_multi_block_slice_across_catch_realloc",
+        &[Value::I64(0)],
+        Options::default(),
+    );
+    assert_eq!(r1.error, None);
+    assert_eq!(r1.reply, Some(Value::U64(65)));
+
+    let r2 = run_all_engines(
+        &prog,
+        "p0_2_and_3b_cow_snapshots_and_entry_ssa",
+        &[Value::I64(0)],
+        Options::default(),
+    );
+    assert_eq!(r2.error, None);
+    assert_eq!(
+        r2.reply,
+        Some(Value::Record(vec![
+            Value::I64(500),
+            Value::U64(3),
+            Value::I64(10),
+            Value::U64(4),
+            Value::U64(77),
+        ]))
+    );
+    assert_eq!(String::from_utf8_lossy(&r2.output), "3,4");
+
+    let r3 = run_all_engines(
+        &prog,
+        "p0_3a_pre_try_fault_uncaught",
+        &[Value::I64(0)],
+        Options::default(),
+    );
+    assert_eq!(r3.error, Some(Error::Runtime(Fault::Arithmetic)));
+    assert!(r3.output.is_empty(), "retroactive defer/catch ran: {:?}", String::from_utf8_lossy(&r3.output));
+
+    let r4 = run_all_engines(
+        &prog,
+        "p0_3c_early_return_after_faults_once",
+        &[Value::I64(1), Value::I64(0)],
+        Options::default(),
+    );
+    assert_eq!(r4.error, None);
+    assert_eq!(r4.reply, Some(Value::I64(77)));
+    assert_eq!(String::from_utf8_lossy(&r4.output), "AFTER_ONCE,");
+
+    let r5 = run_all_engines(
+        &prog,
+        "p0_3d_consecutive_in_try_container_reassign_ssa",
+        &[Value::I64(0)],
+        Options::default(),
+    );
+    assert_eq!(r5.error, None);
+    assert_eq!(r5.reply, Some(Value::U64(4)));
+}

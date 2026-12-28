@@ -54,7 +54,7 @@ fn compute_seg_layouts(segs: &[MatchSegment]) -> Vec<SegBitLayout> {
                 };
                 layouts[j].bit_offset = bit_acc;
                 bit_acc += w;
-                if bit_acc % 8 == 0 {
+                if bit_acc.is_multiple_of(8) {
                     let group_bytes = bit_acc / 8;
                     layouts[start].group_first_bytes = group_bytes;
                     layouts[j].byte_advance = group_bytes;
@@ -621,6 +621,7 @@ fn decode_float(subject: &str, pos: Expr, bits: usize, little: bool) -> Expr {
 
 /// Emit pure inline byte-indexed UTF-8 (RFC 3629), UTF-16 (BE/LE), or UTF-32 (BE/LE) validation
 /// and cursor advancement for `BinaryPattern::test` without `clone(subject)` or C-ABI codec calls.
+#[allow(clippy::too_many_arguments)]
 fn emit_inline_utf_test(
     kind: SegKind,
     little: bool,
@@ -955,6 +956,7 @@ fn emit_inline_utf_test(
 
 /// Emit pure inline UTF-8/16/32 codepoint extraction and cursor advancement for `BinaryPattern::capture`
 /// (where `test()` has already validated bounds and Unicode scalar well-formedness).
+#[allow(clippy::too_many_arguments)]
 fn emit_inline_utf_capture<'a>(
     kind: SegKind,
     little: bool,
@@ -2013,6 +2015,7 @@ impl Parser<'_> {
         ]))
     }
 
+    #[allow(clippy::type_complexity)]
     fn lower_ext_qualifiers_for_collection(
         &mut self,
         ext_quals: Vec<ExtQualifier>,

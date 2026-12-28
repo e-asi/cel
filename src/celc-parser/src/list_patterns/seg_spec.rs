@@ -90,7 +90,7 @@ pub(crate) fn bit_slices_in_group(bit_start: usize, bits: usize, little: bool) -
         }
     }
 
-    let mut slices = Vec::with_capacity((bits + 7) / 8 + 1);
+    let mut slices = Vec::with_capacity(bits.div_ceil(8) + 1);
     for (cg_start, cw, vbase) in chunks {
         let mut cur_g = cg_start;
         let mut rem = cw;

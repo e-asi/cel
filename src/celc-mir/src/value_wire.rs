@@ -618,8 +618,8 @@ fn validate_wire_sequence<'a>(child:&ValueShape,count:usize,input:&mut Input<'a>
     if raw.iter().any(|&b|b>1){return fail("invalid portable bool");}
    }
    ValueShape::Char=>{
-    for chunk in raw.chunks_exact(4){
-     if char::from_u32(u32::from_le_bytes(chunk.try_into().unwrap())).is_none(){
+    for &chunk in raw.as_chunks::<4>().0{
+     if char::from_u32(u32::from_le_bytes(chunk)).is_none(){
       return fail("invalid Unicode scalar value");
      }
     }
@@ -643,10 +643,10 @@ fn values(child:&ValueShape,input:&mut Input<'_>,count:usize,budget:&mut Budget,
   out.try_reserve_exact(count).map_err(|_|Error("portable collection allocation failed".into()))?;
   match child{
    ValueShape::I64=>{
-    for c in raw.chunks_exact(8){out.push(Value::I64(i64::from_le_bytes(c.try_into().unwrap())));}
+    for &c in raw.as_chunks::<8>().0{out.push(Value::I64(i64::from_le_bytes(c)));}
    }
    ValueShape::U64=>{
-    for c in raw.chunks_exact(8){out.push(Value::U64(u64::from_le_bytes(c.try_into().unwrap())));}
+    for &c in raw.as_chunks::<8>().0{out.push(Value::U64(u64::from_le_bytes(c)));}
    }
    ValueShape::Bool=>{
     for &b in raw{
@@ -667,20 +667,20 @@ fn values(child:&ValueShape,input:&mut Input<'_>,count:usize,budget:&mut Budget,
     }
    }
    ValueShape::Float(FloatKind::F32)=>{
-    for c in raw.chunks_exact(4){out.push(Value::Float(FloatValue::F32(u32::from_le_bytes(c.try_into().unwrap()))));}
+    for &c in raw.as_chunks::<4>().0{out.push(Value::Float(FloatValue::F32(u32::from_le_bytes(c))));}
    }
    ValueShape::Float(FloatKind::F64)=>{
-    for c in raw.chunks_exact(8){out.push(Value::Float(FloatValue::F64(u64::from_le_bytes(c.try_into().unwrap()))));}
+    for &c in raw.as_chunks::<8>().0{out.push(Value::Float(FloatValue::F64(u64::from_le_bytes(c))));}
    }
    ValueShape::Wide(WideInt::I128)=>{
-    for c in raw.chunks_exact(16){out.push(Value::Wide(WideValue::I128(i128::from_le_bytes(c.try_into().unwrap()))));}
+    for &c in raw.as_chunks::<16>().0{out.push(Value::Wide(WideValue::I128(i128::from_le_bytes(c))));}
    }
    ValueShape::Wide(WideInt::U128)=>{
-    for c in raw.chunks_exact(16){out.push(Value::Wide(WideValue::U128(u128::from_le_bytes(c.try_into().unwrap()))));}
+    for &c in raw.as_chunks::<16>().0{out.push(Value::Wide(WideValue::U128(u128::from_le_bytes(c))));}
    }
    ValueShape::Char=>{
-    for c in raw.chunks_exact(4){
-     let ch=char::from_u32(u32::from_le_bytes(c.try_into().unwrap())).ok_or_else(||Error("invalid Unicode scalar value".into()))?;
+    for &c in raw.as_chunks::<4>().0{
+     let ch=char::from_u32(u32::from_le_bytes(c)).ok_or_else(||Error("invalid Unicode scalar value".into()))?;
      out.push(Value::Char(ch));
     }
    }

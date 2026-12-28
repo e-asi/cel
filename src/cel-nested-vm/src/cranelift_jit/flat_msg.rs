@@ -895,8 +895,8 @@ impl FlatJitPayload {
                 let mut boxed = Self::take_pooled_with(desc, refill);
                 let dst_words = boxed.prepare_words_mut(total_words);
                 if v.data.is_packed() {
-                    for i in 0..vlen {
-                        dst_words[i] = v.data.read_packed_elem(i)?;
+                    for (i, slot) in dst_words.iter_mut().enumerate().take(vlen) {
+                        *slot = v.data.read_packed_elem(i)?;
                     }
                 } else {
                     let src = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), total_words) };
@@ -1018,9 +1018,10 @@ impl FlatJitPayload {
                     .decode_args_to_values(&self.desc.arg_shapes)
                     .expect("verified FlatEnvelope values");
                 if vals.len() == 1 {
-                    return DirectArgs::One(vals.pop().unwrap());
+                    DirectArgs::One(vals.pop().unwrap())
+                } else {
+                    DirectArgs::Many(vals)
                 }
-                return DirectArgs::Many(vals);
             }
             FlatKind::Slots => {
                 if let [shape] = self.desc.arg_shapes.as_slice() {

@@ -1548,6 +1548,60 @@ impl<'a> AsyncTryDesugar<'a> {
                         else_body,
                     }]);
                 }
+                if let Expr::Case { scrutinee, arms } = bare(value) {
+                    if has_await(value) {
+                        let mut expanded = Vec::new();
+                        if name == "_" {
+                            expanded.push(Statement::Match {
+                                scrutinee: (**scrutinee).clone(),
+                                arms: arms.clone(),
+                            });
+                        } else {
+                            let cty = ty
+                                .clone()
+                                .or_else(|| self.hints.ty(value, None))
+                                .ok_or_else(|| Error(format!("cannot infer async case local `{name}` type")))?;
+                            let cslot = self.fresh("cslot");
+                            let vec_ty = Type { name: "Vec".into(), arguments: vec![cty.clone()] };
+                            self.hints.locals.insert(cslot.clone(), vec_ty.clone());
+                            expanded.push(Statement::Let {
+                                name: cslot.clone(),
+                                ty: Some(vec_ty),
+                                value: Expr::Call {
+                                    callee: Box::new(Expr::Variable("vec_new".into())),
+                                    arguments: Vec::new(),
+                                },
+                            });
+                            let mut match_st = vec![Statement::Match {
+                                scrutinee: (**scrutinee).clone(),
+                                arms: arms.clone(),
+                            }];
+                            self.assign_tail_to_slot(&mut match_st, &cslot);
+                            expanded.extend(match_st);
+                            expanded.push(Statement::Let {
+                                name: name.clone(),
+                                ty: Some(cty),
+                                value: Expr::Index {
+                                    base: Box::new(Expr::Variable(cslot)),
+                                    index: Box::new(Expr::UnsignedInteger(0)),
+                                },
+                            });
+                        }
+                        expanded.extend_from_slice(rest);
+                        return self.guard_sync_stmts(&expanded, sink);
+                    }
+                }
+                if inputs::needs_expression(value) {
+                    let (mut expanded, next_val) =
+                        inputs::hoist_expr_for_try(&self.hints, value, ty.as_ref(), &mut self.ordinal)?;
+                    expanded.push(Statement::Let {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        value: next_val,
+                    });
+                    expanded.extend_from_slice(rest);
+                    return self.guard_sync_stmts(&expanded, sink);
+                }
                 if let Some(t) = ty.clone().or_else(|| self.hints.ty(value, None)) {
                     self.hints.locals.insert(name.clone(), t);
                 }
@@ -1592,6 +1646,23 @@ impl<'a> AsyncTryDesugar<'a> {
                         else_body,
                     }]);
                 }
+                if let Expr::Case { scrutinee, arms } = bare(value) {
+                    if has_await(value) {
+                        let mut expanded = vec![Statement::Match {
+                            scrutinee: (**scrutinee).clone(),
+                            arms: arms.clone(),
+                        }];
+                        expanded.extend_from_slice(rest);
+                        return self.guard_sync_stmts(&expanded, sink);
+                    }
+                }
+                if inputs::needs_expression(value) {
+                    let (mut expanded, next_val) =
+                        inputs::hoist_expr_for_try(&self.hints, value, None, &mut self.ordinal)?;
+                    expanded.push(Statement::Expr(next_val));
+                    expanded.extend_from_slice(rest);
+                    return self.guard_sync_stmts(&expanded, sink);
+                }
                 head_out.push(stmts[0].clone());
                 can_continue_faulted = false;
             }
@@ -1626,17 +1697,43 @@ impl<'a> AsyncTryDesugar<'a> {
             }
             Statement::While { condition, body } => {
                 let saved = self.hints.locals.clone();
-                let wb = self.guard_sync_stmts(body, sink)?;
-                self.hints.locals = saved;
-                let guarded_cond = Expr::Binary {
-                    operator: "&&".into(),
-                    left: Box::new(not_faulted()),
-                    right: Box::new(condition.clone()),
-                };
-                head_out.push(Statement::While {
-                    condition: guarded_cond,
-                    body: wb,
-                });
+                if has_await(condition) {
+                    let cname = self.fresh("wcond");
+                    let mut loop_body = vec![
+                        Statement::Let {
+                            name: cname.clone(),
+                            ty: Some(hints::plain("bool")),
+                            value: condition.clone(),
+                        },
+                        Statement::If {
+                            condition: Expr::Unary {
+                                operator: "!".into(),
+                                operand: Box::new(Expr::Variable(cname)),
+                            },
+                            then_body: vec![Statement::Break],
+                            else_body: Vec::new(),
+                        },
+                    ];
+                    loop_body.extend_from_slice(body);
+                    let wb = self.guard_sync_stmts(&loop_body, sink)?;
+                    self.hints.locals = saved;
+                    head_out.push(Statement::While {
+                        condition: not_faulted(),
+                        body: wb,
+                    });
+                } else {
+                    let wb = self.guard_sync_stmts(body, sink)?;
+                    self.hints.locals = saved;
+                    let guarded_cond = Expr::Binary {
+                        operator: "&&".into(),
+                        left: Box::new(not_faulted()),
+                        right: Box::new(condition.clone()),
+                    };
+                    head_out.push(Statement::While {
+                        condition: guarded_cond,
+                        body: wb,
+                    });
+                }
             }
             Statement::For { name, iterable, body } => {
                 if !is_infallible_sync_expr(iterable) {
@@ -1872,19 +1969,32 @@ impl<'a> AsyncTryDesugar<'a> {
         }
     }
 
-    fn assign_tail_to_slot(stmts: &mut [Statement], slot_var: &str) {
+    fn assign_tail_to_slot(&mut self, stmts: &mut Vec<Statement>, slot_var: &str) {
+        let slot_elem_ty = self
+            .hints
+            .locals
+            .get(slot_var)
+            .and_then(|t| t.arguments.first())
+            .cloned();
+        if let Some(Statement::Expr(Expr::Case { scrutinee, arms })) = stmts.last().cloned() {
+            *stmts.last_mut().unwrap() = Statement::Match {
+                scrutinee: *scrutinee,
+                arms,
+            };
+        }
+        let mut push_after: Option<Statement> = None;
         if let Some(last) = stmts.last_mut() {
             match last {
-                Statement::Expr(Expr::Case { arms, .. }) | Statement::Match { arms, .. } => {
+                Statement::Match { arms, .. } => {
                     for arm in arms {
-                        Self::assign_tail_to_slot(&mut arm.body, slot_var);
+                        self.assign_tail_to_slot(&mut arm.body, slot_var);
                     }
                 }
                 Statement::If { then_body, else_body, .. } => {
-                    Self::assign_tail_to_slot(then_body, slot_var);
-                    Self::assign_tail_to_slot(else_body, slot_var);
+                    self.assign_tail_to_slot(then_body, slot_var);
+                    self.assign_tail_to_slot(else_body, slot_var);
                 }
-                Statement::Block(b) => Self::assign_tail_to_slot(b, slot_var),
+                Statement::Block(b) => self.assign_tail_to_slot(b, slot_var),
                 Statement::Expr(e) => {
                     let is_div = matches!(
                         bare(e),
@@ -1892,14 +2002,34 @@ impl<'a> AsyncTryDesugar<'a> {
                     );
                     if !is_div {
                         let val = e.clone();
-                        *last = Statement::Expr(Expr::Call {
-                            callee: Box::new(Expr::Variable("vec_push".into())),
-                            arguments: vec![Expr::Variable(slot_var.into()), val],
-                        });
+                        if has_await(&val) {
+                            let tmp = self.fresh("tslot");
+                            let vty = slot_elem_ty.or_else(|| self.hints.ty(&val, None));
+                            if let Some(ref t) = vty {
+                                self.hints.locals.insert(tmp.clone(), t.clone());
+                            }
+                            *last = Statement::Let {
+                                name: tmp.clone(),
+                                ty: vty,
+                                value: val,
+                            };
+                            push_after = Some(Statement::Expr(Expr::Call {
+                                callee: Box::new(Expr::Variable("vec_push".into())),
+                                arguments: vec![Expr::Variable(slot_var.into()), Expr::Variable(tmp)],
+                            }));
+                        } else {
+                            *last = Statement::Expr(Expr::Call {
+                                callee: Box::new(Expr::Variable("vec_push".into())),
+                                arguments: vec![Expr::Variable(slot_var.into()), val],
+                            });
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(st) = push_after {
+            stmts.push(st);
         }
     }
 
@@ -2029,7 +2159,7 @@ impl<'a> AsyncTryDesugar<'a> {
             self.try_depth -= usize::from(has_after);
             self.hints.locals = saved_locals;
             if let Some(sv) = slot_var {
-                Self::assign_tail_to_slot(&mut body_stmts, sv);
+                self.assign_tail_to_slot(&mut body_stmts, sv);
             }
             if has_after {
                 if sync_after {
@@ -2139,14 +2269,14 @@ impl<'a> AsyncTryDesugar<'a> {
                     value: Expr::Call { callee: Box::new(Expr::Variable("vec_new".into())), arguments: Vec::new() },
                 });
                 self.hints.locals.insert(sv.clone(), vec_ty);
-                Self::assign_tail_to_slot(&mut body_stmts, &sv);
+                self.assign_tail_to_slot(&mut body_stmts, &sv);
                 Some((sv, bt))
             } else {
                 None
             }
         } else {
             if let Some(sv) = slot_var {
-                Self::assign_tail_to_slot(&mut body_stmts, sv);
+                self.assign_tail_to_slot(&mut body_stmts, sv);
             }
             None
         };
@@ -2195,7 +2325,7 @@ impl<'a> AsyncTryDesugar<'a> {
             c_stmts.extend(pre);
             let mut c_tail = vec![Statement::Expr(rw_catch)];
             if let Some(sv) = slot_var {
-                Self::assign_tail_to_slot(&mut c_tail, sv);
+                self.assign_tail_to_slot(&mut c_tail, sv);
             } else if let Some(Statement::Expr(Expr::Case { scrutinee, arms })) = c_tail.first() {
                 c_tail = vec![Statement::Match { scrutinee: (**scrutinee).clone(), arms: arms.clone() }];
             }
@@ -2253,7 +2383,7 @@ impl<'a> AsyncTryDesugar<'a> {
             inner.extend(pre);
             let mut of_tail = vec![Statement::Expr(rw_of)];
             if let Some(sv) = slot_var {
-                Self::assign_tail_to_slot(&mut of_tail, sv);
+                self.assign_tail_to_slot(&mut of_tail, sv);
             } else if let Some(Statement::Expr(Expr::Case { scrutinee, arms })) = of_tail.first() {
                 of_tail = vec![Statement::Match { scrutinee: (**scrutinee).clone(), arms: arms.clone() }];
             }
@@ -2311,7 +2441,7 @@ impl<'a> AsyncTryDesugar<'a> {
                 Statement::Expr(Expr::Try(t)) if try_needs_async_desugar(t) => {
                     out.extend(self.desugar_try_stmt(t, None)?);
                 }
-                Statement::Let { name, ty: None, value: Expr::Try(t) }
+                Statement::Let { name, ty: _, value: Expr::Try(t) }
                     if name == "_" && try_needs_async_desugar(t) =>
                 {
                     out.extend(self.desugar_try_stmt(t, None)?);

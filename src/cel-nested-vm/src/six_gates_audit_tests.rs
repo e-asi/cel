@@ -297,8 +297,10 @@ main(): u64 -> return kernel().
         "slice[1..13] must be unaligned for u32"
     );
     let aligned_copy: Vec<u32> = unaligned
-        .chunks_exact(4)
-        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_ne_bytes(c))
         .collect();
     assert_eq!(aligned_copy, vec![0x1122_3344, 0x5566_7788, 0x99AA_BBCC]);
 }
@@ -492,7 +494,7 @@ fn gate5_1mb_bulk_blit_bplus_tree_lcp_and_linear_scaling_slope() {
         )
         .unwrap()
     );
-    let _ = value_wire::validate_deferred_value(&shape_vec_u8, &val_1mb)
+    value_wire::validate_deferred_value(&shape_vec_u8, &val_1mb)
         .expect("validate_deferred_value on 1 MB Vec<u8>");
 
     let ord = cel_table::ordered_set::OrderedSetTable::new(16_384, 16 * 1024 * 1024);

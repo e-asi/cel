@@ -331,8 +331,7 @@ impl BufferPool {
                 init_watermark: watermark,
             };
         }
-        let mut bytes = Vec::with_capacity(len);
-        bytes.resize(len, 0);
+        let bytes = vec![0; len];
         PooledBuffer {
             owner: Arc::clone(self),
             data: Some(bytes),

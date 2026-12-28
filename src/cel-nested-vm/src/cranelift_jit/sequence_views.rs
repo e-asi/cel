@@ -17,6 +17,9 @@ pub(super) fn index_views(f: &Function, functions: &HashMap<&str, &Function>) ->
             }
             _ => {}
         }
+        if let Some(ft) = block.fault_target {
+            incoming[ft.0].push(b);
+        }
         for op in &block.operations {
             if let Op::Phi { dest, sources } = op {
                 let mut other = sources.iter().map(|(_, r)| *r).filter(|r| r != dest);

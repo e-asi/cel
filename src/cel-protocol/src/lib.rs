@@ -313,12 +313,12 @@ pub fn unmask_ws_payload_in_place(payload: &mut [u8], mask: [u8; 4]) {
     let mask64 = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let mut chunks = payload.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes(chunk.try_into().unwrap()) ^ mask64;
-        chunk.copy_from_slice(&word.to_ne_bytes());
+    let (chunks, rem) = payload.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk) ^ mask64;
+        *chunk = word.to_ne_bytes();
     }
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in rem.iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }
@@ -347,11 +347,13 @@ pub struct WsFrameView<'a> {
     pub payload: &'a [u8],
 }
 
+type ParsedWsHeader = (bool, WsOpcode, bool, [u8; 4], usize, usize);
+
 fn parse_ws_header(
     input: &[u8],
     expect_mask: bool,
     max_payload: usize,
-) -> Result<Option<(bool, WsOpcode, bool, [u8; 4], usize, usize)>, Error> {
+) -> Result<Option<ParsedWsHeader>, Error> {
     if input.len() < 2 {
         return Ok(None);
     }

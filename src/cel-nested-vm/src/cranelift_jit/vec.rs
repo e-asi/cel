@@ -4,6 +4,7 @@
 //! - 8B-word element slots in `VecStorage::Owned(ArenaVec<u64>)` / `VecStorage::Shared`, or
 //! - `1/2/4 B` packed scalar elements (`Vec<u8..f32>`, P0-2 `PackedScalar`) in 8B-aligned
 //!   `VecStorage::PackedOwned` / `VecStorage::PackedShared`.
+//!
 //! All buffers are dropped automatically when `JitContext` drops, enforcing
 //! `sequence_capacity` and `max_memory_bytes` strictly by `elem_byte_stride`.
 
@@ -443,11 +444,11 @@ pub(crate) fn import_packed_from_external_bytes(
     signed: bool,
     max_len: usize,
 ) -> Option<(bool, u64)> {
-    if !matches!(stride, 1 | 2 | 4) || bytes.len() % (stride as usize) != 0 {
+    if !matches!(stride, 1 | 2 | 4) || !bytes.len().is_multiple_of(stride as usize) {
         ctx.fault = FAULT_INVALID_VALUE;
         return None;
     }
-    let was_aligned = (bytes.as_ptr() as usize) % (stride as usize) == 0;
+    let was_aligned = (bytes.as_ptr() as usize).is_multiple_of(stride as usize);
     let elem_len = bytes.len() / (stride as usize);
     if elem_len > max_len.min(u32::MAX as usize) {
         ctx.fault = FAULT_INVALID_VALUE;
@@ -1178,10 +1179,11 @@ pub(super) extern "C" fn jit_vec_new_splat(
                 }
             }
         }
-        if elem_shape_id != u32::MAX && count > 1 {
-            if !super::deep_clone_slice_by_id(ctx, elem_shape_id, &mut data[slots..], slots) {
-                return 0;
-            }
+        if elem_shape_id != u32::MAX
+            && count > 1
+            && !super::deep_clone_slice_by_id(ctx, elem_shape_id, &mut data[slots..], slots)
+        {
+            return 0;
         }
     }
     push_vec(
@@ -1244,10 +1246,12 @@ pub(super) extern "C" fn jit_vec_from_inline_tmp(
         return 0;
     };
     data.extend_from_slice(saved.as_slice());
-    if moved == 0 && shape_id != u32::MAX && !data.is_empty() {
-        if !super::deep_clone_slice_by_id(ctx, shape_id, &mut data, slots) {
-            return 0;
-        }
+    if moved == 0
+        && shape_id != u32::MAX
+        && !data.is_empty()
+        && !super::deep_clone_slice_by_id(ctx, shape_id, &mut data, slots)
+    {
+        return 0;
     }
     push_vec(
         ctx,
@@ -3748,12 +3752,12 @@ pub(super) fn recycle_vecs(
     if spare.is_none() {
         for v in vecs.drain(..) {
             match v.data {
-                VecStorage::Owned(mut d) | VecStorage::PackedOwned { buf: mut d, .. } => {
-                    if d.capacity() > 0 && d.capacity() <= 256 {
-                        d.clear();
-                        spare = Some(d);
-                        break;
-                    }
+                VecStorage::Owned(mut d) | VecStorage::PackedOwned { buf: mut d, .. }
+                    if d.capacity() > 0 && d.capacity() <= 256 =>
+                {
+                    d.clear();
+                    spare = Some(d);
+                    break;
                 }
                 _ => {}
             }

@@ -227,11 +227,14 @@ impl Schedule {
         let mut costs = vec![0; seen.len()];
         for &i in order.iter().rev() {
             let tail = |j: usize| if fixed && !headers[j] { costs[j] } else { 0 };
-            let rest = match f.blocks[i].exit {
+            let mut rest = match f.blocks[i].exit {
                 Some(Exit::Jump(t)) => tail(t.0),
                 Some(Exit::Branch { yes, no, .. }) => tail(yes.0).max(tail(no.0)),
                 _ => 0,
             };
+            if let Some(ft) = f.blocks[i].fault_target {
+                rest = rest.max(tail(ft.0));
+            }
             costs[i] = block_cost(&f.blocks[i].operations) + rest;
         }
         for (i, cost) in costs.iter_mut().enumerate() {

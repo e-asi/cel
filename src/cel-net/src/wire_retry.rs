@@ -50,7 +50,6 @@ pub struct WireRetryDriver{
 impl WireRetryDriver{
  /// Own one fixed retry worker per ingress, NOT per connection. When no
  /// session needs a retry it sleeps indefinitely until notify().
-
  pub fn start_sharded(
   ingress:Arc<ShardedWireIngress>,retry_interval:Duration
  )->Result<Self,&'static str>{

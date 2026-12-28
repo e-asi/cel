@@ -603,3 +603,148 @@ main(): Result<u64, String> ->
     assert_eq!(out.error, None, "{out:?}");
     assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::U64(31)))));
 }
+
+#[test]
+fn gate8_c1m_cow_clone_elision_and_async_tail_compound_await_fault_guards() {
+    // Regression gate for:
+    // 1. C1M `proc_stackless` (`lower::find_elided_clones` with `fault_target`) preserving explicit
+    //    read-only `clone(m)` / `clone(v)` / `clone(b)` snapshots across direct in-place mutation of
+    //    the source containers inside `try` before a fault, with `(0, 0)` C1M fallbacks.
+    // 2. `celc-async-mir` `desugar_try_stmt` / `guard_sync_stmts` guarding tail `await`, `_ = try ...`,
+    //    compound `10 + await callee(...)`, `case` arm `await`, fallible `while` conditions, and
+    //    single-execution `after` on early `return` across async `TablePoint` & timer boundaries.
+    let out = run_c1m(
+        "gate8_c1m_cow_and_async_await_try",
+        r#"
+module main.
+import std.maps.
+import std.process_dict.
+export_all.
+
+fill_bin(b: Binary, byte_val: u64, n: u64): Binary ->
+    case n == 0 of
+        true -> b;
+        false ->
+            binary_push(b, byte_val),
+            fill_bin(b, byte_val, n - 1)
+    end.
+
+c1m_snapshot_worker(parent: Pid, zero: i64): bool ->
+    m = #{"hp" => 500},
+    m_snap = clone(m),
+    v = vec_from([10, 20, 30]),
+    v_snap = clone(v),
+    b = fill_bin(binary_new(), 65, 16),
+    b_snap = clone(b),
+    sub = binary_slice(b_snap, 0, 4),
+    ok: bool = try
+        map_put(m, "hp", 0),
+        vec_push(v, 999),
+        v[0] = -1,
+        b = fill_bin(b, 90, 256),
+        _ = len(b),
+        _ = 100 / zero,
+        false
+    catch
+        'error':'badarith' ->
+            hp_ok = case maps:get(m_snap, "hp") of
+                Some(h) -> h == 500;
+                None -> false
+            end,
+            hp_ok andalso len(v_snap) == 3 andalso v_snap[0] == 10
+                andalso len(b_snap) == 16 andalso sub[0] == 65
+    after
+        assert(len(v_snap) == 3 andalso sub[0] == 65)
+    end,
+    parent ! ok,
+    true.
+
+async_sleep_boom(zero: i64): i64 ->
+    timer:sleep(1),
+    100 / zero.
+
+async_cond_boom(zero: i64): bool ->
+    timer:sleep(1),
+    (100 / zero) > 0.
+
+async_ret_faulting_after(one: i64, zero: i64): i64 ->
+    try
+        _ = 100 / one,
+        return 42
+    after
+        prev = case process_dict:get(<<"after_cnt">>) of
+            Ok(Some(b)) -> len(b);
+            _ -> 0
+        end,
+        next_b = case prev == 0 of
+            true -> <<"A">>;
+            false -> <<"AA">>
+        end,
+        _ = process_dict:put(<<"after_cnt">>, next_b),
+        _ = 100 / zero
+    end.
+
+main(): Result<bool, String> ->
+    me = self(),
+    zero: i64 = 0,
+    _w = spawn(fn[me: Pid, zero: i64]() -> _ = c1m_snapshot_worker(me, zero) end),
+    snap_ok: bool = receive ok: bool -> ok after 3000 -> false end,
+    assert(snap_ok),
+
+    a = try
+        async_sleep_boom(zero)
+    catch
+        'error':'badarith' -> 71
+    end,
+    assert(a == 71),
+
+    b = try
+        10 + async_sleep_boom(zero)
+    catch
+        'error':'badarith' -> 72
+    end,
+    assert(b == 72),
+
+    c = try
+        acc: i64 = 0,
+        while async_cond_boom(zero) {
+            acc = acc + 1
+        },
+        acc
+    catch
+        'error':'badarith' -> 73
+    end,
+    assert(c == 73),
+
+    d = try
+        case zero == 0 of
+            true -> async_sleep_boom(zero);
+            false -> 0
+        end
+    catch
+        'error':'badarith' -> 74
+    end,
+    assert(d == 74),
+
+    _ = try
+        async_ret_faulting_after(1, zero)
+    catch
+        'error':'badarith' -> -1
+    end,
+    after_runs: u64 = case process_dict:get(<<"after_cnt">>) of
+        Ok(Some(b)) -> len(b);
+        _ -> 999
+    end,
+    assert(after_runs == 1),
+    Ok(true).
+"#,
+        2,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::Bool(true)))));
+    assert_eq!(
+        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+        (0, 0),
+        "Gate 8 C1M processes must run with (0, 0) fallbacks"
+    );
+}

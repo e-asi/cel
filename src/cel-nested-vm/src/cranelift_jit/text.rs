@@ -570,10 +570,9 @@ impl TextArena {
 
         let mut next: Vec<CowText> = (0..new_len).map(|_| CowText::Empty).collect();
         let old_len = self.len_cached;
-        for old_idx in 0..old_len {
+        for (old_idx, &dst) in remap.iter().enumerate().take(old_len) {
             let (c, off) = Self::locate(old_idx);
             let slot = std::mem::replace(&mut self.chunks[c][off], CowText::Empty);
-            let dst = remap[old_idx];
             if dst != u32::MAX {
                 next[dst as usize] = slot;
             }
@@ -754,7 +753,6 @@ pub(super) fn export_shared_arc(ctx: &mut JitContext<'_>, handle: u64) -> Option
 /// - `<= 23` bytes -> `CowText::Inline` (0 heap allocations)
 /// - `> 23` bytes from `CONST_TEXT_TAG` (with `const_text_arcs`) or `TextArena` `Owned`/`Shared`
 ///   -> `CowText::Shared { arc, start, end }` ($O(1)$ `Arc::clone`, 0 byte copies!).
-
 pub(super) fn push_host_str_checked(ctx: &mut JitContext<'_>, s: &str) -> u64 {
     ctx.sync_text_fast();
     if s.len() <= INLINE_TEXT_CAP {
@@ -762,7 +760,7 @@ pub(super) fn push_host_str_checked(ctx: &mut JitContext<'_>, s: &str) -> u64 {
         if !check_mem(ctx, std::mem::size_of::<CowText>()) {
             return 0;
         }
-        return ctx.texts.push_cow(inline) as u64;
+        return ctx.texts.push_cow(inline);
     }
     if !precheck_mem(ctx, s.len()) {
         return 0;

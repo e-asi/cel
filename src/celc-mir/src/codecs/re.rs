@@ -390,12 +390,14 @@ pub fn split(subject: &str, pattern: &str) -> Result<Value> {
     })
 }
 
+pub type RawCaptures = Option<Vec<Option<(u64, u64)>>>;
+
 pub fn captures_raw_id(
     subject: &str,
     cache_id: u64,
     pattern: &str,
     offset: u64,
-) -> Result<Option<Vec<Option<(u64, u64)>>>> {
+) -> Result<RawCaptures> {
     let offset = usize::try_from(offset)
         .ok()
         .filter(|i| subject.is_char_boundary(*i))

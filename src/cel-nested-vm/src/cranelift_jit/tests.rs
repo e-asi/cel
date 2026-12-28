@@ -5057,8 +5057,10 @@ fn wave5d_inline_array_64b_packed_scalar_p0_2_and_stride_vec_swap() {
             return v[0] + v[1023]
         .
     "#);
-    let mut tight_opts = Options::default();
-    tight_opts.max_memory_bytes = 5120;
+    let tight_opts = Options {
+        max_memory_bytes: 5120,
+        ..Options::default()
+    };
     let out_density = density_prog
         .run_with_engine("fill_u16_1024", &[], tight_opts, Engine::CraneliftJit);
     assert_eq!(out_density.error, None, "1024 x u16 (2048B packed) must fit inside 5120B cap");

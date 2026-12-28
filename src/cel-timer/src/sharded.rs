@@ -519,7 +519,7 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
             let mut drain_it = fired.drain(..);
             loop {
                 let res = catch_unwind(AssertUnwindSafe(|| {
-                    while let Some(entry) = drain_it.next() {
+                    for entry in drain_it.by_ref() {
                         if shared.stopping.load(Ordering::Acquire) {
                             if let TimerEntry::Action(action) = entry {
                                 discard_untrusted(action);

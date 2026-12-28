@@ -306,7 +306,7 @@ fn skip_json_value(bytes:&[u8],mut i:usize)->Option<usize>{
  }
 }
 
-pub fn json_at_raw<'a>(raw:&'a str,target:usize)->Option<&'a str>{
+pub fn json_at_raw(raw:&str,target:usize)->Option<&str>{
  let bytes=raw.as_bytes();
  let mut i=0usize;
  while i<bytes.len()&&matches!(bytes[i],b' '|b'\n'|b'\r'|b'\t'){i+=1;}
@@ -786,7 +786,7 @@ pub fn re_split_ranges(subject: &str, pattern: &str) -> Result<Vec<(usize, usize
     re::split_ranges(subject, pattern)
 }
 
-pub fn re_captures_raw_id(subject: &str, cache_id: u64, pattern: &str, offset: u64) -> Result<Option<Vec<Option<(u64, u64)>>>> {
+pub fn re_captures_raw_id(subject: &str, cache_id: u64, pattern: &str, offset: u64) -> Result<re::RawCaptures> {
     re::captures_raw_id(subject, cache_id, pattern, offset)
 }
 
@@ -871,7 +871,7 @@ pub fn pack_word(word: u64, little: bool) -> Result<[u8; 8]> {
 }
 
 pub fn read_signed_bytes(b: &[u8], offset: u64, bits: u64, little: bool) -> Option<i64> {
- if !(8..=64).contains(&bits) || bits % 8 != 0 { return None; }
+ if !(8..=64).contains(&bits) || !bits.is_multiple_of(8) { return None; }
  let nbytes = (bits / 8) as usize;
  let s = usize::try_from(offset).ok().and_then(|off| b.get(off..)).and_then(|r| r.get(..nbytes))?;
  let mut acc = 0u64;

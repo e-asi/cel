@@ -844,11 +844,11 @@ fn can_elide_readonly_borrow(
                     Op::Call { dest: d, name, args }
                         if !is_copy_reg(*d)
                             && is_readonly_builtin_callee(name)
-                            && !is_fresh_owned_readonly_builtin(name) =>
+                            && !is_fresh_owned_readonly_builtin(name)
+                            && args.iter().copied().any(in_ra)
+                            && root_aliases.insert(*d) =>
                     {
-                        if args.iter().copied().any(in_ra) && root_aliases.insert(*d) {
-                            alias_added = true;
-                        }
+                        alias_added = true;
                     }
                     _ => {}
                 }
@@ -904,11 +904,10 @@ fn can_elide_readonly_borrow(
         };
         let end_idx = limit_inclusive.min(blk.operations.len().saturating_sub(1));
         if start_op <= end_idx && !blk.operations.is_empty() {
-            for idx in start_op..=end_idx {
+            for (idx, op_j) in blk.operations.iter().enumerate().take(end_idx + 1).skip(start_op) {
                 if removed_ops.contains(&(b_i, idx)) {
                     continue;
                 }
-                let op_j = &blk.operations[idx];
                 if nested::defined_register_iter(op_j).any(|d| d == source || d == root_src) {
                     return Err(());
                 }

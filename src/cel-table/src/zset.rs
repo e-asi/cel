@@ -712,10 +712,12 @@ pub type ZSetEntry = (Arc<[u8]>, f64);
 
 const ZSET_SCORE_SHARDS: usize = 64;
 
+type ScoreShard = CachePadded<RwLock<HashTable<(SmallBytes, f64)>>>;
+
 pub struct ZSetTable {
     inner: RwLock<ZSetInner>,
     score_hasher: FastBuildHasher,
-    score_shards: Box<[CachePadded<RwLock<HashTable<(SmallBytes, f64)>>>]>,
+    score_shards: Box<[ScoreShard]>,
     max_entries: usize,
     max_bytes: usize,
     used_bytes: CachePadded<AtomicUsize>,
@@ -760,12 +762,11 @@ impl Drop for ZSetTable {
 
 impl ZSetTable {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        let mut inner = {
+        let inner = {
             let mut pool = zset_inner_pool().lock().unwrap_or_else(|e| e.into_inner());
             pool.pop().unwrap_or_else(ZSetInner::new)
         };
         let score_hasher = inner.hasher;
-        inner.hasher = score_hasher;
         let score_shards = (0..ZSET_SCORE_SHARDS)
             .map(|_| CachePadded(RwLock::new(HashTable::new())))
             .collect::<Vec<_>>()

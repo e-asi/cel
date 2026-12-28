@@ -223,20 +223,7 @@ pub(in crate::cranelift_jit) fn try_encode_uct_arena(
             }
             7 => {
                 let b_idx = w0 as usize;
-                let b: &[u8] = if ctx.bins_len_dirty
-                    && b_idx < ctx.binary_caps.len()
-                    && ctx.binary_caps[b_idx] != 0
-                    && b_idx < ctx.binary_headers.len()
-                {
-                    let hdr = ctx.binary_headers[b_idx];
-                    if hdr.ptr.is_null() {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(hdr.ptr, hdr.len as usize) }
-                    }
-                } else {
-                    binary::binary_slice(ctx, b_idx).ok_or(EncAbort::Fallback)?
-                };
+                let b: &[u8] = binary::binary_slice(ctx, b_idx).ok_or(EncAbort::Fallback)?;
                 let plen = u32::try_from(b.len()).map_err(|_| EncAbort::CodecErr("Term content too large"))?;
                 if out.len().saturating_add(4 + b.len()) > max_bytes {
                     return Err(EncAbort::CodecErr("encoded Term exceeds codec byte limit"));

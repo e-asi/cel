@@ -159,8 +159,10 @@ fn is_index_arg_builtin(name: &str, arg_idx: usize) -> bool {
     )
 }
 
+type FnSigEntry = (Vec<Type>, Option<Type>, HashSet<String>);
+
 struct Env {
-    functions: HashMap<String, (Vec<Type>, Option<Type>, HashSet<String>)>,
+    functions: HashMap<String, FnSigEntry>,
     structs: HashMap<String, Vec<Parameter>>,
     enums: HashMap<String, Vec<(String, Option<Type>)>>,
 }

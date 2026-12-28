@@ -3533,6 +3533,9 @@ fn can_cache_inline_frames(
         visited.fill(false);
         stack.clear();
         let push_succs = |b: usize, stack: &mut Vec<usize>| {
+            if let Some(ft) = func.blocks[b].fault_target {
+                stack.push(ft.0);
+            }
             match func.blocks[b].exit {
                 Some(Exit::Jump(t)) => stack.push(t.0),
                 Some(Exit::Branch { yes, no, .. }) => {
@@ -5145,6 +5148,9 @@ fn find_local_scratch_vec(
         return None;
     }
     for block in &func.blocks {
+        if block.fault_target.is_some_and(|ft| ft.0 == 0) {
+            return None;
+        }
         match block.exit {
             Some(Exit::Jump(t)) if t.0 == 0 => return None,
             Some(Exit::Branch { yes, no, .. }) if yes.0 == 0 || no.0 == 0 => return None,
@@ -5261,6 +5267,9 @@ fn find_local_scratch_vec(
 fn block_in_cycle(func: &Function, start: usize) -> bool {
     let mut visited = vec![false; func.blocks.len()];
     let mut stack = Vec::new();
+    if let Some(ft) = func.blocks[start].fault_target {
+        stack.push(ft.0);
+    }
     match &func.blocks[start].exit {
         Some(Exit::Jump(t)) => stack.push(t.0),
         Some(Exit::Branch { yes, no, .. }) => { stack.push(yes.0); stack.push(no.0); }
@@ -5274,6 +5283,9 @@ fn block_in_cycle(func: &Function, start: usize) -> bool {
             continue;
         }
         visited[b] = true;
+        if let Some(ft) = func.blocks[b].fault_target {
+            stack.push(ft.0);
+        }
         match &func.blocks[b].exit {
             Some(Exit::Jump(t)) => stack.push(t.0),
             Some(Exit::Branch { yes, no, .. }) => { stack.push(yes.0); stack.push(no.0); }
@@ -5718,6 +5730,11 @@ pub(super) fn find_elided_clones(
                 }
             }
             _ => {}
+        }
+        if let Some(ft) = block.fault_target {
+            if !succs[bi].contains(&ft.0) {
+                succs[bi].push(ft.0);
+            }
         }
     }
 
@@ -6904,11 +6921,10 @@ fn loop_qualifies_for_arena8_rewind(
                     | Op::MapGet { dest, source, .. }
                     | Op::Slice { dest, source, .. }
                         if !is_pure_scalar_loop_shape(&func.kinds[dest.0])
-                            && outer_derived.contains(source) =>
+                            && outer_derived.contains(source)
+                            && outer_derived.insert(*dest) =>
                     {
-                        if outer_derived.insert(*dest) {
-                            changed = true;
-                        }
+                        changed = true;
                     }
                     _ => {}
                 }
@@ -8030,6 +8046,11 @@ fn find_ephemeral_packed_binaries(
                 }
             }
             _ => {}
+        }
+        if let Some(ft) = blk.fault_target {
+            if ft.0 < nb && !preds[ft.0].contains(&bi) {
+                preds[ft.0].push(bi);
+            }
         }
     }
     let strictly_dominates = |dom_b: usize, target_b: usize| -> bool {
@@ -10953,10 +10974,8 @@ pub(super) fn compile_function(
                         VecUpdateElemKind::U64
                     } else if **inner == ValueShape::Float(celc_mir::sum_layout::FloatKind::F64) {
                         VecUpdateElemKind::F64
-                    } else if let Some(ar) = flat_u64_struct_arity(inner) {
-                        VecUpdateElemKind::FlatU64Struct(ar as u8)
                     } else {
-                        return None;
+                        VecUpdateElemKind::FlatU64Struct(flat_u64_struct_arity(inner)? as u8)
                     };
                     vec_phi_idx = Some(pi);
                     elem_kind = Some(ek);
@@ -12172,14 +12191,13 @@ pub(super) fn compile_function(
             Op::Call { dest, name, .. } => {
                 if ephemeral_pack_u64.contains_key(&dest.0)
                     || ephemeral_blobs.contains_key(&dest.0)
+                    || matches!(
+                        super::codecs::operation(name),
+                        Some(super::codecs::Codec::Value(
+                            celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64
+                        ))
+                    )
                 {
-                    false
-                } else if matches!(
-                    super::codecs::operation(name),
-                    Some(super::codecs::Codec::Value(
-                        celc_parser::value_builtins::ValueBuiltin::BinaryUnpackU64
-                    ))
-                ) {
                     false
                 } else if let Some(dop) = super::host_call::direct_table_op(name) {
                     use super::host_call::DirectTableOp;
@@ -12495,6 +12513,7 @@ pub(super) fn compile_function(
                     }
                 }
                 let mut tree_terms: Vec<[Option<ClifVal>; 4]> = vec![[None; 4]; plan.tree_reductions.len()];
+                #[allow(clippy::needless_range_loop)]
                 for iter_idx in 0..4usize {
                     for step in &plan.steps {
                         match step {
@@ -13346,7 +13365,11 @@ pub(super) fn compile_function(
             builder.append_block_param(fb, types::I8);
             fb
         });
-        let op_fault_block = local_fb.unwrap_or(fault_block);
+        let block_op_fault_block = local_fb.unwrap_or(fault_block);
+        let required_on_fault = mir_block
+            .fault_target
+            .map_or(0usize, |ft| min_fault_edge_ready_op(func, b_idx, ft.0));
+        let op_fault_block = block_op_fault_block;
         struct PendingBinary {
             reg: Reg,
             base: Option<ClifVal>,
@@ -13370,20 +13393,21 @@ pub(super) fn compile_function(
         let flush_pending_binary = |builder: &mut FunctionBuilder,
                                      helpers: &mut RuntimeHelperRefs<'_>,
                                      pending: &mut Option<PendingBinary>,
-                                     regs: &mut [Vec<ClifVal>]| {
+                                     regs: &mut [Vec<ClifVal>],
+                                     cur_fb: Block| {
             let Some(pb) = pending.take() else { return; };
             let out_h = match (pb.base, pb.bytes.len()) {
                 (None, 0) => {
                     let call = helpers.call_binary_new(builder, &[ctx_ptr]);
                     let h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(builder, ctx_ptr, op_fault_block);
+                    super::ops::check_ctx_fault(builder, ctx_ptr, cur_fb);
                     h
                 }
                 (None, _) => {
                     let (packed, len_and_bad) = pack_pending_bytes(builder, &pb.bytes);
                     let call = helpers.call_binary_from_u64(builder, &[ctx_ptr, packed, len_and_bad]);
                     let h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(builder, ctx_ptr, op_fault_block);
+                    super::ops::check_ctx_fault(builder, ctx_ptr, cur_fb);
                     h
                 }
                 (Some(h), k) => {
@@ -13430,7 +13454,7 @@ pub(super) fn compile_function(
                     builder.switch_to_block(slow_blk);
                     let call = helpers.call_binary_push_u64(builder, &[ctx_ptr, h, packed, len_and_bad]);
                     let slow_h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(builder, ctx_ptr, op_fault_block);
+                    super::ops::check_ctx_fault(builder, ctx_ptr, cur_fb);
                     builder.ins().jump(done_blk, &[slow_h]);
 
                     builder.switch_to_block(done_blk);
@@ -13507,6 +13531,11 @@ pub(super) fn compile_function(
             std::collections::HashSet::new()
         };
         for (op_idx, op) in mir_block.operations[..op_limit].iter().enumerate() {
+            let op_fault_block = if op_idx < required_on_fault {
+                fault_block
+            } else {
+                block_op_fault_block
+            };
             if let Some(pb) = pending_bin.as_ref() {
                 let keep_pending = match op {
                     Op::BinaryPush { source, value, .. } => {
@@ -13555,7 +13584,7 @@ pub(super) fn compile_function(
                         let pb = pending_bin.take().unwrap();
                         deferred_bins.insert(pb.reg, pb.bytes);
                     } else {
-                        flush_pending_binary(&mut builder, &mut helpers, &mut pending_bin, &mut regs);
+                        flush_pending_binary(&mut builder, &mut helpers, &mut pending_bin, &mut regs, op_fault_block);
         for (d_reg, d_bytes) in deferred_bins.drain() {
             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &d_bytes);
             let call = helpers.call_binary_from_u64(&mut builder, &[ctx_ptr, packed, len_and_bad]);
@@ -16728,7 +16757,7 @@ pub(super) fn compile_function(
             }
         }
 
-        flush_pending_binary(&mut builder, &mut helpers, &mut pending_bin, &mut regs);
+        flush_pending_binary(&mut builder, &mut helpers, &mut pending_bin, &mut regs, block_op_fault_block);
         if b_idx == 0 && no_binary_alloc_after_block0 {
             let pty = builder.func.dfg.value_type(ctx_ptr);
             for op in &mir_block.operations {
@@ -17142,12 +17171,13 @@ pub(super) fn compile_function(
                                 || threaded_targets[cur]
                                 || is_split_loop(cur)
                                 || interior.contains(&cur)
+                                || func.blocks[cur].fault_target != func.blocks[parent].fault_target
                             {
                                 return None;
                             }
                             let blk = &func.blocks[cur];
-                            match blk.exit.as_ref()? {
-                                &Exit::Jump(j) => {
+                            match *blk.exit.as_ref()? {
+                                Exit::Jump(j) => {
                                     if copies.contains_key(&(cur, j.0)) {
                                         return None;
                                     }
@@ -17180,7 +17210,7 @@ pub(super) fn compile_function(
                                     interior.push(cur);
                                     Some(CallSelectTree::Arm { blk: cur, arg_regs: args.clone(), dest_reg: *dest })
                                 }
-                                &Exit::Branch { condition, yes, no } => {
+                                Exit::Branch { condition, yes, no } => {
                                     if costs[cur] != 0 || blk.operations.len() > 4 {
                                         return None;
                                     }
@@ -17289,8 +17319,7 @@ pub(super) fn compile_function(
                         }
 
                         let mut carrier_regs: Vec<Reg> = Vec::with_capacity(arity);
-                        for pi in 0..arity {
-                            let cand = arm_list[0].1[pi];
+                        for &cand in arm_list[0].1.iter().take(arity) {
                             if carrier_regs.contains(&cand) {
                                 return None;
                             }
@@ -17754,6 +17783,107 @@ fn collect_exit_binary_reads(func: &Function, exit: &Option<Exit>, out: &mut Vec
     }
 }
 
+fn min_fault_edge_ready_op(func: &Function, b_idx: usize, ft_idx: usize) -> usize {
+    let block = &func.blocks[b_idx];
+    let first_catchable = block
+        .operations
+        .iter()
+        .position(celc_mir::nested::op_may_catchably_fault)
+        .unwrap_or(block.operations.len());
+    if first_catchable == 0 {
+        return 0;
+    }
+    let mut def_at: HashMap<Reg, usize> = HashMap::new();
+    for (oi, op) in block.operations[..first_catchable].iter().enumerate() {
+        if matches!(op, Op::Phi { .. }) {
+            continue;
+        }
+        for d in celc_mir::nested::defined_register_iter(op) {
+            def_at.insert(d, oi);
+        }
+    }
+    if def_at.is_empty() {
+        return 0;
+    }
+    let nb = func.blocks.len();
+    let mut ft_reach = vec![false; nb];
+    if ft_idx < nb {
+        let mut stack = vec![ft_idx];
+        while let Some(cur) = stack.pop() {
+            if ft_reach[cur] {
+                continue;
+            }
+            ft_reach[cur] = true;
+            match &func.blocks[cur].exit {
+                Some(Exit::Jump(t)) if t.0 < nb => stack.push(t.0),
+                Some(Exit::Branch { yes, no, .. }) => {
+                    if yes.0 < nb {
+                        stack.push(yes.0);
+                    }
+                    if no.0 < nb && no.0 != yes.0 {
+                        stack.push(no.0);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(ft2) = func.blocks[cur].fault_target {
+                if ft2.0 < nb {
+                    stack.push(ft2.0);
+                }
+            }
+        }
+    }
+    let mut need_after = 0usize;
+    let mut mark = |r: Reg| {
+        if let Some(&oi) = def_at.get(&r) {
+            need_after = need_after.max(oi + 1);
+        }
+    };
+    for (other_b, oblk) in func.blocks.iter().enumerate() {
+        if !ft_reach[other_b] {
+            continue;
+        }
+        if other_b == b_idx {
+            for op in &oblk.operations {
+                if let Op::Phi { sources, .. } = op {
+                    for &(pred, r) in sources {
+                        if pred.0 != b_idx {
+                            mark(r);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for op in &oblk.operations {
+            match op {
+                Op::Phi { sources, .. } => {
+                    for &(pred, r) in sources {
+                        if pred.0 != b_idx || other_b == ft_idx {
+                            mark(r);
+                        }
+                    }
+                }
+                _ => {
+                    for r in celc_mir::nested::operand_iter(op) {
+                        mark(r);
+                    }
+                }
+            }
+        }
+        match &oblk.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => mark(*r),
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    mark(*r);
+                }
+            }
+            _ => {}
+        }
+    }
+    need_after.min(first_catchable)
+}
+
 fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::HashSet<Reg>) -> BinarySlicePlan {
     use std::collections::HashSet;
     let mut plan = BinarySlicePlan {
@@ -17840,14 +17970,16 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                         _ => false,
                     }
                 };
-                if block.operations[op_idx + 1..].iter().any(op_mutates_bins) {
+                if block.fault_target.is_some()
+                    || block.operations[op_idx + 1..].iter().any(op_mutates_bins)
+                {
                     continue;
                 }
                 let nb = func.blocks.len();
                 let mut visited = vec![false; nb];
                 let mut stack = Vec::new();
-                let push_succs = |exit: &Option<Exit>, st: &mut Vec<usize>| {
-                    match exit {
+                let push_succs = |blk: &celc_mir::nested::BasicBlock, st: &mut Vec<usize>| {
+                    match &blk.exit {
                         Some(Exit::Jump(t)) if t.0 < nb => st.push(t.0),
                         Some(Exit::Branch { yes, no, .. }) => {
                             if yes.0 < nb {
@@ -17859,8 +17991,13 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                         }
                         _ => {}
                     }
+                    if let Some(ft) = blk.fault_target {
+                        if ft.0 < nb {
+                            st.push(ft.0);
+                        }
+                    }
                 };
-                push_succs(&block.exit, &mut stack);
+                push_succs(block, &mut stack);
                 let mut safe_after = true;
                 while let Some(rb) = stack.pop() {
                     if rb == b_idx {
@@ -17875,7 +18012,7 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                         safe_after = false;
                         break;
                     }
-                    push_succs(&func.blocks[rb].exit, &mut stack);
+                    push_succs(&func.blocks[rb], &mut stack);
                 }
                 if safe_after {
                     plan.ephemeral.insert((b_idx, op_idx));
@@ -17928,6 +18065,11 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                 if no.0 != yes.0 { succs[i].push(no.0); }
             }
             _ => {}
+        }
+        if let Some(ft) = b.fault_target {
+            if !succs[i].contains(&ft.0) {
+                succs[i].push(ft.0);
+            }
         }
     }
     let mut live_in: Vec<HashSet<Reg>> = vec![HashSet::new(); n];

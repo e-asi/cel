@@ -4,12 +4,12 @@
 use super::*;
 use super::hints::{Hints,plain,child};
 
-fn input(value: &Expr, condition: bool, ordinal: &mut usize) -> Result<Option<(Statement, Expr)>> {
+fn input_tagged(value: &Expr, condition: bool, base_prefix: &str, tag: &str, ordinal: &mut usize) -> Result<Option<(Statement, Expr)>> {
     if !has_await(value) { return Ok(None); }
     if await_call(value)?.is_none() {
         return fail("an awaited control input must normalize to a direct named await call");
     }
-    let name = format!("{PREFIX}input{ordinal}"); *ordinal += 1;
+    let name = format!("{base_prefix}{tag}{ordinal}"); *ordinal += 1;
     Ok(Some((Statement::Let { name: name.clone(),
         ty: condition.then(|| Type { name: "bool".into(), arguments: vec![] }), value: value.clone() }, Expr::Variable(name))))
 }
@@ -17,7 +17,7 @@ fn input(value: &Expr, condition: bool, ordinal: &mut usize) -> Result<Option<(S
 pub(super) fn needs_expression(value:&Expr)->bool{
     has_await(value)&&!matches!(bare(value),Expr::Unary{operator,operand} if operator=="await"&&matches!(bare(operand),Expr::Call{arguments,..} if !arguments.iter().any(has_await)))
 }
-struct Expansion<'a,'b>{ordinal:&'a mut usize,logical:usize,hints:Hints<'b>}
+struct Expansion<'a,'b>{ordinal:&'a mut usize,logical:usize,base_prefix:&'static str,val_tag:&'static str,logic_tag:&'static str,input_tag:&'static str,hints:Hints<'b>}
 impl Expansion<'_,'_>{
 fn save(&mut self,body:&mut Vec<Statement>,value:Expr)->Result<Expr>{
     self.save_typed(body,value,None)
@@ -26,7 +26,7 @@ fn save_typed(&mut self,body:&mut Vec<Statement>,value:Expr,expected:Option<&Typ
     // Literals keep the enclosing operation's contextual numeric type.
     if matches!(bare(&value),Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::Boolean(_)){return Ok(value);}
     if self.logical>=MAX_SEGMENTS{return fail("async expression expansion exceeds its temporary limit");}
-    let name=format!("{PREFIX}value{}",self.logical);self.logical+=1;
+    let name=format!("{}{}{}",self.base_prefix,self.val_tag,self.logical);self.logical+=1;
     // Source ownership was checked before expansion. Snapshot a local read
     // without introducing a synthetic move for read-only calls/comparisons.
     let ty=self.hints.ty(&value,expected);
@@ -124,6 +124,11 @@ fn expression_as(&mut self,value:&Expr,expected:Option<&Type>)->Result<(Vec<Stat
         Expr::Field{base,name}=>{let(mut body,base)=self.expression(base)?;let base=self.save(&mut body,base)?;Ok((body,Expr::Field{base:Box::new(base),name:name.clone()}))},
         Expr::Index{base,index}=>{let(mut body,base)=self.expression(base)?;let base=self.save(&mut body,base)?;let(mut next,index)=self.expression(index)?;body.append(&mut next);let index=self.save(&mut body,index)?;Ok((body,Expr::Index{base:Box::new(base),index:Box::new(index)}))},
         Expr::Slice{base,start,end}=>{let(mut body,base)=self.expression(base)?;let base=self.save(&mut body,base)?;let mut bounds=vec![];for bound in [start,end]{bounds.push(if let Some(value)=bound{let(mut next,value)=self.expression(value)?;body.append(&mut next);Some(Box::new(self.save(&mut body,value)?))}else{None});}Ok((body,Expr::Slice{base:Box::new(base),start:bounds.remove(0),end:bounds.remove(0)}))},
+        Expr::Case{scrutinee,arms} if !arms.iter().any(|arm|arm.body.iter().any(statement_await))=>{
+            let(mut body,s)=self.expression(scrutinee)?;
+            let s=self.save(&mut body,s)?;
+            Ok((body,Expr::Case{scrutinee:Box::new(s),arms:arms.clone()}))
+        },
         _=>fail("await in this aggregate or access expression is not yet supported"),
     }
 }
@@ -136,7 +141,7 @@ fn condition(&mut self,value:&Expr)->Result<(Vec<Statement>,Expr)>{
         Expr::Binary{operator,left,right} if matches!(operator.as_str(),"&&"|"||")=>{
             let(mut body,left)=self.condition(left)?;
             if self.logical>=MAX_SEGMENTS{return fail("async boolean expansion exceeds its temporary limit");}
-            let name=format!("{PREFIX}logic{}",self.logical);self.logical+=1;
+            let name=format!("{}{}{}",self.base_prefix,self.logic_tag,self.logical);self.logical+=1;
             let result=Expr::Variable(name.clone());
             body.push(Statement::Let{name,ty:Some(Type{name:"bool".into(),arguments:vec![]}),value:left});
             let(mut selected,right)=self.condition(right)?;
@@ -146,7 +151,7 @@ fn condition(&mut self,value:&Expr)->Result<(Vec<Statement>,Expr)>{
         },
         _=>{
             let(mut body,value)=self.expression(value)?;
-            if let Some((binding,value))=input(&value,true,self.ordinal)?{body.push(binding);Ok((body,value))}
+            if let Some((binding,value))=input_tagged(&value,true,self.base_prefix,self.input_tag,self.ordinal)?{body.push(binding);Ok((body,value))}
             else{Ok((body,value))}
         },
     }
@@ -191,7 +196,7 @@ fn expand(&mut self,body: &mut Vec<Statement>) -> Result<()> {
                 let old=self.hints.locals.clone();if let Some(ty)=child(self.hints.ty(iterable,None).as_ref(),0){self.hints.locals.insert(name.clone(),ty);}self.expand(body)?;self.hints.locals=old;
                 if has_await(iterable){
                     let(mut prelude,value)=self.expression(iterable)?;
-                    let iterable=if let Some((binding,value))=input(&value,false,self.ordinal)?{prelude.push(binding);value}else{value};
+                    let iterable=if let Some((binding,value))=input_tagged(&value,false,self.base_prefix,self.input_tag,self.ordinal)?{prelude.push(binding);value}else{value};
                     prelude.push(Statement::For{name:name.clone(),iterable,body:std::mem::take(body)});
                     statement=Statement::Block(prelude);
                 }
@@ -228,7 +233,16 @@ fn place_has_index(expr:&Expr)->bool{
   _=>false,
  }
 }
-pub(super) fn expand(program:&ast::Program,function:&ast::Function,ordinal:&mut usize)->Result<Vec<Statement>>{let mut body=function.body.clone();Expansion{ordinal,logical:0,hints:Hints::new(program,function)}.expand(&mut body)?;Ok(body)}
+pub(super) fn expand(program:&ast::Program,function:&ast::Function,ordinal:&mut usize)->Result<Vec<Statement>>{let mut body=function.body.clone();Expansion{ordinal,logical:0,base_prefix:PREFIX,val_tag:"value",logic_tag:"logic",input_tag:"input",hints:Hints::new(program,function)}.expand(&mut body)?;Ok(body)}
+
+pub(super) fn hoist_expr_for_try(hints:&Hints<'_>,value:&Expr,expected:Option<&Type>,ordinal:&mut usize)->Result<(Vec<Statement>,Expr)>{
+    let start=*ordinal;
+    let mut exp=Expansion{ordinal,logical:start,base_prefix:"__cel_async_",val_tag:"tval_",logic_tag:"tlogic_",input_tag:"tinput_",hints:hints.clone()};
+    let res=exp.expression_as(value,expected)?;
+    let next_ord=exp.logical.max(*exp.ordinal);
+    *ordinal=next_ord;
+    Ok(res)
+}
 
 #[cfg(test)]
 mod tests {

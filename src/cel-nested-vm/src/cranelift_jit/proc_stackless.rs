@@ -1110,7 +1110,7 @@ impl SlimActorHeap {
                 if taken.is_empty() && taken.capacity() == 0 {
                     c.map_strings = None;
                 } else {
-                    *c.map_strings.get_or_insert_with(Default::default) = Box::new(taken);
+                    **c.map_strings.get_or_insert_with(Default::default) = taken;
                 }
             }
             if ctx.binaries.len() > 0 || !ctx.binary_headers.is_empty() || c.binaries.is_some() {
@@ -4449,7 +4449,7 @@ impl FastMsgPlan {
         match shape {
             ValueShape::Option(inner) if super::is_niche_option(shape) => {
                 let _ = inner;
-                return None;
+                None
             }
             ValueShape::Option(inner) => {
                 let mut vtable = [FastVariantPlan::default(); FAST_MSG_MAX_VARIANTS];
@@ -5468,7 +5468,7 @@ pub(crate) fn detach_const_texts_in_slots(
                 }
             } else if !super::is_niche_bool_option_inner(inner) && slots[0] != 0 {
                 if let Some(w) = slot_count(inner) {
-                    if 1 + w <= slots.len() {
+                    if w < slots.len() {
                         detach_const_texts_in_slots(ctx, inner, &mut slots[1..1 + w]);
                     }
                 }
@@ -5477,7 +5477,7 @@ pub(crate) fn detach_const_texts_in_slots(
         ValueShape::Result(ok, err) => {
             let branch = if slots[0] == 0 { ok } else { err };
             if let Some(w) = slot_count(branch) {
-                if 1 + w <= slots.len() {
+                if w < slots.len() {
                     detach_const_texts_in_slots(ctx, branch, &mut slots[1..1 + w]);
                 }
             }
@@ -5489,7 +5489,7 @@ pub(crate) fn detach_const_texts_in_slots(
                     let vs = ValueShape::Vector(Box::new(ps.clone()));
                     detach_const_texts_in_slots(ctx, &vs, &mut slots[1..2]);
                 } else if let Some(w) = slot_count(ps) {
-                    if 1 + w <= slots.len() {
+                    if w < slots.len() {
                         detach_const_texts_in_slots(ctx, ps, &mut slots[1..1 + w]);
                     }
                 }
@@ -6643,8 +6643,8 @@ fn function_has_cfg_cycle(func: &Function) -> bool {
     let mut color = vec![0u8; n];
     fn dfs(func: &Function, u: usize, color: &mut [u8]) -> bool {
         color[u] = 1;
-        let mut succs = [0usize; 2];
-        let count = match &func.blocks[u].exit {
+        let mut succs = [0usize; 3];
+        let mut count = match &func.blocks[u].exit {
             Some(Exit::Jump(t)) => {
                 succs[0] = t.0;
                 1
@@ -6656,6 +6656,10 @@ fn function_has_cfg_cycle(func: &Function) -> bool {
             }
             _ => 0,
         };
+        if let Some(ft) = func.blocks[u].fault_target {
+            succs[count] = ft.0;
+            count += 1;
+        }
         for &v in &succs[..count] {
             if v < func.blocks.len() {
                 if color[v] == 1 {

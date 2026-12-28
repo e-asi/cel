@@ -1689,7 +1689,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                     return FAULT_INVALID_VALUE as u8;
                 }
                 let raw = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen * 2) };
-                raw.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+                raw.as_chunks::<2>().0.iter().map(|&[k, val]| (k, val)).collect()
             };
             let mut approx = vlen * 4;
             for &(kh, vh) in &pairs {

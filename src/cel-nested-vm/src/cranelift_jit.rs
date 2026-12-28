@@ -1226,8 +1226,7 @@ pub(crate) fn has_indirect_enum_variant(shape: &ValueShape) -> bool {
 
 #[inline]
 pub(crate) fn is_inline_array(elem: &ValueShape, len: usize) -> bool {
-    len >= 1
-        && len <= 8
+    (1..=8).contains(&len)
         && slot_count(elem).is_some_and(|es| es >= 1 && len.saturating_mul(es) <= 8)
 }
 
@@ -2173,7 +2172,7 @@ pub(in crate::cranelift_jit) fn prepare_owned_slots_for_pack(
         }
         CloneAction::Variants(variants) => match variants.get(slots[0] as usize) {
             Some(Some(VariantClone::Inline(child))) => {
-                if 1 + child.width <= slots.len() {
+                if child.width < slots.len() {
                     prepare_owned_slots_for_pack(ctx, child, &mut slots[1..1 + child.width])
                 } else {
                     true
@@ -2282,12 +2281,12 @@ fn demote_plan_caps(ctx: &mut JitContext, plan: &ClonePlan, slots: &[u64]) {
         CloneAction::Variants(variants) => {
             match variants.get(slots[0] as usize) {
                 Some(Some(VariantClone::Inline(child))) => {
-                    if 1 + child.width <= slots.len() {
+                    if child.width < slots.len() {
                         demote_plan_caps(ctx, child, &slots[1..1 + child.width]);
                     }
                 }
-                Some(Some(VariantClone::IndirectVec(child))) => {
-                    if slots.len() >= 2 {
+                Some(Some(VariantClone::IndirectVec(child))) if slots.len() >= 2 => {
+                    {
                         let idx = slots[1] as usize;
                         if let Some(hdr) = ctx.vec_headers.get_mut(idx) {
                             hdr.fast_cap = 0;

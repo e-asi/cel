@@ -282,11 +282,13 @@ struct Scanner {
     view_continuations: Vec<(usize, Vec<String>)>,
     /// Stack of active `try` protected regions `(entry_depth, moved_vars, moved_fields)` capturing any
     /// outer Owned variable moved at any point before a potential fault or early exit.
-    try_move_trackers: Vec<(usize, HashSet<String>, HashMap<String, HashSet<String>>)>,
+    try_move_trackers: Vec<TryMoveTracker>,
     /// Shared recursive/fixed-point budget. A per-loop cap alone would
     /// permit exponential scans of maliciously nested while loops.
     fuel: usize,
 }
+
+type TryMoveTracker = (usize, HashSet<String>, HashMap<String, HashSet<String>>);
 
 fn comprehension_any(
     output: &ComprehensionOutput,

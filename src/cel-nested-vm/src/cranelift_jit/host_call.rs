@@ -3101,11 +3101,11 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                 return Err(FAULT_MEMORY as u8);
                             }
                             data.reserve(4);
-                        } else if data.len() == data.capacity() {
-                            if !super::map::check_mem(ctx, data.capacity() * 8) {
-                                mem_fault = true;
-                                return Err(FAULT_MEMORY as u8);
-                            }
+                        } else if data.len() == data.capacity()
+                            && !super::map::check_mem(ctx, data.capacity() * 8)
+                        {
+                            mem_fault = true;
+                            return Err(FAULT_MEMORY as u8);
                         }
                         let need = size_of::<super::vec::VecHeader<u8>>()
                             + (if vs.len() > 23 { vs.len() } else { 0 });
@@ -3917,7 +3917,7 @@ fn finish_dns_resolve_reply(
 }
 
 fn finish_result_single_str(ctx: &mut JitContext<'_>, s: &str) -> u8 {
-    let th = if !ctx.texts.is_empty() && &ctx.texts[ctx.texts.len() - 1] == s {
+    let th = if !ctx.texts.is_empty() && ctx.texts[ctx.texts.len() - 1] == s {
         ctx.texts.clone_slot(ctx.texts.len() - 1).unwrap_or_else(|| {
             let id = ctx.texts.len() as u64;
             ctx.texts.push(s.to_owned());
