@@ -292,9 +292,25 @@ main(): i64 ->
 
 The result is `42`. Use unguarded coverage for each required constructor and resolve arity and named arguments before executing the selected clause.
 
-### Defer cleanup
+### try / catch / after exceptions and defer cleanup
 
-`defer { cleanup() }` (or multi-statement `defer { cleanup_a(), cleanup_b() }`) registers cleanup for scope exit. Registered actions run in reverse order along supported normal, explicit, and `?` return paths. Cleanup may have multiple statements, but cannot return from the outer function or break out of an outer loop. See the [effects contract](语义契约.md#evaluation-order-effects-and-suspension) for cancellation behavior.
+Cel unifies **Erlang 4-part `try ... [of ...] [catch ...] [after ...] end`** and **lexical `defer`** into a single zero-registration-overhead static landing model.
+
+#### 1. Four-part `try` syntax and static rules
+
+`try Exprs [of Pat [when Guard] -> Body; ...] [catch Class:Reason[:Stack] [when Guard] -> Handler; ...] [after Cleanup] end` requires at least one of `catch` or `after`. Every `catch` clause must specify an explicit class pattern `ClassPat:ReasonPat[:StackVar]` (`'error' | 'exit' | 'throw'`, with optional `:StackVar` binding a `String` stacktrace on demand) or the sole bare wildcard shorthand `catch _ -> ...` (bare non-wildcard `catch 'badarith' ->` is rejected with `E_PARSE`). Bindings introduced inside `try` never leak; `of` mismatches (`'error':'try_clause'`) and faults inside `of` skip sibling `catch` straight to sibling `after`; faults inside `catch` skip remaining sibling `catch` arms and run sibling `after`.
+
+#### 2. The `exception` module and throwing primitives
+
+`exception:throw(reason: atom)` (or `throw(reason)`) raises `'throw':reason` (normalizing to `'error':'nocatch'` if uncaught at top level); `exception:raise(class: atom, reason: atom)` (or `raise(class, reason)`) raises `'error' | 'exit' | 'throw'`; `exception:stacktrace(): String` returns the formatted call stack.
+
+#### 3. `defer` forms, right-to-left folding, and escape ban
+
+`defer expr`, `defer { stmt1, stmt2 }`, and `defer begin stmt1, stmt2 end` fold right-to-left into nested `try ... after ... end`, running in strict LIFO order across normal returns (return value evaluated first), `return`, `?`, loop `break`/`continue`, and catchable runtime faults. `after` and `defer` bodies forbid escaping `return`, `?`, or outer-loop `break`/`continue`.
+
+#### 4. Catchable local faults vs. untrappable system terminations
+
+Arithmetic (`'error':'badarith'`), bounds (`'error':'bounds'`), pattern mismatch (`'badmatch'` / `'try_clause'` / `'case_clause'`), `assert`, `'badarg'`, `'system_limit'` (after unwinding `>= 1` call frame), `throw`/`raise`, and single-arg `process:exit_self(reason)` (`'exit':reason`) are catchable and run `after`/`defer`. External `process:exit(pid, 'kill')` (including 2-arg `exit(self(), 'kill')`) and `--memory-bytes` / `--timeout-ms` / `--output-bytes` aborts cannot be intercepted by `.cer` `catch`/`after`/`defer`. See the [effects contract](语义契约.md#evaluation-order-effects-and-suspension).
 
 ## Ownership and error propagation
 
@@ -353,6 +369,10 @@ Put the return type before the arrow. End a named function with a period. Give a
 #### Explicit non-goals and idiomatic alternatives
 
 General mutable borrows (`&mut T`), owned elements inside fixed-size arrays (`[String; N]`), const generics, and arbitrary compile-time function evaluation (`const fn`) are intentionally omitted to keep ownership and compilation predictable; use Actor state or ETS tables, `Vec<T>` / tuples / structs, `Slice<T>` / `Binary`, and `persistent_term` instead.
+
+### Formal grammar (EBNF)
+
+Run `cel grammar --ebnf`, `cel grammar --json`, or `cel grammar --textmate` to export the canonical EBNF productions (including `try_expr`, `catch_clause`, `after_clause`, and `defer_stmt`) and editor grammars synced directly with `celc-lexer`.
 
 ### Format source files
 

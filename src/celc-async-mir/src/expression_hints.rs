@@ -115,7 +115,7 @@ impl<'a> Hints<'a>{
    Some(Type { name: name.clone(), arguments })
   },
   Expr::Record{name,..}=>Some(plain(name)),
-  Expr::Field{base,name}=>if matches!(bare(base),Expr::Variable(n)if n=="state"){self.actor_fields.get(name).cloned()}else{self.ty(base,None).and_then(|owner|self.field(&owner.name,name))},
+  Expr::Field{base,name}=>if matches!(bare(base),Expr::Variable(n)if n=="state"){self.actor_fields.get(name).cloned()}else{self.ty(base,None).and_then(|owner|if owner.name==ast::TUPLE_TYPE{let arity=owner.arguments.len();owner.arguments.into_iter().enumerate().find_map(|(idx,item)|(*name==ast::tuple_field(arity,idx)).then_some(item))}else{self.field(&owner.name,name)})},
   Expr::Index{base,..}=>child(self.ty(base,None).as_ref(),0),
   Expr::Array(values)=>expected.cloned().or_else(||values.first().and_then(|v|self.ty(v,None)).map(|element|Type{name:"Array".into(),arguments:vec![element,plain(&values.len().to_string())]})),
   Expr::Slice{base,..}=>self.ty(base,None).map(|owner|if owner.name=="Array"{Type{name:"Slice".into(),arguments:vec![owner.arguments[0].clone()]}}else{owner}),

@@ -543,3 +543,63 @@ main(): Result<{{u64, u64, u64}}, String> ->
         );
     }
 }
+
+#[test]
+fn gate7_async_defer_tuple_destructure_and_nested_host_map_loop_rewind() {
+    // Regression gate for:
+    // 1. `celc-async-mir` async `defer` (`Expr::Try` with `after_body`) containing tuple-destructuring `?`
+    //    across synchronous fallible calls and async actor `call(...)`s (`{a, b} = call(...)?`).
+    // 2. `cranelift_jit` `jit_loop_arena_mark8` transitive `JitMap::Host` materialization when an outer
+    //    `Map<String, Definition>` holds nested non-empty `Map<String, String>` (`AppSpec.env`) that is
+    //    cloned inside an 8-arena-rewound `while` loop before an `owned_async` indirect-call segment boundary.
+    let out = run_c1m(
+        "gate7_async_defer_and_nested_host_map",
+        r#"
+module main.
+import std.application.
+export_all.
+
+actor PairEcho {
+    state { count: u64 = 0 }
+    Split(tag: String, n: u64): Result<{String, u64}, String> ->
+        state.count += 1,
+        Ok({tag, n + state.count}).
+}
+
+sync_pair(x: u64): Result<{String, u64}, String> ->
+    Ok({"k", x * 10}).
+
+main(): Result<u64, String> ->
+    ticks = std::atomic::new_u64(0)?,
+    defer { _ = std::atomic::fetch_add_u64(ticks, 100) },
+
+    {sk, sv} = sync_pair(3)?,
+    srv = spawn(PairEcho),
+    {ak, av} = call(srv, PairEcho::Split(sk, sv))?,
+    assert(str_eq(ak, "k")),
+
+    core_spec = application:with_env(application:spec("core_mod", "0.1.0"), "schema", "v1"),
+    top_spec = application:with_env(application:spec("top_mod", "0.1.0"), "workers", "4"),
+    _ = application:load(application::Definition {
+        app: core_spec,
+        dependencies: vec:new(),
+        launch: fn() -> Ok(true) end,
+        shutdown: fn() -> Ok(true) end
+    })?,
+    _ = application:load(application::Definition {
+        app: top_spec,
+        dependencies: vec_from(["core_mod"]),
+        launch: fn() -> Ok(true) end,
+        shutdown: fn() -> Ok(true) end
+    })?,
+    _ = application:ensure_all_started("top_mod")?,
+    stopped_top = application:stop_application("top_mod")?,
+    stopped_core = application:stop_application("core_mod")?,
+    assert(stopped_top andalso stopped_core),
+    Ok(av).
+"#,
+        2,
+    );
+    assert_eq!(out.error, None, "{out:?}");
+    assert_eq!(out.reply, Some(Value::Ok(Box::new(Value::U64(31)))));
+}

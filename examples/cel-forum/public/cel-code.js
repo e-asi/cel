@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const KEYWORDS = new Set(['module', 'import', 'export', 'actor', 'state', 'struct', 'enum', 'codec', 'case', 'of', 'if', 'end', 'for', 'in', 'while', 'defer', 'return', 'spawn', 'send', 'call', 'stop', 'child', 'clone', 'receive', 'after', 'when', 'andalso', 'orelse', 'not', 'true', 'false', 'as']);
+  const KEYWORDS = new Set(['module', 'import', 'export', 'actor', 'state', 'struct', 'enum', 'codec', 'try', 'catch', 'case', 'of', 'if', 'end', 'for', 'in', 'while', 'defer', 'return', 'spawn', 'send', 'call', 'stop', 'child', 'clone', 'receive', 'after', 'when', 'andalso', 'orelse', 'not', 'true', 'false', 'as']);
   const TYPES = new Set(['u8', 'u16', 'u32', 'u64', 'u128', 'i8', 'i16', 'i32', 'i64', 'i128', 'f32', 'f64', 'bool', 'String', 'Binary', 'Json', 'Dynamic', 'Term', 'Vec', 'Map', 'Set', 'Option', 'Result', 'ActorRef', 'ChildRef', 'Pid', 'Ref', 'Some', 'None', 'Ok', 'Err']);
   function escapeHtml(raw) {
     return String(raw).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');

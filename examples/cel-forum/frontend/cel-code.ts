@@ -1,7 +1,7 @@
 (() => {
   const KEYWORDS = new Set([
     'module', 'import', 'export', 'actor', 'state', 'struct', 'enum', 'codec',
-    'case', 'of', 'if', 'end', 'for', 'in', 'while', 'defer', 'return',
+    'try', 'catch', 'case', 'of', 'if', 'end', 'for', 'in', 'while', 'defer', 'return',
     'spawn', 'send', 'call', 'stop', 'child', 'clone', 'receive', 'after',
     'when', 'andalso', 'orelse', 'not', 'true', 'false', 'as'
   ]);

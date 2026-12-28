@@ -605,6 +605,11 @@ pub(crate) fn lower(program: &ast::Program, function: &str, retained: &[Paramete
     if source.name.starts_with(PREFIX) || source.params.iter().any(|parameter| parameter.name.starts_with(PREFIX)) || reserved(&source.body) {
         return fail("async control identifiers are reserved for the compiler");
     }
+    if let Ok(pre_inferred) = celc_hir::infer_async_body(&normalized, function) {
+        if let Some(slot) = normalized.items.iter_mut().find_map(|i| match i { Item::Function(f) if f.name == function => Some(f), _ => None }) {
+            *slot = pre_inferred;
+        }
+    }
     if let Some(src_fn) = normalized.items.iter().find_map(|i| match i { Item::Function(f) if f.name == function => Some(f.clone()), _ => None }) {
         let mut desugared = src_fn;
         desugar_async_try_in_function(&normalized, &mut desugared)?;
@@ -973,6 +978,7 @@ fn is_infallible_sync_expr(expr: &Expr) -> bool {
         | Expr::Atom(_)
         | Expr::Char(_)
         | Expr::Variable(_) => true,
+        Expr::Field { base, .. } => is_infallible_sync_expr(base),
         Expr::Record { fields, .. } => fields.iter().all(|(_, v)| is_infallible_sync_expr(v)),
         Expr::Array(vs) => vs.iter().all(is_infallible_sync_expr),
         Expr::Call { callee, arguments } => {
@@ -1677,10 +1683,16 @@ impl<'a> AsyncTryDesugar<'a> {
                     expanded.extend_from_slice(rest);
                     return self.guard_sync_stmts(&expanded, sink);
                 }
+                let scrut_ty = self.hints.ty(scrutinee, None);
                 let saved = self.hints.locals.clone();
                 let mut new_arms = Vec::with_capacity(arms.len());
                 for arm in arms {
                     self.hints.locals = saved.clone();
+                    if let Some(ref sty) = scrut_ty {
+                        if let Ok(Some(param)) = matching::binding(sty, &arm.pattern, &self.hints.program.types) {
+                            self.hints.locals.insert(param.name, param.ty);
+                        }
+                    }
                     let gb = self.guard_sync_stmts(&arm.body, sink)?;
                     new_arms.push(ast::MatchArm {
                         pattern: arm.pattern.clone(),
@@ -1818,9 +1830,15 @@ impl<'a> AsyncTryDesugar<'a> {
             }
             Expr::Case { scrutinee, arms } => {
                 let s = self.rewrite_expr(scrutinee, pre, None)?;
+                let scrut_ty = self.hints.ty(&s, None);
                 let mut new_arms = Vec::with_capacity(arms.len());
                 for arm in arms {
                     let saved = self.hints.locals.clone();
+                    if let Some(ref sty) = scrut_ty {
+                        if let Ok(Some(param)) = matching::binding(sty, &arm.pattern, &self.hints.program.types) {
+                            self.hints.locals.insert(param.name, param.ty);
+                        }
+                    }
                     let body = self.rewrite_block(&arm.body)?;
                     self.hints.locals = saved;
                     new_arms.push(ast::MatchArm { pattern: arm.pattern.clone(), body });
@@ -2374,10 +2392,16 @@ impl<'a> AsyncTryDesugar<'a> {
                     let mut pre = Vec::new();
                     let s = self.rewrite_expr(scrutinee, &mut pre, None)?;
                     out.extend(pre);
+                    let scrut_ty = self.hints.ty(&s, None);
                     let saved = self.hints.locals.clone();
                     let mut new_arms = Vec::with_capacity(arms.len());
                     for arm in arms {
                         self.hints.locals = saved.clone();
+                        if let Some(ref sty) = scrut_ty {
+                            if let Ok(Some(param)) = matching::binding(sty, &arm.pattern, &self.hints.program.types) {
+                                self.hints.locals.insert(param.name, param.ty);
+                            }
+                        }
                         let b = self.rewrite_block(&arm.body)?;
                         new_arms.push(ast::MatchArm { pattern: arm.pattern.clone(), body: b });
                     }

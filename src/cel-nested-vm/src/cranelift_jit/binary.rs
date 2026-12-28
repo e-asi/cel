@@ -1097,13 +1097,17 @@ pub(super) extern "C" fn jit_loop_arena_mark8(ctx: *mut JitContext, mark_ptr: *m
     if ctx.host_cells_len > 0 {
         super::host_heap::sync_host_cells_len(ctx);
     }
-    // Materialize any pending JitMap::Host handles BEFORE taking the 8-arena snapshot
-    // so read-only lookups inside the loop never allocate into map_strings/texts/vecs for outer maps!
-    let n_maps = ctx.maps.len();
-    for i in 0..n_maps {
-        if matches!(ctx.maps.get(i), Some(super::map::JitMap::Host { .. })) {
-            let _ = super::map::ensure_native_map(ctx, i);
+    // Materialize the full transitive closure of pending JitMap::Host handles BEFORE taking
+    // the 8-arena snapshot: materializing an outer map (e.g. Map<String, Definition>) can push
+    // nested JitMap::Host entries (e.g. Definition.app.env) onto ctx.maps, and leaving any
+    // nested JitMap::Host unmaterialized would cause jit_map_clone / ensure_native_map inside
+    // the loop to populate ctx.maps[i < saved_map] with post-mark text/map_strings handles!
+    let mut map_cursor = 0;
+    while map_cursor < ctx.maps.len() {
+        if matches!(ctx.maps.get(map_cursor), Some(super::map::JitMap::Host { .. })) {
+            let _ = super::map::ensure_native_map(ctx, map_cursor);
         }
+        map_cursor += 1;
     }
     let mark = LoopArenaMark8 {
         heap_bytes: ctx.heap_bytes as u64,
@@ -1303,6 +1307,16 @@ pub(super) extern "C" fn jit_loop_arena_rewind8(ctx: *mut JitContext, mark_ptr: 
         ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
         if !ctx.host_vm_cells.is_empty() {
             ctx.host_vm_cells.retain(|&k, _| k < saved_host);
+        }
+    }
+    if !ctx.host_vm_cells.is_empty() {
+        for &k in ctx.host_vm_cells.keys() {
+            if k < saved_host && k < ctx.host_cells.len() && (ctx.host_cells[k].meta >> 32) as u32 == u32::MAX {
+                ctx.host_cells[k] = super::host_heap::FastHostCell {
+                    meta: 0,
+                    words: [0; super::host_heap::FAST_MAX_WORDS],
+                };
+            }
         }
     }
 

@@ -16,13 +16,19 @@ order_cost_with_audit(audit: u64, text: String, unit_price: i64): Result<i64, St
 
 safe_unit_share(total: i64, slots: i64, after_ticks: u64): {atom, i64} ->
     try
-        if slots < 0 -> exception:throw('negative_slots'); _ -> total / slots end
+        if
+            slots < 0 -> exception:throw('negative_slots');
+            total > 10000 -> exception:raise('error', 'quota_exceeded');
+            _ -> total / slots
+        end
     of
         share when share > 100 -> {'capped', 100};
         share -> {'ok', share}
     catch
         'error':'badarith' -> {'badarith', 0};
-        'throw':tag -> {tag, -1}
+        'throw':tag -> {tag, -1};
+        'error':reason:stack ->
+            if string:length(stack) > 0 -> {reason, -2}; _ -> {reason, -3} end
     after
         _ = std::atomic::fetch_add_u64(after_ticks, 1)
     end.
@@ -57,9 +63,11 @@ main(): Result<Vec<String>, String> ->
     assert(result:is_err(bad_cost)),
     after_ticks = std::atomic::new_u64(0)?,
     {'ok', 25} = safe_unit_share(100, 4, after_ticks),
+    {'capped', 100} = safe_unit_share(500, 2, after_ticks),
     {'badarith', 0} = safe_unit_share(100, 0, after_ticks),
     {'negative_slots', -1} = safe_unit_share(100, -2, after_ticks),
-    assert(std::atomic::load_u64(after_ticks)? == 3),
+    {'quota_exceeded', -2} = safe_unit_share(20000, 2, after_ticks),
+    assert(std::atomic::load_u64(after_ticks)? == 5),
     outcomes: Vec<String> = vec:new(),
     vec:push(outcomes, describe(decide(1, 1))),
     vec:push(outcomes, describe(decide(2, 1))),

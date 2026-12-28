@@ -48,11 +48,11 @@
       link: tr("查阅闭包环境捕获与尾调用消除机制", "Inspect closure capture and tail-call elimination")
     },
     "ch07_errors_and_defer.cer": {
-      title: tr("? 提前返回错误时，两行 defer 按什么顺序执行？", "In what order do multiple defers run when ? returns an error early?"),
-      challenge: tr("交换 order_cost_with_audit 开头两行 defer（先写 2、后写 1），保持第二次调用传入非法文本 \"3kg\"。预测打印的 cleanup_flag 会变成几？", "Swap the two defer lines at the top of order_cost_with_audit (store 2 first, then store 1) while keeping the failing \"3kg\" call. What will cleanup_flag print?"),
-      explanation: tr("打印变为 2。即使 quantity(\"3kg\")? 中途短路返回 Err，已注册的 defer 仍严格按后进先出（LIFO）栈序运行：后注册的写 1 先跑，先注册的写 2 最后落盘。", "It prints 2. Even when quantity(\"3kg\")? short-circuits with Err, registered defers execute in strict LIFO stack order: 1 runs first and 2 overwrites it last."),
+      title: tr("交换 defer 栈序与在 try ... of 分支里抛错会发生什么？", "What happens when swapping defer order or faulting inside try ... of?"),
+      challenge: tr("先交换 order_cost_with_audit 开头两行 defer（先写 2、后写 1）预测 cleanup_flag；再思考：若把 safe_unit_share 的 of 分支 {'capped', 100} 改成 {'capped', 100 / 0}，底下的 catch 'error':'badarith' 会抓住它吗？", "First swap the two defer lines in order_cost_with_audit (store 2 first, then 1) and predict cleanup_flag; next, if {'capped', 100} in safe_unit_share's of arm becomes {'capped', 100 / 0}, will sibling catch 'error':'badarith' catch it?"),
+      explanation: tr("cleanup_flag 打印变为 2（? 早退时 defer 仍按 LIFO 逆序执行：1 先跑、2 最后覆盖）。而 of 分支内的 100 / 0 不会被同级 catch 捕获——of 享有尾安全隔离，直接跳过同级 catch 跑完 after 后向外层冒泡！", "cleanup_flag prints 2 (defers run LIFO even on ? early return). And 100 / 0 inside the of arm is NOT caught by sibling catch: of arms are tail-isolated from try's catch clauses, running sibling after before propagating outward!"),
       reading: "semantics",
-      link: tr("查阅 Result、? 传播与 defer 清理契约", "Read the Result, ? propagation, and defer cleanup contract")
+      link: tr("查阅四段式 try/catch/after、? 传播与 defer 契约", "Read the 4-part try/catch/after, ? propagation, and defer contract")
     },
     "ch08_modern_syntax_and_pipes.cer": {
       title: tr("把尾参管道 |>> 换成首参管道 |>，结果为什么正负翻转？", "Why does replacing pipe-last |>> with pipe-first |> flip the sign?"),

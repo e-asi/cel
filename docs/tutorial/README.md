@@ -2,7 +2,7 @@
 
 欢迎来到全新升级的 **《Cel 趣学指南》（Learn You Some Cel for Great Good!）**。
 
-本指南致敬 Fred Hébert 的经典著作《Erlang 趣学指南》，遵循**“直觉故事引入 $\rightarrow$ 先亲手踩坑再推导出抽象 $\rightarrow$ 保持冷静工程思辨 $\rightarrow$ 100% 可编译运行实战”**的五卷 28 章叙事体系。你将从一条最简单的毫秒到期加法写起，系统吃透 Cel 的**基础与现代人体工学语法糖、编译期静态代数类型、零拷贝所有权借用、全部标准库数据结构的固有方法与基础 CRUD/组合子 API、C1M 百万级轻量进程、零开销单态化 OTP 行为模式（`GenServer` / `gen_statem` / `supervisor` / `application`）、在线签名热升级、`{active, once}` 套接字流控、并发竞态猎杀、`ETS` 共享内存表家族**，直至在终章搭建起支持**跨节点自动故障切换（Failover）与优雅接管（Takeover）**的分布式任务调度系统。
+本指南致敬 Fred Hébert 的经典著作《Erlang 趣学指南》，遵循**“直觉故事引入 $\rightarrow$ 先亲手踩坑再推导出抽象 $\rightarrow$ 保持冷静工程思辨 $\rightarrow$ 100% 可编译运行实战”**的五卷 28 章叙事体系。你将从一条最简单的毫秒到期加法写起，系统吃透 Cel 的**基础与现代人体工学语法糖、编译期静态代数类型、零拷贝所有权借用、四段式 `try / catch / after` 异常与抗崩溃 `defer` 逆序清理、全部标准库数据结构的固有方法与基础 CRUD/组合子 API、C1M 百万级轻量进程、零开销单态化 OTP 行为模式（`GenServer` / `gen_statem` / `supervisor` / `application`）、在线签名热升级、`{active, once}` 套接字流控、并发竞态猎杀、`ETS` 共享内存表家族**，直至在终章搭建起支持**跨节点自动故障切换（Failover）与优雅接管（Takeover）**的分布式任务调度系统。
 
 本书全部 28 章与官网在线双语交互课程（`examples/cel-website`）严格 1:1 编号同源，每章配套的 `docs/tutorial/examples/ch01..ch28_*.cer` 均可在无 I/O 沙箱下一键编译运行。
 

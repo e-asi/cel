@@ -72,8 +72,8 @@ Evaluate function arguments, aggregate components, and effectful subexpressions 
 | `None?` or `Err(e)?` | Return from the current function or handler with a compatible family and error type. |
 | I/O, timer, or reply wait | Infer suspension through the call chain, including branches, comprehensions, and function values. Keep live values and resume location. |
 | Business `Err` from a handler | Finish normally and follow normal state commit rules. |
-| Runtime fault, cancellation, or timeout | Discard the turn's uncommitted state. External effects follow their own commit contract. |
-| `defer` | Run registered cleanup in reverse order along supported normal and explicit exit paths, including `?`. Fault and cancellation cleanup has a narrower contract. |
+| `try ... of ... catch ... after ... end` and `defer` | Full Erlang 4-part `try` semantics with `defer` normalized to nested `try ... after`: normal return, `return`, `?`, loop `break`/`continue`, and all catchable local faults (`'badarith'`, `'bounds'`, `'badmatch'`, `'try_clause'`, `'case_clause'`, `'assert'`, `'badarg'`, `'system_limit'` after unwinding `>= 1` frame, `throw`, `raise`, single-arg `process:exit_self`) run `after`/`defer` in strict LIFO order; uncaught faults discard the Actor turn's uncommitted state (`'throw'` normalizes to `'error':'nocatch'`). |
+| Untrappable kill and hard quota aborts | External `process:exit(pid, 'kill')` (including 2-arg `process:exit(self(), 'kill')`) and `--memory-bytes` / `--timeout-ms` / `--output-bytes` aborts bypass `.cer` `catch`/`after`/`defer`, closing managed kernel resources directly. |
 
 Actor initialization uses the permitted safe effects. General suspension, I/O, and opaque indirect calls are restricted there.
 

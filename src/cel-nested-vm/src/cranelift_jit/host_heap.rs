@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use std::sync::Arc;
 use celc_mir::heap_codec::{self, Prepared};
 
-const FAST_MAX_WORDS: usize = 3;
+pub(super) const FAST_MAX_WORDS: usize = 3;
 /// Low-32-bit sentinel for invocation-local flat scalar `Term` (`[tag, w0, w1]`).
 /// Bit 0 is `0` (so Cranelift's inline `expected_meta_low` check always routes to `unpack`),
 /// and `!= 0` (so it never collides with `host_vm_cells` `meta == 0`).
@@ -809,18 +809,33 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
     };
     if res.is_ok() && entry.fast_len > 0 && meta == 0 {
         let len = entry.fast_len as usize;
-        let mut words = [0u64; FAST_MAX_WORDS];
-        let tag_byte = if entry.compact_tag {
-            words.copy_from_slice(&ctx.ret_slots[2..2 + FAST_MAX_WORDS]);
-            ctx.ret_slots[1] as u8
-        } else {
-            words[..len].copy_from_slice(&ctx.ret_slots[1..1 + len]);
-            0
+        let mut unpacked = [0u64; FAST_MAX_WORDS + 1];
+        unpacked[..len].copy_from_slice(&ctx.ret_slots[1..1 + len]);
+        let can_cache = match &entry.clone_plan {
+            Some(plan) => {
+                if super::deep_clone_slots(ctx, plan, &mut unpacked[..len]) {
+                    true
+                } else {
+                    ctx.fault = super::FAULT_NONE;
+                    false
+                }
+            }
+            None => true,
         };
-        ctx.host_cells[slot] = FastHostCell {
-            meta: encode_meta(u32::MAX, entry.shape_id, entry.owned, entry.compact_tag, tag_byte),
-            words,
-        };
+        if can_cache {
+            let mut words = [0u64; FAST_MAX_WORDS];
+            let tag_byte = if entry.compact_tag {
+                words.copy_from_slice(&unpacked[1..1 + FAST_MAX_WORDS]);
+                unpacked[0] as u8
+            } else {
+                words[..len].copy_from_slice(&unpacked[..len]);
+                0
+            };
+            ctx.host_cells[slot] = FastHostCell {
+                meta: encode_meta(u32::MAX, entry.shape_id, entry.owned, entry.compact_tag, tag_byte),
+                words,
+            };
+        }
     }
     res
 }
