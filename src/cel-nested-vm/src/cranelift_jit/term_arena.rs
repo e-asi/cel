@@ -222,7 +222,21 @@ pub(in crate::cranelift_jit) fn try_encode_uct_arena(
                 out.extend_from_slice(b);
             }
             7 => {
-                let b = binary::binary_slice(ctx, w0 as usize).ok_or(EncAbort::Fallback)?;
+                let b_idx = w0 as usize;
+                let b: &[u8] = if ctx.bins_len_dirty
+                    && b_idx < ctx.binary_caps.len()
+                    && ctx.binary_caps[b_idx] != 0
+                    && b_idx < ctx.binary_headers.len()
+                {
+                    let hdr = ctx.binary_headers[b_idx];
+                    if hdr.ptr.is_null() {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(hdr.ptr, hdr.len as usize) }
+                    }
+                } else {
+                    binary::binary_slice(ctx, b_idx).ok_or(EncAbort::Fallback)?
+                };
                 let plen = u32::try_from(b.len()).map_err(|_| EncAbort::CodecErr("Term content too large"))?;
                 if out.len().saturating_add(4 + b.len()) > max_bytes {
                     return Err(EncAbort::CodecErr("encoded Term exceeds codec byte limit"));
@@ -326,7 +340,6 @@ pub(in crate::cranelift_jit) fn try_encode_uct_arena(
     }
 
     super::host_heap::sync_host_cells_len(ctx);
-    binary::sync_all_binary_lens(ctx);
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(MAGIC);
     let mut nodes = 0usize;
@@ -805,7 +818,6 @@ pub(in crate::cranelift_jit) fn try_term_eq_arena(
     }
 
     super::host_heap::sync_host_cells_len(ctx);
-    binary::sync_all_binary_lens(ctx);
     let mut nodes = 0usize;
     let eq = eq_rec(ctx, lhs, rhs, 0, &mut nodes, max_depth, max_nodes)?;
     ctx.ret_slots[0] = u64::from(eq);
@@ -936,7 +948,6 @@ pub(in crate::cranelift_jit) fn try_iolist_arena(
     }
 
     super::host_heap::sync_host_cells_len(ctx);
-    binary::sync_all_binary_lens(ctx);
     let mut nodes = 0usize;
     let mut size = 0usize;
     let mut out = if flatten { Vec::with_capacity(64) } else { Vec::new() };

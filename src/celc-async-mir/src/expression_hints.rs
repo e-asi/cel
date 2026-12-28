@@ -75,6 +75,7 @@ impl<'a> Hints<'a>{
   Expr::Unary{operator,operand}if matches!(operator.as_str(),"await"|"bnot")=>self.ty(operand,expected),
   Expr::Unary{operator,operand}if operator=="try"=>child(self.ty(operand,self.result.as_ref()).as_ref(),0),
   Expr::Unary{operator,..}if celc_parser::list_patterns::pack_word_endian(operator).is_some()=>Some(plain("Binary")),
+  Expr::Unary{operator,..}if celc_parser::list_patterns::is_to_u64_bits(operator)=>Some(plain("u64")),
   Expr::Unary{operator,..}if operator=="!"=>Some(plain("bool")),
   Expr::Unary{operator,..}if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>{
    Some(plain(celc_parser::narrow::typed_int_literal_target(operator).unwrap()))

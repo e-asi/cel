@@ -645,12 +645,21 @@ pub(super) fn sync_binary_len(ctx: &mut JitContext, idx: usize) {
     }
 }
 
+#[inline(always)]
+fn note_writable_bin(ctx: &mut JitContext, idx: usize, wcap: u64) {
+    if wcap != 0 && idx < ctx.first_writable_bin {
+        ctx.first_writable_bin = idx;
+    }
+}
+
 #[inline]
 pub(super) fn sync_all_binary_lens(ctx: &mut JitContext) {
     if !ctx.bins_len_dirty {
         return;
     }
-    for idx in 0..ctx.binary_caps.len() {
+    let len = ctx.binary_caps.len();
+    let start = ctx.first_writable_bin.min(len);
+    for idx in start..len {
         if ctx.binary_caps[idx] != 0 {
             sync_binary_len(ctx, idx);
         }
@@ -678,6 +687,7 @@ pub(super) fn compact_binaries(
         ctx.pinned_binary_buffers.clear();
         ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
         ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+        ctx.first_writable_bin = usize::MAX;
         return 0;
     }
     let detach_pinned = !ctx.pinned_binary_buffers.is_empty();
@@ -721,6 +731,7 @@ pub(super) fn compact_binaries(
         });
         new_caps.push(wcap);
     }
+    ctx.first_writable_bin = new_caps.iter().position(|&c| c != 0).unwrap_or(usize::MAX);
     ctx.binaries = new_pool;
     ctx.binary_headers = new_hdrs;
     ctx.binary_caps = new_caps;
@@ -748,15 +759,28 @@ pub(super) fn export_shared_bytes(
 
 #[inline]
 pub(super) fn refresh_shared_write_caps(ctx: &mut JitContext) {
-    for idx in 0..ctx.binary_caps.len() {
+    let len = ctx.binary_caps.len();
+    let start = ctx.first_writable_bin;
+    if start >= len {
+        ctx.first_writable_bin = usize::MAX;
+        return;
+    }
+    let mut next_first = usize::MAX;
+    for idx in start..len {
         if ctx.binary_caps[idx] != 0 {
+            let mut keep = true;
             if let Some(CowBinary::Shared { data, .. }) = ctx.binaries.get(idx) {
                 if data.is_pinned() || data.strong_count() != 1 {
                     ctx.binary_caps[idx] = 0;
+                    keep = false;
                 }
+            }
+            if keep && next_first == usize::MAX {
+                next_first = idx;
             }
         }
     }
+    ctx.first_writable_bin = next_first;
 }
 
 #[inline]
@@ -769,6 +793,7 @@ pub(super) fn replace_view(ctx: &mut JitContext, slot: usize, view: CowBinary) {
         len: slice.len() as u64,
     };
     ctx.binary_caps[slot] = wcap;
+    note_writable_bin(ctx, slot, wcap);
 }
 
 #[inline]
@@ -838,6 +863,7 @@ pub(super) fn push_view(ctx: &mut JitContext, view: CowBinary) -> Option<u64> {
         let _ = ctx.binary_caps.try_reserve_exact(cap_cap.max(1));
     }
     ctx.binary_caps.push(wcap);
+    note_writable_bin(ctx, id, wcap);
     if cap_realloc || ctx.binary_caps_ptr.is_null() {
         ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
     }
@@ -925,6 +951,7 @@ pub(super) fn push_slice_prechecked(ctx: &mut JitContext, bytes: &[u8]) -> u64 {
         len: slice.len() as u64,
     });
     ctx.binary_caps.push(wcap);
+    note_writable_bin(ctx, id, wcap);
     id as u64
 }
 
@@ -1915,6 +1942,7 @@ pub(super) extern "C" fn jit_binary_push(
                 };
                 ctx.binary_headers[idx] = super::vec::VecHeader { ptr, len: total as u64 };
                 ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
+                note_writable_bin(ctx, idx, ctx.binary_caps[idx]);
                 return handle;
             }
             CowBinary::Shared { data, start, end }
@@ -1946,6 +1974,7 @@ pub(super) extern "C" fn jit_binary_push(
                     }
                     ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
                     ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
+                    note_writable_bin(ctx, idx, ctx.binary_caps[idx]);
                     return handle;
                 }
             }
@@ -2021,6 +2050,7 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
             };
             ctx.binary_headers[idx] = super::vec::VecHeader { ptr, len: total as u64 };
             ctx.binary_caps[idx] = cap.min(max_heap_bytes()) as u64;
+            note_writable_bin(ctx, idx, ctx.binary_caps[idx]);
             return Some(idx as u64);
         }
         CowBinary::Shared { data, start, end }
@@ -2051,6 +2081,7 @@ fn try_append_bytes_in_place(ctx: &mut JitContext, idx: usize, extra: &[u8]) -> 
                 }
                 ctx.binary_headers[idx] = super::vec::VecHeader { ptr: new_ptr, len: total as u64 };
                 ctx.binary_caps[idx] = new_cap.min(max_heap_bytes()) as u64;
+                note_writable_bin(ctx, idx, ctx.binary_caps[idx]);
                 return Some(idx as u64);
             }
         }

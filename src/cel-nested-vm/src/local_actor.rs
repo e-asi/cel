@@ -204,7 +204,7 @@ impl Catalog{
     .map_err(|fault|match fault{Fault::InvalidPlan(message)=>Fault::InvalidPlan(format!("Actor {name}: {message}")),other=>other})
   };
   let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(actors.len());
-  let plans=if threads>1 && actors.len()>=4{
+  let plans=if threads>1 && actors.len()>=2{
    let next=std::sync::atomic::AtomicUsize::new(0);
    type CompileBatch=Result<Vec<(String,Arc<Plan>)>,Fault>;
    let results:Vec<CompileBatch>=std::thread::scope(|scope|{

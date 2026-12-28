@@ -85,6 +85,104 @@ impl TableEntry {
     }
 
     #[inline]
+    pub(crate) fn ets_schema(&self) -> Option<&cel_table::ets::RowSchema> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t.schema()),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(t.schema()),
+            reclaim::ManagedTable::EtsBag(t) => Some(t.schema()),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => Some(t.schema()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_insert_row(&self, row: cel_table::ets::RowPayload, if_absent: bool) -> Option<bool> {
+        Some(match (&self.table, if_absent) {
+            (reclaim::ManagedTable::EtsSet(t), false) => t.insert(row),
+            (reclaim::ManagedTable::EtsSet(t), true) => t.insert_new(row),
+            (reclaim::ManagedTable::EtsOrderedSet(t), false) => t.insert(row),
+            (reclaim::ManagedTable::EtsOrderedSet(t), true) => t.insert_new(row),
+            (reclaim::ManagedTable::EtsBag(t), false) => t.insert(row),
+            (reclaim::ManagedTable::EtsBag(t), true) => t.insert_new(row),
+            (reclaim::ManagedTable::EtsDuplicateBag(t), false) => t.insert(row),
+            (reclaim::ManagedTable::EtsDuplicateBag(t), true) => t.insert_new(row),
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn ets_lookup_set_row(
+        &self,
+        key: cel_table::ets::KeyRef<'_>,
+    ) -> Option<Result<Option<cel_table::ets::RowPayload>, String>> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t.lookup(key).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(Ok(t.lookup(key))),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_lookup_set_element(
+        &self,
+        key: cel_table::ets::KeyRef<'_>,
+        col: usize,
+    ) -> Option<Result<Option<cel_table::ets::CellValue>, String>> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t.lookup_element(key, col).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(t.lookup_element(key, col).map_err(ets_bridge::err_msg)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_update_set_element(
+        &self,
+        key: cel_table::ets::KeyRef<'_>,
+        col: usize,
+        cell: cel_table::ets::CellValue,
+    ) -> Option<Result<bool, String>> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t.update_element(key, col, cell).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(t.update_element(key, col, cell).map_err(ets_bridge::err_msg)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_member_key(&self, key: cel_table::ets::KeyRef<'_>) -> Option<Result<bool, String>> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t.member(key).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(Ok(t.member(key))),
+            reclaim::ManagedTable::EtsBag(t) => Some(t.member(key).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => Some(t.member(key).map_err(ets_bridge::err_msg)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_delete_key(&self, key: cel_table::ets::KeyRef<'_>) -> Option<Result<bool, String>> {
+        match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => Some(t.delete(key).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsOrderedSet(t) => Some(Ok(t.delete(key))),
+            reclaim::ManagedTable::EtsBag(t) => Some(t.delete(key).map(|n| n > 0).map_err(ets_bridge::err_msg)),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => Some(t.delete(key).map(|n| n > 0).map_err(ets_bridge::err_msg)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ets_delete_obj(&self, row: &cel_table::ets::RowPayload) -> Option<bool> {
+        Some(match &self.table {
+            reclaim::ManagedTable::EtsSet(t) => t.delete_object(row),
+            reclaim::ManagedTable::EtsOrderedSet(t) => t.delete_object(row),
+            reclaim::ManagedTable::EtsBag(t) => t.delete_object(row),
+            reclaim::ManagedTable::EtsDuplicateBag(t) => t.delete_object(row) > 0,
+            _ => return None,
+        })
+    }
+
+    #[inline]
     pub(crate) fn ets_tab2list(
         &self,
     ) -> Option<(&cel_table::ets::RowSchema, Vec<cel_table::ets::RowPayload>)> {

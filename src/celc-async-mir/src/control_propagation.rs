@@ -169,7 +169,7 @@ impl Expansion<'_>{
     actions.push(Action::Statement(Statement::If{condition:if operator=="&&"{result.clone()}else{Expr::Unary{operator:"!".into(),operand:Box::new(result.clone())}},then_body:body,else_body:vec![]}));Ok((actions,result))
    },
    Expr::Unary{operator,operand}=>{
-    let hint=if ast::list_patterns::pack_word_endian(operator).is_some(){None}else{expected};
+    let hint=if ast::list_patterns::pack_word_endian(operator).is_some()||ast::list_patterns::is_to_u64_bits(operator){None}else{expected};
     let(actions,operand)=self.expression(operand,hint)?;Ok((actions,Expr::Unary{operator:operator.clone(),operand:Box::new(operand)}))
    },
    Expr::Binary{operator,left,right}=>{

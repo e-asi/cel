@@ -209,6 +209,10 @@ fn diamond_op_ok(f: &Function, op: &Op, file: RegisterFile<'_>) -> bool {
                     ValueShape::I64 | ValueShape::U64
                 )
             ),
+            Unary::ToU64Bits => {
+                matches!(f.kinds[value.0], ValueShape::I64 | ValueShape::U64)
+                    && f.kinds[dest.0] == ValueShape::U64
+            }
             Unary::BitNot => matches!(f.kinds[value.0], ValueShape::I64 | ValueShape::U64),
             _ => false,
         },
@@ -548,7 +552,7 @@ fn emit_diamond_block_ops(
                 let x = read_diamond_reg(b, file, local_vals, *value);
                 let v = match op {
                     Unary::Not => b.ins().bxor_imm(x, 1),
-                    Unary::IntCast => x,
+                    Unary::IntCast | Unary::ToU64Bits => x,
                     Unary::BitNot => b.ins().bnot(x),
                     _ => return Err("unsupported unary op in funded diamond".into()),
                 };

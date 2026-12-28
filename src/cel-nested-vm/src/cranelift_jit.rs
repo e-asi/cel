@@ -308,6 +308,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) exc_class: u64,
     pub(in crate::cranelift_jit) exc_reason_atom: u64,
     pub(in crate::cranelift_jit) exc_trace: String,
+    pub(in crate::cranelift_jit) first_writable_bin: usize,
 }
 
 const _: () = {
@@ -3052,6 +3053,10 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                         dst_shape,
                         ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) | ValueShape::Wide(_)
                     ) => {}
+                    (
+                        Unary::ToU64Bits,
+                        ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_) | ValueShape::Wide(_),
+                    ) if *dst_shape == ValueShape::U64 => {}
                     (Unary::Neg, ValueShape::I64 | ValueShape::Float(_)) => {}
                     (Unary::Neg, ValueShape::Narrow(k)) if k.signed() => {}
                     (Unary::Neg, ValueShape::Wide(WideInt::I128)) => {}
@@ -4579,6 +4584,7 @@ impl CompiledProgram {
             exc_class: 0,
             exc_reason_atom: 0,
             exc_trace: String::new(),
+            first_writable_bin: usize::MAX,
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
@@ -5336,6 +5342,7 @@ impl CompiledProgram {
             exc_class: 0,
             exc_reason_atom: 0,
             exc_trace: String::new(),
+            first_writable_bin: usize::MAX,
         };
         ctx.sync_pdict_fast_ptr();
         struct SlimCtxMountGuard<'ctx> {
@@ -6839,6 +6846,7 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
             exc_class: 0,
             exc_reason_atom: 0,
             exc_trace: String::new(),
+            first_writable_bin: usize::MAX,
     };
     f(&mut ctx)
 }

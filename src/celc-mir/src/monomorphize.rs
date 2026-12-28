@@ -668,6 +668,7 @@ impl State{
    Expr::Group(inner)=>self.infer(inner,locals),
    Expr::Unary{operator,operand}=>match operator.as_str(){
     op if celc_parser::list_patterns::pack_word_endian(op).is_some()=>Some("Binary".into()),
+    op if celc_parser::list_patterns::is_to_u64_bits(op)=>Some("u64".into()),
     "!"=>Some("bool".into()),
     "-"=>celc_parser::wide::inferred_kind(expr).map(|kind|kind.name().to_owned()).or_else(||self.infer(operand,locals)),
     "await"|"bnot"=>self.infer(operand,locals),
@@ -1176,7 +1177,7 @@ impl State{
     Expr::Unary{operator:operator.clone(),operand:Box::new(self.expr(operand,locals,hint.as_deref())?)}
    },
    Expr::Unary{operator,..} if celc_parser::narrow::typed_int_literal_target(operator).is_some()=>expr.clone(),
-   Expr::Unary{operator,operand} if celc_parser::list_patterns::pack_word_endian(operator).is_some()=>Expr::Unary{
+   Expr::Unary{operator,operand} if celc_parser::list_patterns::pack_word_endian(operator).is_some()||celc_parser::list_patterns::is_to_u64_bits(operator)=>Expr::Unary{
     operator:operator.clone(),operand:Box::new(self.expr(operand,locals,None)?)
    },
    Expr::Unary{operator,operand}=>Expr::Unary{

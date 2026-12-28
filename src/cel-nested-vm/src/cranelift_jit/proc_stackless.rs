@@ -995,6 +995,7 @@ impl SlimActorHeap {
                 std::mem::swap(&mut ctx.binary_caps, &mut ba.binary_caps);
                 ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
                 ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+                ctx.first_writable_bin = 0;
             }
             if let Some(hb) = c.host_bridge.as_mut() {
                 std::mem::swap(&mut ctx.pinned_binary_buffers, &mut hb.pinned_binary_buffers);
@@ -1101,6 +1102,7 @@ impl SlimActorHeap {
             ctx.binary_caps.clear();
             ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
             ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+            ctx.first_writable_bin = usize::MAX;
         } else if self.is_cold_full() || Self::ctx_needs_cold_arenas(ctx) {
             let c = self.promote_cold_full();
             if !ctx.map_strings.is_empty() || c.map_strings.is_some() {
@@ -1118,6 +1120,7 @@ impl SlimActorHeap {
                 std::mem::swap(&mut ba.binary_caps, &mut ctx.binary_caps);
                 ctx.binary_headers_ptr = ctx.binary_headers.as_ptr();
                 ctx.binary_caps_ptr = ctx.binary_caps.as_ptr();
+                ctx.first_writable_bin = usize::MAX;
                 if ba.binaries.len() == 0 && ba.binary_headers.capacity() == 0 {
                     c.binaries = None;
                 }
@@ -10078,6 +10081,7 @@ impl ProcJitRunner {
             exc_class: 0,
             exc_reason_atom: 0,
             exc_trace: String::new(),
+            first_writable_bin: usize::MAX,
         };
 
         let mut boxed = Box::new(Self {
@@ -10207,6 +10211,7 @@ impl ProcJitRunner {
             self.ctx.binary_caps.clear();
             self.ctx.binary_headers_ptr = self.ctx.binary_headers.as_ptr();
             self.ctx.binary_caps_ptr = self.ctx.binary_caps.as_ptr();
+            self.ctx.first_writable_bin = usize::MAX;
             self.ctx.pinned_binary_buffers.clear();
         }
         self.ctx.clear_io_read_slots_if_dirty();

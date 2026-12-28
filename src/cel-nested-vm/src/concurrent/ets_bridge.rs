@@ -108,7 +108,7 @@ pub(super) fn create(op: &str, args: &[Value]) -> Result<ManagedTable, String> {
     })
 }
 
-fn err_msg(e: EtsError) -> String {
+pub(crate) fn err_msg(e: EtsError) -> String {
     match e {
         EtsError::InvalidColumn(c) => format!("ets column index {c} out of bounds"),
         EtsError::ImmutableKeyColumn(c) => format!("cannot mutate ets key column {c} in place"),

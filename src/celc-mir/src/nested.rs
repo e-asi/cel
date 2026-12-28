@@ -86,7 +86,7 @@ pub enum Binary{
  Less,LessEqual,Greater,GreaterEqual,NotEqual,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Unary{Neg,Not,BitNot,IntCast}
+pub enum Unary{Neg,Not,BitNot,IntCast,ToU64Bits}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum TextQuery{Contains,StartsWith,EndsWith,Find}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -339,7 +339,7 @@ pub fn exc_intrinsic_signature(name:&str)->Option<Signature>{
   _=>None,
  }
 }
-pub fn try_intrinsic_signatures()->Result<HashMap<String,Signature>>{
+fn build_intrinsic_signatures()->Result<HashMap<String,Signature>>{
  let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
   ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
    (name.to_owned(),Signature{parameters:vec![kind],result:None})
@@ -355,23 +355,38 @@ pub fn try_intrinsic_signatures()->Result<HashMap<String,Signature>>{
  signatures.extend(try_value_intrinsic_signatures()?);
  Ok(signatures)
 }
-pub fn intrinsic_signatures()->HashMap<String,Signature>{
- try_intrinsic_signatures().unwrap_or_else(|_|{
-  let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
-   ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
-    (name.to_owned(),Signature{parameters:vec![kind],result:None})
-   ).collect();
-  signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
-  signatures.insert(EXC_CLASS_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
-  signatures.insert(EXC_REASON_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
-  signatures.insert(EXC_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
-  signatures.insert(EXC_SAVED_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
-  signatures.insert(EXC_RAISE_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom],result:None});
-  signatures.insert(EXC_RETHROW_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:None});
-  signatures.insert(EXC_RETHROW_SAVED_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom,ValueShape::HeapText],result:None});
-  signatures.extend(value_intrinsic_signatures());
-  signatures
+pub fn cached_intrinsic_signatures()->&'static HashMap<String,Signature>{
+ static CACHE:std::sync::OnceLock<HashMap<String,Signature>>=std::sync::OnceLock::new();
+ CACHE.get_or_init(||{
+  build_intrinsic_signatures().unwrap_or_else(|_|{
+   let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
+    ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
+     (name.to_owned(),Signature{parameters:vec![kind],result:None})
+    ).collect();
+   signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+   signatures.insert(EXC_CLASS_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
+   signatures.insert(EXC_REASON_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
+   signatures.insert(EXC_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+   signatures.insert(EXC_SAVED_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+   signatures.insert(EXC_RAISE_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom],result:None});
+   signatures.insert(EXC_RETHROW_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:None});
+   signatures.insert(EXC_RETHROW_SAVED_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom,ValueShape::HeapText],result:None});
+   signatures.extend(cached_value_intrinsic_signatures().clone());
+   signatures
+  })
  })
+}
+pub fn cached_value_intrinsic_signatures()->&'static HashMap<String,Signature>{
+ static CACHE:std::sync::OnceLock<HashMap<String,Signature>>=std::sync::OnceLock::new();
+ CACHE.get_or_init(||{
+  celc_parser::value_builtins::NAMES.iter().filter_map(|&name|value_intrinsic_signature(name).map(|sig|(name.into(),sig))).collect()
+ })
+}
+pub fn try_intrinsic_signatures()->Result<HashMap<String,Signature>>{
+ Ok(cached_intrinsic_signatures().clone())
+}
+pub fn intrinsic_signatures()->HashMap<String,Signature>{
+ cached_intrinsic_signatures().clone()
 }
 pub fn try_value_intrinsic_signature(name:&str)->Result<Option<Signature>>{
  if crate::heap_codec::is_builtin(name){return Ok(crate::heap_codec::signature(name));}
@@ -394,7 +409,7 @@ pub fn try_value_intrinsic_signatures()->Result<HashMap<String,Signature>>{
  Ok(map)
 }
 pub fn value_intrinsic_signatures()->HashMap<String,Signature>{
- celc_parser::value_builtins::NAMES.iter().filter_map(|&name|value_intrinsic_signature(name).map(|sig|(name.into(),sig))).collect()
+ cached_value_intrinsic_signatures().clone()
 }
 /// One bounded concrete-type cache for the entire lowering unit. Type
 /// keys are structural and scoped to this program's nominal definitions.
@@ -1462,6 +1477,22 @@ impl<'program> Lower<'program>{
     if let Some(target)=celc_parser::narrow::checked_cast_target(operator){
      return self.checked_int_cast(operand,target,expected);
     }
+    if celc_parser::list_patterns::is_to_u64_bits(operator){
+     if *expected!=ValueShape::U64{
+      return fail("to_u64_bits requires u64 expected type");
+     }
+     let src_shape=self.infer(operand)?;
+     if !is_fixed_int_shape(&src_shape){
+      return fail("integer binary segment requires a fixed-width integer operand");
+     }
+     let src_reg=self.expr(operand,&src_shape)?;
+     if src_shape==ValueShape::U64{
+      return Ok(src_reg);
+     }
+     let dest=self.reg(ValueShape::U64)?;
+     self.op(Op::Unary{dest,op:Unary::ToU64Bits,value:src_reg})?;
+     return Ok(dest);
+    }
     let op=match operator.as_str(){
      "-" if expected.supports_negation()=>Unary::Neg,
      "!" if *expected==ValueShape::Bool=>Unary::Not,
@@ -1955,6 +1986,7 @@ impl<'program> Lower<'program>{
    Expr::Group(inner)=>self.infer(inner),
    Expr::Unary{operator,operand}=>match operator.as_str(){
     op if celc_parser::list_patterns::pack_word_endian(op).is_some()=>Ok(ValueShape::Binary),
+    op if celc_parser::list_patterns::is_to_u64_bits(op)=>Ok(ValueShape::U64),
     "try"=>match self.try_input_shape(operand,None)?{
      ValueShape::Option(value)|ValueShape::Result(value,_)=>Ok(*value),
      _=>fail("? requires an Option/Result operand"),
@@ -2512,6 +2544,7 @@ impl<'program> Lower<'program>{
    }
    if !wildcard{
     self.current=default_block;
+    self.locals=original.clone();
     self.exit(Exit::Trap)?;
    }
   }else{
@@ -2550,10 +2583,15 @@ impl<'program> Lower<'program>{
     if let Some(value)=value{results.push((self.current,value));}
    }
    after=alternative;
-   if let Some(next)=after{self.current=next;}
+   if let Some(next)=after{
+    self.current=next;
+    self.locals=original.clone();
+   }
   }
   if let Some(next)=after{
-   self.current=next;self.exit(Exit::Trap)?;
+   self.current=next;
+   self.locals=original.clone();
+   self.exit(Exit::Trap)?;
   }
   }
   self.locals=original.clone();
@@ -2654,7 +2692,7 @@ impl<'program> Lower<'program>{
    match e{
     Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Boolean(_)|Expr::Float(_)|Expr::Char(_)|Expr::Atom(_)|Expr::String(_)|Expr::Variable(_)=>true,
     Expr::Group(v)=>expr(v),
-    Expr::Unary{operator,operand}=>(matches!(operator.as_str(),"-"|"!"|"bnot")||celc_parser::narrow::typed_int_literal_target(operator).is_some())&&expr(operand),
+    Expr::Unary{operator,operand}=>(matches!(operator.as_str(),"-"|"!"|"bnot")||celc_parser::list_patterns::is_to_u64_bits(operator)||celc_parser::narrow::typed_int_literal_target(operator).is_some())&&expr(operand),
     Expr::Binary{operator,left,right}=>matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor"|"bsl"|"bsr")&&expr(left)&&expr(right),
     _=>false,
    }
@@ -2763,7 +2801,7 @@ impl<'program> Lower<'program>{
     Expr::Variable(v)=>allowed.contains(&v.as_str()),
     Expr::Group(inner)=>is_pure_local_expr(inner,allowed),
     // Arithmetic needs a separate typed totality proof before fusion.
-    Expr::Unary{operator,operand}=>(matches!(operator.as_str(),"-"|"!"|"bnot")||celc_parser::narrow::typed_int_literal_target(operator).is_some())&&is_pure_local_expr(operand,allowed),
+    Expr::Unary{operator,operand}=>(matches!(operator.as_str(),"-"|"!"|"bnot")||celc_parser::list_patterns::is_to_u64_bits(operator)||celc_parser::narrow::typed_int_literal_target(operator).is_some())&&is_pure_local_expr(operand,allowed),
     Expr::Binary{operator,left,right}=>{
      matches!(operator.as_str(),"+"|"-"|"*"|"/"|"%"|"=="|"!="|"<"|"<="|">"|">="|"&&"|"||"|"band"|"bor"|"bxor")
       &&is_pure_local_expr(left,allowed)&&is_pure_local_expr(right,allowed)
@@ -2841,6 +2879,9 @@ impl<'program> Lower<'program>{
     };
     return (val>=lo&&val<=hi).then_some((shape,(val,val)));
    }
+   if celc_parser::list_patterns::is_to_u64_bits(operator){
+    return None;
+   }
   }
   let (kind,left,right)=match expr{
    Expr::Group(v)|Expr::Unary{operator:_,operand:v}=>{
@@ -2903,6 +2944,7 @@ impl<'program> Lower<'program>{
    Expr::Unary{operator,operand}=>match operator.as_str(){
     "-" => self.scalar_range(expr).is_some(),
     "!"|"bnot"=>self.proven_scalar_total(operand),
+    op if celc_parser::list_patterns::is_to_u64_bits(op)=>self.proven_scalar_total(operand),
     op if celc_parser::narrow::typed_int_literal_target(op).is_some()=>true,
     _=>false,
    },
@@ -3749,7 +3791,10 @@ const MAX_OPS:usize=524288;
 /// code must trap if the requested tag is not active before reading
 /// payloads, so static must-tag reasoning is not required for safety.
 pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
- if all.get(&function.name)!=Some(&function.signature){
+ verify_with(function,|name|all.get(name))
+}
+pub fn verify_with<'a>(function:&Function,lookup:impl Fn(&str)->Option<&'a Signature>)->Result<()>{
+ if lookup(&function.name)!=Some(&function.signature){
   return fail("nested native function signature differs from symbol table");
  }
  for kind in function.kinds.iter().chain(&function.signature.parameters)
@@ -4166,6 +4211,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       Unary::Not if input==&ValueShape::Bool&&output==input=>{},
       Unary::BitNot if input.is_integer()&&output==input=>{},
       Unary::IntCast if is_fixed_int_shape(input)&&is_fixed_int_shape(output)=>{},
+      Unary::ToU64Bits if is_fixed_int_shape(input)&&output==&ValueShape::U64=>{},
       _=>return fail("invalid nested unary operation types"),
      }
      used.push(*value);
@@ -4198,11 +4244,11 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
      let sig=if crate::const_table::is_const_table(name){
        function.const_table(name).map(|t|t.signature())
       }else if crate::codecs::is_builtin(name){
-       value_intrinsic_signature(name)
+       cached_value_intrinsic_signatures().get(name).cloned().or_else(||value_intrinsic_signature(name))
       }else if let Some(es)=exc_intrinsic_signature(name){
        Some(es)
       }else{
-       all.get(name).cloned()
+       lookup(name).cloned()
       }.ok_or_else(||
       Error("unknown nested call signature".into())
      )?;
@@ -5164,5 +5210,26 @@ mod tests{
   );
   let nf = functions.iter().find(|f| f.name == "non_faulting_defer").unwrap();
   assert!(nf.blocks.iter().all(|b| b.fault_target.is_none()));
+ }
+
+ #[test]
+ fn match_arms_trap_inside_try_uses_pre_match_locals(){
+  let program=parse(r#"
+   f(opt: Option<u64>): u64 ->
+    x: u64 = 2,
+    y = try
+     case opt of
+      Some(v) -> if x == 2 -> x = v; _ -> x = 0 end;
+      None -> if x == 2 -> x = 1 end
+     end,
+     x
+    catch
+     _ -> x
+    end,
+    return y
+   .
+  "#).unwrap();
+  let functions=lower(&program).expect("lower try around exhaustive option match mutating outer local");
+  assert!(functions.iter().any(|f| f.name == "f"));
  }
 }

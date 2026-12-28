@@ -1412,6 +1412,10 @@ impl Scanner {
                     self.expr(operand, false);
                     Kind::Bytes
                 }
+                op if celc_parser::list_patterns::is_to_u64_bits(op) => {
+                    self.expr(operand, false);
+                    Kind::Copy
+                }
                 "&" => {
                     match Self::borrowed_root(operand) {
                         None => self.diagnose(

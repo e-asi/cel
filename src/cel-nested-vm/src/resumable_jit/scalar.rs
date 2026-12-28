@@ -687,6 +687,9 @@ fn supported_op(f: &Function, op: &Op) -> bool {
             (Unary::IntCast, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => {
                 matches!(f.kinds[dest.0], ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_))
             }
+            (Unary::ToU64Bits, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => {
+                f.kinds[dest.0] == ValueShape::U64
+            }
             (Unary::BitNot, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => true,
             (Unary::Neg, ValueShape::I64 | ValueShape::Float(_)) => true,
             (Unary::Neg, ValueShape::Narrow(k)) if k.signed() => true,
@@ -1167,7 +1170,7 @@ fn emit_word_op(
             let x = read(b, *value);
             let v = match (op, &f.kinds[value.0]) {
                 (Unary::Not, _) => b.ins().bxor_imm(x, 1),
-                (Unary::IntCast, _) => x,
+                (Unary::IntCast | Unary::ToU64Bits, _) => x,
                 (Unary::BitNot, ValueShape::Narrow(kind)) if !kind.signed() => {
                     let inv = b.ins().bnot(x);
                     let mask = (1i64 << kind.bits()) - 1;

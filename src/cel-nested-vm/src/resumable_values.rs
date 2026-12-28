@@ -539,6 +539,10 @@ primitives!(machine,moved;
       ValueShape::Wide(celc_parser::wide::WideInt::U128)=>Value::Wide(WideValue::U128(n)),
       _=>return Err(Fault::InvalidPlan("wrong int cast target".into())),
      },
+     (Unary::ToU64Bits,Value::I64(n))=>Value::U64(n as u64),
+     (Unary::ToU64Bits,Value::U64(n))=>Value::U64(n),
+     (Unary::ToU64Bits,Value::Wide(WideValue::I128(n)))=>Value::U64(n as u64),
+     (Unary::ToU64Bits,Value::Wide(WideValue::U128(n)))=>Value::U64(n as u64),
      _=>return Err(Fault::InvalidPlan("wrong unary operand".into())),
     };
     if matches!(machine.kind(*dest)?,ValueShape::Narrow(_))&&machine.kind(*dest)?.validate_value(&output).is_err(){

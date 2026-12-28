@@ -205,13 +205,20 @@ fn lower_sources(program:&Program,actor_name:&str,version:u32)->Result<(ActorTyp
   let function=Function{name:name.clone(),params,output:Some(Type{name:result_name,arguments:Vec::new()}),
    type_params:Vec::new(),type_bounds:Vec::new(),where_clause:vec![],is_async:true,public:false,message_id:None,body};
   let mut items=reachable_top_level_functions(program,&function.body);
+  let mut spans=std::collections::HashMap::with_capacity(items.len()+1);
+  for item in &items{
+   if let Item::Function(f)=item{
+    if let Some(fs)=program.spans.get(&f.name){
+     spans.insert(f.name.clone(),fs.clone());
+    }
+   }
+  }
   items.push(Item::Function(function));
-  let mut spans=program.spans.clone();
-  if let Some(handler_spans)=spans.remove(&celc_parser::actor_handler_span_key(&actor.name,&handler.name)){
+  if let Some(handler_spans)=program.spans.get(&celc_parser::actor_handler_span_key(&actor.name,&handler.name)){
    // Rewriting a handler synthesizes state loads and returns. Its original statement
    // indices no longer align, but calls still carry their own source locations.
    spans.insert(name.clone(),celc_parser::FunctionSpans{
-    file:handler_spans.file,calls:handler_spans.calls,..Default::default()
+    file:handler_spans.file.clone(),calls:handler_spans.calls.clone(),..Default::default()
    });
   }
   let source=Program{aliases:program.aliases.clone(),traits:program.traits.clone(),impls:program.impls.clone(),module:program.module.clone(),imports:program.imports.clone(),types,items,spans};

@@ -1383,7 +1383,7 @@ impl DirectSendLeaf {
                             Unary::Neg => steps.push(SendStep::Neg(dest.0, value.0)),
                             Unary::Not => steps.push(SendStep::Not(dest.0, value.0)),
                             Unary::BitNot => steps.push(SendStep::BitNot(dest.0, value.0)),
-                            Unary::IntCast => return None,
+                            Unary::IntCast | Unary::ToU64Bits => return None,
                         }
                     }
                     Op::Test { dest, source, variant } => {

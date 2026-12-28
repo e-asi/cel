@@ -304,6 +304,9 @@ impl Env {
                 if list_patterns::pack_word_endian(operator).is_some() {
                     return Some(plain("Binary"));
                 }
+                if list_patterns::is_to_u64_bits(operator) {
+                    return Some(plain("u64"));
+                }
                 match operator.as_str() {
                     "!" => Some(plain("bool")),
                     "-" => wide::inferred_kind(expr)

@@ -700,8 +700,9 @@ fn worker_loop(
     }
    }
   }
-  let poll_external=local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty());
-  if poll_external{local_slices=0;}
+  let has_ext=shared.has_external_work();
+  let poll_external=has_ext&&(local_slices>=8||(local_slices>=2&&!shared.external[home_ext].injector.is_empty()));
+  if local_slices>=8{local_slices=0;}
   let donor=if balance_slices==128&&peers.len()>1{
    balance_slices=0;
    peer=(peer+1)%peers.len();if peer==index{peer=(peer+1)%peers.len();}

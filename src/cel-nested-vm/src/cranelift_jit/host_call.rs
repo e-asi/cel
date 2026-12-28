@@ -304,6 +304,13 @@ enum FastTableOp {
     EtsUpdateElementU64,
     EtsMemberU64,
     EtsDeleteU64,
+    EtsInsert { if_absent: bool },
+    EtsLookup { term_shape_id: Option<u32> },
+    EtsLookupElement { term_shape_id: Option<u32> },
+    EtsUpdateElement,
+    EtsMember,
+    EtsDelete,
+    EtsDeleteObject,
     EtsTab2List { term_shape_id: Option<u32> },
     EtsSelectFilterPage { term_shape_id: Option<u32> },
     CacheGet,
@@ -387,6 +394,14 @@ impl FastTableOp {
             "std::ets::update_element_u64" => Self::EtsUpdateElementU64,
             "std::ets::member_u64" => Self::EtsMemberU64,
             "std::ets::delete_u64" => Self::EtsDeleteU64,
+            "std::ets::insert" => Self::EtsInsert { if_absent: false },
+            "std::ets::insert_new" => Self::EtsInsert { if_absent: true },
+            "std::ets::lookup" => Self::EtsLookup { term_shape_id: None },
+            "std::ets::lookup_element" => Self::EtsLookupElement { term_shape_id: None },
+            "std::ets::update_element" => Self::EtsUpdateElement,
+            "std::ets::member" => Self::EtsMember,
+            "std::ets::delete" => Self::EtsDelete,
+            "std::ets::delete_object" => Self::EtsDeleteObject,
             "std::ets::tab2list" => Self::EtsTab2List { term_shape_id: None },
             "std::ets::select_filter_page" => Self::EtsSelectFilterPage { term_shape_id: None },
             "std::cache_table::get" => Self::CacheGet,
@@ -850,6 +865,19 @@ pub(super) fn bind_uct_term_shapes(
                 if let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() {
                     if super::host_heap::is_std_term_shape(ok_shape) {
                         *uct_term_shape_id = Some(super::host_heap::intern_shape_id(ops, ok_shape));
+                    }
+                }
+            }
+            Target::TablePoint {
+                fast: FastTableOp::EtsLookup { term_shape_id }
+                    | FastTableOp::EtsLookupElement { term_shape_id },
+                ..
+            } => {
+                if let Some(ValueShape::Result(ok_shape, _)) = call.result.as_ref() {
+                    if let ValueShape::Option(elem_shape) = ok_shape.as_ref() {
+                        if super::host_heap::is_std_term_shape(elem_shape) {
+                            *term_shape_id = Some(super::host_heap::intern_shape_id(ops, elem_shape));
+                        }
                     }
                 }
             }
@@ -2516,6 +2544,27 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                 Err("closed, foreign or incorrect shared resource handle".into())
             };
             Some(finish_result_u64(ctx, res))
+        }
+        FastTableOp::EtsInsert { if_absent } => {
+            try_fast_ets_insert_or_del_obj(ctx, call, if_absent, false)
+        }
+        FastTableOp::EtsDeleteObject => {
+            try_fast_ets_insert_or_del_obj(ctx, call, false, true)
+        }
+        FastTableOp::EtsLookup { term_shape_id } => {
+            try_fast_ets_lookup(ctx, call, term_shape_id)
+        }
+        FastTableOp::EtsLookupElement { term_shape_id } => {
+            try_fast_ets_lookup_element(ctx, call, term_shape_id)
+        }
+        FastTableOp::EtsUpdateElement => {
+            try_fast_ets_update_element(ctx, call)
+        }
+        FastTableOp::EtsMember => {
+            try_fast_ets_key_bool(ctx, call, false)
+        }
+        FastTableOp::EtsDelete => {
+            try_fast_ets_key_bool(ctx, call, true)
         }
         FastTableOp::EtsTab2List { term_shape_id } => {
             use cel_table::ets::{ColSlot, ScalarKind, VarKind};
@@ -4463,7 +4512,13 @@ fn fast_direct_ws_recv(ctx: &mut JitContext<'_>) -> u8 {
     let deadline = ctx.has_deadline.then_some(ctx.deadline);
     match host.ws_recv_or_arm_inline(handle, ticket, deadline) {
         Ok(crate::owned_async::WsRecvInlineOutcome::Immediate { opcode, body }) => {
-            finish_result_vec_binaries(ctx, Ok(vec![vec![opcode].into(), body]))
+            finish_result_vec_binaries(
+                ctx,
+                Ok(vec![
+                    celc_mir::sum_layout::SharedBytes::from_slice_pooled(&[opcode]),
+                    body,
+                ]),
+            )
         }
         Ok(crate::owned_async::WsRecvInlineOutcome::Err(msg)) => {
             finish_result_vec_binaries(ctx, Err(msg))
@@ -5248,8 +5303,12 @@ pub(super) enum DirectTableOp {
 pub(super) fn fast_table_borrowed_bin_args(callee: &str) -> Option<&'static [usize]> {
     let fast = FastTableOp::classify(callee);
     match fast {
-        FastTableOp::OrderedRange => Some(&[1, 2]),
-        FastTableOp::OrderedPrefix
+        FastTableOp::OrderedRange | FastTableOp::TablePut { .. } => Some(&[1, 2]),
+        FastTableOp::TableGet { .. }
+        | FastTableOp::TableRemove { .. }
+        | FastTableOp::OrderedNext
+        | FastTableOp::OrderedPrev
+        | FastTableOp::OrderedPrefix
         | FastTableOp::CacheGet
         | FastTableOp::CacheRemove
         | FastTableOp::CacheTtl
@@ -7158,4 +7217,592 @@ pub(super) extern "C" fn jit_atomic_array_u64(
         reg.atomic_array_u64(aop, id, index, arg)
     };
     write_result_u64_unmetered(ctx, res)
+}
+
+
+fn fast_term_words_to_scalar(
+    kind: cel_table::ets::ScalarKind,
+    words: [u64; 3],
+) -> Option<u64> {
+    use cel_table::ets::ScalarKind;
+    match (kind, words[0]) {
+        (ScalarKind::U64, 3) => Some(words[1]),
+        (ScalarKind::I64, 2) => Some(words[1]),
+        (ScalarKind::F64, 4) => Some(words[1]),
+        (ScalarKind::Bool, 1) => Some(u64::from(words[1] != 0)),
+        (ScalarKind::Atom, 5) => Some(words[1]),
+        (ScalarKind::Char, 20) => Some(words[1]),
+        _ => None,
+    }
+}
+
+fn fast_term_words_to_var(
+    ctx: &mut JitContext,
+    kind: cel_table::ets::VarKind,
+    words: [u64; 3],
+) -> Option<Option<cel_table::SmallBytes>> {
+    use cel_table::ets::VarKind;
+    match (kind, words[0]) {
+        (VarKind::String, 6) => {
+            if ctx.text_fast_handle == words[1] {
+                ctx.sync_text_fast();
+            }
+            let s = super::text::resolve_str(ctx, words[1])?;
+            Some(Some(cel_table::SmallBytes::from_slice(s.as_bytes())))
+        }
+        (VarKind::Binary | VarKind::Encoded, 7) => {
+            super::binary::sync_binary_len(ctx, words[1] as usize);
+            let b = super::binary::binary_slice(ctx, words[1] as usize)?;
+            Some(Some(cel_table::SmallBytes::from_slice(b)))
+        }
+        (VarKind::Term, _) => None,
+        _ => Some(None),
+    }
+}
+
+fn fast_decode_ets_row_from_term(
+    ctx: &mut JitContext,
+    schema: &cel_table::ets::RowSchema,
+    row_words: [u64; 3],
+) -> Option<Result<cel_table::ets::RowPayload, String>> {
+    use cel_table::ets::{ColSlot, RowPayload, VarKind};
+    if !matches!(row_words[0], 8 | 9) {
+        return None;
+    }
+    if schema
+        .cols
+        .iter()
+        .any(|c| matches!(c.slot, ColSlot::Var { kind: VarKind::Term, .. }))
+    {
+        return None;
+    }
+    let v_idx = row_words[1] as usize;
+    let vlen = ctx
+        .vec_headers
+        .get(v_idx)
+        .map(|h| h.len as usize)
+        .or_else(|| ctx.vecs.get(v_idx).map(|v| v.len()))?;
+    let elem_slots = ctx.vecs.get(v_idx)?.elem_slots;
+    if elem_slots != 1 {
+        return None;
+    }
+    if vlen != schema.cols.len() {
+        return Some(Err(format!(
+            "ets row has {} columns, expected {}",
+            vlen,
+            schema.cols.len()
+        )));
+    }
+    let mut child_handles = [0u64; 16];
+    let mut child_vec = Vec::new();
+    {
+        let slice = ctx.vecs.get(v_idx)?.data.as_slice().get(..vlen)?;
+        if vlen <= 16 {
+            child_handles[..vlen].copy_from_slice(slice);
+        } else {
+            child_vec.extend_from_slice(slice);
+        }
+    }
+    let handles = if vlen <= 16 {
+        &child_handles[..vlen]
+    } else {
+        child_vec.as_slice()
+    };
+    let mut fixed = [0u64; 8];
+    let mut fixed_vec = if schema.fixed_count > 8 {
+        vec![0u64; schema.fixed_count]
+    } else {
+        Vec::new()
+    };
+    let mut vars = Vec::with_capacity(schema.var_count);
+    for (col_idx, (desc, &ch)) in schema.cols.iter().zip(handles.iter()).enumerate() {
+        let (_, cw) = super::term_arena::read_term_node(ctx, ch)?;
+        match desc.slot {
+            ColSlot::Fixed { slot, kind } => {
+                let Some(word) = fast_term_words_to_scalar(kind, cw) else {
+                    return Some(Err(format!("ets column {col_idx} scalar type mismatch")));
+                };
+                if schema.fixed_count <= 8 {
+                    fixed[slot as usize] = word;
+                } else {
+                    fixed_vec[slot as usize] = word;
+                }
+            }
+            ColSlot::Var { kind, .. } => {
+                let Some(sb_opt) = fast_term_words_to_var(ctx, kind, cw)? else {
+                    return Some(Err(format!("ets column {col_idx} var type mismatch")));
+                };
+                vars.push(sb_opt);
+            }
+        }
+    }
+    let fixed_slice = if schema.fixed_count <= 8 {
+        &fixed[..schema.fixed_count]
+    } else {
+        fixed_vec.as_slice()
+    };
+    Some(RowPayload::build(schema, fixed_slice, &vars).map_err(crate::concurrent::ets_bridge::err_msg))
+}
+
+fn fast_with_ets_key_from_term<R>(
+    ctx: &mut JitContext,
+    schema: &cel_table::ets::RowSchema,
+    key_words: [u64; 3],
+    f: impl FnOnce(cel_table::ets::KeyRef<'_>) -> Result<R, String>,
+) -> Option<Result<R, String>> {
+    use cel_table::ets::{KeyKind, KeyRef};
+    match (&schema.key_kind, key_words[0]) {
+        (KeyKind::SingleU64 { .. }, 3 | 5 | 20) => Some(f(KeyRef::U64(key_words[1]))),
+        (KeyKind::SingleU64 { .. }, 1) => Some(f(KeyRef::U64(u64::from(key_words[1] != 0)))),
+        (KeyKind::SingleI64 { .. }, 2) => Some(f(KeyRef::I64(key_words[1] as i64))),
+        (KeyKind::SingleF64 { .. }, 4) => Some(f(KeyRef::F64(f64::from_bits(key_words[1])))),
+        (KeyKind::SingleBytes { .. }, 7) => {
+            super::binary::sync_binary_len(ctx, key_words[1] as usize);
+            let b = super::binary::binary_slice(ctx, key_words[1] as usize)?;
+            let sb = cel_table::SmallBytes::from_slice(b);
+            Some(f(KeyRef::Bytes(sb.as_slice())))
+        }
+        (KeyKind::SingleBytes { .. }, 6) => {
+            if ctx.text_fast_handle == key_words[1] {
+                ctx.sync_text_fast();
+            }
+            let s = super::text::resolve_str(ctx, key_words[1])?;
+            let sb = cel_table::SmallBytes::from_slice(s.as_bytes());
+            Some(f(KeyRef::Bytes(sb.as_slice())))
+        }
+        (KeyKind::Tuple(_) | KeyKind::SingleTerm { .. }, _) => None,
+        _ => Some(Err("ets key type mismatch".into())),
+    }
+}
+
+fn try_fast_ets_insert_or_del_obj(
+    ctx: &mut JitContext,
+    call: &Call,
+    if_absent: bool,
+    delete_obj: bool,
+) -> Option<u8> {
+    if call.arguments.len() != 2 {
+        return None;
+    }
+    if !super::host_heap::is_std_term_shape(&call.arguments[1].0) {
+        return None;
+    }
+    let r = &call.arguments[1].1;
+    if r.len() != 3 {
+        return None;
+    }
+    let row_words = [ctx.arg_slots[r.start], ctx.arg_slots[r.start + 1], ctx.arg_slots[r.start + 2]];
+    let (owner, reg) = ctx.table_registry?;
+    let id = ctx.arg_slots[0];
+    let slot_opt = {
+        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+        if !hit {
+            ctx.cached_table = reg.clone_table_slot(id);
+        }
+        ctx.cached_table.clone()
+    };
+    let Some(slot) = slot_opt else {
+        return Some(finish_result_bool(
+            ctx,
+            Err("closed, foreign or incorrect shared resource handle".into()),
+        ));
+    };
+    let crate::concurrent::Resource::Table(entry) = slot.value() else {
+        return None;
+    };
+    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+    if !entry.check_access_fast(owner, creator, true) {
+        return None;
+    }
+    let schema = entry.ets_schema()?.clone();
+    let row_res = fast_decode_ets_row_from_term(ctx, &schema, row_words)?;
+    let res = match row_res {
+        Ok(row) => {
+            if delete_obj {
+                Ok(entry.ets_delete_obj(&row)?)
+            } else {
+                Ok(entry.ets_insert_row(row, if_absent)?)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    Some(finish_result_bool(ctx, res))
+}
+
+fn try_fast_ets_key_bool(ctx: &mut JitContext, call: &Call, is_delete: bool) -> Option<u8> {
+    if call.arguments.len() != 2 || !super::host_heap::is_std_term_shape(&call.arguments[1].0) {
+        return None;
+    }
+    let r = &call.arguments[1].1;
+    if r.len() != 3 {
+        return None;
+    }
+    let key_words = [ctx.arg_slots[r.start], ctx.arg_slots[r.start + 1], ctx.arg_slots[r.start + 2]];
+    let (owner, reg) = ctx.table_registry?;
+    let id = ctx.arg_slots[0];
+    let slot_opt = {
+        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+        if !hit {
+            ctx.cached_table = reg.clone_table_slot(id);
+        }
+        ctx.cached_table.clone()
+    };
+    let Some(slot) = slot_opt else {
+        return Some(finish_result_bool(
+            ctx,
+            Err("closed, foreign or incorrect shared resource handle".into()),
+        ));
+    };
+    let crate::concurrent::Resource::Table(entry) = slot.value() else {
+        return None;
+    };
+    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+    if !entry.check_access_fast(owner, creator, is_delete) {
+        return None;
+    }
+    let schema = entry.ets_schema()?.clone();
+    let res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
+        if is_delete {
+            entry.ets_delete_key(k).ok_or_else(|| "unsupported ets table kind".to_string())?
+        } else {
+            entry.ets_member_key(k).ok_or_else(|| "unsupported ets table kind".to_string())?
+        }
+    })?;
+    Some(finish_result_bool(ctx, res))
+}
+
+fn try_fast_ets_update_element(ctx: &mut JitContext, call: &Call) -> Option<u8> {
+    use cel_table::ets::{CellValue, ColSlot};
+    if call.arguments.len() != 4
+        || !super::host_heap::is_std_term_shape(&call.arguments[1].0)
+        || !super::host_heap::is_std_term_shape(&call.arguments[3].0)
+    {
+        return None;
+    }
+    let kr = &call.arguments[1].1;
+    let cr = &call.arguments[2].1;
+    let vr = &call.arguments[3].1;
+    if kr.len() != 3 || cr.len() != 1 || vr.len() != 3 {
+        return None;
+    }
+    let key_words = [ctx.arg_slots[kr.start], ctx.arg_slots[kr.start + 1], ctx.arg_slots[kr.start + 2]];
+    let col = ctx.arg_slots[cr.start] as usize;
+    let val_words = [ctx.arg_slots[vr.start], ctx.arg_slots[vr.start + 1], ctx.arg_slots[vr.start + 2]];
+    let (owner, reg) = ctx.table_registry?;
+    let id = ctx.arg_slots[0];
+    let slot_opt = {
+        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+        if !hit {
+            ctx.cached_table = reg.clone_table_slot(id);
+        }
+        ctx.cached_table.clone()
+    };
+    let Some(slot) = slot_opt else {
+        return Some(finish_result_bool(
+            ctx,
+            Err("closed, foreign or incorrect shared resource handle".into()),
+        ));
+    };
+    let crate::concurrent::Resource::Table(entry) = slot.value() else {
+        return None;
+    };
+    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+    if !entry.check_access_fast(owner, creator, true) {
+        return None;
+    }
+    let schema = entry.ets_schema()?.clone();
+    let desc = schema.cols.get(col)?;
+    let cell = match desc.slot {
+        ColSlot::Fixed { kind, .. } => {
+            let Some(w) = fast_term_words_to_scalar(kind, val_words) else {
+                return Some(finish_result_bool(
+                    ctx,
+                    Err(format!("ets column {col} scalar type mismatch")),
+                ));
+            };
+            CellValue::Scalar(w)
+        }
+        ColSlot::Var { kind, .. } => {
+            let Some(sb_opt) = fast_term_words_to_var(ctx, kind, val_words)? else {
+                return Some(finish_result_bool(
+                    ctx,
+                    Err(format!("ets column {col} var type mismatch")),
+                ));
+            };
+            CellValue::Bytes(sb_opt)
+        }
+    };
+    if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
+        return None;
+    }
+    let res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
+        entry.ets_update_set_element(k, col, cell).unwrap()
+    })?;
+    Some(finish_result_bool(ctx, res))
+}
+
+fn finish_result_opt_term_words(
+    ctx: &mut JitContext,
+    res: Result<Option<[u64; 3]>, String>,
+) -> u8 {
+    match res {
+        Ok(None) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 0;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.ret_slots[4] = 0;
+        }
+        Ok(Some([t, w0, w1])) => {
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = 1;
+            ctx.ret_slots[2] = t;
+            ctx.ret_slots[3] = w0;
+            ctx.ret_slots[4] = w1;
+        }
+        Err(msg) => {
+            if !super::map::check_mem(ctx, msg.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            ctx.ret_slots[0] = 1;
+            ctx.ret_slots[1] = ctx.texts.len() as u64;
+            ctx.ret_slots[2] = 0;
+            ctx.ret_slots[3] = 0;
+            ctx.ret_slots[4] = 0;
+            ctx.texts.push(msg);
+        }
+    }
+    ctx.slice_fuel -= 2;
+    if ctx.slice_fuel <= 0 {
+        return super::jit_safepoint(ctx);
+    }
+    0
+}
+
+fn encode_ets_col_to_term_words(
+    ctx: &mut JitContext,
+    slot_desc: cel_table::ets::ColSlot,
+    fixed_word: u64,
+    var_sb: Option<&cel_table::SmallBytes>,
+) -> Option<Result<[u64; 3], u8>> {
+    use cel_table::ets::{ColSlot, ScalarKind, VarKind};
+    match slot_desc {
+        ColSlot::Fixed { kind, .. } => Some(Ok(match kind {
+            ScalarKind::U64 => [3, fixed_word, 0],
+            ScalarKind::I64 => [2, fixed_word, 0],
+            ScalarKind::F64 => [4, fixed_word, 0],
+            ScalarKind::Bool => [1, u64::from(fixed_word != 0), 0],
+            ScalarKind::Atom => [5, fixed_word, 0],
+            ScalarKind::Char => [20, fixed_word, 0],
+        })),
+        ColSlot::Var { kind, .. } => {
+            let sb = var_sb?;
+            match kind {
+                VarKind::String => {
+                    let Ok(s) = std::str::from_utf8(sb.as_slice()) else {
+                        return None;
+                    };
+                    if s.len() > 23 && !super::map::check_mem(ctx, s.len()) {
+                        return Some(Err(FAULT_MEMORY as u8));
+                    }
+                    Some(Ok([6, ctx.texts.push_str_slice(s), 0]))
+                }
+                VarKind::Binary | VarKind::Encoded => {
+                    let slice = sb.as_slice();
+                    let extra = (if slice.len() > 23 { slice.len() } else { 0 })
+                        + size_of::<super::vec::VecHeader<u8>>();
+                    if !super::map::check_mem(ctx, extra) {
+                        return Some(Err(FAULT_MEMORY as u8));
+                    }
+                    let Some(bh) = super::binary::push_small_bytes(ctx, sb.clone()) else {
+                        return Some(Err(FAULT_MEMORY as u8));
+                    };
+                    Some(Ok([7, bh, 0]))
+                }
+                VarKind::Term => None,
+            }
+        }
+    }
+}
+
+fn try_fast_ets_lookup_element(
+    ctx: &mut JitContext,
+    call: &Call,
+    _term_shape_id: Option<u32>,
+) -> Option<u8> {
+    use cel_table::ets::{CellValue, ColSlot, VarKind};
+    if call.arguments.len() != 3 || !super::host_heap::is_std_term_shape(&call.arguments[1].0) {
+        return None;
+    }
+    let kr = &call.arguments[1].1;
+    let cr = &call.arguments[2].1;
+    if kr.len() != 3 || cr.len() != 1 || ctx.ret_slots.len() < 5 {
+        return None;
+    }
+    let key_words = [ctx.arg_slots[kr.start], ctx.arg_slots[kr.start + 1], ctx.arg_slots[kr.start + 2]];
+    let col = ctx.arg_slots[cr.start] as usize;
+    let (owner, reg) = ctx.table_registry?;
+    let id = ctx.arg_slots[0];
+    let slot_opt = {
+        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+        if !hit {
+            ctx.cached_table = reg.clone_table_slot(id);
+        }
+        ctx.cached_table.clone()
+    };
+    let Some(slot) = slot_opt else {
+        return Some(finish_result_opt_term_words(
+            ctx,
+            Err("closed, foreign or incorrect shared resource handle".into()),
+        ));
+    };
+    let crate::concurrent::Resource::Table(entry) = slot.value() else {
+        return None;
+    };
+    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+    if !entry.check_access_fast(owner, creator, false) {
+        return None;
+    }
+    if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
+        return None;
+    }
+    let schema = entry.ets_schema()?.clone();
+    if let Some(desc) = schema.cols.get(col) {
+        if matches!(desc.slot, ColSlot::Var { kind: VarKind::Term, .. }) {
+            return None;
+        }
+    }
+    let cell_res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
+        entry.ets_lookup_set_element(k, col).unwrap()
+    })?;
+    match cell_res {
+        Ok(None) => Some(finish_result_opt_term_words(ctx, Ok(None))),
+        Ok(Some(cell)) => {
+            let desc = schema.cols.get(col)?;
+            let words = match cell {
+                CellValue::Scalar(w) => match encode_ets_col_to_term_words(ctx, desc.slot, w, None)? {
+                    Ok(w) => w,
+                    Err(code) => return Some(code),
+                },
+                CellValue::Bytes(sb) => match encode_ets_col_to_term_words(ctx, desc.slot, 0, Some(&sb))? {
+                    Ok(w) => w,
+                    Err(code) => return Some(code),
+                },
+            };
+            Some(finish_result_opt_term_words(ctx, Ok(Some(words))))
+        }
+        Err(e) => Some(finish_result_opt_term_words(ctx, Err(e))),
+    }
+}
+
+fn try_fast_ets_lookup(
+    ctx: &mut JitContext,
+    call: &Call,
+    term_shape_id: Option<u32>,
+) -> Option<u8> {
+    use cel_table::ets::{ColSlot, VarKind};
+    let ts_id = term_shape_id?;
+    if call.arguments.len() != 2 || !super::host_heap::is_std_term_shape(&call.arguments[1].0) {
+        return None;
+    }
+    let kr = &call.arguments[1].1;
+    if kr.len() != 3 || ctx.ret_slots.len() < 5 {
+        return None;
+    }
+    let ValueShape::Result(ok_shape, _) = call.result.as_ref()? else {
+        return None;
+    };
+    let ValueShape::Option(term_shape) = ok_shape.as_ref() else {
+        return None;
+    };
+    let ValueShape::Enum { variants, .. } = term_shape.as_ref() else {
+        return None;
+    };
+    let (_, Some(ValueShape::Vector(heap_term_shape))) = variants.get(9)? else {
+        return None;
+    };
+    let key_words = [ctx.arg_slots[kr.start], ctx.arg_slots[kr.start + 1], ctx.arg_slots[kr.start + 2]];
+    let (owner, reg) = ctx.table_registry?;
+    let id = ctx.arg_slots[0];
+    let slot_opt = {
+        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+        if !hit {
+            ctx.cached_table = reg.clone_table_slot(id);
+        }
+        ctx.cached_table.clone()
+    };
+    let Some(slot) = slot_opt else {
+        return Some(finish_result_opt_term_words(
+            ctx,
+            Err("closed, foreign or incorrect shared resource handle".into()),
+        ));
+    };
+    let crate::concurrent::Resource::Table(entry) = slot.value() else {
+        return None;
+    };
+    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+    if !entry.check_access_fast(owner, creator, false) {
+        return None;
+    }
+    if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
+        return None;
+    }
+    let schema = entry.ets_schema()?.clone();
+    if schema
+        .cols
+        .iter()
+        .any(|c| matches!(c.slot, ColSlot::Var { kind: VarKind::Term, .. }))
+    {
+        return None;
+    }
+    let row_res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
+        entry.ets_lookup_set_row(k).unwrap()
+    })?;
+    match row_res {
+        Ok(None) => Some(finish_result_opt_term_words(ctx, Ok(None))),
+        Ok(Some(row)) => {
+            let ncols = schema.cols.len();
+            let base_bytes = ncols.saturating_mul(32).saturating_add(48);
+            if !super::map::check_mem(ctx, base_bytes) {
+                return Some(FAULT_MEMORY as u8);
+            }
+            let heap_elem_shape_id = super::register_runtime_clone_plan(ctx, heap_term_shape);
+            let Some(mut tuple_handles) = super::vec::try_alloc_words(ctx, ncols) else {
+                return Some(FAULT_MEMORY as u8);
+            };
+            for desc in &schema.cols {
+                let words = match desc.slot {
+                    ColSlot::Fixed { slot: fslot, .. } => {
+                        match encode_ets_col_to_term_words(ctx, desc.slot, row.fixed_at(fslot as usize), None)? {
+                            Ok(w) => w,
+                            Err(code) => return Some(code),
+                        }
+                    }
+                    ColSlot::Var { slot: vslot, .. } => {
+                        match encode_ets_col_to_term_words(ctx, desc.slot, 0, Some(row.var_at(vslot as usize)))? {
+                            Ok(w) => w,
+                            Err(code) => return Some(code),
+                        }
+                    }
+                };
+                let Some(cell_h) = super::term_arena::push_term_node(ctx, ts_id, words) else {
+                    return Some(FAULT_MEMORY as u8);
+                };
+                tuple_handles.push(cell_h);
+            }
+            let max_len = celc_mir::sum_layout::max_container_items().max(ncols);
+            let row_vec_h = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: heap_elem_shape_id,
+                    max_len,
+                    capacity: ncols,
+                    data: super::vec::VecStorage::Owned(tuple_handles),
+                },
+            );
+            Some(finish_result_opt_term_words(ctx, Ok(Some([9, row_vec_h, 0]))))
+        }
+        Err(e) => Some(finish_result_opt_term_words(ctx, Err(e))),
+    }
 }

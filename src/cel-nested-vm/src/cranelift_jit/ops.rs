@@ -2865,6 +2865,9 @@ fn lower_single_op(
         Op::Unary { dest, op, value } => {
             let shape = &func.kinds[value.0];
             let dst_shape = &func.kinds[dest.0];
+            if *op == Unary::ToU64Bits {
+                return Ok(Some((*dest, vec![regs[value.0][0]])));
+            }
             if *op == Unary::IntCast {
                 let src_wide = matches!(shape, ValueShape::Wide(_));
                 let dst_wide = matches!(dst_shape, ValueShape::Wide(_));
@@ -3235,7 +3238,7 @@ fn lower_unary(
                 Ok(builder.ins().band_imm(inv, mask))
             }
         }
-        (Unary::IntCast, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => Ok(v),
+        (Unary::IntCast | Unary::ToU64Bits, ValueShape::I64 | ValueShape::U64 | ValueShape::Narrow(_)) => Ok(v),
         _ => Err(format!("unsupported unary op {op:?} on {shape:?}")),
     }
 }

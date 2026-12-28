@@ -1023,6 +1023,8 @@ impl HelperJit{
      }else if func.const_table(name).is_some()
       || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
       || celc_mir::heap_codec::is_builtin(name)
+      || celc_mir::codecs::is_builtin(name)
+      || nested::exc_intrinsic_signature(name).is_some()
      {
       // Pure local intrinsic
      }else{

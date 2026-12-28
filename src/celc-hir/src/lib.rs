@@ -1176,6 +1176,12 @@ impl Context<'_>{
      }
      self.sequence_type(&Ty::Binary);self.reject_restricted_aggregate(&Ty::Binary);return Ty::Binary;
     }
+    if celc_parser::list_patterns::is_to_u64_bits(operator){
+     if !matches!(self.resolve(operand),Ty::I64|Ty::U64|Ty::Narrow(_)|Ty::Wide(_)){
+      self.diagnostics.push(err("BinaryByteType","integer binary segments require a fixed-width integer"));
+     }
+     return Ty::U64;
+    }
     if let Some(target)=celc_parser::narrow::typed_int_literal_target(operator){
      let target_ty=match target{
       "i64"=>Ty::I64,

@@ -212,7 +212,8 @@ fn is_pure_trap_free(expr: &Expr, enum_owners: &HashSet<&str>) -> bool {
             op => {
                 (narrow::typed_int_literal_target(op).is_some()
                     || narrow::checked_cast_target(op).is_some()
-                    || list_patterns::pack_word_endian(op).is_some())
+                    || list_patterns::pack_word_endian(op).is_some()
+                    || list_patterns::is_to_u64_bits(op))
                     && is_pure_trap_free(operand, enum_owners)
             }
         },
@@ -319,7 +320,8 @@ fn extract_effects(expr: &Expr, enum_owners: &HashSet<&str>, out: &mut Vec<State
             if matches!(operator.as_str(), "!" | "bnot" | "&")
                 || narrow::typed_int_literal_target(operator).is_some()
                 || narrow::checked_cast_target(operator).is_some()
-                || list_patterns::pack_word_endian(operator).is_some() =>
+                || list_patterns::pack_word_endian(operator).is_some()
+                || list_patterns::is_to_u64_bits(operator) =>
         {
             extract_effects(operand, enum_owners, out);
         }

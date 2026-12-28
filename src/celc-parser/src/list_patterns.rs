@@ -8,12 +8,17 @@ pub const PREFIX: &str = "__cel_list_pattern";
 /// Internal unary operators preserve the source integer type until typed MIR.
 pub const PACK_WORD_BE: &str = "__cel_pack_word_be";
 pub const PACK_WORD_LE: &str = "__cel_pack_word_le";
+pub const TO_U64_BITS: &str = "__cel_to_u64_bits";
 pub fn pack_word_endian(operator: &str) -> Option<bool> {
     match operator {
         PACK_WORD_BE => Some(false),
         PACK_WORD_LE => Some(true),
         _ => None,
     }
+}
+#[inline]
+pub fn is_to_u64_bits(operator: &str) -> bool {
+    operator == TO_U64_BITS
 }
 
 pub const MATCH_EQUAL: &str = "__cel_list_pattern_equal";

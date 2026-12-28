@@ -86,21 +86,23 @@ impl Drop for LeafNode {
 impl Clone for LeafNode {
     #[inline]
     fn clone(&self) -> Self {
-        if self.heap_mask == 0 {
-            // SAFETY: Every occupied slot holds pure bitwise-copyable scalar `Value`s
-            // with zero heap pointers or drop glue, and unoccupied slots are `None`.
-            unsafe { std::ptr::read(self) }
-        } else {
+        // SAFETY: Bitwise copy preserves all pure-scalar `Copy` slots and unoccupied `None`
+        // slots in one memcpy; every heap-bearing slot indicated by `self.heap_mask` is
+        // immediately overwritten via `ptr::write` with a fresh `.clone()` without dropping
+        // the un-cloned bitwise copy.
+        unsafe {
+            let mut out = std::ptr::read(self);
+            let mut m = self.heap_mask;
             let len = self.len as usize;
-            let mut items: [Option<Entry>; RADIX_SIZE] = std::array::from_fn(|_| None);
-            for i in 0..len {
-                items[i] = self.items[i].clone();
+            let items_ptr = out.items.as_mut_ptr();
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                if i < len {
+                    std::ptr::write(items_ptr.add(i), self.items[i].clone());
+                }
+                m &= m - 1;
             }
-            Self {
-                len: self.len,
-                heap_mask: self.heap_mask,
-                items: std::mem::ManuallyDrop::new(items),
-            }
+            out
         }
     }
 }
@@ -202,38 +204,37 @@ impl LeafNode {
     fn clone_replacing_discard(&self, slot_idx: usize, entry: Entry) -> Arc<Self> {
         let bit = (1 as HeapMask) << slot_idx;
         let new_bit = if entry_pair_has_heap(&entry) { bit } else { 0 };
+        let other_heap = self.heap_mask & !bit;
         let mut uninit = Arc::<Self>::new_uninit();
         let dst = Arc::get_mut(&mut uninit).unwrap().as_mut_ptr();
-        if (self.heap_mask & !bit) == 0 {
-            // SAFETY: All slots other than `slot_idx` are pure `Copy` scalars or `None`.
-            // Copy directly into the heap `Arc` payload and overwrite `slot_idx` via
-            // `ptr::write` so the un-cloned duplicate in `slot_idx` is never dropped.
-            unsafe {
-                std::ptr::copy_nonoverlapping(self as *const Self, dst, 1);
-                (*dst).heap_mask = new_bit;
-                let items_ptr = std::ptr::addr_of_mut!((*dst).items) as *mut Option<Entry>;
-                std::ptr::write(items_ptr.add(slot_idx), Some(entry));
-                return uninit.assume_init();
-            }
-        }
-        let len = self.len as usize;
         unsafe {
-            std::ptr::addr_of_mut!((*dst).len).write(self.len);
-            std::ptr::addr_of_mut!((*dst).heap_mask).write((self.heap_mask & !bit) | new_bit);
+            std::ptr::copy_nonoverlapping(self as *const Self, dst, 1);
+            (*dst).heap_mask = other_heap | new_bit;
             let items_ptr = std::ptr::addr_of_mut!((*dst).items) as *mut Option<Entry>;
-            let mut replacement = Some(entry);
-            for i in 0..len {
-                if i == slot_idx {
-                    items_ptr.add(i).write(replacement.take());
-                } else {
-                    items_ptr.add(i).write(self.items[i].clone());
+            std::ptr::write(items_ptr.add(slot_idx), Some(entry));
+            let mut m = other_heap;
+            let len = self.len as usize;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                if i < len {
+                    std::ptr::write(items_ptr.add(i), self.items[i].clone());
                 }
-            }
-            for i in len..RADIX_SIZE {
-                items_ptr.add(i).write(None);
+                m &= m - 1;
             }
             uninit.assume_init()
         }
+    }
+
+    #[inline(always)]
+    fn clone_replacing_value_discard(&self, slot_idx: usize, value: Value) -> Arc<Self> {
+        let key = self.items[slot_idx].as_ref().unwrap().0.clone();
+        self.clone_replacing_discard(slot_idx, (key, value))
+    }
+
+    #[inline(always)]
+    fn clone_replacing_value(&self, slot_idx: usize, value: Value) -> (Arc<Self>, Value) {
+        let old_val = self.items[slot_idx].as_ref().unwrap().1.clone();
+        (self.clone_replacing_value_discard(slot_idx, value), old_val)
     }
 
     #[inline(always)]
@@ -596,44 +597,60 @@ impl EntryTree {
     #[inline]
     fn set_value_in_place(&mut self, index: usize, value: Value) -> Value {
         debug_assert!(index < self.len);
-        let mut node: &mut EntryNode = &mut self.root;
-        let mut shift = self.shift;
-        loop {
+        fn go(node: &mut EntryNode, index: usize, shift: u32, value: Value) -> Value {
             match node {
                 EntryNode::Leaf(leaf) => {
-                    let leaf = Arc::make_mut(leaf);
-                    return leaf.set_value_in_place(index & RADIX_MASK, value);
+                    let slot_idx = index & RADIX_MASK;
+                    if let Some(leaf_mut) = Arc::get_mut(leaf) {
+                        leaf_mut.set_value_in_place(slot_idx, value)
+                    } else {
+                        let (new_leaf, old_val) = leaf.clone_replacing_value(slot_idx, value);
+                        *leaf = new_leaf;
+                        old_val
+                    }
                 }
                 EntryNode::Branch(branch) => {
-                    let branch = Arc::make_mut(branch);
                     let sub = (index >> shift) & RADIX_MASK;
-                    node = branch.children[sub].as_mut().unwrap();
-                    shift -= RADIX_BITS;
+                    if let Some(branch_mut) = Arc::get_mut(branch) {
+                        go(branch_mut.children[sub].as_mut().unwrap(), index, shift - RADIX_BITS, value)
+                    } else {
+                        let mut child = branch.children[sub].as_ref().unwrap().clone();
+                        let old_val = go(&mut child, index, shift - RADIX_BITS, value);
+                        *branch = branch.clone_replacing(sub, child);
+                        old_val
+                    }
                 }
             }
         }
+        go(&mut self.root, index, self.shift, value)
     }
 
     #[inline]
     fn set_value_discard_in_place(&mut self, index: usize, value: Value) {
         debug_assert!(index < self.len);
-        let mut node: &mut EntryNode = &mut self.root;
-        let mut shift = self.shift;
-        loop {
+        fn go(node: &mut EntryNode, index: usize, shift: u32, value: Value) {
             match node {
                 EntryNode::Leaf(leaf) => {
-                    let leaf = Arc::make_mut(leaf);
-                    leaf.set_value_discard_in_place(index & RADIX_MASK, value);
-                    return;
+                    let slot_idx = index & RADIX_MASK;
+                    if let Some(leaf_mut) = Arc::get_mut(leaf) {
+                        leaf_mut.set_value_discard_in_place(slot_idx, value);
+                    } else {
+                        *leaf = leaf.clone_replacing_value_discard(slot_idx, value);
+                    }
                 }
                 EntryNode::Branch(branch) => {
-                    let branch = Arc::make_mut(branch);
                     let sub = (index >> shift) & RADIX_MASK;
-                    node = branch.children[sub].as_mut().unwrap();
-                    shift -= RADIX_BITS;
+                    if let Some(branch_mut) = Arc::get_mut(branch) {
+                        go(branch_mut.children[sub].as_mut().unwrap(), index, shift - RADIX_BITS, value);
+                    } else {
+                        let mut child = branch.children[sub].as_ref().unwrap().clone();
+                        go(&mut child, index, shift - RADIX_BITS, value);
+                        *branch = branch.clone_replacing(sub, child);
+                    }
                 }
             }
         }
+        go(&mut self.root, index, self.shift, value);
     }
 
     #[inline]

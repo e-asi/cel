@@ -789,6 +789,7 @@ fn encode_op(op: &Op, strings: &mut StringTableBuilder, out: &mut Vec<u8>) -> Re
                 Unary::Not => 2,
                 Unary::BitNot => 3,
                 Unary::IntCast => 4,
+                Unary::ToU64Bits => 5,
             });
             encode_reg(*value, out);
         }
@@ -1055,6 +1056,7 @@ fn decode_op(
                 2 => Unary::Not,
                 3 => Unary::BitNot,
                 4 => Unary::IntCast,
+                5 => Unary::ToU64Bits,
                 other => return Err(format!("invalid Unary tag {other}")),
             };
             let value = decode_reg(bytes, pos)?;

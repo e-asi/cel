@@ -990,7 +990,7 @@ pub(super) fn select_diamond(
                 let s = &f.kinds[value.0];
                 match u_op {
                     Unary::Not => matches!(s, ValueShape::Bool),
-                    Unary::BitNot => is_scalar_int(s),
+                    Unary::BitNot | Unary::ToU64Bits => is_scalar_int(s),
                     Unary::Neg => matches!(s, ValueShape::Float(_)),
                     _ => false,
                 }
@@ -1338,6 +1338,7 @@ pub(super) fn select_diamond(
                     let out = match u_op {
                         Unary::Not => builder.ins().bxor_imm(v, 1),
                         Unary::BitNot => builder.ins().bnot(v),
+                        Unary::ToU64Bits => v,
                         Unary::Neg => builder.ins().fneg(v),
                         _ => unreachable!(),
                     };

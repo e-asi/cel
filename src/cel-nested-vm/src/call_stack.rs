@@ -250,13 +250,12 @@ impl Machine{
   if functions.get(&function.name).is_none_or(|registered|registered.as_ref()!=function.as_ref()){
    return Err(invalid("call entry differs from its registered function"));
   }
-  let reserved=nested::intrinsic_signatures();
-  let mut signatures:HashMap<String,Signature>=if output{reserved.clone()}else{nested::value_intrinsic_signatures()};
-  signatures.extend(functions.iter().map(|(name,function)|(name.clone(),function.signature.clone())));
+  let reserved=nested::cached_intrinsic_signatures();
+  let base_sigs=if output{reserved}else{nested::cached_value_intrinsic_signatures()};
   for (name,body) in functions.iter(){
    if name!=&body.name||reserved.contains_key(name){return Err(invalid("invalid/reserved call function name"));}
    crate::frame_budget(&body.kinds)?;
-   nested::verify(body,&signatures).map_err(|error|invalid(error.0))?;
+   nested::verify_with(body,|callee|functions.get(callee).map(|f|&f.signature).or_else(||base_sigs.get(callee))).map_err(|error|invalid(error.0))?;
    for operation in body.blocks.iter().flat_map(|block|&block.operations){
     if let Op::Call{name,..}|Op::CallUnit{name,..}=operation{
      if output&&celc_async_mir::owned::is_host_intrinsic(name)||celc_mir::codecs::is_builtin(name)||celc_mir::const_table::is_const_table(name)||nested::exc_intrinsic_signature(name).is_some(){continue;}

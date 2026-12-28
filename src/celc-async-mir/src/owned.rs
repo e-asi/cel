@@ -155,33 +155,29 @@ impl OwnedPlan{
  pub fn verify(&self)->Result<()>{
   if self.segments.is_empty()||self.segments.len()>crate::control::MAX_SEGMENTS{return fail(format!("Owned async needs 1..={} segments",crate::control::MAX_SEGMENTS));}
   if self.segments[0].function.signature.parameters!=self.parameters{return fail("Owned async entry signature mismatch");}
-  let mut base_sigs=nested::intrinsic_signatures();
-  let mut helper_names=std::collections::HashSet::with_capacity(self.helpers.len());
+  let reserved=nested::cached_intrinsic_signatures();
+  let mut helper_sigs:HashMap<&str,&nested::Signature>=HashMap::with_capacity(self.helpers.len());
   for helper in &self.helpers{
-   if helper.recoverable||!helper.captures.is_empty()||base_sigs.insert(helper.name.clone(),helper.signature.clone()).is_some(){
+   if helper.recoverable||!helper.captures.is_empty()||reserved.contains_key(&helper.name)||helper_sigs.insert(helper.name.as_str(),&helper.signature).is_some(){
     return fail("invalid/duplicate ordinary async helper");
    }
-   helper_names.insert(helper.name.as_str());
   }
   for helper in &self.helpers{
-   nested::verify(helper,&base_sigs).map_err(|e|Error(e.0))?;
+   nested::verify_with(helper,|name|helper_sigs.get(name).copied().or_else(||reserved.get(name))).map_err(|e|Error(e.0))?;
    if helper.blocks.iter().flat_map(|block|&block.operations).any(|operation|
-    matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helper_names.contains(name.as_str()))){
+    matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helper_sigs.contains_key(name.as_str()))){
     return fail("async calls must target concrete ordinary helpers");
    }
   }
   for segment in &self.segments{
    let function=&segment.function;
-   if base_sigs.contains_key(&function.name){return fail("async helper/segment name collision");}
-   base_sigs.insert(function.name.clone(),function.signature.clone());
-   let verify_res=nested::verify(function,&base_sigs);
-   base_sigs.remove(&function.name);
-   verify_res.map_err(|e|Error(e.0))?;
+   if reserved.contains_key(&function.name)||helper_sigs.contains_key(function.name.as_str()){return fail("async helper/segment name collision");}
+   nested::verify_with(function,|name|if name==function.name{Some(&function.signature)}else{helper_sigs.get(name).copied().or_else(||reserved.get(name))}).map_err(|e|Error(e.0))?;
    if function.recoverable||!function.captures.is_empty(){
     return fail("Owned async segment cannot use Actor captures");
    }
    if function.blocks.iter().flat_map(|block|&block.operations).any(|operation|
-    matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helper_names.contains(name.as_str()))){
+    matches!(operation,Op::Call{name,..}|Op::CallUnit{name,..} if !is_host_intrinsic(name)&&!celc_mir::codecs::is_builtin(name)&&!celc_mir::const_table::is_const_table(name)&&!helper_sigs.contains_key(name.as_str()))){
     return fail("async calls must target concrete ordinary helpers");
    }
    match &segment.exit{

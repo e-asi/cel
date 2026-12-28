@@ -131,53 +131,12 @@ pub(crate) fn encode_utf32_str(s: &str, little: bool) -> Vec<u8> {
 }
 
 /// Convert any fixed-width signed or unsigned integer variable `raw_var` (`i8..i64`, `u8..u64`,
-/// `i128`, `u128`) into its low 64-bit two's-complement `u64` representation without allocation.
-pub(crate) fn to_u64_bits_expr(raw_var: &str, tag: &str) -> Expr {
-    let u_ok = format!("__cel_u64_ok_{tag}");
-    let i_ok = format!("__cel_i64_ok_{tag}");
-    let nu_ok = format!("__cel_nu64_ok_{tag}");
-    let as_u64 = |e: Expr| Expr::Unary { operator: "as?u64".into(), operand: Box::new(e) };
-    let as_i64 = |e: Expr| Expr::Unary { operator: "as?i64".into(), operand: Box::new(e) };
-    let bnot = |e: Expr| Expr::Unary { operator: "bnot".into(), operand: Box::new(e) };
-
-    let neg_conv = Expr::Case {
-        scrutinee: Box::new(as_u64(bnot(Expr::Variable(i_ok.clone())))),
-        arms: vec![
-            MatchArm {
-                pattern: Pattern::Variant { name: "Some".into(), binding: Some(nu_ok.clone()) },
-                body: vec![Statement::Expr(bnot(Expr::Variable(nu_ok)))],
-            },
-            MatchArm {
-                pattern: Pattern::Variant { name: "None".into(), binding: None },
-                body: vec![Statement::Expr(Expr::UnsignedInteger(0))],
-            },
-        ],
-    };
-    let i64_fallback = Expr::Case {
-        scrutinee: Box::new(as_i64(Expr::Variable(raw_var.into()))),
-        arms: vec![
-            MatchArm {
-                pattern: Pattern::Variant { name: "Some".into(), binding: Some(i_ok) },
-                body: vec![Statement::Expr(neg_conv)],
-            },
-            MatchArm {
-                pattern: Pattern::Variant { name: "None".into(), binding: None },
-                body: vec![Statement::Expr(Expr::UnsignedInteger(0))],
-            },
-        ],
-    };
-    Expr::Case {
-        scrutinee: Box::new(as_u64(Expr::Variable(raw_var.into()))),
-        arms: vec![
-            MatchArm {
-                pattern: Pattern::Variant { name: "Some".into(), binding: Some(u_ok.clone()) },
-                body: vec![Statement::Expr(Expr::Variable(u_ok))],
-            },
-            MatchArm {
-                pattern: Pattern::Variant { name: "None".into(), binding: None },
-                body: vec![Statement::Expr(i64_fallback)],
-            },
-        ],
+/// `i128`, `u128`) into its low 64-bit two's-complement `u64` representation without branching or allocation.
+#[inline]
+pub(crate) fn to_u64_bits_expr(raw_var: &str, _tag: &str) -> Expr {
+    Expr::Unary {
+        operator: super::TO_U64_BITS.into(),
+        operand: Box::new(Expr::Variable(raw_var.into())),
     }
 }
 

@@ -250,45 +250,87 @@ fn remove_phi_pred(func: &mut Function, target: usize, pred: usize) {
 }
 
 fn fold_branch_bool_equals(func: &mut Function) -> bool {
-    let const_bool = collect_const_bools(func);
-    let mut eq_defs: HashMap<Reg, (Reg, Reg)> = HashMap::new();
+    let mut def_counts = vec![0u32; func.kinds.len()];
+    for &p in &func.parameters {
+        if let Some(c) = def_counts.get_mut(p.0) {
+            *c = c.saturating_add(1);
+        }
+    }
     for b in &func.blocks {
         for op in &b.operations {
-            if let Op::Equal { dest, left, right } = op {
-                eq_defs.insert(*dest, (*left, *right));
+            for r in defined_register_iter(op) {
+                if let Some(c) = def_counts.get_mut(r.0) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+    }
+    let const_bool = collect_const_bools(func);
+    let mut eq_defs: HashMap<Reg, (Reg, Reg)> = HashMap::new();
+    let mut not_defs: HashMap<Reg, Reg> = HashMap::new();
+    for b in &func.blocks {
+        for op in &b.operations {
+            match op {
+                Op::Equal { dest, left, right }
+                    if def_counts.get(dest.0) == Some(&1)
+                        && def_counts.get(left.0) == Some(&1)
+                        && def_counts.get(right.0) == Some(&1) =>
+                {
+                    eq_defs.insert(*dest, (*left, *right));
+                }
+                Op::Unary { dest, op: crate::nested::Unary::Not, value }
+                    if def_counts.get(dest.0) == Some(&1)
+                        && def_counts.get(value.0) == Some(&1) =>
+                {
+                    not_defs.insert(*dest, *value);
+                }
+                _ => {}
             }
         }
     }
     let mut changed = false;
     for b in &mut func.blocks {
-        if let Some(Exit::Branch { condition, yes, no }) = b.exit {
+        if let Some(Exit::Branch { mut condition, mut yes, mut no }) = b.exit {
             if yes == no {
                 b.exit = Some(Exit::Jump(yes));
                 changed = true;
                 continue;
             }
-            if let Some(&(left, right)) = eq_defs.get(&condition) {
-                if func.kinds[left.0] == ValueShape::Bool {
-                    if let Some(cv) = const_bool[right.0] {
-                        b.exit = Some(if cv {
-                            Exit::Branch { condition: left, yes, no }
-                        } else {
-                            Exit::Branch { condition: left, yes: no, no: yes }
-                        });
-                        changed = true;
-                        continue;
+            let mut local_changed = false;
+            for _ in 0..8 {
+                if let Some(&inner) = not_defs.get(&condition) {
+                    condition = inner;
+                    std::mem::swap(&mut yes, &mut no);
+                    local_changed = true;
+                    continue;
+                }
+                if let Some(&(left, right)) = eq_defs.get(&condition) {
+                    if func.kinds[left.0] == ValueShape::Bool {
+                        if let Some(cv) = const_bool[right.0] {
+                            condition = left;
+                            if !cv {
+                                std::mem::swap(&mut yes, &mut no);
+                            }
+                            local_changed = true;
+                            continue;
+                        }
+                    }
+                    if func.kinds[right.0] == ValueShape::Bool {
+                        if let Some(cv) = const_bool[left.0] {
+                            condition = right;
+                            if !cv {
+                                std::mem::swap(&mut yes, &mut no);
+                            }
+                            local_changed = true;
+                            continue;
+                        }
                     }
                 }
-                if func.kinds[right.0] == ValueShape::Bool {
-                    if let Some(cv) = const_bool[left.0] {
-                        b.exit = Some(if cv {
-                            Exit::Branch { condition: right, yes, no }
-                        } else {
-                            Exit::Branch { condition: right, yes: no, no: yes }
-                        });
-                        changed = true;
-                    }
-                }
+                break;
+            }
+            if local_changed {
+                b.exit = Some(Exit::Branch { condition, yes, no });
+                changed = true;
             }
         }
     }
@@ -905,7 +947,8 @@ fn prune_dead_pure_ops(func: &mut Function) -> bool {
                     op:
                         crate::nested::Unary::Not
                         | crate::nested::Unary::BitNot
-                        | crate::nested::Unary::IntCast,
+                        | crate::nested::Unary::IntCast
+                        | crate::nested::Unary::ToU64Bits,
                     ..
                 }
                 | Op::Binary {

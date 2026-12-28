@@ -3755,6 +3755,10 @@ fn try_emit_branchless_scalar_leaf(
                 Op::Unary { op: u_op, value, .. } => match u_op {
                     Unary::Not => matches!(leaf.kinds[value.0], ValueShape::Bool),
                     Unary::BitNot => matches!(leaf.kinds[value.0], ValueShape::U64 | ValueShape::I64),
+                    Unary::ToU64Bits => matches!(
+                        leaf.kinds[value.0],
+                        ValueShape::U64 | ValueShape::I64 | ValueShape::Narrow(_)
+                    ),
                     Unary::Neg => matches!(leaf.kinds[value.0], ValueShape::Float(_)),
                     _ => false,
                 },
@@ -3989,6 +3993,10 @@ fn try_emit_branchless_packed_match_leaf(
                 Op::Unary { op: uop, value, .. } => match uop {
                     celc_mir::nested::Unary::Not if leaf.kinds[value.0] == ValueShape::Bool => {}
                     celc_mir::nested::Unary::BitNot if matches!(leaf.kinds[value.0], ValueShape::U64 | ValueShape::I64) => {}
+                    celc_mir::nested::Unary::ToU64Bits if matches!(
+                        leaf.kinds[value.0],
+                        ValueShape::U64 | ValueShape::I64 | ValueShape::Narrow(_)
+                    ) => {}
                     _ => return Ok(None),
                 },
                 Op::Binary { dest, op: bop, left, right } => {
@@ -4113,6 +4121,7 @@ fn try_emit_branchless_packed_match_leaf(
                     let out = match uop {
                         celc_mir::nested::Unary::Not => builder.ins().bxor_imm(v, 1),
                         celc_mir::nested::Unary::BitNot => builder.ins().bnot(v),
+                        celc_mir::nested::Unary::ToU64Bits => v,
                         _ => unreachable!(),
                     };
                     values[dest.0] = vec![out];
@@ -9681,6 +9690,7 @@ pub(super) fn compile_function(
         },
         Select2 {
             pre_ops: Vec<(usize, usize)>,
+            pre_cost: i64,
             cond: Reg,
             cond2: Option<(Reg, bool)>, // Some((c2, true)) => cond & c2; Some((c2, false)) => cond | c2
             yes_ops: Vec<(usize, usize)>,
@@ -10456,9 +10466,8 @@ pub(super) fn compile_function(
                     // Check 2-level short-circuit diamonds produced by simplify_cfg:
                     //   SC-AND: cur --(c1)--> (y, n), y [-> y_br] --(c2)--> (t_arm, n), t_arm -> join, n -> join
                     //   SC-OR:  cur --(c1)--> (y, n), n [-> n_br] --(c2)--> (y, f_arm), y -> join, f_arm -> join
-                    let (pre_ops, cond2, join, yes_arm_blk, no_arm_blk, yes_ops, no_ops, yes_cost, no_cost) =
+                    let (pre_ops, pre_cost_u64, cond2, join, yes_arm_blk, no_arm_blk, yes_ops, no_ops, yes_cost, no_cost) =
                         if all_preds[y].len() == 1
-                            && costs[y] == 0
                             && all_preds[n].len() == 2
                             && all_preds[n].contains(&cur)
                             && all_preds[n].contains(&y_br)
@@ -10481,9 +10490,7 @@ pub(super) fn compile_function(
                                 return None;
                             };
                             let join = ta_join.0;
-                            if func.blocks[n].exit != Some(Exit::Jump(MirBlock(join)))
-                                || costs[ta] != costs[n]
-                            {
+                            if func.blocks[n].exit != Some(Exit::Jump(MirBlock(join))) {
                                 return None;
                             }
                             let mut pops = Vec::new();
@@ -10507,9 +10514,8 @@ pub(super) fn compile_function(
                                 }
                                 nops.push((n, oi));
                             }
-                            (pops, Some((c2, true)), join, ta, n, yops, nops, costs[ta], costs[n])
+                            (pops, costs[y], Some((c2, true)), join, ta, n, yops, nops, costs[ta], costs[n])
                         } else if all_preds[n].len() == 1
-                            && costs[n] == 0
                             && all_preds[y].len() == 2
                             && all_preds[y].contains(&cur)
                             && all_preds[y].contains(&n_br)
@@ -10532,9 +10538,7 @@ pub(super) fn compile_function(
                                 return None;
                             };
                             let join = y_join.0;
-                            if func.blocks[fa].exit != Some(Exit::Jump(MirBlock(join)))
-                                || costs[y] != costs[fa]
-                            {
+                            if func.blocks[fa].exit != Some(Exit::Jump(MirBlock(join))) {
                                 return None;
                             }
                             let mut pops = Vec::new();
@@ -10558,7 +10562,7 @@ pub(super) fn compile_function(
                                 }
                                 nops.push((fa, oi));
                             }
-                            (pops, Some((c2, false)), join, y, fa, yops, nops, costs[y], costs[fa])
+                            (pops, costs[n], Some((c2, false)), join, y, fa, yops, nops, costs[y], costs[fa])
                         } else if all_preds[y].len() == 1
                             && func.blocks[y].exit == Some(Exit::Jump(MirBlock(n)))
                         {
@@ -10570,7 +10574,7 @@ pub(super) fn compile_function(
                                 }
                                 yops.push((y, oi));
                             }
-                            (Vec::new(), None, n, y, cur, yops, Vec::new(), costs[y], 0u64)
+                            (Vec::new(), 0u64, None, n, y, cur, yops, Vec::new(), costs[y], 0u64)
                         } else if all_preds[n].len() == 1
                             && func.blocks[n].exit == Some(Exit::Jump(MirBlock(y)))
                         {
@@ -10582,7 +10586,7 @@ pub(super) fn compile_function(
                                 }
                                 nops.push((n, oi));
                             }
-                            (Vec::new(), None, y, cur, n, Vec::new(), nops, 0u64, costs[n])
+                            (Vec::new(), 0u64, None, y, cur, n, Vec::new(), nops, 0u64, costs[n])
                         } else {
                             if all_preds[y].len() != 1 || all_preds[n].len() != 1 {
                                 return None;
@@ -10657,7 +10661,7 @@ pub(super) fn compile_function(
                                 } else {
                                     return None;
                                 };
-                            (Vec::new(), None, join, y, no_arm_blk, yops, nops, costs[y], no_arm_cost)
+                            (Vec::new(), 0u64, None, join, y, no_arm_blk, yops, nops, costs[y], no_arm_cost)
                         };
                     if rpo_pos[join] <= rpo_pos[cur] || rpo_pos[join] > max_rpo {
                         return None;
@@ -10675,8 +10679,11 @@ pub(super) fn compile_function(
                     let base_arm_cost = yes_cost.min(no_cost);
                     let extra_yes_cost = (yes_cost - base_arm_cost) as i64;
                     let extra_no_cost = (no_cost - base_arm_cost) as i64;
+                    let pre_cost = i64::try_from(pre_cost_u64).ok()?;
                     iter_cost = iter_cost.checked_add(base_arm_cost)?;
-                    max_extra_cost = max_extra_cost.checked_add(yes_cost.max(no_cost) - base_arm_cost)?;
+                    max_extra_cost = max_extra_cost
+                        .checked_add(yes_cost.max(no_cost) - base_arm_cost)?
+                        .checked_add(pre_cost_u64)?;
                     let mut join_phis = Vec::new();
                     for (pd, srcs) in &block_phis[join] {
                         if !matches!(
@@ -10693,6 +10700,7 @@ pub(super) fn compile_function(
                     }
                     steps.push(ScalarBodyStep::Select2 {
                         pre_ops,
+                        pre_cost,
                         cond: bcond,
                         cond2,
                         yes_ops,
@@ -12587,8 +12595,20 @@ pub(super) fn compile_function(
                                     &mut batch_ovf,
                                 );
                             }
-                            ScalarBodyStep::Select2 { pre_ops, cond, cond2, yes_ops, no_ops, join_phis, extra_yes_cost, extra_no_cost } => {
-                                let pre_mask = vals[cond];
+                            ScalarBodyStep::Select2 { pre_ops, pre_cost, cond, cond2, yes_ops, no_ops, join_phis, extra_yes_cost, extra_no_cost } => {
+                                let pre_mask = match cond2 {
+                                    Some((_, false)) => builder.ins().bxor_imm(vals[cond], 1),
+                                    _ => vals[cond],
+                                };
+                                if *pre_cost > 0 {
+                                    let pc_yes = builder.ins().iconst(types::I64, *pre_cost);
+                                    let pc_no = builder.ins().iconst(types::I64, 0);
+                                    let pc = builder.ins().select(pre_mask, pc_yes, pc_no);
+                                    dyn_extra_fuel = Some(match dyn_extra_fuel {
+                                        Some(prev) => builder.ins().iadd(prev, pc),
+                                        None => pc,
+                                    });
+                                }
                                 for &(bi, oi) in pre_ops {
                                     emit_unroll_scalar_op_ext(
                                         &mut builder,
@@ -13466,12 +13486,14 @@ pub(super) fn compile_function(
                         | Op::BinaryNew { .. }
                         | Op::BinaryPush { .. }
                         | Op::Clone { .. } => true,
-                        Op::Binary { dest, op: bin_op, .. } => {
+                        Op::Unary { op: celc_mir::nested::Unary::ToU64Bits | celc_mir::nested::Unary::BitNot | celc_mir::nested::Unary::Not, .. } => true,
+                        Op::Binary { dest, op: bin_op, right: br, .. } => {
                             safe_midpoint_ops.contains(dest)
-                                || matches!(
-                                    bin_op,
-                                    celc_mir::nested::Binary::Bits(b) if !b.is_shift()
-                                )
+                                || match bin_op {
+                                    celc_mir::nested::Binary::Bits(b) if !b.is_shift() => true,
+                                    celc_mir::nested::Binary::Bits(_) => const_ints[br.0].is_some_and(|n| n < 64),
+                                    _ => false,
+                                }
                         }
                         _ => false,
                     });
@@ -13518,8 +13540,10 @@ pub(super) fn compile_function(
                             _ => false,
                         }
                     }
-                    Op::Unary { value, .. }
-                        if *value != pb.reg && func.kinds[value.0] == ValueShape::U64 => true,
+                    Op::Unary { op: uop, value, .. }
+                        if *value != pb.reg
+                            && (func.kinds[value.0] == ValueShape::U64
+                                || matches!(uop, celc_mir::nested::Unary::ToU64Bits)) => true,
                     _ => false,
                 };
                 if !keep_pending {
@@ -17781,56 +17805,79 @@ fn analyze_binary_slices(func: &Function, elided_clones: &std::collections::Hash
                 continue;
             }
             if used_in.len() != 1 || !used_in.contains(&b_idx) {
-                // Multi-block ephemeral slice: valid if the function never mutates
-                // ctx.binaries (no binary constructors/appends/calls/clones) and every
-                // Binary Op::Slice in the function is read-only (only Len/Index).
-                let ok = *multi_block_ephemeral_ok.get_or_insert_with(|| {
-                    let mut slice_dests: HashSet<Reg> = HashSet::new();
-                    for b in &func.blocks {
-                        for o in &b.operations {
-                            match o {
-                                Op::BinaryNew { .. }
-                                | Op::BinaryPush { .. }
-                                | Op::BinaryConcat { .. }
-                                | Op::Call { .. }
-                                | Op::CallUnit { .. } => return false,
-                                Op::Clone { dest: cd, source: cs }
-                                    if func.kinds[cs.0] == ValueShape::Binary
-                                        && !elided_clones.contains(cd) =>
-                                {
-                                    return false;
-                                }
-                                Op::Slice { dest: sd, source: ss, .. }
-                                    if func.kinds[ss.0] == ValueShape::Binary
-                                        && func.kinds[sd.0] == ValueShape::Binary =>
-                                {
-                                    if reg_blocks.get(sd).is_some_and(|s| s.contains(&usize::MAX)) {
-                                        return false;
-                                    }
-                                    slice_dests.insert(*sd);
-                                }
-                                _ => {}
+                // Multi-block ephemeral slice: valid per-slice if `dest` is consumed only by
+                // `Op::Len` / `Op::Index` and no operation reachable after `(b_idx, op_idx)`
+                // (without re-entering `b_idx`) mutates `ctx.binaries`.
+                let _ = &mut multi_block_ephemeral_ok;
+                let uses_readonly = used_in.iter().all(|&ub| {
+                    ub < func.blocks.len()
+                        && func.blocks[ub].operations.iter().all(|uo| match uo {
+                            Op::Len { source: us, .. } | Op::Index { source: us, .. }
+                                if us == dest =>
+                            {
+                                true
                             }
-                        }
-                    }
-                    for b in &func.blocks {
-                        for uo in &b.operations {
-                            match uo {
-                                Op::Len { source: us, .. } | Op::Index { source: us, .. }
-                                    if slice_dests.contains(us) => {}
-                                _ => {
-                                    if celc_mir::nested::operand_iter(uo)
-                                        .any(|r| slice_dests.contains(&r))
-                                    {
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    true
+                            _ => !celc_mir::nested::operand_iter(uo).any(|r| r == *dest),
+                        })
                 });
-                if ok {
+                if !uses_readonly {
+                    continue;
+                }
+                let op_mutates_bins = |o: &Op| -> bool {
+                    match o {
+                        Op::BinaryNew { .. }
+                        | Op::BinaryPush { .. }
+                        | Op::BinaryConcat { .. }
+                        | Op::Call { .. }
+                        | Op::CallUnit { .. } => true,
+                        Op::Clone { dest: cd, source: cs } => {
+                            func.kinds[cs.0] == ValueShape::Binary && !elided_clones.contains(cd)
+                        }
+                        Op::Slice { dest: sd, source: ss, .. } => {
+                            func.kinds[ss.0] == ValueShape::Binary
+                                && func.kinds[sd.0] == ValueShape::Binary
+                        }
+                        _ => false,
+                    }
+                };
+                if block.operations[op_idx + 1..].iter().any(op_mutates_bins) {
+                    continue;
+                }
+                let nb = func.blocks.len();
+                let mut visited = vec![false; nb];
+                let mut stack = Vec::new();
+                let push_succs = |exit: &Option<Exit>, st: &mut Vec<usize>| {
+                    match exit {
+                        Some(Exit::Jump(t)) if t.0 < nb => st.push(t.0),
+                        Some(Exit::Branch { yes, no, .. }) => {
+                            if yes.0 < nb {
+                                st.push(yes.0);
+                            }
+                            if no.0 < nb && no.0 != yes.0 {
+                                st.push(no.0);
+                            }
+                        }
+                        _ => {}
+                    }
+                };
+                push_succs(&block.exit, &mut stack);
+                let mut safe_after = true;
+                while let Some(rb) = stack.pop() {
+                    if rb == b_idx {
+                        safe_after = false;
+                        break;
+                    }
+                    if visited[rb] {
+                        continue;
+                    }
+                    visited[rb] = true;
+                    if func.blocks[rb].operations.iter().any(op_mutates_bins) {
+                        safe_after = false;
+                        break;
+                    }
+                    push_succs(&func.blocks[rb].exit, &mut stack);
+                }
+                if safe_after {
                     plan.ephemeral.insert((b_idx, op_idx));
                 }
                 continue;

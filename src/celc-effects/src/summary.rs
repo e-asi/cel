@@ -92,6 +92,7 @@ impl Local{
                     "await"=>self.effects.add(Effects::SUSPEND.union(Effects::MAY_FAIL)),
                     "try"|"-"=>self.effects.add(Effects::MAY_FAIL),
                     "!"|"bnot"|"&"=>{},
+                    op if celc_parser::list_patterns::is_to_u64_bits(op)=>{},
                     _=>self.effects.add(Effects::MAY_FAIL),
                 }
                 self.expr(operand);

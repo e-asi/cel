@@ -52,24 +52,88 @@ const DEFAULT_LOOKUP_MAX_ITEMS: usize = 65_536;
 // one dense index for membership, pagination, and constant-time removal.
 /// W3-05e: Ordered duplicate-bag storage with value -> position index so `lookup_page`
 /// keeps exact offset pagination while `contains` / `remove_matching` stay O(1) / O(k).
+enum DupPositions {
+    Inline { len: u8, slots: [u32; 5] },
+    Many(Box<IndexSet<u32, FastBuildHasher>>),
+}
+
+impl DupPositions {
+    #[inline(always)]
+    fn one(idx: u32) -> Self {
+        Self::Inline {
+            len: 1,
+            slots: [idx, 0, 0, 0, 0],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: u32, hasher: FastBuildHasher) {
+        match self {
+            Self::Inline { len, slots } => {
+                let n = *len as usize;
+                for &existing in &slots[..n] {
+                    if existing == idx {
+                        return;
+                    }
+                }
+                if n < 5 {
+                    slots[n] = idx;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut set = IndexSet::with_capacity_and_hasher(8, hasher);
+                    for &existing in slots.iter() {
+                        set.insert(existing);
+                    }
+                    set.insert(idx);
+                    *self = Self::Many(Box::new(set));
+                }
+            }
+            Self::Many(set) => {
+                set.insert(idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn replace_pos(&mut self, old_idx: u32, new_idx: u32) {
+        match self {
+            Self::Inline { len, slots } => {
+                for slot in &mut slots[..(*len as usize)] {
+                    if *slot == old_idx {
+                        *slot = new_idx;
+                        return;
+                    }
+                }
+            }
+            Self::Many(set) => {
+                if set.swap_remove(&old_idx) {
+                    set.insert(new_idx);
+                }
+            }
+        }
+    }
+}
+
 struct DupIndexedBag {
     items: Vec<SmallBytes>,
-    positions: std::collections::HashMap<SmallBytes, IndexSet<u32, FastBuildHasher>, FastBuildHasher>,
+    positions: hashbrown::HashMap<SmallBytes, DupPositions, FastBuildHasher>,
     hasher: FastBuildHasher,
 }
 
 impl DupIndexedBag {
     fn from_list(items: Vec<SmallBytes>, hasher: FastBuildHasher) -> Self {
-        let mut positions: std::collections::HashMap<
-            SmallBytes,
-            IndexSet<u32, FastBuildHasher>,
-            FastBuildHasher,
-        > = std::collections::HashMap::with_capacity_and_hasher(items.len(), hasher);
+        let mut positions: hashbrown::HashMap<SmallBytes, DupPositions, FastBuildHasher> =
+            hashbrown::HashMap::with_capacity_and_hasher(items.len(), hasher);
         for (idx, item) in items.iter().enumerate() {
-            positions
-                .entry(item.clone())
-                .or_insert_with(|| IndexSet::with_hasher(hasher))
-                .insert(idx as u32);
+            let pos = idx as u32;
+            match positions.entry_ref(item.as_slice()) {
+                hashbrown::hash_map::EntryRef::Occupied(mut occ) => {
+                    occ.get_mut().insert(pos, hasher);
+                }
+                hashbrown::hash_map::EntryRef::Vacant(vac) => {
+                    vac.insert(DupPositions::one(pos));
+                }
+            }
         }
         Self { items, positions, hasher }
     }
@@ -78,10 +142,14 @@ impl DupIndexedBag {
     fn push(&mut self, value: SmallBytes) {
         let idx = self.items.len() as u32;
         let hasher = self.hasher;
-        self.positions
-            .entry(value.clone())
-            .or_insert_with(|| IndexSet::with_hasher(hasher))
-            .insert(idx);
+        match self.positions.entry_ref(value.as_slice()) {
+            hashbrown::hash_map::EntryRef::Occupied(mut occ) => {
+                occ.get_mut().insert(idx, hasher);
+            }
+            hashbrown::hash_map::EntryRef::Vacant(vac) => {
+                vac.insert(DupPositions::one(idx));
+            }
+        }
         self.items.push(value);
     }
 
@@ -90,24 +158,49 @@ impl DupIndexedBag {
         self.positions.contains_key(value)
     }
 
+    #[inline]
+    fn swap_remove_at(&mut self, idx: u32, evicted: &mut Vec<SmallBytes>) {
+        let last_idx = (self.items.len() - 1) as u32;
+        let removed = self.items.swap_remove(idx as usize);
+        evicted.push(removed);
+        if idx < last_idx {
+            let moved_val = &self.items[idx as usize];
+            if let Some(moved_positions) = self.positions.get_mut(moved_val.as_slice()) {
+                moved_positions.replace_pos(last_idx, idx);
+            }
+        }
+    }
+
     fn remove_matching(&mut self, value: &[u8], evicted: &mut Vec<SmallBytes>) {
-        let Some(pos_set) = self.positions.remove(value) else {
+        let Some(pos_entry) = self.positions.remove(value) else {
             return;
         };
-        let mut pos_list: Vec<u32> = pos_set.into_iter().collect();
-        // Remove from largest index down to smallest so earlier indices stay valid.
-        pos_list.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in pos_list {
-            let last_idx = (self.items.len() - 1) as u32;
-            let removed = self.items.swap_remove(idx as usize);
-            evicted.push(removed);
-            if idx < last_idx {
-                // O(1) fix-up of moved tail element's recorded position in `positions`.
-                let moved_val = &self.items[idx as usize];
-                if let Some(moved_positions) = self.positions.get_mut(moved_val.as_slice()) {
-                    if moved_positions.swap_remove(&last_idx) {
-                        moved_positions.insert(idx);
+        match pos_entry {
+            DupPositions::Inline { len, mut slots } => {
+                let n = len as usize;
+                if n == 1 {
+                    self.swap_remove_at(slots[0], evicted);
+                } else if n == 2 {
+                    let (hi, lo) = if slots[0] >= slots[1] {
+                        (slots[0], slots[1])
+                    } else {
+                        (slots[1], slots[0])
+                    };
+                    self.swap_remove_at(hi, evicted);
+                    self.swap_remove_at(lo, evicted);
+                } else {
+                    let active = &mut slots[..n];
+                    active.sort_unstable_by(|a, b| b.cmp(a));
+                    for &idx in active.iter() {
+                        self.swap_remove_at(idx, evicted);
                     }
+                }
+            }
+            DupPositions::Many(pos_set) => {
+                let mut pos_list: Vec<u32> = pos_set.into_iter().collect();
+                pos_list.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in pos_list {
+                    self.swap_remove_at(idx, evicted);
                 }
             }
         }

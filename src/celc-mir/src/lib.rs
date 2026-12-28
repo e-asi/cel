@@ -52,7 +52,7 @@ pub fn needs_recursive_values(program:&Program)->bool{
      "map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
      "binary_new"|"binary_push"|"binary_concat"|"binary_slice"|"binary_extend"|"binary_clear")||n.starts_with("vec_"))||
      expr(callee)||arguments.iter().any(expr),
-   Expr::Unary{operator,operand}=>operator=="bnot"||celc_parser::list_patterns::pack_word_endian(operator).is_some()||celc_parser::narrow::checked_cast_target(operator).is_some()||celc_parser::narrow::typed_int_literal_target(operator).is_some_and(|t|!matches!(t,"i64"|"u64"))||expr(operand),
+   Expr::Unary{operator,operand}=>operator=="bnot"||celc_parser::list_patterns::pack_word_endian(operator).is_some()||celc_parser::list_patterns::is_to_u64_bits(operator)||celc_parser::narrow::checked_cast_target(operator).is_some()||celc_parser::narrow::typed_int_literal_target(operator).is_some_and(|t|!matches!(t,"i64"|"u64"))||expr(operand),
    Expr::Group(operand)|Expr::Field{base:operand,..}=>expr(operand),
    Expr::Binary{operator,left,right}=>Bitwise::from_operator(operator).is_some()||expr(left)||expr(right),
    _=>false,
