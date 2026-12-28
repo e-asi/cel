@@ -202,7 +202,7 @@ impl CaseArm {
 }
 
 #[derive(Clone)]
-pub(super) struct RecordPattern { name: String, fields: Vec<(String, ListElement)>, id: String }
+pub(super) struct RecordPattern { pub(super) name: String, pub(super) fields: Vec<(String, ListElement)>, pub(super) id: String }
 #[derive(Clone)]
 pub(super) struct MapPattern { entries: Vec<(Expr, ListElement)>, id: String }
 #[derive(Clone)]
@@ -820,7 +820,11 @@ impl Parser<'_> {
                 else_body:Vec::new(),
             });
         }else if condition != Expr::Boolean(true) {
-            body.push(Statement::Expr(call("assert", vec![condition])));
+            body.push(Statement::If {
+                condition: Expr::Unary { operator: "!".into(), operand: Box::new(condition) },
+                then_body: vec![Statement::Expr(call("raise", vec![Expr::Atom("error".into()), Expr::Atom("badmatch".into())]))],
+                else_body: Vec::new(),
+            });
         }
         body.extend(capture.body);
         Ok(body)
@@ -834,6 +838,7 @@ impl Parser<'_> {
                 Self::pattern_failure_exits(then_body)&&Self::pattern_failure_exits(else_body),
             Statement::Match{arms,..}|Statement::Expr(Expr::Case{arms,..})=>
                 !arms.is_empty()&&arms.iter().all(|a|Self::pattern_failure_exits(&a.body)),
+            Statement::Expr(Expr::Call{callee,..}) if matches!(callee.as_ref(),Expr::Variable(n) if crate::is_diverging_exception_intrinsic(n))=>true,
             _=>false,
         })
     }
@@ -847,7 +852,7 @@ impl Parser<'_> {
         matches!(rest, [Token { kind: Kind::Ident(_), .. }, Token { kind: Kind::Symbol("{"), .. }, ..])
     }
 
-    fn list_element_pattern(&mut self, depth: usize) -> Result<ListElement, Diagnostic> {
+    pub(super) fn list_element_pattern(&mut self, depth: usize) -> Result<ListElement, Diagnostic> {
         let _ = depth;
         if self.eat("^") {
             let name = self.name()?;

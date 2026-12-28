@@ -1,7 +1,7 @@
 # Cel 进程内零开销 `try / catch / after` 与抗崩溃 `defer` 架构设计与实现方案
 
-> **代码基线**：`next_perf` @ `61829d58`  
-> **设计目标**：在不引入 DWARF 栈展开表、不增加 `128B SlimActorHeap` / `320B ProcessSlot` / `SavedCkptFrame` 常驻内存、不拖慢 `~570 ns` 百万进程正常热路径的前提下，实现 **100% 对齐 Erlang/OTP 语义的进程内 `try ... [of ...] [catch ...] [after ...] end`**，并将 **`defer` 升级为运行期崩溃必执行的统一词法收尾机制**。
+> **落地状态**：**Stage 1–4 + C1M 百万进程 6 道门禁已全链路实现并验证通过**（`next_perf` 分支，同步覆盖 MIR 解释器、字节码、同步 Cranelift JIT、异步 `OwnedPlan` / `owned_async` 及无栈 C1M `proc_stackless` / `proc_engine` 五大执行后端）  
+> **设计目标**：在不引入 DWARF 栈展开表、不增加 `128B SlimActorHeap` / `320B ProcessSlot` / `SavedCkptFrame` 常驻内存、不拖慢百万进程正常热路径的前提下，实现 **100% 对齐 Erlang/OTP 语义的进程内 `try ... [of ...] [catch ...] [after ...] end`**，并将 **`defer` 升级为运行期崩溃必执行的统一词法收尾机制**。
 
 ## 1. 背景、现状断层与核心架构不变量
 
@@ -298,3 +298,15 @@ break st;
 3. **持久化容器头单向独占不变量（衔接 Batch 3 P0-5 & Batch 4 P0-9）**：当外层容器句柄在 `catch / after` 存活且在 `try` 内发生写操作时，因 `moved = 0` 触发的 CoW 克隆必须同步遵守 P0-9（源句柄若发生共享跃迁立即清零持久化 `fast_cap / writable_cap`）与 P0-5（链式左值写逐跳校验自身 `cap > 0`），确保异常中断前半截嵌套写零穿透至 `catch` 快照。
 4. **循环八表水位回卷与 `catch` 入口禁盲截断（衔接 Batch 3 #1 P0-6）**：无逃逸长循环回边的八表（`binaries / texts / vecs / maps / term_nodes / jsons / map_strings / heap_cells|host_cells`）+ `ctx.heap_bytes` 配额同步回卷仅在正常循环回边（确认五通道零逃逸）生效；一旦循环中途抛异常跳出至外层 `catch / after`，**严禁**回卷八表长度（防止已写入外层存活结构体的新句柄或 `VecArena` 冷变体 `Enum` 悬垂），统一留待安全点紧缩 GC 按精确存活根回收。
 5. **扩展检查点根表与 `<= 128B SlimActorHeap` 预算（衔接 Batch 1 #27、Batch 2 `TermArena/JsonTape` & Batch 4 #19–#20）**：`after / defer` 挂起期持久化的隐藏帧槽 `__pending_exc_payload` 接入升级后的 `CheckpointRootLayout`（与跨 `await` 只读句柄、纯句柄 `Slice<T>`、`VecArena` 冷变体 `Enum`、`TermArena` 及 `JsonTape` 根统一扫描重映射），且不向 `SlimActorHeap` 新增任何字段，严守 `size_of::<SlimActorHeap>() <= 128` 静态死线。
+
+## 6. 实际落地细化与 C1M 百万进程门禁实测账本
+
+- **落地类型契约校准**：
+  - `stdlib/std/exception.cer` 导出 `throw(reason: atom): void`、`raise(class: atom, reason: atom): void` 与 `stacktrace(): String`（同时提供同名未限定内建 `throw/1`、`raise/2`），保持异常通道全标量原子编码（零堆分配）。
+  - `catch Class:Reason:Stack` 的可选第三段 `:Stack` 按需绑定与 `std::debug::stacktrace()` 一致的格式化 `String` 堆栈文本（未绑定非 `_` 变量时 `exc_need_trace == 0`，零字符串分配）。
+  - `celc-async-mir` 的 `SegmentExit::Await` 新增可选 `AwaitFault` 故障恢复边与 `normal_slots` 投影（`owned_async::Waiting` 与 `Parent` 帧结构体 **+0 B**），并在 `AsyncTryDesugar` 中采用后置组合式 `inject_after_before_exits`，确保嵌套 `after` / `defer` 内部抛错绝不二次重入同级 `after`。
+- **Release 6 道验收门禁与 100 万重状态玩家基准实测结果**：
+  - 全工作区单元测试 + 差分测试（`try_catch_after_differential`、`try_catch_after_c1m_gates`、`try_catch_after_test.cer`、`defer_contract_test.cer`）：**100% 全绿**，`(fallback_spawns, fallback_messages) == (0, 0)`。
+  - 死循环 `try ... catch _ -> ... after ... end` 下外部 `process:exit(pid, 'kill')` 抢占终结延迟：**`7 µs`**（远优于 `<= 50 µs` SLA）。
+  - 外围包裹 `try ... catch ... after` 防崩壳后的消息单跳 RTT：**`665.1 ns`**（对比裸路径零性能退化）。
+  - 100 万重状态游戏玩家进程（`phase4_upgraded_c1m_game_player_bench_1m_redlines --release`）：`spawn = 1527 ms`、`peak_rss = 962.32 MiB (0.940 GiB <= 1.05 GiB)`、`marginal = 1005.4 B/proc <= 1050 B/proc`、`#1_rtt = 806.6 ns`、`#1M_rtt = 773.0 ns < 850 ns`。

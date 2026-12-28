@@ -421,6 +421,14 @@ as_char(term: Term): Option<char>
 
 提取 char，其他变体返回 None。
 
+### `term:eq/2`
+
+```cer
+eq(left: Term, right: Term): bool
+```
+
+在竞技场槽位上直接递归结构判等，零序列化开销。
+
 ### `term:term_to_binary/1`
 
 ```cer

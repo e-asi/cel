@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use celc_mir::const_table::FastBuildHasher;
-use super::{text::CONST_TEXT_TAG, JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+use super::{text::CONST_TEXT_TAG, JitContext, FAULT_BOUNDS, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
 /// Interned map string key. Compile-time constant strings borrow directly from
 /// `CompiledProgram::const_texts` and carry their `CONST_TEXT_TAG` handle so
@@ -2514,7 +2514,7 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
         }
         Some(())
     };
-    if load().is_none() && ctx.fault == 0 { ctx.fault = FAULT_INVALID_VALUE; }
+    if load().is_none() && ctx.fault == 0 { ctx.fault = FAULT_BOUNDS; }
 }
 
 pub(super) fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {

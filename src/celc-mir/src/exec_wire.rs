@@ -30,7 +30,7 @@ use crate::sum_layout::{SharedBytes, SharedVec, SumVariant, Value, ValueShape};
 pub const CEXE_MAGIC: &[u8; 4] = b"CEXE";
 /// Increment whenever `encode_sync_functions` changes the `CEXE` MIR wire layout
 /// (v2 adds per-function `borrowed_params` flags).
-pub const CEXE_FORMAT_VERSION: u16 = 2;
+pub const CEXE_FORMAT_VERSION: u16 = 3;
 pub const CEXE_WIRE_ABI: u32 = COMPILER_ABI ^ ((CEXE_FORMAT_VERSION as u32) << 16);
 const MAX_WIRE_ITEMS: usize = 4_000_000;
 
@@ -1325,6 +1325,13 @@ pub fn encode_sync_functions(functions: &[Function], include_locations: bool) ->
                 encode_op(op, &mut strings, &mut body)?;
             }
             encode_exit(&b.exit, &mut body);
+            match b.fault_target {
+                Some(ft) => {
+                    body.push(1);
+                    put_var_u32(&mut body, ft.0 as u32);
+                }
+                None => body.push(0),
+            }
         }
         if include_locations && !f.locations.is_empty() {
             body.push(1);
@@ -1462,7 +1469,12 @@ pub fn decode_sync_functions(raw: &[u8]) -> Result<Vec<Function>, String> {
                 operations.push(decode_op(body, &mut bpos, &strings, &table_renames)?);
             }
             let exit = decode_exit(body, &mut bpos)?;
-            blocks.push(BasicBlock { operations, exit });
+            let fault_target = if read_u8(body, &mut bpos)? != 0 {
+                Some(Block(get_var_u32(body, &mut bpos)? as usize))
+            } else {
+                None
+            };
+            blocks.push(BasicBlock { operations, exit, fault_target });
         }
         let locations = if read_u8(body, &mut bpos)? != 0 {
             let loc_blk_n = get_var_u32(body, &mut bpos)? as usize;

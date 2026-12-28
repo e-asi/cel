@@ -49,6 +49,38 @@ uncons<T>(list: List<T>): Result<Option<{T, List<T>}>, String>
 
 拆分表头与剩余尾部，空表返回 `Ok(None)`。
 
+### `list:length/1`
+
+```cer
+length<T>(xs: List<T>): Result<u64, String>
+```
+
+计算链表长度，时间复杂度 O(n)。
+
+### `list:keyfind/2`
+
+```cer
+keyfind<K, V>(xs: List<{K, V}>, key: K): Result<Option<{K, V}>, String>
+```
+
+在 `{K, V}` 键值链表中按首元查找匹配项，对齐 Erlang `lists:keyfind/3`。
+
+### `list:keyreplace/3`
+
+```cer
+keyreplace<K, V>(xs: List<{K, V}>, key: K, new_value: V): Result<List<{K, V}>, String>
+```
+
+在 `{K, V}` 键值链表中替换首个键等于 `key` 的项为 `{key, new_value}`，未命中则原样返回。
+
+### `list:keydelete/2`
+
+```cer
+keydelete<K, V>(xs: List<{K, V}>, key: K): Result<List<{K, V}>, String>
+```
+
+在 `{K, V}` 键值链表中删除首个键等于 `key` 的项，对齐 Erlang `lists:keydelete/3`。
+
 ### `list:from_vec/1`
 
 ```cer
@@ -68,31 +100,31 @@ to_vec<T>(xs: List<T>): Result<Vec<T>, String>
 ### `list:foldl/3`
 
 ```cer
-foldl<T, A>(f: Fn<T, A, A>, initial: A, xs: List<T>): Result<A, String>
+foldl<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String>
 ```
 
-从表头开始累加，保留空表的初值。
+从表头开始累加，回调接收 `(acc, elem)`，保留空表的初值。
 
 ### `list:foldr/3`
 
 ```cer
-foldr<T, A>(f: Fn<T, A, A>, initial: A, xs: List<T>): Result<A, String>
+foldr<T, A>(xs: List<T>, initial: A, f: Fn<A, T, A>): Result<A, String>
 ```
 
-从尾部开始折叠，回调接收元素和累加值。
+从尾部开始折叠，回调接收 `(acc, elem)`。
 
 ### `list:map/2`
 
 ```cer
-map<T, U>(f: Fn<T, U>, xs: List<T>): Result<List<U>, String>
+map<T, U>(xs: List<T>, f: Fn<T, U>): Result<List<U>, String>
 ```
 
-转换链表元素并按原顺序构造结果链表。
+转换链表元素并按原顺序构造结果链表（单趟收集零双 `Vec` 物化）。
 
 ### `list:filter/2`
 
 ```cer
-filter<T>(pred: Fn<T, bool>, xs: List<T>): Result<List<T>, String>
+filter<T>(xs: List<T>, pred: Fn<T, bool>): Result<List<T>, String>
 ```
 
-返回满足谓词的元素组成的链表。
+返回满足谓词的元素组成的链表（单趟过滤零双 `Vec` 物化）。

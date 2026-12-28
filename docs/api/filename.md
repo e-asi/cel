@@ -1,6 +1,6 @@
 # 模块 `filename`
 
-仿 Erlang `filename` 的纯 `.cer` 路径处理模块（零 I/O，100% 走 Cranelift JIT）。
+仿 Erlang `filename` 的纯 `.cer` 路径处理模块（`byte_at` 零分配扫描 + 单趟 `join_list` 构建器，零 I/O，100% 走 Cranelift JIT）。
 
 ## 导出函数
 
@@ -12,13 +12,27 @@ is_sep(byte: u64): bool
 
 检查字节是否是正斜杠或反斜杠路径分隔符。
 
+### `filename:is_drive_root_str/2`
+
+```cer
+is_drive_root_str(path: String, n: u64): bool
+```
+
+按传入的长度 n 检查路径字符串开头是否为盘符根前缀（如 `C:/` 或 `C:\`）。
+
 ### `filename:is_drive_root_prefix/2`
 
 ```cer
 is_drive_root_prefix(bytes: Binary, n: u64): bool
 ```
 
-按传入的长度 n 检查路径字节，判断开头是否为字符、冒号与路径分隔符组成的盘符根前缀。
+兼容字节版盘符根前缀判断。
+
+### `filename:is_abs_str/1`
+
+```cer
+is_abs_str(path: String): bool
+```
 
 ### `filename:trim_trailing_seps/1`
 
@@ -42,7 +56,7 @@ join(a: String, b: String): String
 join_list(parts: Vec<String>): String
 ```
 
-依次拼接路径片段列表，对应 Erlang `filename:join/1`。
+单趟拼接路径片段列表（反向定位最后一段绝对路径起点，单次构建结果），对应 Erlang `filename:join/1`。
 
 ### `filename:basename/1`
 
@@ -66,7 +80,7 @@ dirname(path: String): String
 extension(path: String): String
 ```
 
-返回扩展名（含前导 `.`），无扩展名返回 `""`，对应 Erlang `filename:extension/1`。
+返回包含点号的文件扩展名，对应 Erlang `filename:extension/1`。
 
 ### `filename:rootname/1`
 

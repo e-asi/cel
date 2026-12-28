@@ -3487,6 +3487,23 @@ fn map_direct_io_fault(ctx: &mut JitContext<'_>, fault: Fault) -> u8 {
         Fault::Cancelled => { ctx.fault = super::FAULT_CANCELLED; super::FAULT_CANCELLED as u8 }
         Fault::DeadlineExceeded => { ctx.fault = super::FAULT_DEADLINE; super::FAULT_DEADLINE as u8 }
         Fault::MemoryExceeded => { ctx.fault = FAULT_MEMORY; FAULT_MEMORY as u8 }
+        Fault::Exception { class, reason } => {
+            let atoms = super::builtin_exc_atoms();
+            let cls_raw = celc_mir::atom::AtomId::try_intern(&class)
+                .map_or(atoms.exit, |a| a.raw());
+            let rsn_raw = celc_mir::atom::AtomId::try_intern(&reason)
+                .map_or(atoms.badarg, |a| a.raw());
+            ctx.exc_class = cls_raw;
+            ctx.exc_reason_atom = rsn_raw;
+            ctx.exc_trace.clear();
+            let code = match class.as_str() {
+                "exit" => super::FAULT_EXIT,
+                "throw" => super::FAULT_THROW,
+                _ => super::FAULT_USER_RAISE,
+            };
+            ctx.fault = code;
+            code as u8
+        }
         Fault::InvalidPlan(m) | Fault::InvalidValue(m) => {
             ctx.codec_error = Some(m);
             FAULT_HOST_CALL as u8

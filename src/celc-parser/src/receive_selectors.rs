@@ -338,6 +338,20 @@ impl Resolver {
     fn expr(&mut self, expr: &mut Expr, scope: &Scope) {
         match expr {
             Expr::Case { scrutinee, arms } => self.arms(scrutinee, arms, scope),
+            Expr::Try(t) => {
+                self.body(&mut t.body, &mut scope.clone());
+                if let Some((scrut, matcher)) = &mut t.of_matcher {
+                    let mut inner = scope.clone();
+                    inner.insert(scrut.clone(), None);
+                    self.expr(matcher, &inner);
+                }
+                if let Some((scrut, _, matcher)) = &mut t.catch_matcher {
+                    let mut inner = scope.clone();
+                    inner.insert(scrut.clone(), None);
+                    self.expr(matcher, &inner);
+                }
+                self.body(&mut t.after_body, &mut scope.clone());
+            }
             Expr::Call { callee, arguments } => {
                 self.expr(callee, scope);
                 for argument in arguments.iter_mut() { self.expr(argument, scope); }

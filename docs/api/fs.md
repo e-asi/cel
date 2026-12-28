@@ -229,3 +229,19 @@ is_dir(path: String): Result<bool, String>
 ```
 
 判断是否为目录，路径不存在时返回 false。
+
+### `fs:exists/1`
+
+```cer
+exists(path: String): Result<bool, String>
+```
+
+判断路径（文件或目录）是否存在。
+
+### `fs:remove_dir_all/1`
+
+```cer
+remove_dir_all(path: String): Result<bool, String>
+```
+
+递归删除文件或目录树（受 `--io-root` 沙箱约束）。路径不存在时返回 `Ok(false)`。

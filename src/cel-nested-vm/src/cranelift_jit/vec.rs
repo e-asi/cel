@@ -8,7 +8,7 @@
 //! `sequence_capacity` and `max_memory_bytes` strictly by `elem_byte_stride`.
 
 use super::arena::{Arena, ArenaVec};
-use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY, FAULT_NONE};
+use super::{JitContext, FAULT_BOUNDS, FAULT_INVALID_VALUE, FAULT_MEMORY, FAULT_NONE};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -942,13 +942,13 @@ fn parse_index(ctx: &mut JitContext, raw: u64, is_signed: u8) -> Option<usize> {
     if is_signed != 0 {
         let s = raw as i64;
         if s < 0 {
-            ctx.fault = FAULT_INVALID_VALUE;
+            ctx.fault = FAULT_BOUNDS;
             return None;
         }
         Some(s as usize)
     } else {
         usize::try_from(raw).ok().or_else(|| {
-            ctx.fault = FAULT_INVALID_VALUE;
+            ctx.fault = FAULT_BOUNDS;
             None
         })
     }
@@ -1780,7 +1780,7 @@ pub(super) extern "C" fn jit_vec_set1(
         return 0;
     };
     if pos >= len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     if let Some((stride, _)) = ctx.vecs[idx].data.packed_info() {
@@ -1871,7 +1871,7 @@ pub(super) extern "C" fn jit_vec_set_tmp(
         return 0;
     };
     if pos >= len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     let start = pos * slots;
@@ -1944,7 +1944,7 @@ pub(super) extern "C" fn jit_vec_insert1(
         return 0;
     };
     if pos > len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     let Some(new_logical_cap) = grown_capacity(cap, len + 1, max_len) else {
@@ -2061,7 +2061,7 @@ pub(super) extern "C" fn jit_vec_insert_tmp(
         return 0;
     };
     if pos > len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     let Some(new_logical_cap) = grown_capacity(cap, len + 1, max_len) else {
@@ -2198,7 +2198,7 @@ pub(super) extern "C" fn jit_vec_slice(
         return 0;
     };
     if start > end || end > len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     let slice_len = end - start;
@@ -2351,7 +2351,7 @@ pub(super) extern "C" fn jit_slice_from_vec(
         return u64::MAX;
     };
     if start > end || end > len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         ctx.wide_tmp[0] = 0;
         return u64::MAX;
     }
@@ -2616,7 +2616,7 @@ pub(super) extern "C" fn jit_vec_from_slice(
     };
     let elem_slots = src.elem_slots;
     if start.saturating_add(count) > src.len() {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     if src.data.is_packed() {
@@ -3348,7 +3348,7 @@ pub(super) extern "C" fn jit_vec_swap(
         return 0;
     };
     if l >= len || r >= len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {
@@ -3581,7 +3581,7 @@ pub(super) extern "C" fn jit_vec_remove(
         return 0;
     };
     if pos >= len {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     if let Some((stride, signed)) = ctx.vecs[idx].data.packed_info() {

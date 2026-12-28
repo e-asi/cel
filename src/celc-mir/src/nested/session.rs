@@ -141,10 +141,10 @@ mod tests {
                 kinds: vec![ValueShape::Bool, ValueShape::I64, ValueShape::I64, ValueShape::I64, ValueShape::I64],
                 captures: Vec::new(), recoverable: false,
                 blocks: vec![
-                    BasicBlock { operations: Vec::new(), exit: Some(Exit::Branch { condition: Reg(0), yes: Block(1), no: Block(2) }) },
-                    BasicBlock { operations: vec![Op::Const { dest: Reg(2), value: Value::I64(2) }], exit: Some(Exit::Jump(Block(3))) },
-                    BasicBlock { operations: vec![Op::Const { dest: Reg(3), value: Value::I64(3) }], exit: Some(Exit::Jump(Block(3))) },
-                    BasicBlock { operations: vec![Op::Phi { dest: Reg(4), sources: vec![(Block(1), Reg(2)), (Block(2), Reg(3))] }], exit: Some(Exit::Return(Reg(4))) },
+                    BasicBlock { operations: Vec::new(), exit: Some(Exit::Branch { condition: Reg(0), yes: Block(1), no: Block(2) }), fault_target: None },
+                    BasicBlock { operations: vec![Op::Const { dest: Reg(2), value: Value::I64(2) }], exit: Some(Exit::Jump(Block(3))), fault_target: None },
+                    BasicBlock { operations: vec![Op::Const { dest: Reg(3), value: Value::I64(3) }], exit: Some(Exit::Jump(Block(3))), fault_target: None },
+                    BasicBlock { operations: vec![Op::Phi { dest: Reg(4), sources: vec![(Block(1), Reg(2)), (Block(2), Reg(3))] }], exit: Some(Exit::Return(Reg(4))), fault_target: None },
                 ],
             }],
         }
@@ -251,7 +251,7 @@ mod tests {
             captures: Vec::new(), recoverable: false,
             blocks: vec![BasicBlock {
                 operations: vec![Op::Call { dest: Reg(2), name: "entry".into(), args: vec![Reg(0), Reg(1)] }],
-                exit: Some(Exit::Return(Reg(2))),
+                exit: Some(Exit::Return(Reg(2))), fault_target: None,
             }],
         });
         assert!(verify(&plan).is_err());

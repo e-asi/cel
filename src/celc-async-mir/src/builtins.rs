@@ -105,6 +105,12 @@ fn collect_expr_names<'a>(expr:&'a Expr,out:&mut std::collections::HashSet<&'a s
   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Atom(_)|Expr::Char(_)=>{}
   Expr::Variable(name)=>{out.insert(name.as_str());}
   Expr::Case{scrutinee,arms}=>{collect_expr_names(scrutinee,out);for arm in arms{for st in &arm.body{collect_stmt_names(st,out);}}}
+  Expr::Try(t)=>{
+   for st in &t.body{collect_stmt_names(st,out);}
+   if let Some((_,of_e))=&t.of_matcher{collect_expr_names(of_e,out);}
+   if let Some((_,_,catch_e))=&t.catch_matcher{collect_expr_names(catch_e,out);}
+   for st in &t.after_body{collect_stmt_names(st,out);}
+  }
   Expr::Typed{expression,..}|Expr::Unary{operand:expression,..}|Expr::Field{base:expression,..}|Expr::Group(expression)=>{collect_expr_names(expression,out);}
   Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{collect_expr_names(left,out);collect_expr_names(right,out);}
   Expr::Call{callee,arguments}=>{collect_expr_names(callee,out);for a in arguments{collect_expr_names(a,out);}}

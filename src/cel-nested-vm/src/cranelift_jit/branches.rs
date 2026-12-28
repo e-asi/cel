@@ -2136,6 +2136,9 @@ pub(super) fn version_u64_overflow_guarded_loops(
     func: &mut Function,
     functions: &std::collections::HashMap<&str, &Function>,
 ) -> HashSet<Reg> {
+    if func.blocks.iter().any(|b| b.fault_target.is_some()) {
+        return HashSet::new();
+    }
     use celc_mir::nested::{operand_iter, BasicBlock};
     use std::collections::{HashMap, VecDeque};
 
@@ -3057,13 +3060,11 @@ pub(super) fn version_u64_overflow_guarded_loops(
                         r_ok
                     }
                 };
-                func.blocks.push(BasicBlock {
-                    operations: ops,
-                    exit: Some(Exit::Branch {
+                func.blocks.push(BasicBlock { operations: ops, exit: Some(Exit::Branch {
                         condition: cond_reg,
                         yes: next_yes,
-                        no: MirBlock(h),
-                    }),
+                        no: MirBlock(h) }),
+                    fault_target: None,
                 });
             }
 

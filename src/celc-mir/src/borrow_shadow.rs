@@ -580,7 +580,7 @@ fn compute_borrow_liveness(
             let block = &function.blocks[b];
             let mut out = RegBitSet::new(num_regs);
             if let Some(exit) = &block.exit {
-                for succ in exit_successors(exit) {
+                for succ in exit_successors(exit).chain(block.fault_target) {
                     if succ.0 >= num_blocks {
                         continue;
                     }
@@ -909,6 +909,26 @@ pub fn check_function_with_callees(
             }
         }
 
+        if let Some(ft) = block.fault_target {
+            if ft.0 < num_blocks {
+                let mut edge_state = state.clone();
+                apply_phi_edge(
+                    &function.blocks[ft.0],
+                    Block(block_idx),
+                    &is_owned,
+                    &live_regs,
+                    &mut edge_state,
+                    None,
+                );
+                let first_visit = !reachable[ft.0];
+                reachable[ft.0] = true;
+                let changed = in_moved[ft.0].union_with(&edge_state);
+                if (first_visit || changed) && !in_queue[ft.0] {
+                    in_queue[ft.0] = true;
+                    queue.push_back(ft.0);
+                }
+            }
+        }
         if let Some(exit) = &block.exit {
             apply_exit_moves(exit, &is_owned, &mut state);
             for succ in exit_successors(exit) {
@@ -996,6 +1016,19 @@ pub fn check_function_with_callees(
                 }
             }
 
+            if let Some(ft) = block.fault_target {
+                if ft.0 < num_blocks {
+                    let mut edge_state = state.clone();
+                    apply_phi_edge(
+                        &function.blocks[ft.0],
+                        Block(block_idx),
+                        &is_owned,
+                        &live_regs,
+                        &mut edge_state,
+                        Some((function, ft, &mut diagnostics)),
+                    );
+                }
+            }
             if let Some(exit) = &block.exit {
                 check_and_apply_exit(
                     function,
@@ -1269,7 +1302,7 @@ mod tests {
                         source: Reg(0),
                     },
                 ],
-                exit: Some(Exit::Return(Reg(1))),
+                exit: Some(Exit::Return(Reg(1))), fault_target: None,
             }],
             Some(ValueShape::U64),
         );
@@ -1290,7 +1323,7 @@ mod tests {
                     name: "take_two".into(),
                     args: vec![Reg(0), Reg(0)],
                 }],
-                exit: Some(Exit::ReturnUnit),
+                exit: Some(Exit::ReturnUnit), fault_target: None,
             }],
             None,
         );
@@ -1316,25 +1349,25 @@ mod tests {
                         condition: Reg(0),
                         yes: Block(1),
                         no: Block(2),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::CallUnit {
                         name: "consume".into(),
                         args: vec![Reg(1)],
                     }],
-                    exit: Some(Exit::Jump(Block(3))),
+                    exit: Some(Exit::Jump(Block(3))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(3))),
+                    exit: Some(Exit::Jump(Block(3))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Len {
                         dest: Reg(2),
                         source: Reg(1),
                     }],
-                    exit: Some(Exit::Return(Reg(2))),
+                    exit: Some(Exit::Return(Reg(2))), fault_target: None,
                 },
             ],
             Some(ValueShape::U64),
@@ -1358,7 +1391,7 @@ mod tests {
             vec![
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::CallUnit {
@@ -1369,11 +1402,11 @@ mod tests {
                         condition: Reg(0),
                         yes: Block(1),
                         no: Block(2),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::ReturnUnit),
+                    exit: Some(Exit::ReturnUnit), fault_target: None,
                 },
             ],
             None,
@@ -1414,7 +1447,7 @@ mod tests {
                             value: Value::I64(1),
                         },
                     ],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1437,7 +1470,7 @@ mod tests {
                         condition: Reg(6),
                         yes: Block(2),
                         no: Block(3),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1453,11 +1486,11 @@ mod tests {
                             right: Reg(3),
                         },
                     ],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Return(Reg(4))),
+                    exit: Some(Exit::Return(Reg(4))), fault_target: None,
                 },
             ],
             Some(vec_i64),
@@ -1499,7 +1532,7 @@ mod tests {
                         source: Reg(1),
                     },
                 ],
-                exit: Some(Exit::Return(Reg(3))),
+                exit: Some(Exit::Return(Reg(3))), fault_target: None,
             }],
             Some(ValueShape::U64),
         );
@@ -1533,7 +1566,7 @@ mod tests {
                         args: vec![Reg(1)],
                     },
                 ],
-                exit: Some(Exit::Return(Reg(3))),
+                exit: Some(Exit::Return(Reg(3))), fault_target: None,
             }],
             Some(vec_i64.clone()),
         );
@@ -1564,7 +1597,7 @@ mod tests {
                         value: Reg(2),
                     },
                 ],
-                exit: Some(Exit::Return(Reg(3))),
+                exit: Some(Exit::Return(Reg(3))), fault_target: None,
             }],
             Some(vec_i64),
         );
@@ -1592,7 +1625,7 @@ mod tests {
                         index: 0,
                     },
                 ],
-                exit: Some(Exit::Return(Reg(1))),
+                exit: Some(Exit::Return(Reg(1))), fault_target: None,
             }],
             Some(ref_str.clone()),
         );
@@ -1611,7 +1644,7 @@ mod tests {
                     source: Reg(0),
                     index: 0,
                 }],
-                exit: Some(Exit::Return(Reg(1))),
+                exit: Some(Exit::Return(Reg(1))), fault_target: None,
             }],
             Some(ref_str),
         );

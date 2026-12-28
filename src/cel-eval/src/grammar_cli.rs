@@ -22,45 +22,104 @@ pub(crate) fn render_ebnf() -> String {
     out.push_str(
         r##"program         = { module_decl | import_decl | export_decl | directive | item } ;
 module_decl     = "module" , ident , ( "." | ";" ) ;
-import_decl     = "import" , module_path , [ "(" , ident_list , ")" ] , ( "." | ";" ) ;
+import_decl     = "import" , module_path , [ ":" , "[" , import_list , "]" | "(" , ident_list , ")" ] , ( "." | ";" ) ;
 export_decl     = "export" , "[" , export_list , "]" , "."
                 | "export_all" , "." ;
-directive       = "-" , ident , "(" , [ term_list ] , ")" , "." ;
+directive       = "-" , ident , [ "(" , [ term_list ] , ")" ] , "." ;
 
 item            = fn_item
                 | actor_item
                 | record_item
                 | type_item
                 | trait_item
-                | impl_item ;
+                | impl_item
+                | const_item ;
 
-fn_item         = [ "pub" ] , [ "async" ] , [ "fn" ] , ident , [ type_params ] ,
-                  "(" , [ param_list ] , ")" , [ ( ":" | "->" ) , type_expr ] ,
-                  ( "->" , expr_seq , "." | block ) ;
+fn_item         = fn_clause , { ";" , fn_clause } , "." ;
+fn_clause       = [ "async" ] , [ "fn" ] , ident , [ type_params ] ,
+                  "(" , [ param_list ] , ")" , [ ":" , type_expr ] ,
+                  [ where_clause ] , [ "when" , expr ] , "->" , expr_seq ;
+const_item      = "const" , ident , [ ":" , type_expr ] , "=" , expr , "." ;
 
-actor_item      = [ "pub" ] , "actor" , ident , [ type_params ] , "{" ,
-                  [ state_block ] , { handler_item | on_init | on_terminate } , "}" ;
-state_block     = "state" , "{" , { field_decl } , "}" ;
-handler_item    = [ "async" ] , "on" , ident , "(" , [ param_list ] , ")" ,
-                  [ "->" , type_expr ] , ( block | "->" , expr_seq , "." ) ;
+actor_item      = "actor" , ident , [ type_params ] , [ "(" , [ param_list ] , ")" ] ,
+                  [ "version" , int_lit ] , "{" ,
+                  [ state_block ] , { handler_item | code_change_item } , "}" ;
+state_block     = "state" , "{" , [ state_entry , { "," , state_entry } ] , "}" ;
+handler_item    = [ "async" ] , [ "on" ] , ident , "(" , [ param_list ] , ")" ,
+                  [ ":" , type_expr ] , "->" , expr_seq , "." ;
 
-record_item     = [ "pub" ] , ( "record" | "struct" ) , ident , [ type_params ] ,
-                  "{" , { field_decl } , "}" ;
-type_item       = [ "pub" ] , ( "type" | "enum" ) , ident , [ type_params ] ,
-                  "=" , variant_list , [ "." | ";" ] ;
+record_item     = "struct" , ident , [ type_params ] , "{" , [ field_list ] , "}" ;
+type_item       = "enum" , ident , [ type_params ] , "{" , [ variant_list ] , "}"
+                | "type" , ident , [ type_params ] , "=" , type_expr , "." ;
+trait_item      = "trait" , ident , [ type_params ] , [ ":" , trait_bounds ] , "{" , { trait_member } , "}" ;
+impl_item       = "impl" , [ type_params ] , [ type_expr , "for" ] , type_expr ,
+                  [ where_clause ] , "{" , { impl_member } , "}" ;
+
+expr_seq        = stmt , { "," , stmt } ;
+stmt            = defer_stmt
+                | return_stmt
+                | "break"
+                | "continue"
+                | bind_or_else_stmt
+                | expr ;
+defer_stmt      = "defer" , ( "{" , expr_seq , "}" | "begin" , expr_seq , "end" | expr ) ;
+return_stmt     = "return" , [ expr ] ;
+bind_or_else_stmt = pattern , [ ":" , type_expr ] , "=" , expr , [ "else" , expr_seq , "end" ] ;
 
 expr            = if_expr
                 | case_expr
                 | receive_expr
                 | try_expr
+                | maybe_expr
+                | select_expr
                 | while_expr
                 | for_expr
+                | block_expr
+                | fn_expr
                 | binary_expr ;
-case_expr       = ( "case" | "match" ) , expr , "of" , { pattern , [ "when" , expr ] , "->" , expr_seq , ";" } , "end" ;
-receive_expr    = "receive" , { pattern , [ "when" , expr ] , "->" , expr_seq , ";" } ,
+
+if_expr         = "if" , if_arm , { ";" , if_arm } , "end" ;
+if_arm          = ( "_" | expr ) , "->" , expr_seq ;
+case_expr       = "case" , expr , "of" , match_clauses , "end" ;
+match_clauses   = match_clause , { ";" , match_clause } ;
+match_clause    = pattern , [ "when" , expr ] , "->" , expr_seq ;
+
+receive_expr    = "receive" , expr , [ "," , selector_path ] , "of" , match_clauses ,
                   [ "after" , expr , "->" , expr_seq ] , "end" ;
+
+try_expr        = "try" , expr_seq , [ "of" , try_of_clauses ] ,
+                  ( "catch" , catch_clauses , [ after_clause ] | after_clause ) , "end" ;
+try_of_clauses  = match_clauses ;
+catch_clauses   = catch_clause , { ";" , catch_clause } ;
+catch_clause    = ( pattern , ":" , pattern , [ ":" , pattern ] | "_" ) ,
+                  [ "when" , expr ] , "->" , expr_seq ;
+after_clause    = "after" , expr_seq ;
+
+maybe_expr      = "maybe" , maybe_step , { "," , maybe_step } ,
+                  [ "else" , match_clauses ] , "end" ;
+maybe_step      = pattern , "?=" , expr
+                | stmt ;
+
+select_expr     = "select" , "(" , expr , "," , expr , ")" ;
+while_expr      = "while" , expr , "{" , [ expr_seq ] , "}" ;
+for_expr        = "for" , pattern , "in" , [ "&" | "move" ] , for_source , "{" , [ expr_seq ] , "}" ;
+for_source      = expr , [ ( ".." | "..=" ) , expr , [ "by" , expr ] ] ;
+block_expr      = "begin" , expr_seq , "end"
+                | "{" , expr_seq , "}"
+                | "(" , expr_seq , ")" ;
+fn_expr         = "fn" , [ "[" , capture_list , "]" ] , "(" , [ param_list ] , ")" ,
+                  [ ":" , type_expr ] , "->" , expr_seq , "end"
+                | "|" , [ param_list ] , "|" , ( "{" , expr_seq , "}" | expr ) ;
+
 binary_lit      = "<<" , [ bit_segment , { "," , bit_segment } ] , ">>" ;
-list_lit        = "[" , [ expr_list , [ "|" , expr ] ] , "]" ;
+comprehension   = "[" , expr , "||" , comp_qual , { "," , comp_qual } , "]"
+                | "#{" , expr , "=>" , expr , "||" , comp_qual , { "," , comp_qual } , "}"
+                | "<<" , bit_segment , { "," , bit_segment } , "||" , comp_qual , { "," , comp_qual } , ">>" ;
+comp_qual       = pattern , "<-" , [ "&" | "move" ] , expr
+                | pattern , ":=" , pattern , "<-" , expr
+                | "<<" , bit_segment , { "," , bit_segment } , ">>" , "<=" , expr
+                | expr ;
+list_lit        = "[" , [ expr_list , [ "|" , expr ] | expr , ";" , int_lit ] , "]" ;
 tuple_lit       = "{" , [ expr_list ] , "}" ;
 map_lit         = "#{" , [ map_entry , { "," , map_entry } ] , "}" ;
 "##,
@@ -221,6 +280,17 @@ mod tests {
         for kw in CONTEXTUAL_KEYWORDS {
             assert!(ebnf.contains(kw), "EBNF missing contextual keyword {kw}");
             assert!(tm.contains(kw), "TextMate grammar missing contextual keyword {kw}");
+        }
+        for production in [
+            "try_expr        =",
+            "catch_clause    =",
+            "after_clause    =",
+            "defer_stmt      =",
+        ] {
+            assert!(
+                ebnf.contains(production),
+                "EBNF missing canonical production `{production}`"
+            );
         }
         let op_match = parsed["repository"]["operators"]["patterns"][0]["match"]
             .as_str()

@@ -18,7 +18,8 @@ fn returns(body:&[Statement],name:&str,fields:&[Parameter],reply:&Option<Type>,t
  let mut output=Vec::new();
  for (index,statement) in body.iter().enumerate(){
   let is_last=tail&&index+1==body.len();
-  let statement=if is_last&&reply.is_some(){
+  let is_pure_after_try=matches!(statement,Statement::Expr(Expr::Try(t)) if t.of_matcher.is_none()&&t.catch_matcher.is_none());
+  let statement=if is_last&&reply.is_some()&&!is_pure_after_try{
    if let Statement::Expr(value)=statement{Statement::Return(Some(value.clone()))}else{statement.clone()}
   }else{statement.clone()};
   match statement{
@@ -44,6 +45,10 @@ fn returns(body:&[Statement],name:&str,fields:&[Parameter],reply:&Option<Type>,t
    Statement::For{name:binding,iterable,body}=>output.push(Statement::For{name:binding,iterable,body:returns(&body,name,fields,reply,false)?}),
    Statement::Match{scrutinee,arms}=>output.push(Statement::Match{scrutinee,arms:arms.into_iter().map(|arm|
     Ok(MatchArm{pattern:arm.pattern,body:returns(&arm.body,name,fields,reply,is_last)?})).collect::<Result<_>>()?}),
+   Statement::Expr(Expr::Try(mut t)) if t.of_matcher.is_none()&&t.catch_matcher.is_none()=>{
+    t.body=returns(&t.body,name,fields,reply,is_last)?;
+    output.push(Statement::Expr(Expr::Try(t)));
+   }
    other=>output.push(other),
   }
  }
@@ -95,6 +100,12 @@ fn collect_expr_refs(expr:&Expr,out:&mut std::collections::BTreeSet<String>){
   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|Expr::Boolean(_)|Expr::String(_)|Expr::Atom(_)|Expr::Char(_)=>{}
   Expr::Variable(name)=>{out.insert(name.clone());}
   Expr::Case{scrutinee,arms}=>{collect_expr_refs(scrutinee,out);for arm in arms{for st in &arm.body{collect_stmt_refs(st,out);}}}
+  Expr::Try(t)=>{
+   for st in &t.body{collect_stmt_refs(st,out);}
+   if let Some((_,e))=&t.of_matcher{collect_expr_refs(e,out);}
+   if let Some((_,_,e))=&t.catch_matcher{collect_expr_refs(e,out);}
+   for st in &t.after_body{collect_stmt_refs(st,out);}
+  }
   Expr::Typed{expression,..}|Expr::Unary{operand:expression,..}|Expr::Field{base:expression,..}|Expr::Group(expression)=>{collect_expr_refs(expression,out);}
   Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{collect_expr_refs(left,out);collect_expr_refs(right,out);}
   Expr::Call{callee,arguments}=>{collect_expr_refs(callee,out);for a in arguments{collect_expr_refs(a,out);}}

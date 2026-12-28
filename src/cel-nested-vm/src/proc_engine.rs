@@ -1664,6 +1664,39 @@ fn encode_exit_reason_words_as(
     }
 }
 
+fn exit_reason_to_atom_string(reason: &ExitReason) -> String {
+    match reason {
+        ExitReason::Normal => "normal".into(),
+        ExitReason::Shutdown | ExitReason::ShutdownWith(_) => "shutdown".into(),
+        ExitReason::Kill => "kill".into(),
+        ExitReason::Killed => "killed".into(),
+        ExitReason::Noproc => "noproc".into(),
+        ExitReason::CallingSelf => "calling_self".into(),
+        ExitReason::MailboxOverflow => "mailbox_overflow".into(),
+        ExitReason::Atom(id) => AtomId::from_raw(u64::from(*id))
+            .map_or_else(|| "exit".into(), |a| a.as_str().to_owned()),
+        ExitReason::Custom(s) => s.to_string(),
+    }
+}
+
+fn exit_reason_from_eval_error(err: &crate::eval::Error) -> ExitReason {
+    if let crate::eval::Error::Runtime(Fault::Exception { class, reason }) = err {
+        if class == "exit" {
+            return match reason.as_str() {
+                "normal" => ExitReason::Normal,
+                "shutdown" => ExitReason::Shutdown,
+                "kill" => ExitReason::Kill,
+                "killed" => ExitReason::Killed,
+                "noproc" => ExitReason::Noproc,
+                "calling_self" => ExitReason::CallingSelf,
+                "mailbox_overflow" => ExitReason::MailboxOverflow,
+                other => ExitReason::Custom(Arc::from(other)),
+            };
+        }
+    }
+    ExitReason::Custom(Arc::from(format!("{err:?}")))
+}
+
 fn decode_exit_reason_words(words: &[u64]) -> ExitReason {
     let parse_atom_raw = |raw: u64, fallback: &'static str| -> ExitReason {
         match AtomId::from_raw(raw).map(|a| a.as_str()) {
@@ -3421,6 +3454,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let reason = decode_exit_reason_words(&arg_words[1..]);
                 let mut turn = self.turn.borrow_mut();
                 if target == self.self_pid {
+                    if matches!(reason, ExitReason::Kill) {
+                        *turn.pending_self_exit = Some(ExitReason::Killed);
+                        return Err(Fault::Cancelled);
+                    }
                     let Some(ticket) = ticket_fn() else {
                         return Err(Fault::InvalidValue("await ticket exhausted".into()));
                     };
@@ -3434,12 +3471,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             }
             ProcFastOp::ExitSelf if !arg_words.is_empty() => {
                 let reason = decode_exit_reason_words(arg_words);
-                let Some(ticket) = ticket_fn() else {
-                    return Err(Fault::InvalidValue("await ticket exhausted".into()));
-                };
-                let mut turn = self.turn.borrow_mut();
-                *turn.pending_self_exit = Some(reason);
-                Ok(ProcWordsOutcome::Parked { ticket })
+                Err(Fault::Exception {
+                    class: "exit".into(),
+                    reason: exit_reason_to_atom_string(&reason),
+                })
             }
             ProcFastOp::Hibernate => {
                 {
@@ -4338,6 +4373,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 let reason = decode_exit_reason(&args[1]);
                 let mut turn = self.turn.borrow_mut();
                 if target == self.self_pid {
+                    if matches!(reason, ExitReason::Kill) {
+                        *turn.pending_self_exit = Some(ExitReason::Killed);
+                        return Err(Fault::Cancelled);
+                    }
                     let Some(ticket) = ticket_fn() else {
                         return Err(Fault::InvalidValue("await ticket exhausted".into()));
                     };
@@ -4349,12 +4388,10 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             }
             ps::PROC_EXIT_SELF => {
                 let reason = decode_exit_reason(&args[0]);
-                let Some(ticket) = ticket_fn() else {
-                    return Err(Fault::InvalidValue("await ticket exhausted".into()));
-                };
-                let mut turn = self.turn.borrow_mut();
-                *turn.pending_self_exit = Some(reason);
-                Ok(ProcInlineOutcome::Parked { ticket })
+                Err(Fault::Exception {
+                    class: "exit".into(),
+                    reason: exit_reason_to_atom_string(&reason),
+                })
             }
             ps::PROC_MONITOR => {
                 let target = decode_pid(&args[0]).unwrap_or(Pid::INVALID);
@@ -5579,7 +5616,7 @@ impl VmProcessState {
                     if matches!(eval_err, crate::eval::Error::OutputExceeded) {
                         self.shared.frame_opts.fail_output_exceeded();
                     }
-                    let reason = ExitReason::Custom(Arc::from(format!("{eval_err:?}")));
+                    let reason = exit_reason_from_eval_error(&eval_err);
                     if let Some(ack) = self.gs_init_ack.take() {
                         ack.resolve(Err(reason.clone()));
                     }
@@ -5921,7 +5958,30 @@ impl VmProcessState {
             Ok(ProcInlineOutcome::Fallback { .. }) => {
                 Some(self.fail_process(ctx, &format!("unsupported async operation `{callee}`")))
             }
-            Err(fault) => Some(self.fail_process(ctx, &format!("{fault:?}"))),
+            Err(fault) => {
+                self.retire_concurrent_if_needed(ctx.self_pid());
+                self.shared
+                    .record_final_stats(&mut self.frame, &mut self.fuel_accounted);
+                let eval_err = crate::eval::Error::from(fault);
+                let reason = self
+                    .pending_self_exit
+                    .take()
+                    .unwrap_or_else(|| exit_reason_from_eval_error(&eval_err));
+                if let Some(ack) = self.gs_init_ack.take() {
+                    ack.resolve(Err(reason.clone()));
+                }
+                if self.is_root {
+                    if matches!(reason, ExitReason::Normal) {
+                        self.shared.root_signal.complete(Ok(None));
+                    } else {
+                        self.shared.root_signal.complete(Err(eval_err));
+                    }
+                }
+                Some(StepOutcome::Exited {
+                    reason,
+                    reds_used: ctx.reds_used(),
+                })
+            }
         }
     }
 
@@ -8181,10 +8241,14 @@ fn step_cold_jit_proc(
             let forced = pending_self_exit
                 .take()
                 .or_else(|| ctx.is_force_exiting().then(|| ctx.take_forced_exit_reason()));
-            let reason = forced.unwrap_or_else(|| ExitReason::Custom(Arc::from(format!("{eval_err:?}"))));
+            let reason = forced.unwrap_or_else(|| exit_reason_from_eval_error(&eval_err));
             cleanup_terminal(&mut existing_aux, &local_lifetime, &mut gs_init_ack, &reason);
             if is_root {
-                cold.shared.root_signal.complete(Err(eval_err));
+                if matches!(reason, ExitReason::Normal) {
+                    cold.shared.root_signal.complete(Ok(None));
+                } else {
+                    cold.shared.root_signal.complete(Err(eval_err));
+                }
             }
             Err(reason)
         }
@@ -9451,10 +9515,14 @@ unsafe fn step_pcb_cold_jit_proc(
                 .take()
                 .or_else(|| ctx.is_force_exiting().then(|| ctx.take_forced_exit_reason()));
             let reason =
-                forced.unwrap_or_else(|| ExitReason::Custom(Arc::from(format!("{eval_err:?}"))));
+                forced.unwrap_or_else(|| exit_reason_from_eval_error(&eval_err));
             cleanup_terminal(&mut existing_rare, &local_lifetime, &mut gs_init_ack, &reason);
             if is_root {
-                shared.root_signal.complete(Err(eval_err));
+                if matches!(reason, ExitReason::Normal) {
+                    shared.root_signal.complete(Ok(None));
+                } else {
+                    shared.root_signal.complete(Err(eval_err));
+                }
             }
             Err(reason)
         }
@@ -9988,7 +10056,7 @@ fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>
                         }
                         let reason = match outcome.error {
                             None => pending_self_exit.unwrap_or(ExitReason::Normal),
-                            Some(err) => ExitReason::Custom(Arc::from(format!("{err:?}"))),
+                            Some(err) => exit_reason_from_eval_error(&err),
                         };
                         return StepOutcome::Exited {
                             reason,

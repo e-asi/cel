@@ -1,4 +1,5 @@
-// Comprehensive regression test for #61: defer cleanup contract across all exit paths.
+// Comprehensive regression test for #61 & try/catch/after unification:
+// defer cleanup contract across all normal and runtime-exception exit paths.
 
 load(counter: u64): u64 ->
     case std::atomic::load_u64(counter) of Ok(v) -> v; Err(_) -> 0 end.
@@ -47,13 +48,13 @@ loop_defers(counter: u64): u64 ->
     },
     i.
 
-// 5. Hard runtime fault & cleanup-body fault tested inside isolated Actors.
+// 5. Runtime exception & cleanup-body fault tested inside isolated Actors (unified `try ... after`).
 actor FaultActor {
-    HardFault(counter: u64): u64 ->
+    HardFault(counter: u64): i64 ->
         defer record(counter, 7),
         10 / 0.
 
-    CleanupFault(counter: u64): u64 ->
+    CleanupFault(counter: u64): i64 ->
         defer record(counter, 8),
         defer begin
             record(counter, 5),
@@ -92,20 +93,20 @@ main(): Result<bool, String> ->
     assert(r5 == 2),
     assert(load(c5) == 129),
 
-    // Case 5: hard fault (div by zero) aborts immediately; defer does NOT run (counter stays 0)
+    // Case 5: catchable local runtime fault (div by zero) runs active defer (7) before failing actor turn
     c6 = std::atomic::new_u64(0)?,
     a1 = spawn(FaultActor),
     req1 = request(a1, FaultActor::HardFault(c6)),
     res1 = receive(req1, FaultActor::HardFault, 2000),
     assert(case res1 of Err(_) -> true; Ok(_) -> false end),
-    assert(load(c6) == 0),
+    assert(load(c6) == 7),
 
-    // Case 6: fault inside inner defer aborts immediately; outer defer (8) does NOT run (only 5 ran)
+    // Case 6: fault E2 inside inner defer (5) propagates through outer defer (8) => 58, then fails actor turn
     c7 = std::atomic::new_u64(0)?,
     a2 = spawn(FaultActor),
     req2 = request(a2, FaultActor::CleanupFault(c7)),
     res2 = receive(req2, FaultActor::CleanupFault, 2000),
     assert(case res2 of Err(_) -> true; Ok(_) -> false end),
-    assert(load(c7) == 5),
+    assert(load(c7) == 58),
 
     Ok(true).

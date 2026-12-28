@@ -72,7 +72,7 @@ macro_rules! standard_modules {
 standard_modules! {
     "application", "atomic", "bag_table", "base64", "bigint", "binary", "cache_table",
     "calendar", "cel", "code", "config", "crypto", "csv", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
-    "duplicate_bag_table", "ets", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
+    "duplicate_bag_table", "ets", "exception", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
     "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process", "process_dict",
     "proplists", "queue", "rand", "re", "result", "sets", "stack", "string", "supervisor", "sys",
@@ -408,7 +408,7 @@ fn reserved_linker(name:&str)->bool{name.starts_with("__cel_")}
 fn builtin(name:&str)->bool{
  if matches!(name,"heap_new"|"heap_unbox"|"own_new"|"own_unbox"|"nif_call"|"std::debug::stacktrace"){return true;}
  if celc_async_mir::shared::operation(name){return true;}
- matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|
+ matches!(name,"fn_ref"|"select"|"make_ref"|"ref_eq"|"Some"|"None"|"Ok"|"Err"|"print"|"print_i64"|"print_u64"|"print_bool"|"assert"|"throw"|"raise"|celc_parser::RETHROW_INTRINSIC|celc_parser::TRY_CLAUSE_INTRINSIC|
   "clone"|"len"|"to_string"|"__cel_codec_to_json"|"__cel_codec_to_term"|"__cel_codec_uct_encode"|"__cel_codec_uct_decode"|"__cel_codec_uct_decode_default"|"__cel_codec_term_eq"|"__cel_codec_iolist_size"|"__cel_codec_iolist_to_binary"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
   "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
   "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
@@ -569,6 +569,7 @@ impl Resolver<'_>{
   if self.allow_async&&name.len()==1&&actor_operation(&qualified){return Ok(qualified);}
   if self.allow_async&&name.len()==1&&matches!(qualified.as_str(),"receive_call"|"call_error"){return Ok(qualified);}
   if self.allow_async&&name.len()==2&&name[0]=="__cel_infer_actor__"{return Ok(qualified);}
+  if name.len()==1&&matches!(name[0].as_str(),"throw"|"raise"){return Ok(name[0].clone());}
   if name.len()==1&&!reserved_linker(&name[0]){
    if let Some(found)=self.functions_of(&self.module.name).and_then(|table|table.get(&name[0])){
     return Ok(found.symbol.clone());
@@ -622,7 +623,7 @@ impl Resolver<'_>{
   // System primitives must bypass std module wrappers, including wrappers
   // that invoke the same-named intrinsic. Otherwise the wrapper recurses.
   let qualified=name.join("::");
-  if qualified=="std::debug::stacktrace"||celc_parser::value_builtins::signature(&qualified).is_some()
+  if (name.len()==1&&matches!(short.as_str(),"throw"|"raise"))||qualified=="std::debug::stacktrace"||celc_parser::value_builtins::signature(&qualified).is_some()
    ||self.allow_async&&(celc_async_mir::builtins::is_builtin(&qualified)
     ||name.len()==1&&(actor_operation(short)||matches!(short.as_str(),"receive_call"|"call_error"))
     ||name.len()==2&&name[0]=="__cel_infer_actor__"){
@@ -750,6 +751,29 @@ fn rewrite_expr(expr:&Expr,resolver:&Resolver<'_>)->Result<Expr>{
   Expr::Case{scrutinee,arms}=>Expr::Case{
    scrutinee:Box::new(rewrite_expr(scrutinee,resolver)?),
    arms:rewrite_arms(arms,resolver,&resolver.parameters)?,
+  },
+  Expr::Try(t)=>{
+   let body=rewrite_body(&t.body,resolver,&resolver.parameters)?;
+   let of_matcher=match &t.of_matcher{
+    Some((scrut,e))=>{
+     let mut p=resolver.parameters.clone();
+     p.push(scrut.clone());
+     let mut sub=resolver.clone();sub.parameters=p;
+     Some((scrut.clone(),Box::new(rewrite_expr(e,&sub)?)))
+    }
+    None=>None,
+   };
+   let catch_matcher=match &t.catch_matcher{
+    Some((scrut,has_tr,e))=>{
+     let mut p=resolver.parameters.clone();
+     p.push(scrut.clone());
+     let mut sub=resolver.clone();sub.parameters=p;
+     Some((scrut.clone(),*has_tr,Box::new(rewrite_expr(e,&sub)?)))
+    }
+    None=>None,
+   };
+   let after_body=rewrite_body(&t.after_body,resolver,&resolver.parameters)?;
+   Expr::Try(Box::new(celc_parser::TryCatchExpr{body,of_matcher,catch_matcher,after_body}))
   },
   Expr::Array(values)=>Expr::Array(values.iter().map(|value|rewrite_expr(value,resolver)).collect::<Result<Vec<_>>>()?),
   Expr::Index{base,index}=>Expr::Index{
@@ -1360,6 +1384,12 @@ fn collect_expr_refs(expr:&Expr,out:&mut HashSet<String>){
    collect_expr_refs(scrutinee,out);
    for arm in arms{collect_stmts_refs(&arm.body,out);}
   }
+  Expr::Try(t)=>{
+   collect_stmts_refs(&t.body,out);
+   if let Some((_,e))=&t.of_matcher{collect_expr_refs(e,out);}
+   if let Some((_,_,e))=&t.catch_matcher{collect_expr_refs(e,out);}
+   collect_stmts_refs(&t.after_body,out);
+  }
   Expr::MapLiteral(entries)=>for (k,v) in entries{collect_expr_refs(k,out);collect_expr_refs(v,out);},
   Expr::BinaryLiteral(elems)=>for e in elems{collect_expr_refs(e,out);},
   Expr::Comprehension{output,qualifiers,..}=>{
@@ -1532,7 +1562,7 @@ fn exports_for_into(modules:&[Module],entry:&str,native_entry:bool,unmangled:Opt
      function.type_params.iter().any(|name|reserved_linker(name)&&!celc_parser::is_inferred_lambda_type(name)){
     return fail("module function or generic parameter uses reserved linker prefix");
    }
-   let rpc_call = (module.name=="std.erpc" && function.name=="call") || module.name=="std.process" || (module.name=="std.gen_server" && function.name=="stop") || (module.name=="std.timer" && matches!(function.name.as_str(),"send_after"|"cancel")) || (module.name=="std.tcp" && function.name=="controlling_process");
+   let rpc_call = (module.name=="std.erpc" && function.name=="call") || module.name=="std.process" || module.name=="std.exception" || (module.name=="std.gen_server" && function.name=="stop") || (module.name=="std.timer" && matches!(function.name.as_str(),"send_after"|"cancel")) || (module.name=="std.tcp" && function.name=="controlling_process");
    if (builtin(&function.name)||!native_entry&&actor_operation(&function.name)) && !intrinsic && !rpc_call {
     return fail("module function uses a reserved compiler builtin name");
    }

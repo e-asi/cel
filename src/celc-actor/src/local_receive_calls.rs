@@ -10,6 +10,12 @@ fn expression(value:&Expr,waiting:bool,functions:&HashSet<String>)->Expr{
  match value{
   Expr::Case{scrutinee,arms}=>Expr::Case{scrutinee:Box::new(expression(scrutinee,false,functions)),
    arms:arms.iter().map(|arm|MatchArm{pattern:arm.pattern.clone(),body:body(&arm.body,functions)}).collect()},
+  Expr::Try(t)=>Expr::Try(Box::new(celc_parser::TryCatchExpr{
+   body:body(&t.body,functions),
+   of_matcher:t.of_matcher.as_ref().map(|(s,e)|(s.clone(),Box::new(expression(e,false,functions)))),
+   catch_matcher:t.catch_matcher.as_ref().map(|(s,ht,e)|(s.clone(),*ht,Box::new(expression(e,false,functions)))),
+   after_body:body(&t.after_body,functions),
+  })),
   Expr::Call{callee,arguments}=>{
    let direct=celc_parser::runtime_primitives::direct_callee(callee)
     .filter(|name|functions.contains(*name)||(celc_async_mir::builtins::is_builtin(name)&&*name!=celc_parser::runtime_primitives::CODE_APPLY));

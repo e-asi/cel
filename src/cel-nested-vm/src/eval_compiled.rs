@@ -115,6 +115,9 @@ impl Program {
                 ..Stats::default()
             },
             spare: FrameBuffers::default(),
+            exc_class: None,
+            exc_reason: None,
+            exc_trace: String::new(),
         };
         let result = self
             .prepare_resumable(entry)
@@ -230,7 +233,11 @@ impl Runner<'_> {
                         sync_frame_after_scalar(host.runner, ancestor_frames)?;
                     }
                     if let Err(err) = run_result {
-                        return Err(map_scalar_error(err));
+                        let mapped = map_scalar_error(err);
+                        if host.runner.try_catch_error(&mapped)? {
+                            continue;
+                        }
+                        return Err(mapped);
                     }
                 }
             }
@@ -238,10 +245,21 @@ impl Runner<'_> {
                 frame.scalar_validated = None;
             }
             let mut budget = u32::MAX;
-            let stop = if has_scalar {
-                body.run_scalar_fallback(&mut host, &mut budget)?
+            let stop_res = if has_scalar {
+                body.run_scalar_fallback(&mut host, &mut budget)
             } else {
-                body.run(&mut host, &mut budget)?
+                body.run(&mut host, &mut budget)
+            };
+            let stop = match stop_res {
+                Ok(s) => s,
+                Err(err) => {
+                    host.pending = None;
+                    let err = Error::from(err);
+                    if host.runner.try_catch_error(&err)? {
+                        continue;
+                    }
+                    return Err(err);
+                }
             };
             match stop {
                 Stop::Switched | Stop::Yielded => continue,

@@ -887,6 +887,7 @@ impl Context<'_>{
    }
   }
   if let Expr::Case{scrutinee,arms}=expr{return self.match_arms(scrutinee,arms,true,expected);}
+  if let Expr::Try(t)=expr{return self.resolve_try(t,true,expected);}
   if let Expr::Array(values)=expr{return self.array_value(values,expected);}
   if let Expr::MapLiteral(entries)=expr{return self.map_value(entries,expected);}
   if let Expr::Comprehension{output,qualifiers}=expr{return self.comprehension(output,qualifiers,expected);}
@@ -905,6 +906,10 @@ impl Context<'_>{
   }
   if let Expr::Call{callee,arguments}=expr{
    if let Expr::Variable(name)=callee.as_ref(){
+    if celc_parser::is_diverging_exception_intrinsic(name){
+     self.check_diverging_exception_call(name,arguments);
+     return expected.cloned().unwrap_or(Ty::Unit);
+    }
     if is_vec_intrinsic(name){return self.vector_call(name,arguments,expected);}
     if is_collection_intrinsic(name){return self.collection_call(name,arguments,expected);}
     if name=="clone"{return self.clone_call(arguments,expected);}
@@ -1040,6 +1045,7 @@ impl Context<'_>{
  fn resolve_inner(&mut self,expr:&Expr)->Ty{
   match expr{
    Expr::Case{scrutinee,arms}=>self.match_arms(scrutinee,arms,true,None),
+   Expr::Try(t)=>self.resolve_try(t,true,None),
    Expr::Typed{..}=>{self.diagnostics.push(err("UnexpandedGeneric","nominal specialization must precede HIR"));Ty::Unit},
    Expr::Integer(_)=>Ty::I64,Expr::UnsignedInteger(_)=>Ty::U64,
    Expr::Float(text)=>self.float_literal(text,FloatKind::F64),
@@ -1370,6 +1376,10 @@ impl Context<'_>{
      }
      return Ty::Unit;
     }
+    if celc_parser::is_diverging_exception_intrinsic(name){
+     self.check_diverging_exception_call(name,arguments);
+     return Ty::Unit;
+    }
     if name=="nif_call"{
      if arguments.len()<2{
       self.diagnostics.push(err("ArgumentCount","nif_call expects (module, function, ...args)"));
@@ -1500,7 +1510,7 @@ impl Context<'_>{
     let expected=ty.as_ref().map(Ty::from_ast);
     let actual=self.resolve_expected(value,expected.as_ref());
     let selected=expected.unwrap_or_else(||actual.clone());
-    if let Some(inferred)=&mut self.inferred_types{inferred.insert(std::ptr::from_ref(s),selected.to_ast());}
+    if let Some(inferred)=&mut self.inferred_types{if selected!=Ty::Unit{inferred.insert(std::ptr::from_ref(s),selected.to_ast());}}
     if !compatible(&selected,&actual,value){
      self.diagnostics.push(err("TypeMismatch",format!("variable `{name}` has type `{selected}` and cannot hold a value of type `{actual}`")));
     }
@@ -1525,6 +1535,7 @@ impl Context<'_>{
     }
    }
    Statement::Expr(Expr::Case{scrutinee,arms})=>{self.match_arms(scrutinee,arms,false,None);}
+   Statement::Expr(Expr::Try(t))=>{self.resolve_try(t,false,None);}
    Statement::Expr(expr)=>{self.resolve(expr);}
    Statement::Block(body)=>{
     self.known.clear();
@@ -1602,12 +1613,16 @@ impl Context<'_>{
       let (tail,prefix)=body.split_last().map_or((None,&[][..]),|(tail,prefix)|(Some(tail),prefix));
       for stmt in prefix{self.stmt(stmt);}
       if let Some(Statement::Expr(expr))=tail{
-       let actual=if is_assignment(expr){self.resolve(expr);Ty::Unit}else{self.resolve_expected(expr,result.as_ref())};
-       if let Some(expected)=result.as_ref(){
-        if !compatible(expected,&actual,expr){
-         self.diagnostics.push(err("TypeMismatch",format!("`case` branch expects `{expected}`, but got `{actual}`")));
-        }
-       }else{*result=Some(actual);}
+       if expr_diverges(expr){
+        let _=self.resolve_expected(expr,result.as_ref());
+       }else{
+        let actual=if is_assignment(expr){self.resolve(expr);Ty::Unit}else{self.resolve_expected(expr,result.as_ref())};
+        if let Some(expected)=result.as_ref(){
+         if !compatible(expected,&actual,expr){
+          self.diagnostics.push(err("TypeMismatch",format!("`case` branch expects `{expected}`, but got `{actual}`")));
+         }
+        }else{*result=Some(actual);}
+       }
       }else if let Some(statement)=tail{
        self.stmt(statement);
        if !block_returns(body,self.types) && !matches!(statement,Statement::Break|Statement::Continue){
@@ -1678,7 +1693,12 @@ impl Context<'_>{
        all.iter().all(|variant|variants.contains(&format!("{name}::{}",variant.name)))),
       _=>false,
      };
-     if wildcard||already_complete{
+     let is_synth_fallback=matches!(
+      (&arm.pattern,arm.body.as_slice()),
+      (Pattern::Wildcard,[Statement::Expr(Expr::Call{callee,..})])
+       if matches!(callee.as_ref(),Expr::Variable(n) if matches!(n.as_str(),celc_parser::TRY_CLAUSE_INTRINSIC|celc_parser::RETHROW_INTRINSIC))
+     );
+     if (wildcard||already_complete)&&!is_synth_fallback{
       self.diagnostics.push(err("UnreachablePattern",
        format!("case branch {index} is unreachable")));
      }
@@ -1774,6 +1794,117 @@ impl Context<'_>{
     }
     result.unwrap_or(Ty::Unit)
  }
+ fn check_diverging_exception_call(&mut self,name:&str,arguments:&[Expr]){
+  match name{
+   n if celc_parser::is_throw_intrinsic_name(n)=>{
+    if arguments.len()!=1{
+     self.diagnostics.push(err("ArgumentCount","throw expects 1 atom argument"));
+    }
+    for arg in arguments{
+     let actual=self.resolve_expected(arg,Some(&Ty::Atom));
+     if actual!=Ty::Atom{
+      self.diagnostics.push(err("TypeMismatch",format!("throw expects `atom`, got `{actual}`")));
+     }
+    }
+   }
+   n if celc_parser::is_raise_intrinsic_name(n)=>{
+    if arguments.len()!=2{
+     self.diagnostics.push(err("ArgumentCount","raise expects 2 atom arguments (class, reason)"));
+    }
+    if let Some(Expr::Atom(cls))=arguments.first(){
+     if !matches!(cls.as_str(),"error"|"exit"|"throw"){
+      self.diagnostics.push(err("InvalidExceptionClass",format!("raise class must be 'error', 'exit', or 'throw', got '{cls}'")));
+     }
+    }
+    for arg in arguments{
+     let actual=self.resolve_expected(arg,Some(&Ty::Atom));
+     if actual!=Ty::Atom{
+      self.diagnostics.push(err("TypeMismatch",format!("raise expects `atom`, got `{actual}`")));
+     }
+    }
+   }
+   _=>{
+    if !arguments.is_empty(){
+     self.diagnostics.push(err("ArgumentCount",format!("{name} takes no arguments")));
+    }
+   }
+  }
+ }
+ fn resolve_try(&mut self,t:&celc_parser::TryCatchExpr,value:bool,expected:Option<&Ty>)->Ty{
+  let mark_body=self.locals.enter();
+  self.known.clear();
+  let mut body_res=if t.of_matcher.is_some(){None}else{expected.cloned()};
+  let body_wants_val=t.of_matcher.is_some()||value;
+  self.check_case_body(&t.body,body_wants_val,&mut body_res);
+  self.locals.leave(mark_body);
+  self.known.clear();
+  let mut result_ty=expected.cloned();
+  if let Some((of_var,of_expr))=&t.of_matcher{
+   let mark_of=self.locals.enter();
+   self.known.clear();
+   self.locals.insert(of_var.clone(),body_res.unwrap_or(Ty::Unit));
+   if value{
+    if expr_diverges(of_expr){
+     let _=self.resolve_expected(of_expr,result_ty.as_ref());
+    }else{
+     let actual=self.resolve_expected(of_expr,result_ty.as_ref());
+     if let Some(exp)=&result_ty{
+      if !compatible(exp,&actual,of_expr){
+       self.diagnostics.push(err("TypeMismatch",format!("`try ... of` branch expects `{exp}`, but got `{actual}`")));
+      }
+     }else{
+      result_ty=Some(actual);
+     }
+    }
+   }else if let Expr::Case{scrutinee,arms}=of_expr.as_ref(){
+    self.match_arms(scrutinee,arms,false,None);
+   }else{
+    let _=self.resolve(of_expr);
+   }
+   self.locals.leave(mark_of);
+   self.known.clear();
+  }else if value&&!block_diverges(&t.body){
+   result_ty=body_res;
+  }
+  if let Some((catch_var,has_trace,catch_expr))=&t.catch_matcher{
+   let mark_catch=self.locals.enter();
+   self.known.clear();
+   let tup_ty=if *has_trace{
+    Ty::Tuple(vec![Ty::Atom,Ty::Atom,Ty::String])
+   }else{
+    Ty::Tuple(vec![Ty::Atom,Ty::Atom])
+   };
+   self.locals.insert(catch_var.clone(),tup_ty);
+   if value{
+    if expr_diverges(catch_expr){
+     let _=self.resolve_expected(catch_expr,result_ty.as_ref());
+    }else{
+     let actual=self.resolve_expected(catch_expr,result_ty.as_ref());
+     if let Some(exp)=&result_ty{
+      if !compatible(exp,&actual,catch_expr){
+       self.diagnostics.push(err("TypeMismatch",format!("`catch` branch expects `{exp}`, but got `{actual}`")));
+      }
+     }else{
+      result_ty=Some(actual);
+     }
+    }
+   }else if let Expr::Case{scrutinee,arms}=catch_expr.as_ref(){
+    self.match_arms(scrutinee,arms,false,None);
+   }else{
+    let _=self.resolve(catch_expr);
+   }
+   self.locals.leave(mark_catch);
+   self.known.clear();
+  }
+  if !t.after_body.is_empty(){
+   let mark_after=self.locals.enter();
+   self.known.clear();
+   for s in &t.after_body{self.stmt(s);}
+   self.locals.leave(mark_after);
+   self.known.clear();
+  }
+  result_ty.unwrap_or(Ty::Unit)
+ }
  fn variant_payload(&self,ty:&Ty,name:&str)->Option<Option<Ty>>{
   match (ty,name){
    (Ty::Option(child),"Some")|(Ty::Result(child,_),"Ok")|(Ty::Result(_,child),"Err")=>
@@ -1815,13 +1946,41 @@ fn statement_returns(statement:&Statement,types:&AggregateTypes)->bool{
     }));
    exhaustive&&!arms.is_empty()&&arms.iter().all(|arm|block_returns(&arm.body,types))
   }
-  Statement::Let{..}|Statement::Expr(_)|Statement::While{..}|Statement::For{..}|
+  Statement::Expr(expr)=>expr_diverges(expr),
+  Statement::Let{..}|Statement::While{..}|Statement::For{..}|
   Statement::Break|Statement::Continue=>false,
  }
+}
+fn expr_diverges(expr:&Expr)->bool{
+ match expr{
+  Expr::Group(inner)=>expr_diverges(inner),
+  Expr::Call{callee,..}=>matches!(callee.as_ref(),Expr::Variable(n) if celc_parser::is_diverging_exception_intrinsic(n)),
+  Expr::Case{arms,..}=>!arms.is_empty()&&arms.iter().all(|a|block_diverges(&a.body)),
+  Expr::Try(t)=>{
+   let normal_div=block_diverges(&t.body)||t.of_matcher.as_ref().is_some_and(|(_,e)|expr_diverges(e));
+   let catch_div=t.catch_matcher.as_ref().is_none_or(|(_,_,e)|expr_diverges(e));
+   (normal_div&&catch_div)||block_diverges(&t.after_body)
+  }
+  _=>false,
+ }
+}
+fn block_diverges(body:&[Statement])->bool{
+ body.iter().any(|s|match s{
+  Statement::Return(_)=>true,
+  Statement::Expr(e)=>expr_diverges(e),
+  Statement::Block(inner)=>block_diverges(inner),
+  Statement::If{then_body,else_body,..}=>!else_body.is_empty()&&block_diverges(then_body)&&block_diverges(else_body),
+  Statement::Match{arms,..}=>!arms.is_empty()&&arms.iter().all(|a|block_diverges(&a.body)),
+  _=>false,
+ })
 }
 fn has_try_expr(expr:&Expr)->bool{
  match expr{
   Expr::Case{scrutinee,arms}=>has_try_expr(scrutinee)||arms.iter().any(|arm|has_try_statements(&arm.body)),
+  Expr::Try(t)=>has_try_statements(&t.body)
+   ||t.of_matcher.as_ref().is_some_and(|(_,e)|has_try_expr(e))
+   ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|has_try_expr(e))
+   ||has_try_statements(&t.after_body),
   Expr::Unary{operator,operand}=>operator=="try"||has_try_expr(operand),
   Expr::Binary{left,right,..}=>has_try_expr(left)||has_try_expr(right),
   Expr::Group(inner)|Expr::Field{base:inner,..}=>has_try_expr(inner),
@@ -1873,6 +2032,10 @@ fn has_aggregate_expr(expr:&Expr,types:&AggregateTypes,
  match expr{
   Expr::Case{scrutinee,arms}=>has_aggregate_expr(scrutinee,types,functions)||
    arms.iter().any(|arm|has_aggregate_statements(&arm.body,types,functions)),
+  Expr::Try(t)=>t.catch_matcher.is_some()
+   ||has_aggregate_statements(&t.body,types,functions)
+   ||t.of_matcher.as_ref().is_some_and(|(_,e)|has_aggregate_expr(e,types,functions))
+   ||has_aggregate_statements(&t.after_body,types,functions),
   Expr::Record{..}|Expr::Array(_)|Expr::Slice{..}|Expr::MapLiteral(_)|Expr::BinaryLiteral(_)|Expr::Comprehension{..}=>true,
   Expr::Unary{operator,..} if celc_parser::list_patterns::pack_word_endian(operator).is_some()=>true,
   Expr::Index{base,index}=>has_aggregate_expr(base,types,functions)||has_aggregate_expr(index,types,functions),
@@ -2153,6 +2316,13 @@ fn infer_async_function(program:&Program,name:&str,all:bool)->Result<Function,Ve
    for arm in arms{annotate(&mut arm.body,types);}
    return;
   }
+  if let Expr::Try(t)=expr{
+   annotate(&mut t.body,types);
+   if let Some((_,e))=&mut t.of_matcher{annotate_expr(e,types);}
+   if let Some((_,_,e))=&mut t.catch_matcher{annotate_expr(e,types);}
+   annotate(&mut t.after_body,types);
+   return;
+  }
   celc_parser::ast_walk::children(expr,&mut |child|annotate_expr(child,types));
  }
  fn annotate(body:&mut [Statement],types:&mut HashMap<*const Statement,Type>){
@@ -2340,7 +2510,7 @@ fn check_profile(program:&Program,native_entry:bool,actor_vm:bool,owned_async_vm
    }
    if is_vec_intrinsic(&f.name)||is_string_mutation(&f.name)||is_string_query(&f.name)||is_collection_intrinsic(&f.name)||
     matches!(f.name.as_str(),"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|"clone"|
-    "print"|"print_i64"|"print_u64"|"print_bool"|"assert"){
+    "print"|"print_i64"|"print_u64"|"print_bool"|"assert"|"throw"|"raise"|celc_parser::RETHROW_INTRINSIC|celc_parser::TRY_CLAUSE_INTRINSIC){
     errors.push(err("ReservedIntrinsic",format!("{} is a reserved intrinsic",f.name)));
    }
    functions.insert(f.name.clone(),(f.params.iter().map(|p|Ty::from_ast(&p.ty)).collect(),
@@ -2868,6 +3038,35 @@ mod tests{
   ).unwrap();
   let errors=check(&ast);
   assert!(errors.is_empty(),"nested tagged types: {errors:?}");
+ }
+ #[test]
+ fn try_catch_after_isolates_scopes_and_types_diverging_exceptions(){
+  let ok_prog=parse(r#"
+   recover(x: i64): i64 ->
+    outer = 10,
+    res = try
+     inner = 100 / x,
+     inner + outer
+    of
+     0 -> throw('zero_val');
+     v -> v
+    catch
+     _ -> -1
+    after
+     cleanup_local = outer + 1
+    end,
+    res + outer.
+  "#).expect("parse ok_prog");
+  let diags=check_dynamic(&ok_prog);
+  assert!(diags.is_empty(),"expected clean HIR check, got {diags:?}");
+
+  let leak_prog=parse("f(): i64 -> (try inner = 1, inner catch _ -> inner end).").expect("parse leak");
+  let leak_diags=check_dynamic(&leak_prog);
+  assert!(leak_diags.iter().any(|d|d.code=="UnknownName"),"inner must not leak to catch: {leak_diags:?}");
+
+  let bad_cls=parse("f(): i64 -> raise('bogus', 'reason').").expect("parse bad_cls");
+  let cls_diags=check_dynamic(&bad_cls);
+  assert!(cls_diags.iter().any(|d|d.code=="InvalidExceptionClass"),"expected InvalidExceptionClass: {cls_diags:?}");
  }
  #[test]
  fn try_rejects_mismatched_error_types_and_unwrapped_scalar(){

@@ -104,6 +104,9 @@ fn reachable_write_or_escape(
                 || matches!(op, Op::Call { .. } | Op::CallUnit { .. })
                 || matches!(op, Op::VecNew { dest, .. } if resets.contains_key(dest))
         });
+        if let Some(ft) = block.fault_target {
+            predecessors[ft.0].push(index);
+        }
         let escapes = match &block.exit {
             Some(Exit::Jump(to)) => {
                 predecessors[to.0].push(index);

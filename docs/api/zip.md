@@ -74,7 +74,7 @@ contains(archive: Binary, name: String): Result<bool, String>
 extract_file(archive: Binary, name: String): Result<Option<Binary>, String>
 ```
 
-从 ZIP 归档中按文件名提取单个条目内容，不存在返回 `Ok(None)`。
+从 ZIP 归档中央目录按文件名直接解压单个目标条目，不存在返回 `Ok(None)`（零整包解压浪费）。
 
 ### `zip:extract_text/2`
 
@@ -83,4 +83,3 @@ extract_text(archive: Binary, name: String): Result<Option<String>, String>
 ```
 
 从 ZIP 归档中按文件名提取单个条目并按 UTF-8 解码为 `String`。
-

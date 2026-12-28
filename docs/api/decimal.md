@@ -20,7 +20,7 @@ struct Decimal { coefficient: bigint::BigInt, scale: u64 }
 parse(text: String): Result<Decimal, String>
 ```
 
-解析十进制小数文本（如 `"-0.1500"`）。
+解析十进制小数文本（如 `"-0.1500"`），直接通过字节流进入 `bigint:parse_bytes` 免除二次 UTF-8 往返。
 
 ### `decimal:format/1`
 
@@ -28,7 +28,7 @@ parse(text: String): Result<Decimal, String>
 format(value: Decimal): Result<String, String>
 ```
 
-将 `Decimal` 格式化为保留末尾零的小数字符串。
+单趟将 `Decimal` 格式化为保留末尾零的小数字符串（零二次 UTF-8 转码）。
 
 ### `decimal:add/2`
 
@@ -77,4 +77,3 @@ round(value: Decimal, scale: u64): Result<Decimal, String>
 ```
 
 按指定小数刻度执行银行家舍入。
-

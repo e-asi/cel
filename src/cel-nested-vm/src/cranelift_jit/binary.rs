@@ -103,7 +103,7 @@ impl AsRef<[u8]> for ArcSubSlice {
     }
 }
 
-use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+use super::{JitContext, FAULT_BOUNDS, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
 pub(super) const INLINE_BIN_CAP: usize = 23;
 
@@ -2271,14 +2271,14 @@ pub(super) extern "C" fn jit_binary_slice(
         }
     };
     let (Some(start), Some(end)) = (parse(start_raw, start_signed), parse(end_raw, end_signed)) else {
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     };
     let idx = handle as usize;
     match ctx.binaries.get(idx) {
         Some(CowBinary::PinnedSlice { ptr, len }) => {
             if start > end || end > *len {
-                ctx.fault = FAULT_INVALID_VALUE;
+                ctx.fault = FAULT_BOUNDS;
                 return 0;
             }
             let sub_len = end - start;
@@ -2293,7 +2293,7 @@ pub(super) extern "C" fn jit_binary_slice(
         Some(CowBinary::Shared { .. }) => {
             let cur_len = ctx.binaries[idx].len();
             if start > end || end > cur_len {
-                ctx.fault = FAULT_INVALID_VALUE;
+                ctx.fault = FAULT_BOUNDS;
                 return 0;
             }
             let (ptr, _len) = pin_shared_binary(ctx, idx);
@@ -2308,7 +2308,7 @@ pub(super) extern "C" fn jit_binary_slice(
         }
         Some(CowBinary::External { .. } | CowBinary::ArcSlice { .. }) => {
             let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
-                ctx.fault = FAULT_INVALID_VALUE;
+                ctx.fault = FAULT_BOUNDS;
                 return 0;
             };
             if moved != 0 {
@@ -2323,7 +2323,7 @@ pub(super) extern "C" fn jit_binary_slice(
             if moved != 0 {
                 let cur_len = ctx.binaries[idx].len();
                 if start > end || end > cur_len {
-                    ctx.fault = FAULT_INVALID_VALUE;
+                    ctx.fault = FAULT_BOUNDS;
                     return 0;
                 }
                 let sub_len = end - start;
@@ -2337,7 +2337,7 @@ pub(super) extern "C" fn jit_binary_slice(
                 return handle;
             }
             let Some(view) = ctx.binaries[idx].slice_view(start, end) else {
-                ctx.fault = FAULT_INVALID_VALUE;
+                ctx.fault = FAULT_BOUNDS;
                 return 0;
             };
             push_view(ctx, view).unwrap_or(0)
@@ -2368,7 +2368,7 @@ pub(super) extern "C" fn jit_binary_slice_u64_moved(
             ctx.binary_headers[idx] = super::vec::VecHeader { ptr: sub_ptr, len: sub_len as u64 };
             return handle;
         }
-        ctx.fault = FAULT_INVALID_VALUE;
+        ctx.fault = FAULT_BOUNDS;
         return 0;
     }
     jit_binary_slice(ctx, handle, start as u64, 0, end as u64, 0, 1)

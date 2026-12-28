@@ -272,6 +272,12 @@ pub fn has_source_proc_ops(program: &Program) -> bool {
                 }
                 expr_has_proc(callee, actors) || arguments.iter().any(|a| expr_has_proc(a, actors))
             }
+            Expr::Try(t) => {
+                t.body.iter().any(|s| stmt_has_proc(s, actors))
+                    || t.of_matcher.as_ref().is_some_and(|(_, e)| expr_has_proc(e, actors))
+                    || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| expr_has_proc(e, actors))
+                    || t.after_body.iter().any(|s| stmt_has_proc(s, actors))
+            }
             Expr::Case { scrutinee, arms } => {
                 expr_has_proc(scrutinee, actors)
                     || arms.iter().any(|arm| {
@@ -483,6 +489,10 @@ fn voidify_returns_only(stmts: &mut [Statement]) {
                 for arm in arms {
                     voidify_returns_only(&mut arm.body);
                 }
+            }
+            Statement::Expr(Expr::Try(t)) => {
+                voidify_returns_only(&mut t.body);
+                voidify_returns_only(&mut t.after_body);
             }
             _ => {}
         }
@@ -779,6 +789,18 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
                         expression: Box::new(self.rewrite_expr(expression, typed_pids)?),
                     }
                 }
+                Expr::Try(t) => Expr::Try(Box::new(celc_parser::TryCatchExpr {
+                    body: self.rewrite_stmts(&t.body, typed_pids)?,
+                    of_matcher: match &t.of_matcher {
+                        Some((s, e)) => Some((s.clone(), Box::new(self.rewrite_expr(e, typed_pids)?))),
+                        None => None,
+                    },
+                    catch_matcher: match &t.catch_matcher {
+                        Some((s, ht, e)) => Some((s.clone(), *ht, Box::new(self.rewrite_expr(e, typed_pids)?))),
+                        None => None,
+                    },
+                    after_body: self.rewrite_stmts(&t.after_body, typed_pids)?,
+                })),
                 Expr::Case { scrutinee, arms } => Expr::Case {
                     scrutinee: Box::new(self.rewrite_expr(scrutinee, typed_pids)?),
                     arms: arms
@@ -1756,6 +1778,37 @@ impl TypeTables {
                 }
                 self.fn_sigs.get(name).and_then(|(_, out)| out.clone())
             }
+            Expr::Try(t) => {
+                if let Some((s, of_e)) = &t.of_matcher {
+                    let mut of_loc = locals.clone();
+                    if let Some(bt) = self.infer_block_tail(&t.body, locals, None) {
+                        of_loc.insert(s.clone(), bt);
+                    }
+                    if let Some(ty) = self.infer_expr_type(of_e, &of_loc, expected) {
+                        if ty.name != VOID_TYPE {
+                            return Some(ty);
+                        }
+                    }
+                } else if let Some(ty) = self.infer_block_tail(&t.body, locals, expected) {
+                    if ty.name != VOID_TYPE {
+                        return Some(ty);
+                    }
+                }
+                if let Some((s, ht, catch_e)) = &t.catch_matcher {
+                    let mut c_loc = locals.clone();
+                    let mut args = vec![plain("atom"), plain("atom")];
+                    if *ht {
+                        args.push(plain("String"));
+                    }
+                    c_loc.insert(s.clone(), Type { name: celc_parser::TUPLE_TYPE.into(), arguments: args });
+                    if let Some(ty) = self.infer_expr_type(catch_e, &c_loc, expected) {
+                        if ty.name != VOID_TYPE {
+                            return Some(ty);
+                        }
+                    }
+                }
+                expected.cloned()
+            }
             Expr::Case { scrutinee, arms } => {
                 let sty = self.infer_expr_type(scrutinee, locals, None);
                 for arm in arms {
@@ -2426,6 +2479,18 @@ fn infer_receive_arm_type(
                     None,
                 );
             }
+            Expr::Try(t) => {
+                let mut b_paths = paths.clone();
+                scan_stmts(&t.body, root, &mut b_paths, outer_locals, tables, special_signal, if t.of_matcher.is_some() { None } else { expected });
+                if let Some((_, e)) = &t.of_matcher {
+                    scan_expr(e, root, paths, outer_locals, tables, special_signal, expected);
+                }
+                if let Some((_, _, e)) = &t.catch_matcher {
+                    scan_expr(e, root, paths, outer_locals, tables, special_signal, expected);
+                }
+                let mut a_paths = paths.clone();
+                scan_stmts(&t.after_body, root, &mut a_paths, outer_locals, tables, special_signal, None);
+            }
             Expr::Case { scrutinee, arms } => {
                 let s_path = resolve_expr_path(scrutinee, paths);
                 scan_expr(
@@ -3090,6 +3155,28 @@ fn collect_sent_types_in_expr(
                 collect_sent_types_in_expr(a, locals, tables, out);
             }
         }
+        Expr::Try(t) => {
+            let mut b_loc = locals.clone();
+            collect_sent_types_in_stmts(&t.body, &b_loc, tables, out);
+            if let Some((s, e)) = &t.of_matcher {
+                let mut of_loc = locals.clone();
+                if let Some(bt) = tables.infer_block_tail(&t.body, locals, None) {
+                    of_loc.insert(s.clone(), bt);
+                }
+                collect_sent_types_in_expr(e, &of_loc, tables, out);
+            }
+            if let Some((s, ht, e)) = &t.catch_matcher {
+                let mut c_loc = locals.clone();
+                let mut args = vec![plain("atom"), plain("atom")];
+                if *ht {
+                    args.push(plain("String"));
+                }
+                c_loc.insert(s.clone(), Type { name: celc_parser::TUPLE_TYPE.into(), arguments: args });
+                collect_sent_types_in_expr(e, &c_loc, tables, out);
+            }
+            collect_sent_types_in_stmts(&t.after_body, locals, tables, out);
+            let _ = &mut b_loc;
+        }
         Expr::Case { scrutinee, arms } => {
             let sty = tables.infer_expr_type(scrutinee, locals, None);
             collect_sent_types_in_expr(scrutinee, locals, tables, out);
@@ -3748,6 +3835,70 @@ fn specialize_expr(
             arm_types,
             register_sig,
         ),
+        Expr::Try(t) => {
+            let body_ty = tables.infer_block_tail(&t.body, locals, if t.of_matcher.is_some() { None } else { expected });
+            let mut b_loc = locals.clone();
+            specialize_stmts_with_arms(
+                &mut t.body,
+                &mut b_loc,
+                if t.of_matcher.is_some() { None } else { expected },
+                active_call_reply,
+                is_handle_call,
+                tables,
+                sent_types,
+                arm_types,
+                register_sig,
+            )?;
+            if let Some((s, e)) = &mut t.of_matcher {
+                let mut of_loc = locals.clone();
+                if let Some(bt) = body_ty {
+                    of_loc.insert(s.clone(), bt);
+                }
+                specialize_expr(
+                    e,
+                    &of_loc,
+                    expected,
+                    active_call_reply,
+                    is_handle_call,
+                    tables,
+                    sent_types,
+                    arm_types,
+                    register_sig,
+                )?;
+            }
+            if let Some((s, ht, e)) = &mut t.catch_matcher {
+                let mut c_loc = locals.clone();
+                let mut args = vec![plain("atom"), plain("atom")];
+                if *ht {
+                    args.push(plain("String"));
+                }
+                c_loc.insert(s.clone(), Type { name: celc_parser::TUPLE_TYPE.into(), arguments: args });
+                specialize_expr(
+                    e,
+                    &c_loc,
+                    expected,
+                    active_call_reply,
+                    is_handle_call,
+                    tables,
+                    sent_types,
+                    arm_types,
+                    register_sig,
+                )?;
+            }
+            let mut a_loc = locals.clone();
+            specialize_stmts_with_arms(
+                &mut t.after_body,
+                &mut a_loc,
+                None,
+                active_call_reply,
+                is_handle_call,
+                tables,
+                sent_types,
+                arm_types,
+                register_sig,
+            )?;
+            Ok(())
+        }
         Expr::Case { scrutinee, arms } => {
             specialize_expr(
                 scrutinee,
@@ -5119,6 +5270,22 @@ fn rename_tco_expr(expr: &mut Expr, renames: &HashMap<String, String>) {
             if let Some(nv) = renames.get(v.as_str()) {
                 *v = nv.clone();
             }
+        }
+        Expr::Try(t) => {
+            let mut b1 = renames.clone();
+            rename_tco_stmts(&mut t.body, &mut b1);
+            if let Some((s, e)) = &mut t.of_matcher {
+                let mut sub = renames.clone();
+                sub.remove(s);
+                rename_tco_expr(e, &sub);
+            }
+            if let Some((s, _, e)) = &mut t.catch_matcher {
+                let mut sub = renames.clone();
+                sub.remove(s);
+                rename_tco_expr(e, &sub);
+            }
+            let mut b2 = renames.clone();
+            rename_tco_stmts(&mut t.after_body, &mut b2);
         }
         Expr::Case { scrutinee, arms } => {
             rename_tco_expr(scrutinee, renames);

@@ -160,6 +160,28 @@ impl Resolver {
                 }
             }
             Expr::Case { scrutinee, arms } => self.arms(scrutinee, arms, scope, enclosing),
+            Expr::Try(t) => {
+                let mark = scope.enter();
+                self.body(&mut t.body, scope, enclosing);
+                scope.leave(mark);
+                if let Some((of_var, of_expr)) = &mut t.of_matcher {
+                    let mark = scope.enter();
+                    scope.insert(of_var.clone(), None);
+                    self.expr(of_expr, scope, enclosing);
+                    scope.leave(mark);
+                }
+                if let Some((catch_var, _, catch_expr)) = &mut t.catch_matcher {
+                    let mark = scope.enter();
+                    scope.insert(catch_var.clone(), None);
+                    self.expr(catch_expr, scope, enclosing);
+                    scope.leave(mark);
+                }
+                if !t.after_body.is_empty() {
+                    let mark = scope.enter();
+                    self.body(&mut t.after_body, scope, enclosing);
+                    scope.leave(mark);
+                }
+            }
             Expr::Call { callee, arguments } => {
                 if matches!(callee.as_ref(), Expr::Variable(name) if name == "fn_ref") {
                     if let Some((Expr::Variable(target), explicit)) = arguments.split_first_mut() {

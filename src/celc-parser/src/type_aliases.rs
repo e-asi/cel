@@ -208,6 +208,16 @@ impl<'a> Aliases<'a> {
     fn expr(&self, expr: &mut Expr, scope: &[String]) -> Result<(), String> {
         match expr {
             Expr::Case { scrutinee, arms } => self.arms(scrutinee, arms, scope)?,
+            Expr::Try(t) => {
+                self.body(&mut t.body, scope)?;
+                if let Some((_, matcher)) = &mut t.of_matcher {
+                    self.expr(matcher, scope)?;
+                }
+                if let Some((_, _, matcher)) = &mut t.catch_matcher {
+                    self.expr(matcher, scope)?;
+                }
+                self.body(&mut t.after_body, scope)?;
+            }
             Expr::Typed { ty, expression } => {
                 *ty = self.ty(ty, scope)?;
                 self.expr(expression, scope)?;

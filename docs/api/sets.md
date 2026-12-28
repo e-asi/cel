@@ -1,6 +1,6 @@
 # 模块 `sets`
 
-仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，支持集合代运算）。
+仿 Erlang `sets` 的纯 `.cer` 集合模块（基于 `Map<T, bool>`，零中间 `Vec` 物化集合运算）。
 
 ## 导出类型
 
@@ -41,7 +41,7 @@ size<T>(s: Set<T>): u64
 ### `sets:is_element/2`
 
 ```cer
-is_element<T>(elem: T, s: Set<T>): bool
+is_element<T>(s: Set<T>, elem: T): bool
 ```
 
 判断元素是否在集合中，对应 Erlang `sets:is_element/2`。
@@ -49,7 +49,7 @@ is_element<T>(elem: T, s: Set<T>): bool
 ### `sets:add_element/2`
 
 ```cer
-add_element<T>(elem: T, s: Set<T>): Set<T>
+add_element<T>(s: Set<T>, elem: T): Set<T>
 ```
 
 添加元素并返回新集合，对应 Erlang `sets:add_element/2`。
@@ -57,7 +57,7 @@ add_element<T>(elem: T, s: Set<T>): Set<T>
 ### `sets:del_element/2`
 
 ```cer
-del_element<T>(elem: T, s: Set<T>): Set<T>
+del_element<T>(s: Set<T>, elem: T): Set<T>
 ```
 
 删除元素并返回新集合，对应 Erlang `sets:del_element/2`。
@@ -84,7 +84,7 @@ from_list<T>(xs: Vec<T>): Set<T>
 union<T>(a: Set<T>, b: Set<T>): Set<T>
 ```
 
-并集，对应 Erlang `sets:union/2`。
+并集（零中间 `Vec` 物化），对应 Erlang `sets:union/2`。
 
 ### `sets:intersection/2`
 
@@ -92,7 +92,7 @@ union<T>(a: Set<T>, b: Set<T>): Set<T>
 intersection<T>(a: Set<T>, b: Set<T>): Set<T>
 ```
 
-交集，对应 Erlang `sets:intersection/2`。
+交集（零中间 `Vec` 物化），对应 Erlang `sets:intersection/2`。
 
 ### `sets:subtract/2`
 
@@ -100,7 +100,7 @@ intersection<T>(a: Set<T>, b: Set<T>): Set<T>
 subtract<T>(a: Set<T>, b: Set<T>): Set<T>
 ```
 
-差集（`a \ b`），对应 Erlang `sets:subtract/2`。
+差集（`a \ b`，零中间 `Vec` 物化），对应 Erlang `sets:subtract/2`。
 
 ### `sets:is_subset/2`
 
@@ -108,7 +108,7 @@ subtract<T>(a: Set<T>, b: Set<T>): Set<T>
 is_subset<T>(a: Set<T>, b: Set<T>): bool
 ```
 
-判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。
+判断 `a` 是否为 `b` 的子集（零中间 `Vec` 物化），对应 Erlang `sets:is_subset/2`。
 
 ### `sets:is_disjoint/2`
 
@@ -116,20 +116,20 @@ is_subset<T>(a: Set<T>, b: Set<T>): bool
 is_disjoint<T>(a: Set<T>, b: Set<T>): bool
 ```
 
-判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。
+判断两个集合是否不相交（零中间 `Vec` 物化），对应 Erlang `sets:is_disjoint/2`。
 
 ### `sets:fold/3`
 
 ```cer
-fold<T, A>(f: Fn<T, A, A>, initial: A, items: Set<T>): A
+fold<T, A>(items: Set<T>, initial: A, f: Fn<A, T, A>): A
 ```
 
-按集合的遍历顺序累加；空集合返回 initial。
+按集合的遍历顺序累加（零中间 `Vec` 物化）；空集合返回 initial。
 
 ### `sets:filter/2`
 
 ```cer
-filter<T>(pred: Fn<T, bool>, items: Set<T>): Set<T>
+filter<T>(items: Set<T>, pred: Fn<T, bool>): Set<T>
 ```
 
-保留满足谓词的元素。
+保留满足谓词的元素（零中间 `Vec` 物化）。

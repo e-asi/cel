@@ -57,7 +57,7 @@ fn is_direct_local_suffix(name:&str,tag:&[u8])->bool{
  let digits=&bytes[at..];
  !digits.is_empty()&&digits.len()<=10&&digits.iter().all(u8::is_ascii_digit)
 }
-pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE||name==nested::CODE_APPLY}
+pub fn is_host_intrinsic(name:&str)->bool{is_print(name)||name==nested::STACKTRACE||name==nested::CODE_APPLY||nested::exc_intrinsic_signature(name).is_some()}
 /// Closed async call graph. Source async bodies run internally unless the
 /// embedding explicitly designates their names as external effect intents.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -130,7 +130,8 @@ fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)
 pub enum SegmentExit{
  Match{targets:Vec<usize>},
  Await{callee:String,arguments:Vec<ValueShape>,result:Option<Arc<ValueShape>>,
-  carry:Vec<ValueShape>,bind_result:bool,next:usize},
+  carry:Vec<ValueShape>,bind_result:bool,next:usize,
+  normal_slots:Option<Vec<usize>>,fault:Option<crate::control::AwaitFault>},
  Jump{next:usize,carry:Vec<ValueShape>},
  Branch{yes:crate::control::Edge,no:crate::control::Edge,carry:Vec<ValueShape>},
  Complete,
@@ -188,7 +189,7 @@ impl OwnedPlan{
     SegmentExit::Complete=>{
      if function.signature.result!=self.result{return fail("Owned async completion signature mismatch");}
     }
-    SegmentExit::Await{arguments,result,carry,bind_result,next,..}=>{
+    SegmentExit::Await{arguments,result,carry,bind_result,next,normal_slots,fault,..}=>{
      if *bind_result&&result.is_none(){return fail("awaiting a void call cannot initialize a local");}
      let expected=arguments.iter().chain(carry).collect::<Vec<_>>();
      let Some(ValueShape::Struct{fields,..})=&function.signature.result else{return fail("Owned async boundary requires an internal record");};
@@ -197,8 +198,32 @@ impl OwnedPlan{
      }else if fields.len()!=expected.len()||fields.iter().zip(expected).any(|((_,actual),expected)|actual!=expected){
       return fail("Owned async boundary field types mismatch");
      }
-     let mut next_types=carry.clone();if *bind_result{next_types.push(result.as_deref().unwrap().clone());}
+     let mut next_types=if let Some(slots)=normal_slots{
+      let target=self.segments.get(*next).ok_or_else(||Error("Owned async resume target out of range".into()))?;
+      let base_len=target.function.signature.parameters.len().saturating_sub(usize::from(*bind_result));
+      let edge=crate::control::Edge{target:*next,slots:slots.clone()};
+      crate::control::verify_edge(&edge,carry,&target.function.signature.parameters[..base_len])?;
+      target.function.signature.parameters[..base_len].to_vec()
+     }else{
+      carry.clone()
+     };
+     if *bind_result{next_types.push(result.as_deref().unwrap().clone());}
      if self.segments.get(*next).map(|s|&s.function.signature.parameters)!=Some(&next_types){return fail("Owned async resume signature mismatch");}
+     if let Some(f)=fault{
+      let target=self.segments.get(f.target).ok_or_else(||Error("Owned async fault target out of range".into()))?;
+      let extra=if f.has_trace{3}else{2};
+      let params=&target.function.signature.parameters;
+      if params.len()<extra{return fail("Owned async fault target missing exception parameters");}
+      let base_len=params.len()-extra;
+      let edge=crate::control::Edge{target:f.target,slots:f.slots.clone()};
+      crate::control::verify_edge(&edge,carry,&params[..base_len])?;
+      if params[base_len]!=ValueShape::Atom||params[base_len+1]!=ValueShape::Atom{
+       return fail("Owned async fault target requires (atom, atom) class/reason");
+      }
+      if f.has_trace&&params[base_len+2]!=ValueShape::HeapText{
+       return fail("Owned async fault target requires String stacktrace");
+      }
+     }
     }
     SegmentExit::Jump{next,carry}=>{
      verify_boundary(function,carry)?;
@@ -237,7 +262,7 @@ fn await_call(expr:&Expr)->Result<Option<(String,Vec<Expr>)>>{
 }
 fn has_await(expr:&Expr)->bool{
  match expr{
-  Expr::Case{..}=>crate::control::has_await(expr),
+  Expr::Case{..}|Expr::Try(_)=>crate::control::has_await(expr),
   Expr::Unary{operator,operand}=>operator=="await"||has_await(operand),
   Expr::Group(value)|Expr::Field{base:value,..}=>has_await(value),
   Expr::Binary{left,right,..}=>has_await(left)||has_await(right),
@@ -448,7 +473,7 @@ fn lower_validated(program:&Program,source:&ast::Function,functions:&HashMap<&st
   let bind_result=binding.as_ref().is_some_and(|binding|binding.name!="_");
   let next=seg_index+1;
   let await_loc=await_calls.get_mut(&callee).and_then(VecDeque::pop_front);
-  seg_meta.push((SegmentExit::Await{callee,arguments,result:awaited.map(Arc::new),carry,bind_result,next},await_loc));
+  seg_meta.push((SegmentExit::Await{callee,arguments,result:awaited.map(Arc::new),carry,bind_result,next,normal_slots:None,fault:None},await_loc));
   if let Some(binding)=binding.filter(|binding|binding.name!="_"){visible.push(binding);}
   params=visible.clone();
   if return_await{
@@ -631,7 +656,7 @@ async main(): u64 ->
    signature: nested::Signature { parameters: vec![], result: None },
    parameters: vec![],
    kinds: vec![],
-   blocks: vec![nested::BasicBlock { operations: vec![], exit: Some(nested::Exit::ReturnUnit) }],
+   blocks: vec![nested::BasicBlock { operations: vec![], exit: Some(nested::Exit::ReturnUnit), fault_target: None }],
    captures: vec![],
    recoverable: false,
    file: None,
@@ -651,6 +676,8 @@ async main(): u64 ->
      carry: vec![ValueShape::U64, ref_shape],
      bind_result: false,
      next: 0,
+     normal_slots: None,
+     fault: None,
     },
     await_loc: None,
    }],

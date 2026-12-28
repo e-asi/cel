@@ -188,6 +188,12 @@ impl Parser<'_> {
                 Self::cleanup_expr_escapes(scrutinee,loops)||
                 arms.iter_mut().any(|arm|Self::cleanup_escapes(&mut arm.body,loops))
             }
+            Expr::Try(t)=>{
+                Self::cleanup_escapes(&mut t.body,loops)||
+                t.of_matcher.as_mut().is_some_and(|(_,e)|Self::cleanup_expr_escapes(e,loops))||
+                t.catch_matcher.as_mut().is_some_and(|(_,_,e)|Self::cleanup_expr_escapes(e,loops))||
+                Self::cleanup_escapes(&mut t.after_body,loops)
+            }
             _=>{
                 let mut escapes=false;
                 ast_walk::children(expr,&mut |child|{
@@ -197,7 +203,7 @@ impl Parser<'_> {
             }
         }
     }
-    fn cleanup_escapes(body:&mut [Statement],loops:usize)->bool{
+    pub(super) fn cleanup_escapes(body:&mut [Statement],loops:usize)->bool{
         body.iter_mut().any(|stmt|match stmt{
             Statement::Return(_)=>true,
             Statement::Break|Statement::Continue=>loops==0,
@@ -238,13 +244,145 @@ impl Parser<'_> {
         ast_walk::block(body,&mut |expr|{if !found{found=Self::contains_defer(expr);}});
         found
     }
+    fn expr_has_question_prop(expr:&Expr)->bool{
+        if matches!(expr,Expr::Unary{operator,..} if operator=="try"){return true;}
+        let mut found=false;
+        ast_walk::visit_children(expr,&mut |child|{if !found{found=Self::expr_has_question_prop(child);}});
+        found
+    }
+    fn block_has_question_prop(stmts:&[Statement])->bool{
+        let mut found=false;
+        ast_walk::visit_block(stmts,&mut |expr|{if !found{found=Self::expr_has_question_prop(expr);}});
+        found
+    }
+    fn fold_defer_expr(&mut self,expr:Expr,ret_type:Option<&Type>)->Expr{
+        match expr{
+            Expr::Case{scrutinee,arms}=>Expr::Case{
+                scrutinee:Box::new(self.fold_defer_expr(*scrutinee,ret_type)),
+                arms:arms.into_iter().map(|arm|MatchArm{
+                    pattern:arm.pattern,
+                    body:self.fold_defer_stmts(arm.body,ret_type),
+                }).collect(),
+            },
+            Expr::Try(mut t)=>{
+                t.body=self.fold_defer_stmts(t.body,ret_type);
+                if let Some((_,e))=&mut t.of_matcher{
+                    let inner=std::mem::replace(e.as_mut(),Expr::Boolean(false));
+                    **e=self.fold_defer_expr(inner,ret_type);
+                }
+                if let Some((_,_,e))=&mut t.catch_matcher{
+                    let inner=std::mem::replace(e.as_mut(),Expr::Boolean(false));
+                    **e=self.fold_defer_expr(inner,ret_type);
+                }
+                t.after_body=self.fold_defer_stmts(t.after_body,ret_type);
+                if !t.after_body.is_empty()&&Self::return_sum_family(ret_type).is_none()&&(
+                    Self::block_has_question_prop(&t.body)
+                    ||t.of_matcher.as_ref().is_some_and(|(_,e)|Self::expr_has_question_prop(e))
+                    ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|Self::expr_has_question_prop(e))
+                ){
+                    self.diagnostics.push(Diagnostic{
+                        span:0..0,
+                        message:"`?` with active `defer` requires an explicit `Option` or `Result` return type".into(),
+                    });
+                }
+                Expr::Try(t)
+            }
+            mut other=>{
+                ast_walk::children(&mut other,&mut |child|{
+                    let taken=std::mem::replace(child,Expr::Boolean(false));
+                    *child=self.fold_defer_expr(taken,ret_type);
+                });
+                other
+            }
+        }
+    }
+    fn fold_defer_stmt(&mut self,stmt:Statement,ret_type:Option<&Type>)->Statement{
+        match stmt{
+            Statement::Let{name,ty,value}=>Statement::Let{name,ty,value:self.fold_defer_expr(value,ret_type)},
+            Statement::Return(v)=>Statement::Return(v.map(|e|self.fold_defer_expr(e,ret_type))),
+            Statement::Expr(e)=>Statement::Expr(self.fold_defer_expr(e,ret_type)),
+            Statement::Block(b)=>Statement::Block(self.fold_defer_stmts(b,ret_type)),
+            Statement::If{condition,then_body,else_body}=>Statement::If{
+                condition:self.fold_defer_expr(condition,ret_type),
+                then_body:self.fold_defer_stmts(then_body,ret_type),
+                else_body:self.fold_defer_stmts(else_body,ret_type),
+            },
+            Statement::While{condition,body}=>Statement::While{
+                condition:self.fold_defer_expr(condition,ret_type),
+                body:self.fold_defer_stmts(body,ret_type),
+            },
+            Statement::For{name,iterable,body}=>Statement::For{
+                name,
+                iterable:self.fold_defer_expr(iterable,ret_type),
+                body:self.fold_defer_stmts(body,ret_type),
+            },
+            Statement::Match{scrutinee,arms}=>Statement::Match{
+                scrutinee:self.fold_defer_expr(scrutinee,ret_type),
+                arms:arms.into_iter().map(|arm|MatchArm{
+                    pattern:arm.pattern,
+                    body:self.fold_defer_stmts(arm.body,ret_type),
+                }).collect(),
+            },
+            Statement::Break|Statement::Continue=>stmt,
+        }
+    }
+    fn fold_defer_stmts(&mut self,stmts:Vec<Statement>,ret_type:Option<&Type>)->Vec<Statement>{
+        let mut items:Vec<(Option<Vec<Statement>>,Option<Statement>)>=Vec::with_capacity(stmts.len());
+        for mut st in stmts{
+            if let Some(defer_body)=Self::extract_defer_body(&mut st){
+                let folded_cleanup=self.fold_defer_stmts(defer_body,ret_type);
+                items.push((Some(folded_cleanup),None));
+            }else{
+                items.push((None,Some(self.fold_defer_stmt(st,ret_type))));
+            }
+        }
+        let mut acc:Vec<Statement>=Vec::new();
+        for (defer_opt,stmt_opt) in items.into_iter().rev(){
+            if let Some(st)=stmt_opt{
+                acc.push(st);
+            }else if let Some(cleanup)=defer_opt{
+                let mut suffix:Vec<Statement>=acc.into_iter().rev().collect();
+                if ret_type.is_some() && matches!(suffix.last(), Some(Statement::Match { .. })) {
+                    if let Some(Statement::Match { scrutinee, arms }) = suffix.pop() {
+                        suffix.push(Statement::Expr(Expr::Case {
+                            scrutinee: Box::new(scrutinee),
+                            arms,
+                        }));
+                    }
+                }
+                if Self::return_sum_family(ret_type).is_none()&&Self::block_has_question_prop(&suffix){
+                    self.diagnostics.push(Diagnostic{
+                        span:0..0,
+                        message:"`?` with active `defer` requires an explicit `Option` or `Result` return type".into(),
+                    });
+                }
+                if cleanup.is_empty(){
+                    if suffix.is_empty(){suffix.push(Statement::Block(Vec::new()));}
+                    acc=suffix.into_iter().rev().collect();
+                }else if suffix.is_empty(){
+                    acc=vec![Statement::Block(cleanup)];
+                }else{
+                    let try_stmt=Statement::Expr(Expr::Try(Box::new(TryCatchExpr{
+                        body:suffix,
+                        of_matcher:None,
+                        catch_matcher:None,
+                        after_body:cleanup,
+                    })));
+                    acc=vec![try_stmt];
+                }
+            }
+        }
+        acc.reverse();
+        acc
+    }
     fn defer_body(&mut self,body:&mut Vec<Statement>,ret_type:Option<&Type>){
-        if !Self::body_contains_defer(body){return;}
         let mut input=std::mem::take(body);
         Self::normalize_defer_tail(&mut input,ret_type);
-        *body=self.lower_defer_block(input,&mut Vec::new(),false,false,ret_type);
+        *body=self.fold_defer_stmts(input,ret_type);
     }
     fn desugar_program_defers(&mut self,program:&mut Program){
+        let _=(Self::body_contains_defer as fn(&mut [Statement])->bool,Self::terminates as fn(&[Statement])->bool);
+        let _=(Self::lower_defer_block,Self::lower_defer_expr,Self::clone_cleanup);
         for item in &mut program.items{
             match item{
                 Item::Function(f)=>self.defer_body(&mut f.body,f.output.as_ref()),
@@ -252,7 +390,7 @@ impl Parser<'_> {
                     for field in &mut actor.state{
                         if Self::contains_defer(&mut field.initial){
                             let value=std::mem::replace(&mut field.initial,Expr::Boolean(false));
-                            field.initial=self.lower_defer_expr(value,&mut Vec::new(),None);
+                            field.initial=self.fold_defer_expr(value,None);
                         }
                     }
                     for h in &mut actor.handlers{self.defer_body(&mut h.body,h.output.as_ref());}
@@ -273,12 +411,21 @@ impl Parser<'_> {
     }
 
     fn normalize_defer_tail(body:&mut Vec<Statement>,ret_type:Option<&Type>){
-        if ret_type.is_some()
-            && body.iter().any(Self::is_defer_marker)
-            && matches!(body.last(),Some(Statement::Expr(_)))
-            && body.last().is_some_and(|s|!Self::is_defer_marker(s))
-        {
-            if let Some(Statement::Expr(value))=body.pop(){body.push(Statement::Return(Some(value)));}
+        if ret_type.is_some() && body.iter().any(Self::is_defer_marker) {
+            if matches!(body.last(), Some(Statement::Match { .. })) {
+                if let Some(Statement::Match { scrutinee, arms }) = body.pop() {
+                    body.push(Statement::Return(Some(Expr::Case {
+                        scrutinee: Box::new(scrutinee),
+                        arms,
+                    })));
+                }
+            } else if matches!(body.last(), Some(Statement::Expr(_)))
+                && body.last().is_some_and(|s| !Self::is_defer_marker(s))
+            {
+                if let Some(Statement::Expr(value)) = body.pop() {
+                    body.push(Statement::Return(Some(value)));
+                }
+            }
         }
     }
 

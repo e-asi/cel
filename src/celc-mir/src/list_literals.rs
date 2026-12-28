@@ -130,6 +130,12 @@ impl State {
                 Expr::Case { arms, .. } => arms.iter().any(|arm| {
                     matches!(arm.body.last(), Some(Statement::Expr(e)) if has_contextual_list(e))
                 }),
+                Expr::Try(t) => {
+                    t.of_matcher.as_ref().is_some_and(|(_, e)| has_contextual_list(e))
+                        || (t.of_matcher.is_none()
+                            && matches!(t.body.last(), Some(Statement::Expr(e)) if has_contextual_list(e)))
+                        || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| has_contextual_list(e))
+                }
                 _ => contextual_list(expr),
             }
         }
@@ -162,6 +168,14 @@ impl State {
                 Expr::Case { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| {
                     matches!(arm.body.last(), Some(Statement::Expr(e)) if is_nonneg_int_expr(e))
                 }),
+                Expr::Try(t) => {
+                    let norm_ok = if let Some((_, e)) = &t.of_matcher {
+                        is_nonneg_int_expr(e)
+                    } else {
+                        matches!(t.body.last(), Some(Statement::Expr(e)) if is_nonneg_int_expr(e))
+                    };
+                    norm_ok && t.catch_matcher.as_ref().is_none_or(|(_, _, e)| is_nonneg_int_expr(e))
+                }
                 _ => false,
             }
         }

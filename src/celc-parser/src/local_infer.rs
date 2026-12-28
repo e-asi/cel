@@ -474,6 +474,21 @@ impl Env {
                 }
                 None
             }
+            Expr::Try(t) => {
+                if let Some((_, of_expr)) = &t.of_matcher {
+                    if let Some(ty) = self.infer_expr(of_expr, locals) {
+                        return Some(ty);
+                    }
+                } else if let Some(ty) = self.infer_block_tail(&t.body, locals) {
+                    return Some(ty);
+                }
+                if let Some((_, _, catch_expr)) = &t.catch_matcher {
+                    if let Some(ty) = self.infer_expr(catch_expr, locals) {
+                        return Some(ty);
+                    }
+                }
+                None
+            }
             Expr::Call { callee, arguments } => {
                 if let Expr::Field { base, name: method } = unwrap_groups(callee) {
                     return match method.as_str() {
@@ -518,6 +533,9 @@ impl Env {
                 let Expr::Variable(name) = unwrap_groups(callee) else {
                     return None;
                 };
+                if crate::is_diverging_exception_intrinsic(name) {
+                    return None;
+                }
                 match name.as_str() {
                     "len" | "str_len" | "vec_capacity" | crate::FIELD_INDEX_MARKER => {
                         return Some(plain("u64"));
@@ -978,6 +996,22 @@ impl Env {
                     }
                 }
             }
+            Expr::Try(t) => {
+                let mut s_body = locals.clone();
+                self.scan_int_in_stmts(&t.body, target, &mut s_body, return_ty, false, out);
+                if let Some((scrut, of_e)) = &t.of_matcher {
+                    if scrut != target {
+                        self.scan_int_in_expr(of_e, target, locals, expected, return_ty, out);
+                    }
+                }
+                if let Some((scrut, _, catch_e)) = &t.catch_matcher {
+                    if scrut != target {
+                        self.scan_int_in_expr(catch_e, target, locals, expected, return_ty, out);
+                    }
+                }
+                let mut s_after = locals.clone();
+                self.scan_int_in_stmts(&t.after_body, target, &mut s_after, return_ty, false, out);
+            }
             Expr::Comprehension { output, qualifiers } => {
                 let mut sub = locals.clone();
                 for q in qualifiers {
@@ -1320,6 +1354,22 @@ impl Env {
                     }
                 }
             }
+            Expr::Try(t) => {
+                let mut s_body = locals.clone();
+                self.scan_vec_in_stmts(&t.body, target, &mut s_body, return_ty, false, out);
+                if let Some((scrut, of_e)) = &t.of_matcher {
+                    if scrut != target {
+                        self.scan_vec_in_expr(of_e, target, locals, expected, return_ty, out);
+                    }
+                }
+                if let Some((scrut, _, catch_e)) = &t.catch_matcher {
+                    if scrut != target {
+                        self.scan_vec_in_expr(catch_e, target, locals, expected, return_ty, out);
+                    }
+                }
+                let mut s_after = locals.clone();
+                self.scan_vec_in_stmts(&t.after_body, target, &mut s_after, return_ty, false, out);
+            }
             Expr::Comprehension { output, qualifiers } => {
                 for q in qualifiers {
                     match q {
@@ -1627,6 +1677,36 @@ impl Env {
             self.rewrite_arms(scrutinee, arms, locals, return_ty, false, changed);
             return;
         }
+        if let Expr::Try(t) = expr {
+            let mut s_body = locals.clone();
+            let body_ty = self.infer_block_tail(&t.body, locals);
+            self.rewrite_block(&mut t.body, &mut s_body, return_ty, false, changed);
+            if let Some((scrut, of_e)) = &mut t.of_matcher {
+                let mut s_of = locals.clone();
+                if let Some(bt) = body_ty {
+                    s_of.insert(scrut.clone(), bt);
+                }
+                self.rewrite_expr(of_e, &s_of, return_ty, changed);
+            }
+            if let Some((scrut, has_trace, catch_e)) = &mut t.catch_matcher {
+                let mut s_catch = locals.clone();
+                let mut tup_args = vec![plain("atom"), plain("atom")];
+                if *has_trace {
+                    tup_args.push(plain("String"));
+                }
+                s_catch.insert(
+                    scrut.clone(),
+                    Type {
+                        name: TUPLE_TYPE.into(),
+                        arguments: tup_args,
+                    },
+                );
+                self.rewrite_expr(catch_e, &s_catch, return_ty, changed);
+            }
+            let mut s_after = locals.clone();
+            self.rewrite_block(&mut t.after_body, &mut s_after, return_ty, false, changed);
+            return;
+        }
         crate::ast_walk::children(expr, &mut |child| {
             self.rewrite_expr(child, locals, return_ty, changed);
         });
@@ -1690,6 +1770,12 @@ fn expr_has_candidate(expr: &Expr) -> bool {
     match expr {
         Expr::Case { scrutinee, arms } => {
             expr_has_candidate(scrutinee) || arms.iter().any(|a| block_has_candidate(&a.body))
+        }
+        Expr::Try(t) => {
+            block_has_candidate(&t.body)
+                || t.of_matcher.as_ref().is_some_and(|(_, e)| expr_has_candidate(e))
+                || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| expr_has_candidate(e))
+                || block_has_candidate(&t.after_body)
         }
         Expr::Group(inner)
         | Expr::Unary { operand: inner, .. }

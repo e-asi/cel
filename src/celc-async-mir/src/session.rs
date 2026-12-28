@@ -186,7 +186,7 @@ fn await_call(expr: &Expr) -> Result<Option<(String, Vec<Expr>)>> {
 
 fn has_await(expr: &Expr) -> bool {
     match expr {
-        Expr::Case { .. } => crate::control::has_await(expr),
+        Expr::Case { .. } | Expr::Try(_) => crate::control::has_await(expr),
         Expr::Unary { operator, operand } => operator == "await" || has_await(operand),
         Expr::Group(value) | Expr::Field { base: value, .. } => has_await(value),
         Expr::Binary { left, right, .. } => has_await(left) || has_await(right),
@@ -224,6 +224,12 @@ fn expression_names(expr: &Expr, names: &mut HashSet<String>) {
         Expr::Case { scrutinee, arms } => {
             expression_names(scrutinee, names);
             for arm in arms { for statement in &arm.body { statement_names(statement, names); } }
+        }
+        Expr::Try(t) => {
+            for st in &t.body { statement_names(st, names); }
+            if let Some((_, of_e)) = &t.of_matcher { expression_names(of_e, names); }
+            if let Some((_, _, catch_e)) = &t.catch_matcher { expression_names(catch_e, names); }
+            for st in &t.after_body { statement_names(st, names); }
         }
         Expr::Variable(name) => { names.insert(name.clone()); }
         Expr::Unary { operand, .. } | Expr::Group(operand) | Expr::Field { base: operand, .. } => expression_names(operand, names),

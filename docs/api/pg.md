@@ -181,3 +181,19 @@ monitor_scope(): Result<{u64, Vec<{String, Vec<{String, u64, u64}>}>}, String>
 ```
 
 订阅默认作用域，返回组快照和后续通知的句柄。
+
+### `pg:get_local_pids/1`
+
+```cer
+get_local_pids(group: String): Result<Vec<Pid>, String>
+```
+
+查询默认作用域中本节点的组成员并还原为 `Vec<Pid>`。
+
+### `pg:get_local_pids/2`
+
+```cer
+get_local_pids(scope: atom, group: String): Result<Vec<Pid>, String>
+```
+
+查询指定作用域中本节点的组成员并还原为 `Vec<Pid>`。

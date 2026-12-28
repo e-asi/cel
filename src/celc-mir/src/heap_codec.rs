@@ -1735,7 +1735,7 @@ mod tests {
                     name: name.clone(),
                     args: vec![Reg(0)],
                 }],
-                exit: Some(Exit::Return(Reg(1))),
+                exit: Some(Exit::Return(Reg(1))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,

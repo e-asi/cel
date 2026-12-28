@@ -7,7 +7,7 @@
 ### `struct Pattern`
 
 ```cer
-struct Pattern { source: String }
+struct Pattern { source: String, cache_id: u64 }
 ```
 
 捕获模式可跨调用复用。语法采用 Rust regex 的 Unicode 正则子集，支持命名组。
@@ -69,7 +69,7 @@ split(subject: String, pattern: String): Result<Vec<String>, String>
 compile(pattern: String): Result<Pattern, String>
 ```
 
-验证并缓存捕获模式。模式最长 4096 字节。
+验证并缓存捕获模式（携带 O(1) 预编译槽 `cache_id`）。模式最长 4096 字节。
 
 ### `re:run/3`
 

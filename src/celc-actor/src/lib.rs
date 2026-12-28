@@ -136,7 +136,7 @@ impl<'a> Generator<'a>{
  }
  fn expression(&self,expr:&Expr)->Result<(String,Scalar)>{
   match expr{
-   Expr::Case{..}=>reject("case expressions require managed Actor code generation"),
+   Expr::Case{..}|Expr::Try(_)=>reject("case/try expressions require managed Actor code generation"),
    Expr::Atom(_)|Expr::Char(_)|Expr::WideInteger(_)|Expr::Float(_)=>reject("atom and floating-point values require managed Actor code generation"),
    Expr::Typed{..}=>reject("nominal specialization must precede Actor code generation"),
    Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
@@ -343,6 +343,13 @@ fn reject_sequence_body(body:&[Statement])->Result<()>{
    Expr::Case{scrutinee,arms}=>{
     expression(scrutinee)?;
     for arm in arms{reject_sequence_body(&arm.body)?;}
+    Ok(())
+   }
+   Expr::Try(t)=>{
+    reject_sequence_body(&t.body)?;
+    if let Some((_,e))=&t.of_matcher{expression(e)?;}
+    if let Some((_,_,e))=&t.catch_matcher{expression(e)?;}
+    reject_sequence_body(&t.after_body)?;
     Ok(())
    }
    Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>

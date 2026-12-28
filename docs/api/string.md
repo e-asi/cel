@@ -10,71 +10,15 @@ UTF-8 字符串常用工具模块。
 length(s: String): u64
 ```
 
-返回字符串的 UTF-8 字节长度。
+返回字符串的 UTF-8 字节长度（`string:len/1` 的别名）。
 
-### `string:is_empty/1`
-
-```cer
-is_empty(s: String): bool
-```
-
-判断字符串是否为空。
-
-### `string:eq/2`
+### `string:byte_at/2`
 
 ```cer
-eq(a: String, b: String): bool
+byte_at(s: String, index: u64): u64
 ```
 
-比较两个字符串是否逐字节相等。
-
-### `string:concat/2`
-
-```cer
-concat(a: String, b: String): String
-```
-
-拼接两个字符串。
-
-### `string:contains/2`
-
-```cer
-contains(s: String, sub: String): bool
-```
-
-判断字符串是否包含指定子串。
-
-### `string:starts_with/2`
-
-```cer
-starts_with(s: String, prefix: String): bool
-```
-
-判断字符串是否以指定前缀开头。
-
-### `string:ends_with/2`
-
-```cer
-ends_with(s: String, suffix: String): bool
-```
-
-判断字符串是否以指定后缀结尾。
-
-### `string:find/2`
-
-```cer
-find(s: String, sub: String): Option<u64>
-```
-
-查找子串首次出现的 UTF-8 字节偏移，未找到返回 `None`。
-
-### `string:slice/3`
-
-```cer
-slice(s: String, start: u64, stop: u64): String
-```
-
-按 UTF-8 字节区间 `[start, stop)` 切片字符串。
+按 0 基字节偏移读取单个 UTF-8 字节（0..=255），零切片分配。
 
 ### `string:repeat/2`
 
@@ -90,7 +34,7 @@ repeat(s: String, count: u64): String
 join(parts: Vec<String>, sep: String): String
 ```
 
-使用分隔符 `sep` 连接字符串向量中的所有元素。
+使用分隔符 `sep` 单趟连接字符串向量中的所有元素（零 `Vec<Binary>` 绕转、零重复 UTF-8 校验）。
 
 ### `string:to_bytes/1`
 

@@ -53,6 +53,10 @@ fn has_await(value:&Expr)->bool{
    start.iter().chain(end).any(|bound|has_await(bound)),
   Expr::Typed{expression,..}=>has_await(expression),
   Expr::Case{scrutinee,arms}=>has_await(scrutinee)||arms.iter().any(|arm|arm.body.iter().any(contains_await)),
+  Expr::Try(t)=>t.body.iter().any(contains_await)
+   ||t.of_matcher.as_ref().is_some_and(|(_,e)|has_await(e))
+   ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|has_await(e))
+   ||t.after_body.iter().any(contains_await),
   _=>false,
  }
 }
@@ -97,6 +101,7 @@ fn scalar_expr_profile(expr:&Expr)->Result<()>{
    fail("async continuations do not support qualified enum variants"),
   Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}|Expr::Typed{expression:operand,..}=>
    scalar_expr_profile(operand),
+  Expr::Try(_)=>fail("try/catch/after requires the managed async MIR backend"),
   Expr::Case{scrutinee,arms}=>{
    scalar_expr_profile(scrutinee)?;
    for arm in arms{
@@ -303,6 +308,15 @@ pub fn fingerprint(plan:&ContinuationPlan)->Result<[u8;32]>{
    Expr::Case{scrutinee,arms}=>{
     hash.update([15]);
     statements(hash,&[Statement::Match{scrutinee:scrutinee.as_ref().clone(),arms:arms.clone()}],depth+1)?;
+   }
+   Expr::Try(t)=>{
+    hash.update([20]);
+    statements(hash,&t.body,depth+1)?;
+    hash.update([u8::from(t.of_matcher.is_some())]);
+    if let Some((s,e))=&t.of_matcher{name(hash,s)?;expression(hash,e,depth+1)?;}
+    hash.update([u8::from(t.catch_matcher.is_some())]);
+    if let Some((s,ht,e))=&t.catch_matcher{name(hash,s)?;hash.update([u8::from(*ht)]);expression(hash,e,depth+1)?;}
+    statements(hash,&t.after_body,depth+1)?;
    }
    Expr::Typed{..}=>return fail("unexpanded nominal specialization in continuation"),
    Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>

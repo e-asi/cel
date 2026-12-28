@@ -24,6 +24,12 @@ pub fn reachable(program:&Program,roots:&[Function])->Result<Vec<Function>,Error
     expression(scrutinee,names,depth+1)?;
     for arm in arms{body(&arm.body,names,depth+1)?;}
    },
+   Expr::Try(t)=>{
+    body(&t.body,names,depth+1)?;
+    if let Some((_,e))=&t.of_matcher{expression(e,names,depth+1)?;}
+    if let Some((_,_,e))=&t.catch_matcher{expression(e,names,depth+1)?;}
+    body(&t.after_body,names,depth+1)?;
+   },
    Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{
     expression(left,names,depth+1)?;expression(right,names,depth+1)?;
    }

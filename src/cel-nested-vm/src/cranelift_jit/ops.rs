@@ -14,7 +14,7 @@ use super::map::CONST_MAP_KEY_BIT;
 use super::text::{BORROWED_TEXT_TAG, CONST_TEXT_TAG};
 use super::{
     encode_value, shape_is_signed_int, intern_clone_shape, needs_deep_clone, ShapeLayout, FAULT_ARITHMETIC,
-    FAULT_INVALID_VALUE, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BINS_LEN_DIRTY, OFF_VECS_LEN_DIRTY, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_CONST_TEXT_INDEX, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_HEADERS_PTR,
+    FAULT_BOUNDS, FAULT_WRONG_VARIANT, OFF_BINARY_HEADERS_PTR, OFF_BINARY_CAPS_PTR, OFF_BINS_LEN_DIRTY, OFF_VECS_LEN_DIRTY, OFF_BORROWED_TEXTS, OFF_BORROWED_TEXTS_LEN, OFF_CONST_TEXT_INDEX, OFF_FAULT, OFF_LIVE_BYTES, OFF_MAP_KEY_TMP, OFF_MAP_SCALAR_HEADERS_PTR, OFF_MEMORY_LIMIT, OFF_VEC_HEADERS_PTR,
     OFF_VEC_TMP, OFF_WIDE_TMP, WIDE_OP_ADD, WIDE_OP_DIV, WIDE_OP_GE, WIDE_OP_GT, WIDE_OP_LE,
     WIDE_OP_LT, WIDE_OP_MUL, WIDE_OP_NE, WIDE_OP_NEG, WIDE_OP_REM, WIDE_OP_SHL, WIDE_OP_SHR,
     WIDE_OP_SIGNED_FLAG, WIDE_OP_SUB,
@@ -1171,7 +1171,7 @@ fn lower_single_op(
                 // In unsigned u64 comparison, negative i64 values have bit 63 == 1 (>= 2^63 > u32::MAX >= slen),
                 // and slen == 0 traps on every index without dereferencing vec_headers[u64::MAX].
                 let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, slen);
-                trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                trap_if(builder, oob, fault_block, FAULT_BOUNDS);
 
                 let slots_arg = i64::from(super::encode_vec_slots_arg(slice_elem).ok_or("unsupported slice elem")?);
                 let slots_val = builder.ins().iconst(types::I32, slots_arg);
@@ -1269,7 +1269,7 @@ fn lower_single_op(
                     let idx = regs[index.0][0];
                     if !index_read.guarded {
                         let oob = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, idx, *arr_len as i64);
-                        trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                        trap_if(builder, oob, fault_block, FAULT_BOUNDS);
                     }
                     let base_vals = if !moved && needs_deep_clone(arr_elem) {
                         lower_clone_value(
@@ -1348,7 +1348,7 @@ fn lower_single_op(
                 if !index_read.guarded {
                     let len = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
                     let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                    trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                    trap_if(builder, oob, fault_block, FAULT_BOUNDS);
                 }
                 let data_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr, 0);
                 if let Some((stride, _)) = super::packed_stride_info(&func.kinds[value.0]) {
@@ -1495,7 +1495,7 @@ fn lower_single_op(
                         let bad_order = builder.ins().icmp(IntCC::UnsignedGreaterThan, s_val, e_val);
                         let bad_end = builder.ins().icmp(IntCC::UnsignedGreaterThan, e_val, old_len);
                         let bad = builder.ins().bor(bad_order, bad_end);
-                        trap_if(builder, bad, fault_block, FAULT_INVALID_VALUE);
+                        trap_if(builder, bad, fault_block, FAULT_BOUNDS);
                         let new_len = builder.ins().isub(e_val, s_val);
                         let old_start = builder.ins().ushr_imm(w1, 32);
                         let new_start = builder.ins().iadd(old_start, s_val);
@@ -1512,7 +1512,7 @@ fn lower_single_op(
                         let bad_order = builder.ins().icmp(IntCC::UnsignedGreaterThan, s_val, e_val);
                         let bad_end = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, e_val, *len as i64);
                         let bad = builder.ins().bor(bad_order, bad_end);
-                        trap_if(builder, bad, fault_block, FAULT_INVALID_VALUE);
+                        trap_if(builder, bad, fault_block, FAULT_BOUNDS);
                         let new_len = builder.ins().isub(e_val, s_val);
                         let non_empty_blk = builder.create_block();
                         let join_blk = builder.create_block();
@@ -2554,7 +2554,7 @@ fn lower_single_op(
                     let idx = regs[index.0][0];
                     if !index_read.guarded {
                         let oob = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, idx, *arr_len as i64);
-                        trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                        trap_if(builder, oob, fault_block, FAULT_BOUNDS);
                     }
                     let out: Vec<ClifVal> = if let Some(c) = const_ints[index.0].filter(|&c| (c as usize) < *arr_len) {
                         let ci = c as usize;
@@ -2608,7 +2608,7 @@ fn lower_single_op(
                 if let Some((hoisted_ptr, hoisted_len)) = index_read.view {
                     if !index_read.guarded {
                         let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, hoisted_len);
-                        trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                        trap_if(builder, oob, fault_block, FAULT_BOUNDS);
                     }
                     hoisted_ptr
                 } else {
@@ -2619,7 +2619,7 @@ fn lower_single_op(
                     let len = builder.ins().band_imm(w1, 0xFFFF_FFFF);
                     if !index_read.guarded {
                         let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                        trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                        trap_if(builder, oob, fault_block, FAULT_BOUNDS);
                     }
                     let start = builder.ins().ushr_imm(w1, 32);
                     idx = builder.ins().iadd(start, idx);
@@ -2666,7 +2666,7 @@ fn lower_single_op(
                 };
                 if !index_read.guarded {
                     let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, len);
-                    trap_if(builder, oob, fault_block, FAULT_INVALID_VALUE);
+                    trap_if(builder, oob, fault_block, FAULT_BOUNDS);
                 }
                 data
             };

@@ -66,6 +66,12 @@ fn collect_expr_all_refs(expr: &Expr, out: &mut HashSet<String>) {
                 collect_stmts_all_refs(&arm.body, out);
             }
         }
+        Expr::Try(t) => {
+            collect_stmts_all_refs(&t.body, out);
+            if let Some((_, e)) = &t.of_matcher { collect_expr_all_refs(e, out); }
+            if let Some((_, _, e)) = &t.catch_matcher { collect_expr_all_refs(e, out); }
+            collect_stmts_all_refs(&t.after_body, out);
+        }
         Expr::MapLiteral(entries) => {
             for (k, v) in entries { collect_expr_all_refs(k, out); collect_expr_all_refs(v, out); }
         }

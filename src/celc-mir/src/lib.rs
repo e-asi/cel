@@ -42,11 +42,11 @@ pub fn needs_recursive_values(program:&Program)->bool{
  }
  fn expr(e:&Expr)->bool{
   match e{
-   Expr::Case{..}=>true,
+   Expr::Case{..}|Expr::Try(_)=>true,
    Expr::WideInteger(_)|Expr::Float(_)|Expr::String(_)|Expr::Atom(_)|Expr::Char(_)|Expr::Array(_)|Expr::Index{..}|Expr::Slice{..}|Expr::Record{..}|
    Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>true,
    Expr::Call{callee,arguments}=>matches!(callee.as_ref(),Expr::Variable(n) if
-    matches!(n.as_str(),"assert"|"clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+    matches!(n.as_str(),"assert"|"throw"|"raise"|celc_parser::RETHROW_INTRINSIC|celc_parser::TRY_CLAUSE_INTRINSIC|"clone"|"len"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
      "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
      "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
      "map_new"|"map_put"|"map_get"|"map_at"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
@@ -286,7 +286,7 @@ impl Builder{
  }
  fn expr(&mut self,expr:&Expr)->Result<Register>{
   match expr{
-   Expr::Case{..}=>fail("case expressions require recursive MIR"),
+   Expr::Case{..}|Expr::Try(_)=>fail("case/try expressions require recursive MIR"),
    Expr::Typed{..}=>fail("unexpanded nominal specialization in scalar MIR"),
    Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>
     fail("Map/Binary/comprehensions require recursive collection MIR"),

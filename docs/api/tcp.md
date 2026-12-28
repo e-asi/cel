@@ -414,3 +414,19 @@ send_frames_timeout(socket: u64, messages: Vec<Binary>, timeout_ms: u64): Result
 ```
 
 批量发送四字节大端长度帧。 等待上限由 timeout_ms 指定。
+
+### `tcp:exchange/3`
+
+```cer
+exchange(address: String, request: Binary, max_bytes: u64): Result<Binary, String>
+```
+
+单次请求-响应短连接辅助：连接指定地址、发送请求并读取最多 `max_bytes` 字节响应后关闭。
+
+### `tcp:controlling_process/2`
+
+```cer
+controlling_process<P>(socket: u64, new_owner: P): Result<bool, String>
+```
+
+将已连接套接字的控制权（所有权及后续主动投递目标）移交给另一个 C1M 进程 `Pid`。

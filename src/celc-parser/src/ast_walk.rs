@@ -40,6 +40,12 @@ pub fn children(expr: &mut Expr, visit: &mut impl FnMut(&mut Expr)) {
             visit(scrutinee);
             for arm in arms { block(&mut arm.body, visit); }
         }
+        Expr::Try(t) => {
+            block(&mut t.body, visit);
+            if let Some((_, e)) = &mut t.of_matcher { visit(e); }
+            if let Some((_, _, e)) = &mut t.catch_matcher { visit(e); }
+            block(&mut t.after_body, visit);
+        }
         Expr::Typed { expression, .. } | Expr::Unary { operand: expression, .. }
         | Expr::Field { base: expression, .. } | Expr::Group(expression) => visit(expression),
         Expr::Binary { left, right, .. } => { visit(left); visit(right); }
@@ -118,6 +124,12 @@ pub fn visit_children(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
         Expr::Case { scrutinee, arms } => {
             visit(scrutinee);
             for arm in arms { visit_block(&arm.body, visit); }
+        }
+        Expr::Try(t) => {
+            visit_block(&t.body, visit);
+            if let Some((_, e)) = &t.of_matcher { visit(e); }
+            if let Some((_, _, e)) = &t.catch_matcher { visit(e); }
+            visit_block(&t.after_body, visit);
         }
         Expr::Typed { expression, .. } | Expr::Unary { operand: expression, .. }
         | Expr::Field { base: expression, .. } | Expr::Group(expression) => visit(expression),

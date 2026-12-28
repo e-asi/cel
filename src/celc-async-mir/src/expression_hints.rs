@@ -21,6 +21,37 @@ impl<'a> Hints<'a>{
   }
  }
  pub fn ty(&self,value:&Expr,expected:Option<&Type>)->Option<Type>{match bare(value){
+  Expr::Try(t)=>{
+   let mut b_scope=self.clone();
+   let mut body_ty=Some(plain(celc_parser::VOID_TYPE));
+   if let Some((ast::Statement::Expr(tail),prefix))=t.body.split_last(){
+    for st in prefix{
+     if let ast::Statement::Let{name,ty,value}=st{
+      if let Some(inferred)=ty.clone().or_else(||b_scope.ty(value,None)){
+       b_scope.locals.insert(name.clone(),inferred);
+      }
+     }
+    }
+    body_ty=b_scope.ty(tail,if t.of_matcher.is_some(){None}else{expected});
+   }
+   if let Some((scrut,of_e))=&t.of_matcher{
+    let mut o_scope=self.clone();
+    if let Some(bt)=body_ty{o_scope.locals.insert(scrut.clone(),bt);}
+    if let Some(ot)=o_scope.ty(of_e,expected){return Some(ot);}
+   }else if let Some(bt)=body_ty{
+    return Some(bt);
+   }
+   if let Some((c_scrut,ht,catch_e))=&t.catch_matcher{
+    let mut c_scope=self.clone();
+    let tup_ty=Type{
+     name:ast::TUPLE_TYPE.into(),
+     arguments:if *ht{vec![plain("atom"),plain("atom"),plain("String")]}else{vec![plain("atom"),plain("atom")]},
+    };
+    c_scope.locals.insert(c_scrut.clone(),tup_ty);
+    return c_scope.ty(catch_e,expected);
+   }
+   expected.cloned()
+  },
   Expr::Case{scrutinee,arms}=>{
    if let Some(hint)=ast::coalesce::constructor_hint(scrutinee,arms){
     return expected.cloned().or_else(||self.ty(hint,None));

@@ -115,6 +115,9 @@ pub fn private_vec_resets(f: &Function) -> Option<HashMap<Reg, Reg>> {
             }
         }
         let mut visit = |target| work.push((target, Some(block), current));
+        if let Some(ft) = body.fault_target {
+            visit(ft);
+        }
         match body.exit.as_ref()? {
             Exit::Jump(b) => visit(*b),
             Exit::Branch { yes, no, .. } => {

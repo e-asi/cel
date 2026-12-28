@@ -421,6 +421,10 @@ fn contains_generic_call(body:&[Statement],templates:&HashMap<String,Function>)-
   match e{
    Expr::Case{scrutinee,arms}=>expr(scrutinee,templates)||
     arms.iter().any(|arm|contains_generic_call(&arm.body,templates)),
+   Expr::Try(t)=>contains_generic_call(&t.body,templates)
+    ||t.of_matcher.as_ref().is_some_and(|(_,e)|expr(e,templates))
+    ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|expr(e,templates))
+    ||contains_generic_call(&t.after_body,templates),
    Expr::Call{callee,arguments}=>{
     let is_template_ref = |node: &Expr| match node {
      Expr::Variable(target) => templates.contains_key(target),
@@ -484,6 +488,7 @@ struct State{
  todo:VecDeque<(String,HashMap<String,String>,String)>,
  actors:HashMap<String,celc_parser::Actor>,
  nominal:bool,traits:crate::traits::Registry,
+ current_return_type:Option<String>,
 }
 fn field_callee(callee:&Expr)->Option<(&Expr,&str)>{
  let mut callee=callee;
@@ -541,6 +546,39 @@ impl State{
  fn infer(&self,expr:&Expr,locals:&HashMap<String,String>)->Option<String>{
   if self.nominal{if let Some(t)=self.actor_infer(expr,locals).or_else(||self.trait_infer(expr,locals)){return Some(t);}}
   match expr{
+   Expr::Try(t)=>{
+    let mut body_locals=locals.clone();
+    let body_ty;
+    if let Some((Statement::Expr(tail),prefix))=t.body.split_last(){
+     for st in prefix{
+      if let Statement::Let{name,ty,value}=st{
+       if let Some(tname)=ty.as_ref().and_then(|ty|type_name(ty).ok()).or_else(||self.infer(value,&body_locals)){
+        body_locals.insert(name.clone(),tname);
+       }
+      }
+     }
+     body_ty=self.infer(tail,&body_locals);
+    }else{
+     body_ty=Some(VOID_TYPE.into());
+    }
+    if let Some((scrut,of_e))=&t.of_matcher{
+     let mut of_locals=locals.clone();
+     if let Some(bt)=body_ty{of_locals.insert(scrut.clone(),bt);}
+     if let Some(ot)=self.infer(of_e,&of_locals){return Some(ot);}
+    }else if let Some(bt)=body_ty{
+     return Some(bt);
+    }
+    if let Some((c_scrut,ht,catch_e))=&t.catch_matcher{
+     let mut c_locals=locals.clone();
+     let tup_ty=Type{
+      name:celc_parser::TUPLE_TYPE.into(),
+      arguments:if *ht{vec![typ("atom"),typ("atom"),typ("String")]}else{vec![typ("atom"),typ("atom")]},
+     };
+     if let Ok(tn)=type_name(&tup_ty){c_locals.insert(c_scrut.clone(),tn);}
+     return self.infer(catch_e,&c_locals);
+    }
+    None
+   }
    Expr::Case{scrutinee,arms}=>{
     let shape=self.infer(scrutinee,locals).and_then(|ty|concrete(&ty).ok());
     let mut fallback=None;
@@ -1059,7 +1097,60 @@ impl State{
    }
   if self.nominal{if let Some(e)=self.nominal_expr(expr,locals,expected)?{return Ok(e);}}
   Ok(match expr{
-   Expr::Case{scrutinee,arms}=>{
+   Expr::Try(t)=>{
+     let ret_ty=self.current_return_type.clone();
+     let mut body_locals=locals.clone();
+     let mut new_body;
+     let mut inferred_body_ty=None;
+     if t.of_matcher.is_some(){
+      if let Some((Statement::Expr(tail),prefix))=t.body.split_last(){
+       new_body=self.body(prefix,&mut body_locals,ret_ty.as_deref())?;
+       inferred_body_ty=self.infer(tail,&body_locals);
+       let new_tail=self.expr(tail,&body_locals,inferred_body_ty.as_deref())?;
+       if inferred_body_ty.is_none(){inferred_body_ty=self.infer(&new_tail,&body_locals);}
+       new_body.push(Statement::Expr(new_tail));
+      }else{
+       new_body=self.body(&t.body,&mut body_locals,ret_ty.as_deref())?;
+      }
+     }else if let Some((Statement::Expr(tail),prefix))=t.body.split_last(){
+      new_body=self.body(prefix,&mut body_locals,ret_ty.as_deref())?;
+      let new_tail=self.expr(tail,&body_locals,expected)?;
+      inferred_body_ty=self.infer(&new_tail,&body_locals);
+      new_body.push(Statement::Expr(new_tail));
+     }else{
+      new_body=self.body(&t.body,&mut body_locals,ret_ty.as_deref())?;
+     }
+     let mut eff_expected=expected.map(str::to_owned);
+     let of_matcher=if let Some((s,of_e))=&t.of_matcher{
+      let mut of_locals=locals.clone();
+      if let Some(bt)=inferred_body_ty.clone(){of_locals.insert(s.clone(),bt);}
+      let rw=self.expr(of_e,&of_locals,eff_expected.as_deref())?;
+      if eff_expected.is_none(){eff_expected=self.infer(&rw,&of_locals);}
+      Some((s.clone(),Box::new(rw)))
+     }else{
+      if eff_expected.is_none(){eff_expected=inferred_body_ty;}
+      None
+     };
+     let catch_matcher=if let Some((s,ht,catch_e))=&t.catch_matcher{
+      let mut c_locals=locals.clone();
+      let tup_ty=Type{
+       name:celc_parser::TUPLE_TYPE.into(),
+       arguments:if *ht{vec![typ("atom"),typ("atom"),typ("String")]}else{vec![typ("atom"),typ("atom")]},
+      };
+      c_locals.insert(s.clone(),type_name(&tup_ty)?);
+      let rw=self.expr(catch_e,&c_locals,eff_expected.as_deref())?;
+      Some((s.clone(),*ht,Box::new(rw)))
+     }else{None};
+     let mut after_locals=locals.clone();
+     let new_after=self.body(&t.after_body,&mut after_locals,ret_ty.as_deref())?;
+     Expr::Try(Box::new(celc_parser::TryCatchExpr{
+      body:new_body,
+      of_matcher,
+      catch_matcher,
+      after_body:new_after,
+     }))
+    }
+    Expr::Case{scrutinee,arms}=>{
     if let Some(uncons)=self.try_direct_list_uncons_case(scrutinee,arms,locals,expected)?{return Ok(uncons);}
     let (scrutinee,arms,array_coverage)=self.case_subject(scrutinee,arms,locals,expected)?;
     let branch_type=if expected.is_none(){self.case_list_context(&scrutinee,arms,locals).or_else(||self.case_u64_context(&scrutinee,arms,locals))}else{None};
@@ -1605,7 +1696,10 @@ impl State{
    locals.insert(parameter.name.clone(),type_name(&parameter.ty)?);
   }
   let returned=function.output.as_ref().map(type_name).transpose()?;
-  function.body=self.body_tail(&function.body,&mut locals,returned.as_deref(),true)?;
+  let prev_ret=std::mem::replace(&mut self.current_return_type,returned.clone());
+  let res=self.body_tail(&function.body,&mut locals,returned.as_deref(),true);
+  self.current_return_type=prev_ret;
+  function.body=res?;
   Ok(function)
  }
 }
@@ -1696,6 +1790,7 @@ fn specialize_inner(program:&Program)->Result<Program>{
   todo:VecDeque::new(),
   actors:program.items.iter().filter_map(|item|if let Item::Actor(a)=item{Some((a.name.clone(),a.clone()))}else{None}).collect(),
   nominal:nominal::needed(program),traits:crate::traits::Registry::from_program(program),
+  current_return_type:None,
  };
  if state.nominal{for a in state.actors.values(){state.types.push(TypeDecl::Struct(celc_parser::StructDecl{
   name:a.name.clone(),type_params:a.type_params.clone(),type_bounds:a.type_bounds.clone(),where_clause:a.where_clause.clone(),public:false,
@@ -1788,6 +1883,13 @@ fn specialize_inner(program:&Program)->Result<Program>{
    if let Expr::Case{scrutinee,arms}=expr{
     substitute_expr_types(scrutinee,bindings)?;
     for arm in arms{substitute_body_types(&mut arm.body,bindings)?;}
+    return Ok(());
+   }
+   if let Expr::Try(t)=expr{
+    substitute_body_types(&mut t.body,bindings)?;
+    if let Some((_,e))=&mut t.of_matcher{substitute_expr_types(e,bindings)?;}
+    if let Some((_,_,e))=&mut t.catch_matcher{substitute_expr_types(e,bindings)?;}
+    substitute_body_types(&mut t.after_body,bindings)?;
     return Ok(());
    }
    let mut err:Option<Error>=None;

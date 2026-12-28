@@ -25,8 +25,8 @@ use super::{
     OFF_CONS_CELLS_PTR, OFF_FAULT, OFF_HEAP_CELLS_CAP, OFF_HEAP_CELLS_LEN, OFF_HEAP_INLINE_PTR,
     OFF_HEAP_META_PTR, OFF_HEAP_PURE_BASE_LEN, OFF_HEAP_PURE_CAP, OFF_HEAP_PURE_PREFIX, OFF_HOST_CELLS_CAP,
     OFF_SCRATCH_VEC_HANDLE, OFF_SCRATCH_VEC_SLOTS, OFF_SCRATCH_VEC_HANDLE2, OFF_SCRATCH_VEC_SLOTS2, OFF_HOST_CELLS_LEN, OFF_HOST_CELLS_PTR,
-    OFF_LIVE_BYTES, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
-    OFF_STACK_FLOOR, OFF_VEC_TMP,
+    OFF_EXC_CLASS, OFF_EXC_REASON_ATOM, OFF_LIVE_BYTES, OFF_MEMORY_LIMIT, OFF_PEAK_DEPTH, OFF_RET_SLOTS,
+    OFF_STACK_FLOOR, OFF_VEC_TMP, FAULT_USER_RAISE,
 };
 
 fn declare_runtime_helper(module: &mut JITModule, name: &str, params: &[types::Type], rets: &[types::Type]) -> FuncId {
@@ -180,6 +180,11 @@ pub(super) struct RuntimeHelperIds {
     vec_ensure_owned_inplace: Option<FuncId>,
     loop_arena_mark8: Option<FuncId>,
     loop_arena_rewind8: Option<FuncId>,
+    exc_raise: Option<FuncId>,
+    classify_fault: Option<FuncId>,
+    exc_saved_trace: Option<FuncId>,
+    exc_trace: Option<FuncId>,
+    exc_restore_saved: Option<FuncId>,
 }
 
 #[allow(dead_code)]
@@ -328,7 +333,32 @@ impl RuntimeHelperIds {
             vec_ensure_owned_inplace: None,
             loop_arena_mark8: None,
             loop_arena_rewind8: None,
+            exc_raise: None,
+            classify_fault: None,
+            exc_saved_trace: None,
+            exc_trace: None,
+            exc_restore_saved: None,
         }
+    }
+    fn id_exc_raise(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.exc_raise.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_exc_raise", &[ptr_ty, types::I64, types::I64], &[]))
+    }
+    fn id_classify_fault(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.classify_fault.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_classify_fault", &[ptr_ty, types::I8], &[types::I8]))
+    }
+    fn id_exc_saved_trace(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.exc_saved_trace.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_exc_saved_trace", &[ptr_ty], &[types::I64]))
+    }
+    fn id_exc_trace(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.exc_trace.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_exc_trace", &[ptr_ty], &[types::I64]))
+    }
+    fn id_exc_restore_saved(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.exc_restore_saved.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_exc_restore_saved", &[ptr_ty, types::I64, types::I64, types::I64], &[]))
     }
     fn id_safepoint(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -1043,6 +1073,11 @@ pub(super) struct RuntimeHelperRefs<'a> {
     vec_ensure_owned_inplace: Option<FuncRef>,
     loop_arena_mark8: Option<FuncRef>,
     loop_arena_rewind8: Option<FuncRef>,
+    exc_raise: Option<FuncRef>,
+    classify_fault: Option<FuncRef>,
+    exc_saved_trace: Option<FuncRef>,
+    exc_trace: Option<FuncRef>,
+    exc_restore_saved: Option<FuncRef>,
 }
 
 #[allow(dead_code)]
@@ -1191,7 +1226,57 @@ impl<'a> RuntimeHelperRefs<'a> {
             vec_ensure_owned_inplace: None,
             loop_arena_mark8: None,
             loop_arena_rewind8: None,
+            exc_raise: None,
+            classify_fault: None,
+            exc_saved_trace: None,
+            exc_trace: None,
+            exc_restore_saved: None,
         }
+    }
+    #[inline] pub(super) fn call_exc_raise(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.exc_raise { r } else {
+            let id = self.ids.id_exc_raise(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.exc_raise = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_classify_fault(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.classify_fault { r } else {
+            let id = self.ids.id_classify_fault(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.classify_fault = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_exc_saved_trace(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.exc_saved_trace { r } else {
+            let id = self.ids.id_exc_saved_trace(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.exc_saved_trace = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_exc_trace(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.exc_trace { r } else {
+            let id = self.ids.id_exc_trace(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.exc_trace = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn call_exc_restore_saved(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = if let Some(r) = self.exc_restore_saved { r } else {
+            let id = self.ids.id_exc_restore_saved(self.module);
+            let r = self.module.declare_func_in_func(id, builder.func);
+            self.exc_restore_saved = Some(r);
+            r
+        };
+        builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn frem_f32(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
         if let Some(r) = self.frem_f32 { return r; }
@@ -2741,6 +2826,9 @@ fn direct_arguments(func: &Function) -> Result<bool, String> {
 // the arena or reenter another guest tree. Previously visited depths therefore
 // have exactly the same footprint for the lifetime of this invocation.
 pub(super) fn scalar_self_recursion(func: &Function) -> bool {
+    if func.blocks.iter().any(|b| b.fault_target.is_some()) {
+        return false;
+    }
     if !func.kinds.iter().all(|s| matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool)) {
         return false;
     }
@@ -3054,14 +3142,14 @@ fn release_frame(builder: &mut FunctionBuilder, ctx: ClifVal, function: &Functio
 
 pub(crate) fn inline_scalar_leaf(func: &Function) -> bool {
     let [block] = func.blocks.as_slice() else { return false };
-    !func.recoverable && func.captures.is_empty()
+    block.fault_target.is_none() && !func.recoverable && func.captures.is_empty()
         && block.operations.len() <= 20 && matches!(block.exit, Some(Exit::Return(_)))
         && func.kinds.iter().all(|s| matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool))
         && block.operations.iter().all(|op| matches!(op, Op::Const{..} | Op::Binary{..} | Op::Unary{..} | Op::Equal{..}))
 }
 
 pub(crate) fn is_pure_copy_leaf(f: &Function) -> bool {
-    if f.recoverable
+    if f.blocks.iter().any(|b| b.fault_target.is_some()) || f.recoverable
         || !f.captures.is_empty()
         || f.signature.result.is_none()
         || f.blocks.len() > 16
@@ -3106,7 +3194,7 @@ pub(crate) fn is_pure_copy_leaf(f: &Function) -> bool {
 const INLINE_BUDGET: usize = 640;
 
 fn inline_match_leaf(f: &Function) -> bool {
-    if f.recoverable
+    if f.blocks.iter().any(|b| b.fault_target.is_some()) || f.recoverable
         || !f.captures.is_empty()
         || f.signature.result.is_none()
         || f.blocks.len() > 32
@@ -4807,16 +4895,16 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                         let e_val = values[end.0][0];
                         if matches!(leaf.kinds[start.0], ValueShape::I64) {
                             let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, s_val, 0);
-                            super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                            super::ops::trap_if(builder, neg, fault, super::FAULT_BOUNDS);
                         }
                         if matches!(leaf.kinds[end.0], ValueShape::I64) {
                             let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, e_val, 0);
-                            super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                            super::ops::trap_if(builder, neg, fault, super::FAULT_BOUNDS);
                         }
                         let bad_order = builder.ins().icmp(IntCC::UnsignedGreaterThan, s_val, e_val);
                         let bad_end = builder.ins().icmp(IntCC::UnsignedGreaterThan, e_val, src_len);
                         let bad = builder.ins().bor(bad_order, bad_end);
-                        super::ops::trap_if(builder, bad, fault, super::FAULT_INVALID_VALUE);
+                        super::ops::trap_if(builder, bad, fault, super::FAULT_BOUNDS);
                         let sub_len = builder.ins().isub(e_val, s_val);
                         let shift = builder.ins().ishl_imm(s_val, 3);
                         let sub_packed = builder.ins().ushr(packed, shift);
@@ -4840,16 +4928,16 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                     let e_val = values[end.0][0];
                     if matches!(leaf.kinds[start.0], ValueShape::I64) {
                         let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, s_val, 0);
-                        super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                        super::ops::trap_if(builder, neg, fault, super::FAULT_BOUNDS);
                     }
                     if matches!(leaf.kinds[end.0], ValueShape::I64) {
                         let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, e_val, 0);
-                        super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                        super::ops::trap_if(builder, neg, fault, super::FAULT_BOUNDS);
                     }
                     let bad_order = builder.ins().icmp(IntCC::UnsignedGreaterThan, s_val, e_val);
                     let bad_end = builder.ins().icmp(IntCC::UnsignedGreaterThan, e_val, src_len);
                     let bad = builder.ins().bor(bad_order, bad_end);
-                    super::ops::trap_if(builder, bad, fault, super::FAULT_INVALID_VALUE);
+                    super::ops::trap_if(builder, bad, fault, super::FAULT_BOUNDS);
                     let sub_len = builder.ins().isub(e_val, s_val);
                     let sub_ptr = builder.ins().iadd(src_ptr, s_val);
                     ephemeral_slices.insert(*dest, (sub_ptr, sub_len));
@@ -4956,10 +5044,10 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                         if !leaf_guarded.contains_key(dest) {
                             if matches!(leaf.kinds[index.0], ValueShape::I64) {
                                 let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, idx_val, 0);
-                                super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                                super::ops::trap_if(builder, neg, fault, super::FAULT_BOUNDS);
                             }
                             let oob = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, idx_val, byte_len as i64);
-                            super::ops::trap_if(builder, oob, fault, super::FAULT_INVALID_VALUE);
+                            super::ops::trap_if(builder, oob, fault, super::FAULT_BOUNDS);
                         }
                         let shift = builder.ins().ishl_imm(idx_val, 3);
                         let shifted = builder.ins().ushr(packed, shift);
@@ -4972,10 +5060,10 @@ fn emit_inline_leaf(builder: &mut FunctionBuilder, leaf: &Function, args: &[Reg]
                         if !leaf_guarded.contains_key(dest) {
                             if matches!(leaf.kinds[index.0], ValueShape::I64) {
                                 let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, idx_val, 0);
-                                super::ops::trap_if(builder, neg, fault, super::FAULT_INVALID_VALUE);
+                                super::ops::trap_if(builder, neg, fault, super::FAULT_BOUNDS);
                             }
                             let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, sub_len);
-                            super::ops::trap_if(builder, oob, fault, super::FAULT_INVALID_VALUE);
+                            super::ops::trap_if(builder, oob, fault, super::FAULT_BOUNDS);
                         }
                         let shift = builder.ins().ishl_imm(idx_val, 3);
                         let shifted = builder.ins().ushr(packed, shift);
@@ -8909,7 +8997,8 @@ pub(super) fn compile_function(
     for block in &func.blocks {
         for op in &block.operations {
             if let Op::Call { name, .. } | Op::CallUnit { name, .. } = op {
-                if print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some()
+                if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                    || print_builtin_kind(name).is_some() || classify_heap_intrinsic(name).is_some()
                     || super::codecs::operation(name).is_some() || super::host_call::recognizes(name)
                     || bridged_callees.contains(name.as_str()) {
                     continue;
@@ -8934,15 +9023,23 @@ pub(super) fn compile_function(
     let mut helpers = RuntimeHelperRefs::new(module, helper_ids, &mut ctx.func, fuel);
     let mut builder = FunctionBuilder::new(&mut ctx.func, fn_ctx);
 
+    let has_fault_targets = func.blocks.iter().any(|b| b.fault_target.is_some());
+
     // 1. Entry prologue: check and update call depth.
     let prologue = builder.create_block();
     builder.append_block_params_for_function_params(prologue);
+    let prologue_fault_block = builder.create_block();
+    builder.set_cold_block(prologue_fault_block);
+    builder.append_block_param(prologue_fault_block, types::I8);
     let fault_block = builder.create_block();
     builder.set_cold_block(fault_block);
     builder.append_block_param(fault_block, types::I8);
+    let fault_epilogue_block = builder.create_block();
+    builder.set_cold_block(fault_epilogue_block);
+    builder.append_block_param(fault_epilogue_block, types::I8);
 
-    let scratch_vec_info = find_local_scratch_vec(func, vector_plan.as_ref());
-    let extra_vec_infos = find_extra_cached_vecs(func, vector_plan.as_ref(), scratch_vec_info.as_ref().map(|sv| &sv.4));
+    let scratch_vec_info = if has_fault_targets { None } else { find_local_scratch_vec(func, vector_plan.as_ref()) };
+    let extra_vec_infos = if has_fault_targets { Vec::new() } else { find_extra_cached_vecs(func, vector_plan.as_ref(), scratch_vec_info.as_ref().map(|sv| &sv.4)) };
     let mut jit_stats = jit_stats_enabled().then(|| JitLowerStats { scratch_vec: scratch_vec_info.is_some(), ..Default::default() });
 
     // Compute live registers (fixed-point backwards through Phis) to prune dead Phis
@@ -9036,6 +9133,9 @@ pub(super) fn compile_function(
     }
     let mut predecessors = vec![0; func.blocks.len()];
     for body in &func.blocks {
+        if let Some(ft) = body.fault_target {
+            predecessors[ft.0] += 1;
+        }
         match body.exit {
             Some(Exit::Jump(b)) => predecessors[b.0] += 1,
             Some(Exit::Branch { yes, no, .. }) => { predecessors[yes.0] += 1; predecessors[no.0] += 1; }
@@ -9043,9 +9143,13 @@ pub(super) fn compile_function(
         }
     }
     let copies = vector_plan.as_ref().map(|plan| super::phi::copy_edges(func, plan, &resets)).unwrap_or_default();
-    let (dispatch_plans, dispatch_skipped) = super::branches::detect_int_dispatch_tables(
-        func, &predecessors, &block_phis, &copies, &schedule.costs,
-    );
+    let (dispatch_plans, dispatch_skipped) = if has_fault_targets {
+        (HashMap::new(), vec![false; func.blocks.len()])
+    } else {
+        super::branches::detect_int_dispatch_tables(
+            func, &predecessors, &block_phis, &copies, &schedule.costs,
+        )
+    };
     let mut dispatch_param_slots: HashMap<usize, cranelift_codegen::ir::StackSlot> = HashMap::new();
     let mut param_fold_const_slots: HashMap<(usize, usize), (cranelift_codegen::ir::StackSlot, usize)> = HashMap::new();
     for (&root_idx, plan) in &dispatch_plans {
@@ -9118,7 +9222,7 @@ pub(super) fn compile_function(
     let return_abi = ReturnAbi::of(func);
     let guards_depth = !callee_refs.is_empty();
     if guards_depth {
-        guard_stack(&mut builder, &params, trampoline.expect("trampoline for non-leaf"), grow.expect("grow_stack"), return_abi, fault_block);
+        guard_stack(&mut builder, &params, trampoline.expect("trampoline for non-leaf"), grow.expect("grow_stack"), return_abi, prologue_fault_block);
     }
     let direct = direct_arguments(func)?;
     let mut cursor = 0;
@@ -9139,10 +9243,10 @@ pub(super) fn compile_function(
     let keep_frame_live = !recursive_frames && !inline_scalar_leaf(func)
         && !celc_mir::nested::small_aggregate_leaf(func);
     let next_rem = if recursive_frames {
-        enter_scalar_recursion(&mut builder, ctx_ptr, depth_rem, func, fault_block, guards_depth)
+        enter_scalar_recursion(&mut builder, ctx_ptr, depth_rem, func, prologue_fault_block, guards_depth)
     } else {
-        let next = enter_frame(&mut builder, ctx_ptr, depth_rem, fault_block, guards_depth);
-        reserve_frame(&mut builder, ctx_ptr, fault_block, func, keep_frame_live);
+        let next = enter_frame(&mut builder, ctx_ptr, depth_rem, prologue_fault_block, guards_depth);
+        reserve_frame(&mut builder, ctx_ptr, prologue_fault_block, func, keep_frame_live);
         next
     };
     let elided_clones = find_elided_clones(func, functions);
@@ -9235,7 +9339,7 @@ pub(super) fn compile_function(
         let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
         (cur_len, cells_ptr)
     });
-    let heap_rewind_var = can_rewind_heap_cells(func, functions).then(|| {
+    let heap_rewind_var = (!has_fault_targets && can_rewind_heap_cells(func, functions)).then(|| {
         let v = Variable::from_u32(6);
         let v_cons = Variable::from_u32(7);
         builder.declare_var(v, types::I64);
@@ -9246,7 +9350,7 @@ pub(super) fn compile_function(
         builder.def_var(v_cons, saved_cons);
         (v, v_cons)
     });
-    let binary_rewind_var = can_rewind_binaries(func, functions, bridged_callees, &binary_slice_plan).then(|| {
+    let binary_rewind_var = (!has_fault_targets && can_rewind_binaries(func, functions, bridged_callees, &binary_slice_plan)).then(|| {
         let v_bin = Variable::from_u32(next_inline_var);
         next_inline_var += 1;
         let v_vm = Variable::from_u32(next_inline_var);
@@ -9266,7 +9370,7 @@ pub(super) fn compile_function(
         builder.def_var(v_heap, saved_heap);
         (v_bin, v_vm, v_heap)
     });
-    let text_rewind_var = can_rewind_texts(func, functions, bridged_callees).then(|| {
+    let text_rewind_var = (!has_fault_targets && can_rewind_texts(func, functions, bridged_callees)).then(|| {
         let v_text = Variable::from_u32(next_inline_var);
         next_inline_var += 1;
         builder.declare_var(v_text, types::I64);
@@ -9397,9 +9501,22 @@ pub(super) fn compile_function(
     }
     builder.ins().jump(mir_blocks[0], &[]);
 
-    // Shared fault epilogue (depth is passed by register, so no restore store needed).
+    // Prologue fault block (frame_bytes not yet reserved into OFF_LIVE_BYTES).
+    builder.switch_to_block(prologue_fault_block);
+    let p_fault_code = builder.block_params(prologue_fault_block)[0];
+    builder.ins().jump(fault_epilogue_block, &[p_fault_code]);
+
+    // Post-prologue fault block (release frame_bytes before returning fault code to caller).
     builder.switch_to_block(fault_block);
-    let fault_code = builder.block_params(fault_block)[0];
+    let b_fault_code = builder.block_params(fault_block)[0];
+    if keep_frame_live {
+        release_frame(&mut builder, ctx_ptr, func);
+    }
+    builder.ins().jump(fault_epilogue_block, &[b_fault_code]);
+
+    // Shared fault epilogue (depth is passed by register, so no restore store needed).
+    builder.switch_to_block(fault_epilogue_block);
+    let fault_code = builder.block_params(fault_epilogue_block)[0];
     fuel.write_abi(&mut builder, ctx_ptr);
     let fault_u32 = builder.ins().uextend(types::I32, fault_code);
     builder.ins().store(MemFlags::trusted(), fault_u32, ctx_ptr, OFF_FAULT);
@@ -9487,7 +9604,9 @@ pub(super) fn compile_function(
     };
 
     let mut inline_budget = INLINE_BUDGET;
-    let recursive_base = celc_mir::nested::unsigned_identity_base(func)
+    let recursive_base = (!has_fault_targets)
+        .then(|| celc_mir::nested::unsigned_identity_base(func))
+        .flatten()
         .and_then(|(arm, limit)| (!needs_safepoint[arm.0]).then_some(limit));
     let mut safe_midpoint_ops = super::branches::checked_midpoint_ops(func, &predecessors);
     safe_midpoint_ops.extend(super::branches::checked_induction_ops(func, &predecessors));
@@ -9496,7 +9615,7 @@ pub(super) fn compile_function(
     if let Some(gs) = guarded_safe_ops {
         safe_midpoint_ops.extend(gs.iter().copied());
     }
-    let reverse_cons_loop = if !func_uses_host_carrier {
+    let reverse_cons_loop = if !has_fault_targets && !func_uses_host_carrier {
         local_scratch_vec.as_ref().and_then(|sv| {
             find_reverse_cons_loop(func, &block_phis, &predecessors, &costs, &sv.8)
         })
@@ -11683,6 +11802,9 @@ pub(super) fn compile_function(
     }
     let mut all_preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
     for (bi, blk) in func.blocks.iter().enumerate() {
+        if let Some(ft) = blk.fault_target {
+            all_preds[ft.0].push(bi);
+        }
         match blk.exit {
             Some(Exit::Jump(tgt)) => all_preds[tgt.0].push(bi),
             Some(Exit::Branch { yes, no, .. }) => {
@@ -11693,6 +11815,9 @@ pub(super) fn compile_function(
         }
     }
     for (&t, &max_rpo) in &max_back_rpo {
+        if has_fault_targets {
+            break;
+        }
         let t_pos = rpo_pos[t];
         // Compute exact natural loop blocks for header `t` (backward BFS from back-edges stopping at `t`)
         // so shared post-loop exit blocks that happen to sit between t_pos and max_rpo in RPO
@@ -12113,7 +12238,7 @@ pub(super) fn compile_function(
             }
         }
         for h in 0..func.blocks.len() {
-            if !has_back_edge[h] || fwd_preds[h].len() != 1 {
+            if has_fault_targets || !has_back_edge[h] || fwd_preds[h].len() != 1 {
                 continue;
             }
             let pre = fwd_preds[h][0];
@@ -13187,7 +13312,7 @@ pub(super) fn compile_function(
                 table.emit(&mut builder, ctx_ptr, regs[func.parameters[0].0][0], depth_rem, fuel);
             }
         }
-        if mod_ptr_ty == types::I64 {
+        if !has_fault_targets && mod_ptr_ty == types::I64 {
             if let Some(scan) = super::reverse_scan::Scan::recognize(func, b_idx, &costs, &predecessors) {
                 scan.emit(&mut builder, ctx_ptr, &mut regs, fuel);
             }
@@ -13195,6 +13320,13 @@ pub(super) fn compile_function(
         if costs[b_idx] != 0 && !split_loops.contains_key(&b_idx) {
             charge_block(&mut builder, ctx_ptr, costs[b_idx], helpers.safepoint, fault_block);
         }
+        let local_fb = mir_block.fault_target.map(|_| {
+            let fb = builder.create_block();
+            builder.set_cold_block(fb);
+            builder.append_block_param(fb, types::I8);
+            fb
+        });
+        let op_fault_block = local_fb.unwrap_or(fault_block);
         struct PendingBinary {
             reg: Reg,
             base: Option<ClifVal>,
@@ -13224,14 +13356,14 @@ pub(super) fn compile_function(
                 (None, 0) => {
                     let call = helpers.call_binary_new(builder, &[ctx_ptr]);
                     let h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(builder, ctx_ptr, op_fault_block);
                     h
                 }
                 (None, _) => {
                     let (packed, len_and_bad) = pack_pending_bytes(builder, &pb.bytes);
                     let call = helpers.call_binary_from_u64(builder, &[ctx_ptr, packed, len_and_bad]);
                     let h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(builder, ctx_ptr, op_fault_block);
                     h
                 }
                 (Some(h), k) => {
@@ -13278,7 +13410,7 @@ pub(super) fn compile_function(
                     builder.switch_to_block(slow_blk);
                     let call = helpers.call_binary_push_u64(builder, &[ctx_ptr, h, packed, len_and_bad]);
                     let slow_h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(builder, ctx_ptr, op_fault_block);
                     builder.ins().jump(done_blk, &[slow_h]);
 
                     builder.switch_to_block(done_blk);
@@ -13404,7 +13536,7 @@ pub(super) fn compile_function(
             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &d_bytes);
             let call = helpers.call_binary_from_u64(&mut builder, &[ctx_ptr, packed, len_and_bad]);
             let h = builder.inst_results(call)[0];
-            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+            super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
             regs[d_reg.0] = vec![h];
         }
                     }
@@ -13427,7 +13559,7 @@ pub(super) fn compile_function(
                             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &d_bytes);
                             let call = helpers.call_binary_from_u64(&mut builder, &[ctx_ptr, packed, len_and_bad]);
                             let h = builder.inst_results(call)[0];
-                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                             regs[r.0] = vec![h];
                         }
                     }
@@ -13616,7 +13748,7 @@ pub(super) fn compile_function(
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
                     let call = helpers.call_vec_push_tmp_len(&mut builder, &[ctx_ptr, h]);
                     let slow_len = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                     let hdrs1 = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
                     let hdr1 = builder.ins().iadd(hdrs1, hdr_off0);
                     let new_ptr = builder.ins().load(ptr_ty, MemFlags::trusted(), hdr1, 0);
@@ -13641,7 +13773,7 @@ pub(super) fn compile_function(
                     if !loaded_elem.contains_key(&(*source, *index)) && !guarded_indices.contains_key(dest) && !guarded_safe_ops.is_some_and(|gs| gs.contains(dest)) {
                         let len = builder.use_var(*sv_len);
                         let oob = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, len);
-                        super::ops::trap_if(&mut builder, oob, fault_block, super::FAULT_INVALID_VALUE);
+                        super::ops::trap_if(&mut builder, oob, op_fault_block, super::FAULT_BOUNDS);
                     }
                     let data_ptr = builder.use_var(*sv_ptr);
                     let byte_stride = (n_slots as i64) * 8;
@@ -13699,7 +13831,7 @@ pub(super) fn compile_function(
                     store_slots(&mut builder, ctx_ptr, OFF_VEC_TMP, &regs[value.0], &layout.slots);
                     let call = helpers.call_vec_push_tmp_len(&mut builder, &[ctx_ptr, handle]);
                     let slow_len = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                     builder.ins().jump(done_blk, &[slow_len]);
                     builder.switch_to_block(done_blk);
                     appended_len = Some((*dest, builder.block_params(done_blk)[0]));
@@ -13751,13 +13883,13 @@ pub(super) fn compile_function(
                                 &[ctx_ptr, r_packed, r_len_bad],
                             );
                             let r_handle = builder.inst_results(r_call)[0];
-                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                             let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &pb.bytes);
                             let call = helpers.call_binary_from_u64_concat(&mut builder,
                                 &[ctx_ptr, packed, len_and_bad, r_handle],
                             );
                             let new_handle = builder.inst_results(call)[0];
-                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                             regs[dest.0] = vec![new_handle];
                         }
                     } else {
@@ -13767,7 +13899,7 @@ pub(super) fn compile_function(
                             &[ctx_ptr, packed, len_and_bad, regs[right.0][0]],
                         );
                         let new_handle = builder.inst_results(call)[0];
-                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                         regs[dest.0] = vec![new_handle];
                     }
                 }
@@ -13776,7 +13908,7 @@ pub(super) fn compile_function(
                     let old = regs[resets[dest].0][0];
                     let yes = builder.ins().iconst(types::I8, 1);
                     helpers.call_vec_clear(&mut builder, &[ctx_ptr, old, yes, yes]);
-                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                     regs[dest.0] = vec![old];
                 }
                 Op::VecNew { dest, capacity } if local_scratch_vec.as_ref().is_some_and(|sv| sv.0 == b_idx && sv.1 == op_idx) => {
@@ -13807,7 +13939,7 @@ pub(super) fn compile_function(
                         &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
                     );
                     let new_h = builder.inst_results(call)[0];
-                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                     builder.ins().jump(done_blk, &[new_h]);
                     builder.switch_to_block(done_blk);
                     let h = builder.block_params(done_blk)[0];
@@ -13858,7 +13990,7 @@ pub(super) fn compile_function(
                             &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
                         );
                         let new_h = builder.inst_results(call)[0];
-                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                         builder.ins().jump(done_blk, &[new_h]);
                         builder.switch_to_block(done_blk);
                         builder.block_params(done_blk)[0]
@@ -13873,7 +14005,7 @@ pub(super) fn compile_function(
                             &[ctx_ptr, slots_val, max_val, regs[capacity.0][0], s_flag, shape_val],
                         );
                         let new_h = builder.inst_results(call)[0];
-                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                         new_h
                     };
                     let hdrs = builder.ins().load(ptr_ty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
@@ -14032,7 +14164,7 @@ pub(super) fn compile_function(
                                 helpers.call_atomic_u64(&mut builder, &[ctx_ptr, op_c, id, arg_val])
                             };
                             let status = builder.inst_results(call)[0];
-                            builder.ins().brif(status, fault_block, &[status], slow_ok_blk, &[]);
+                            builder.ins().brif(status, op_fault_block, &[status], slow_ok_blk, &[]);
 
                             builder.switch_to_block(slow_ok_blk);
                             let raw_tag = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
@@ -14217,7 +14349,7 @@ pub(super) fn compile_function(
                                 let cf_err = fuel.get(&mut builder);
                                 let nf_err = builder.ins().iadd_imm(cf_err, -2);
                                 fuel.set(&mut builder, nf_err);
-                                builder.ins().jump(fault_block, &[f_st]);
+                                builder.ins().jump(op_fault_block, &[f_st]);
 
                                 builder.switch_to_block(slow_ok_blk);
                                 let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
@@ -14402,7 +14534,7 @@ pub(super) fn compile_function(
                             let cf_err = fuel.get(&mut builder);
                             let nf_err = builder.ins().iadd_imm(cf_err, -2);
                             fuel.set(&mut builder, nf_err);
-                            builder.ins().jump(fault_block, &[f_st]);
+                            builder.ins().jump(op_fault_block, &[f_st]);
 
                             builder.switch_to_block(slow_ok_blk);
                             let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
@@ -14584,7 +14716,7 @@ pub(super) fn compile_function(
                             let cf_err = fuel.get(&mut builder);
                             let nf_err = builder.ins().iadd_imm(cf_err, -2);
                             fuel.set(&mut builder, nf_err);
-                            builder.ins().jump(fault_block, &[f_st]);
+                            builder.ins().jump(op_fault_block, &[f_st]);
 
                             builder.switch_to_block(slow_ok_blk);
                             let ret_base = slot_base(&mut builder, ctx_ptr, OFF_RET_SLOTS);
@@ -14901,7 +15033,7 @@ pub(super) fn compile_function(
                         fuel.set(&mut builder, next_f);
                         let status = builder.inst_results(call)[0];
                         let next = builder.create_block();
-                        builder.ins().brif(status, fault_block, &[status], next, &[]);
+                        builder.ins().brif(status, op_fault_block, &[status], next, &[]);
                         builder.switch_to_block(next);
                         if let Some(dest) = dest {
                             if let Some(&(bin_r, _)) = fused_get_map.get(&dest.0) {
@@ -15013,7 +15145,7 @@ pub(super) fn compile_function(
                                     let call = helpers.call_host_call(&mut builder, &[ctx_ptr, id_v]);
                                     let status = builder.inst_results(call)[0];
                                     let slow_ok = builder.create_block();
-                                    builder.ins().brif(status, fault_block, &[status], slow_ok, &[]);
+                                    builder.ins().brif(status, op_fault_block, &[status], slow_ok, &[]);
                                     builder.switch_to_block(slow_ok);
                                     let slow_raw = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
                                     builder.ins().jump(merge_blk, &[slow_raw]);
@@ -15039,7 +15171,7 @@ pub(super) fn compile_function(
                     let call = helpers.call_host_call(&mut builder, &[ctx_ptr, id]);
                     let status = builder.inst_results(call)[0];
                     let next = builder.create_block();
-                    builder.ins().brif(status, fault_block, &[status], next, &[]);
+                    builder.ins().brif(status, op_fault_block, &[status], next, &[]);
                     builder.switch_to_block(next);
                     if let Some(dest) = dest {
                         let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported host result")?;
@@ -15066,7 +15198,7 @@ pub(super) fn compile_function(
                     let call = helpers.call_host_call(&mut builder, &[ctx_ptr, id]);
                     let status = builder.inst_results(call)[0];
                     let next = builder.create_block();
-                    builder.ins().brif(status, fault_block, &[status], next, &[]);
+                    builder.ins().brif(status, op_fault_block, &[status], next, &[]);
                     builder.switch_to_block(next);
                     if let Some(dest) = dest {
                         let layout = ShapeLayout::of(&func.kinds[dest.0]).ok_or("unsupported bridge result")?;
@@ -15078,6 +15210,30 @@ pub(super) fn compile_function(
                 }
                 Op::Call { dest, name, args } => {
                     block_bin_hdrs.clear();
+                    if name == celc_mir::nested::EXC_CLASS_INTRINSIC {
+                        let v = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_EXC_CLASS);
+                        regs[dest.0] = vec![v];
+                        continue;
+                    }
+                    if name == celc_mir::nested::EXC_REASON_INTRINSIC {
+                        let v = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_EXC_REASON_ATOM);
+                        regs[dest.0] = vec![v];
+                        continue;
+                    }
+                    if name == celc_mir::nested::EXC_SAVED_TRACE_INTRINSIC {
+                        let call = helpers.call_exc_saved_trace(&mut builder, &[ctx_ptr]);
+                        let h = builder.inst_results(call)[0];
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
+                        regs[dest.0] = vec![h];
+                        continue;
+                    }
+                    if name == celc_mir::nested::EXC_TRACE_INTRINSIC {
+                        let call = helpers.call_exc_trace(&mut builder, &[ctx_ptr]);
+                        let h = builder.inst_results(call)[0];
+                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
+                        regs[dest.0] = vec![h];
+                        continue;
+                    }
                     if let Some(limit) = recursive_base.filter(|_| name == &func.name) {
                         let arg = regs[args[0].0][0];
                         let stop = builder.ins().icmp_imm(IntCC::UnsignedLessThan, arg, limit as i64);
@@ -15088,18 +15244,18 @@ pub(super) fn compile_function(
                         builder.ins().brif(stop, base, &[], recurse, &[]);
                         builder.switch_to_block(base);
                         if recursive_frames {
-                            enter_scalar_recursion(&mut builder, ctx_ptr, next_rem, func, fault_block, false);
+                            enter_scalar_recursion(&mut builder, ctx_ptr, next_rem, func, op_fault_block, false);
                         } else {
-                            enter_frame(&mut builder, ctx_ptr, next_rem, fault_block, false);
-                            reserve_frame(&mut builder, ctx_ptr, fault_block, func, false);
+                            enter_frame(&mut builder, ctx_ptr, next_rem, op_fault_block, false);
+                            reserve_frame(&mut builder, ctx_ptr, op_fault_block, func, false);
                         }
-                        charge_block(&mut builder, ctx_ptr, costs[0], helpers.safepoint, fault_block);
+                        charge_block(&mut builder, ctx_ptr, costs[0], helpers.safepoint, op_fault_block);
                         builder.ins().jump(done, &[arg]);
                         builder.switch_to_block(recurse);
                         let call = fuel.guest_call(&mut builder, callee_refs[name], &[ctx_ptr, next_rem, arg]);
                         let status = builder.inst_results(call)[0];
                         let value = builder.inst_results(call)[1];
-                        builder.ins().brif(status, fault_block, &[status], done, &[value]);
+                        builder.ins().brif(status, op_fault_block, &[status], done, &[value]);
                         builder.switch_to_block(done);
                         regs[dest.0] = vec![builder.block_params(done)[0]];
                         continue;
@@ -15144,7 +15300,7 @@ pub(super) fn compile_function(
                                         builder.switch_to_block(fault_tramp);
                                         let raw_f = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                         let f8 = builder.ins().ireduce(types::I8, raw_f);
-                                        builder.ins().jump(fault_block, &[f8]);
+                                        builder.ins().jump(op_fault_block, &[f8]);
                                         builder.switch_to_block(ok_blk);
                                         let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                         let z0 = builder.ins().iconst(types::I64, 0); res_vals.push(unpack_slot_from_i64(&mut builder, z0, dest_layout.slots[0]));
@@ -15166,7 +15322,7 @@ pub(super) fn compile_function(
                                             &mut builder,
                                             &mut helpers,
                                             ctx_ptr,
-                                            fault_block,
+                                            op_fault_block,
                                             op_id,
                                             shape_id,
                                             regs[args[0].0][0],
@@ -15378,7 +15534,7 @@ pub(super) fn compile_function(
                                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                                     let slow_ok = builder.create_block();
                                     builder.set_cold_block(slow_ok);
-                                    builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                    builder.ins().brif(failed, op_fault_block, &[st], slow_ok, &[]);
                                     builder.switch_to_block(slow_ok);
                                     let mut slow_vals = Vec::with_capacity(n_slots);
                                     for (i, &ty) in dest_layout.slots.iter().enumerate() {
@@ -15478,7 +15634,7 @@ pub(super) fn compile_function(
                                             let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                                             let slow_ok = builder.create_block();
                                             builder.set_cold_block(slow_ok);
-                                            builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                            builder.ins().brif(failed, op_fault_block, &[st], slow_ok, &[]);
                                             builder.switch_to_block(slow_ok);
                                             let mut slow_vals = Vec::with_capacity(dest_layout.slots.len());
                                             for (i, &ty) in dest_layout.slots.iter().enumerate() {
@@ -15524,7 +15680,7 @@ pub(super) fn compile_function(
                                             let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                             let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
                                             let fcode = builder.ins().ireduce(types::I8, fault);
-                                            builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_handle]);
+                                            builder.ins().brif(has_fault, op_fault_block, &[fcode], done_blk, &[slow_handle]);
                                             builder.switch_to_block(done_blk);
                                             builder.block_params(done_blk)[0]
                                         } else {
@@ -15558,7 +15714,7 @@ pub(super) fn compile_function(
                                             let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                             let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
                                             let fcode = builder.ins().ireduce(types::I8, fault);
-                                            builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_handle]);
+                                            builder.ins().brif(has_fault, op_fault_block, &[fcode], done_blk, &[slow_handle]);
                                             builder.switch_to_block(done_blk);
                                             builder.block_params(done_blk)[0]
                                         };
@@ -15582,7 +15738,7 @@ pub(super) fn compile_function(
                             inline_budget -= cost;
                             let is_ephemeral_packed = ephemeral_packed_regs.contains(dest);
                             let alloc_free = leaf_is_alloc_free(leaf, functions) || is_ephemeral_packed;
-                            admit_inline_frame(&mut builder, ctx_ptr, next_rem, fault_block, leaf,
+                            admit_inline_frame(&mut builder, ctx_ptr, next_rem, op_fault_block, leaf,
                                 previous_leaf, alloc_free.then_some(cached_inline_frame).flatten());
                             let bytes = super::logical_frame_bytes(leaf);
                             if alloc_free {
@@ -15593,7 +15749,7 @@ pub(super) fn compile_function(
                                 &mut builder, leaf, args, &regs, &const_ints,
                                 &u64_ranges, &entry_bin_hdrs, &ephemeral_packed_bins, functions,
                                 next_rem, &mut next_inline_var, is_ephemeral_packed.then_some(&mut packed_slot),
-                                ctx_ptr, fault_block, &mut helpers, host_calls, const_texts, const_bytes, clone_shapes,
+                                ctx_ptr, op_fault_block, &mut helpers, host_calls, const_texts, const_bytes, clone_shapes,
                             )?;
                             if let Some(packed_info) = packed_slot {
                                 ephemeral_packed_bins.insert(*dest, packed_info);
@@ -15663,7 +15819,7 @@ pub(super) fn compile_function(
                                     let fault = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                     let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
                                     let fcode = builder.ins().ireduce(types::I8, fault);
-                                    builder.ins().brif(has_fault, fault_block, &[fcode], done_blk, &[slow_h]);
+                                    builder.ins().brif(has_fault, op_fault_block, &[fcode], done_blk, &[slow_h]);
                                     builder.switch_to_block(done_blk);
                                     builder.block_params(done_blk)[0]
                                 } else {
@@ -15676,7 +15832,7 @@ pub(super) fn compile_function(
                                     let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
                                     let cont = builder.create_block();
                                     let fcode = builder.ins().ireduce(types::I8, fault);
-                                    builder.ins().brif(has_fault, fault_block, &[fcode], cont, &[]);
+                                    builder.ins().brif(has_fault, op_fault_block, &[fcode], cont, &[]);
                                     builder.switch_to_block(cont);
                                     h
                                 };
@@ -15761,7 +15917,7 @@ pub(super) fn compile_function(
                                     );
                                     let tag = builder.inst_results(call)[0];
                                     if clone_id != u32::MAX {
-                                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                                        super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                                     }
                                     let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                     res_vals.push(tag);
@@ -15796,7 +15952,7 @@ pub(super) fn compile_function(
                                     builder.switch_to_block(fault_tramp);
                                     let raw_f = builder.ins().load(types::I32, MemFlags::trusted(), ctx_ptr, OFF_FAULT);
                                     let f8 = builder.ins().ireduce(types::I8, raw_f);
-                                    builder.ins().jump(fault_block, &[f8]);
+                                    builder.ins().jump(op_fault_block, &[f8]);
                                     builder.switch_to_block(ok_blk);
                                     let mut res_vals = Vec::with_capacity(dest_layout.slots.len());
                                     let z0 = builder.ins().iconst(types::I64, 0); res_vals.push(unpack_slot_from_i64(&mut builder, z0, dest_layout.slots[0]));
@@ -15813,7 +15969,7 @@ pub(super) fn compile_function(
                                         &mut builder,
                                         &mut helpers,
                                         ctx_ptr,
-                                        fault_block,
+                                        op_fault_block,
                                         op_id,
                                         shape_id,
                                         regs[args[0].0][0],
@@ -15895,7 +16051,7 @@ pub(super) fn compile_function(
                                         let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                                         let slow_ok = builder.create_block();
                                         builder.set_cold_block(slow_ok);
-                                        builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                                        builder.ins().brif(failed, op_fault_block, &[st], slow_ok, &[]);
                                         builder.switch_to_block(slow_ok);
                                         let mut slow_vals = Vec::with_capacity(dest_layout.slots.len());
                                         for (i, &ty) in dest_layout.slots.iter().enumerate() {
@@ -15957,7 +16113,7 @@ pub(super) fn compile_function(
                                 helpers.call_binary_pack_u64(&mut builder, &[ctx_ptr, word, little])
                             };
                             let handle = builder.inst_results(call)[0];
-                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                             regs[dest.0] = vec![handle];
                             continue;
                         }
@@ -15967,7 +16123,7 @@ pub(super) fn compile_function(
                             if let Some(&bin_r) = fused_unpack_map.get(&dest.0) {
                                 if let Some(&actual_len) = fused_get_actual_len.get(&bin_r) {
                                     let not_8 = builder.ins().icmp_imm(IntCC::NotEqual, actual_len, 8);
-                                    super::ops::trap_if(&mut builder, not_8, fault_block, super::FAULT_INVALID_VALUE);
+                                    super::ops::trap_if(&mut builder, not_8, op_fault_block, super::FAULT_INVALID_VALUE);
                                     let val = *fused_get_unpacked_val
                                         .get(&bin_r)
                                         .unwrap_or(&regs[args[0].0][0]);
@@ -15978,7 +16134,7 @@ pub(super) fn compile_function(
                             if let Some(&group_idx) = fused_walk.unpack_map.get(&dest.0) {
                                 let actual_len = builder.use_var(walk_len_vars[group_idx]);
                                 let not_8 = builder.ins().icmp_imm(IntCC::NotEqual, actual_len, 8);
-                                super::ops::trap_if(&mut builder, not_8, fault_block, super::FAULT_INVALID_VALUE);
+                                super::ops::trap_if(&mut builder, not_8, op_fault_block, super::FAULT_INVALID_VALUE);
                                 let val = regs[args[0].0][0];
                                 regs[dest.0] = vec![val];
                                 continue;
@@ -16022,7 +16178,7 @@ pub(super) fn compile_function(
                             let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                             let slow_ok = builder.create_block();
                             builder.set_cold_block(slow_ok);
-                            builder.ins().brif(failed, fault_block, &[st], slow_ok, &[]);
+                            builder.ins().brif(failed, op_fault_block, &[st], slow_ok, &[]);
                             builder.switch_to_block(slow_ok);
                             let slow_val = load_slot(&mut builder, ctx_ptr, OFF_RET_SLOTS, 0);
                             builder.ins().jump(done_blk, &[slow_val]);
@@ -16065,7 +16221,7 @@ pub(super) fn compile_function(
                     let st = call_fault(&mut builder, res[0]);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let cont = builder.create_block();
-                    builder.ins().brif(failed, fault_block, &[st], cont, &[]);
+                    builder.ins().brif(failed, op_fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                     let dest_layout = ShapeLayout::of(&func.kinds[dest.0])
                         .ok_or("unsupported call dest shape")?;
@@ -16085,6 +16241,34 @@ pub(super) fn compile_function(
                 }
                 Op::CallUnit { name, args } => {
                     block_bin_hdrs.clear();
+                    if name == celc_mir::nested::EXC_RAISE_INTRINSIC {
+                        let cls = regs[args[0].0][0];
+                        let rsn = regs[args[1].0][0];
+                        helpers.call_exc_raise(&mut builder, &[ctx_ptr, cls, rsn]);
+                        let code = builder.ins().iconst(types::I8, i64::from(FAULT_USER_RAISE));
+                        let dead = builder.create_block();
+                        builder.ins().jump(op_fault_block, &[code]);
+                        builder.switch_to_block(dead);
+                        continue;
+                    }
+                    if name == celc_mir::nested::EXC_RETHROW_INTRINSIC {
+                        let code = builder.ins().iconst(types::I8, i64::from(FAULT_USER_RAISE));
+                        let dead = builder.create_block();
+                        builder.ins().jump(op_fault_block, &[code]);
+                        builder.switch_to_block(dead);
+                        continue;
+                    }
+                    if name == celc_mir::nested::EXC_RETHROW_SAVED_INTRINSIC {
+                        let cls = regs[args[0].0][0];
+                        let rsn = regs[args[1].0][0];
+                        let tr_h = regs[args[2].0][0];
+                        helpers.call_exc_restore_saved(&mut builder, &[ctx_ptr, cls, rsn, tr_h]);
+                        let code = builder.ins().iconst(types::I8, i64::from(FAULT_USER_RAISE));
+                        let dead = builder.create_block();
+                        builder.ins().jump(op_fault_block, &[code]);
+                        builder.switch_to_block(dead);
+                        continue;
+                    }
                     if let Some(pkind) = print_builtin_kind(name) {
                         let arg_reg = args[0];
                         let arg_layout = ShapeLayout::of(&func.kinds[arg_reg.0])
@@ -16096,7 +16280,7 @@ pub(super) fn compile_function(
                         let has_fault = builder.ins().icmp_imm(IntCC::NotEqual, fault, 0);
                         let cont = builder.create_block();
                         let fcode = builder.ins().ireduce(types::I8, fault);
-                        builder.ins().brif(has_fault, fault_block, &[fcode], cont, &[]);
+                        builder.ins().brif(has_fault, op_fault_block, &[fcode], cont, &[]);
                         builder.switch_to_block(cont);
                         continue;
                     }
@@ -16120,7 +16304,7 @@ pub(super) fn compile_function(
                     let st = call_fault(&mut builder, control);
                     let failed = builder.ins().icmp_imm(IntCC::NotEqual, st, 0);
                     let cont = builder.create_block();
-                    builder.ins().brif(failed, fault_block, &[st], cont, &[]);
+                    builder.ins().brif(failed, op_fault_block, &[st], cont, &[]);
                     builder.switch_to_block(cont);
                 }
                 Op::Clone { dest, source } if elided_clones.contains(dest) || fused_unpack_clones.contains(&dest.0) || fused_walk.clones.contains(&dest.0) => {
@@ -16176,16 +16360,16 @@ pub(super) fn compile_function(
                             let e_val = regs[end.0][0];
                             if matches!(func.kinds[start.0], ValueShape::I64) {
                                 let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, s_val, 0);
-                                super::ops::trap_if(&mut builder, neg, fault_block, super::FAULT_INVALID_VALUE);
+                                super::ops::trap_if(&mut builder, neg, op_fault_block, super::FAULT_BOUNDS);
                             }
                             if matches!(func.kinds[end.0], ValueShape::I64) {
                                 let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, e_val, 0);
-                                super::ops::trap_if(&mut builder, neg, fault_block, super::FAULT_INVALID_VALUE);
+                                super::ops::trap_if(&mut builder, neg, op_fault_block, super::FAULT_BOUNDS);
                             }
                             let bad_order = builder.ins().icmp(IntCC::UnsignedGreaterThan, s_val, e_val);
                             let bad_end = builder.ins().icmp(IntCC::UnsignedGreaterThan, e_val, src_len);
                             let bad = builder.ins().bor(bad_order, bad_end);
-                            super::ops::trap_if(&mut builder, bad, fault_block, super::FAULT_INVALID_VALUE);
+                            super::ops::trap_if(&mut builder, bad, op_fault_block, super::FAULT_BOUNDS);
                             let sub_len = builder.ins().isub(e_val, s_val);
                             let sub_ptr = builder.ins().iadd(src_ptr, s_val);
                             ephemeral_bin_slices.insert(*dest, (sub_ptr, sub_len));
@@ -16278,7 +16462,7 @@ pub(super) fn compile_function(
                                 let len = builder.ins().iconst(types::I8, s.len() as i64);
                                 let call = helpers.call_text_append_word(&mut builder, &[ctx_ptr, left_val, word, len]);
                                 let slow_res = builder.inst_results(call)[0];
-                                super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                                super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                                 builder.ins().jump(join_blk, &[slow_res]);
 
                                 builder.switch_to_block(join_blk);
@@ -16407,7 +16591,7 @@ pub(super) fn compile_function(
                             let bad1 = builder.ins().icmp(IntCC::UnsignedGreaterThan, st, en);
                             let bad2 = builder.ins().icmp(IntCC::UnsignedGreaterThan, en, blen);
                             let bad = builder.ins().bor(bad1, bad2);
-                            super::ops::trap_if(&mut builder, bad, fault_block, super::FAULT_INVALID_VALUE);
+                            super::ops::trap_if(&mut builder, bad, op_fault_block, super::FAULT_BOUNDS);
                             let diff = builder.ins().isub(en, st);
                             regs[dest.0] = vec![diff];
                             continue;
@@ -16446,7 +16630,7 @@ pub(super) fn compile_function(
                                 }
                             };
                             let h = builder.inst_results(call)[0];
-                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+                            super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
                             regs[dest.0] = vec![h];
                             block_bin_hdrs.clear();
                             continue;
@@ -16459,7 +16643,7 @@ pub(super) fn compile_function(
                         &mut regs,
                         &const_ints,
                         ctx_ptr,
-                        fault_block,
+                        op_fault_block,
                         &mut helpers,
                         moved,
                         const_texts,
@@ -16539,7 +16723,8 @@ pub(super) fn compile_function(
                 }
             }
         }
-        let mut emit_phi_args = |builder: &mut FunctionBuilder,
+        let emit_phi_args = |builder: &mut FunctionBuilder,
+                             helpers: &mut RuntimeHelperRefs<'_>,
                              target: usize,
                              regs: &[Vec<ClifVal>],
                              clone_shapes: &mut Vec<ValueShape>|
@@ -16559,7 +16744,7 @@ pub(super) fn compile_function(
                         &regs[src.0],
                         ctx_ptr,
                         fault_block,
-                        &mut helpers,
+                        helpers,
                         clone_shapes,
                     )?;
                     out.extend_from_slice(&cloned);
@@ -16570,12 +16755,13 @@ pub(super) fn compile_function(
             Ok(out)
         };
 
+        'emit_exit: {
         match &mir_block.exit {
             Some(Exit::Jump(target)) => {
-                if !copies.contains_key(&(b_idx, target.0)) {
+                if !has_fault_targets && !copies.contains_key(&(b_idx, target.0)) {
                     if let Some(rcl) = reverse_cons_loop.as_ref().filter(|r| r.pre_block == b_idx && r.hdr_block == target.0) {
                         let (_, _, _, _, _, sv_ptr_var, sv_len_var, _, _) = local_scratch_vec.as_ref().unwrap();
-                        let orig_args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
+                        let orig_args = emit_phi_args(&mut builder, &mut helpers, target.0, &regs, clone_shapes)?;
                         let mut i_off = None;
                         let mut list_off = None;
                         let mut off = 0usize;
@@ -16706,16 +16892,16 @@ pub(super) fn compile_function(
                             final_args[i_off] = builder.ins().iconst(types::I64, 0);
                             final_args[list_off..(list_len + list_off)].copy_from_slice(&dp[1..(list_len + 1)]);
                             builder.ins().jump(mir_blocks[target.0], &final_args);
-                            continue;
+                            break 'emit_exit;
                         }
                     }
                     if let Some(threaded) = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, target.0, &const_ints, None) {
                         threaded_targets[threaded] = true;
                             builder.ins().jump(mir_blocks[threaded], &[]);
-                        continue;
+                        break 'emit_exit;
                     }
                 }
-                let mut args = emit_phi_args(&mut builder, target.0, &regs, clone_shapes)?;
+                let mut args = emit_phi_args(&mut builder, &mut helpers, target.0, &regs, clone_shapes)?;
                 if let Some(marks) = loop_arena_preheaders.get(&b_idx) {
                     for &ss in marks {
                         let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
@@ -16760,21 +16946,21 @@ pub(super) fn compile_function(
                     &mut helpers,
                     mod_ptr_ty,
                 );
-                continue;
+                break 'emit_exit;
             }
             Some(Exit::Branch { condition, yes, no }) => {
                 if let Some(c) = const_ints[condition.0] {
                     let chosen = if c != 0 { *yes } else { *no };
-                    if !copies.contains_key(&(b_idx, chosen.0)) {
+                    if !has_fault_targets && !copies.contains_key(&(b_idx, chosen.0)) {
                         if let Some(threaded) = resolve_const_jump(func, &costs, &block_phis, &cross_block_uses, b_idx, chosen.0, &const_ints, None) {
                             threaded_targets[threaded] = true;
                             builder.ins().jump(mir_blocks[threaded], &[]);
-                            continue;
+                            break 'emit_exit;
                         }
                     }
-                    let args = emit_phi_args(&mut builder, chosen.0, &regs, clone_shapes)?;
+                    let args = emit_phi_args(&mut builder, &mut helpers, chosen.0, &regs, clone_shapes)?;
                     builder.ins().jump(mir_blocks[chosen.0], &args);
-                    continue;
+                    break 'emit_exit;
                 }
                 let cond = regs[condition.0][0];
                 let join_needs_copy = match (&func.blocks[yes.0].exit, &func.blocks[no.0].exit) {
@@ -16783,7 +16969,7 @@ pub(super) fn compile_function(
                     }
                     _ => false,
                 };
-                if !join_needs_copy && !threaded_targets[yes.0] && !threaded_targets[no.0] {
+                if !has_fault_targets && !join_needs_copy && !threaded_targets[yes.0] && !threaded_targets[no.0] {
                     // Branchless fusion for 2-arm constant-word TextConcat diamonds:
                     //   if cond { text = str_concat(text, lit1) } else { text = str_concat(text, lit2) }
                     // when |lit1| == |lit2| <= 8 and both concats move the same HeapText source.
@@ -16874,7 +17060,7 @@ pub(super) fn compile_function(
                                     builder.seal_block(join_blk);
                                     let res = builder.block_params(join_blk)[0];
                                     builder.ins().jump(mir_blocks[j1.0], &[res]);
-                                    continue;
+                                    break 'emit_exit;
                                 }
                             }
                         }
@@ -16891,11 +17077,11 @@ pub(super) fn compile_function(
                                 let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[join.0]);
                                 let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
                                 builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
-                                continue;
+                                break 'emit_exit;
                             }
                         }
                         builder.ins().jump(mir_blocks[join.0], &args);
-                        continue;
+                        break 'emit_exit;
                     }
                     let is_split_loop = |b: usize| split_loops.contains_key(&b);
                     // Merge 2..=8-arm switch/diamond where every arm calls the exact same pure inlineable
@@ -17186,11 +17372,11 @@ pub(super) fn compile_function(
                                 let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[join.0]);
                                 let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
                                 builder.ins().brif(need_sp, info.outer_header, &call_res_args, info.inner_header, &call_res_args);
-                                continue;
+                                break 'emit_exit;
                             }
                         }
                         builder.ins().jump(mir_blocks[join.0], &call_res_args);
-                        continue;
+                        break 'emit_exit;
                     }
                     if let Some((join, mut args, interior, extra_cost)) = super::branches::select_diamond(
                         func, b_idx, *yes, *no, &predecessors, &needs_safepoint, &costs,
@@ -17211,11 +17397,11 @@ pub(super) fn compile_function(
                                 let new_slice = helpers.safepoint.counter.subtract(&mut builder, costs[join.0]);
                                 let need_sp = builder.ins().icmp_imm(IntCC::SignedLessThan, new_slice, 0);
                                 builder.ins().brif(need_sp, info.outer_header, &args, info.inner_header, &args);
-                                continue;
+                                break 'emit_exit;
                             }
                         }
                         builder.ins().jump(mir_blocks[join.0], &args);
-                        continue;
+                        break 'emit_exit;
                     }
                 }
                 let yes_copy = copies.contains_key(&(b_idx, yes.0));
@@ -17267,7 +17453,7 @@ pub(super) fn compile_function(
                         if let Some(threaded) = res {
                             { threaded_targets[threaded] = true; (mir_blocks[threaded], Vec::new()) }
                         } else {
-                            (mir_blocks[yes.0], emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?)
+                            (mir_blocks[yes.0], emit_phi_args(&mut builder, &mut helpers, yes.0, &regs, clone_shapes)?)
                         }
                     }
                 };
@@ -17286,19 +17472,19 @@ pub(super) fn compile_function(
                         if let Some(threaded) = res {
                             { threaded_targets[threaded] = true; (mir_blocks[threaded], Vec::new()) }
                         } else {
-                            (mir_blocks[no.0], emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?)
+                            (mir_blocks[no.0], emit_phi_args(&mut builder, &mut helpers, no.0, &regs, clone_shapes)?)
                         }
                     }
                 };
                 builder.ins().brif(cond, yes_block, &yes_args, no_block, &no_args);
                 if let Some(edge) = yes_edge {
                     builder.switch_to_block(edge);
-                    let args = emit_phi_args(&mut builder, yes.0, &regs, clone_shapes)?;
+                    let args = emit_phi_args(&mut builder, &mut helpers, yes.0, &regs, clone_shapes)?;
                     builder.ins().jump(mir_blocks[yes.0], &args);
                 }
                 if let Some(edge) = no_edge {
                     builder.switch_to_block(edge);
-                    let args = emit_phi_args(&mut builder, no.0, &regs, clone_shapes)?;
+                    let args = emit_phi_args(&mut builder, &mut helpers, no.0, &regs, clone_shapes)?;
                     builder.ins().jump(mir_blocks[no.0], &args);
                 }
             }
@@ -17462,9 +17648,43 @@ pub(super) fn compile_function(
             }
             Some(Exit::Trap) => {
                 let code = builder.ins().iconst(types::I8, i64::from(FAULT_TRAP));
-                builder.ins().jump(fault_block, &[code]);
+                builder.ins().jump(op_fault_block, &[code]);
             }
             other => return Err(format!("unsupported exit in Cranelift JIT: {other:?}")),
+        }
+        }
+        if let (Some(fb), Some(ft_mir)) = (local_fb, mir_block.fault_target) {
+            let mut fb_has_pred = false;
+            let mut cur_scan = Some(body_block);
+            while let Some(scan_blk) = cur_scan {
+                for inst in builder.func.layout.block_insts(scan_blk) {
+                    if builder.func.dfg.insts[inst]
+                        .branch_destination(&builder.func.dfg.jump_tables)
+                        .iter()
+                        .any(|bc| bc.block(&builder.func.dfg.value_lists) == fb)
+                    {
+                        fb_has_pred = true;
+                        break;
+                    }
+                }
+                if fb_has_pred {
+                    break;
+                }
+                cur_scan = builder.func.layout.next_block(scan_blk);
+            }
+            if fb_has_pred {
+                let catch_jump_blk = builder.create_block();
+                builder.set_cold_block(catch_jump_blk);
+                builder.switch_to_block(fb);
+                let code = builder.block_params(fb)[0];
+                let cls_call = helpers.call_classify_fault(&mut builder, &[ctx_ptr, code]);
+                let catchable = builder.inst_results(cls_call)[0];
+                builder.ins().brif(catchable, catch_jump_blk, &[], fault_block, &[code]);
+
+                builder.switch_to_block(catch_jump_blk);
+                let args = emit_phi_args(&mut builder, &mut helpers, ft_mir.0, &regs, clone_shapes)?;
+                builder.ins().jump(mir_blocks[ft_mir.0], &args);
+            }
         }
     }
 

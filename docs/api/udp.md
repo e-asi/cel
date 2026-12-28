@@ -28,6 +28,14 @@ send(socket: u64, ip: String, port: u64, data: Binary): Result<u64, String>
 
 发送单个数据报，返回字节数。空 Binary 发送一个空数据报。
 
+### `udp:recv/2`
+
+```cer
+recv(socket: u64, limit: u64): Result<{String, u64, Binary}, String>
+```
+
+等待一个数据报（无超时），返回发送者地址、端口和内容。limit 为 0 使用运行时上限。
+
 ### `udp:recv/3`
 
 ```cer

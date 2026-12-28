@@ -47,7 +47,7 @@ node<T>(value: T, left: Tree<T>, right: Tree<T>): Result<Tree<T>, String>
 split<T>(tree: Tree<T>): Result<Option<{T, Tree<T>, Tree<T>}>, String>
 ```
 
-拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`。
+拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`（按值解构零冗余克隆）。
 
 ### `tree:size/1`
 
@@ -60,10 +60,10 @@ size<T>(tree: Tree<T>): Result<u64, String>
 ### `tree:fold/3`
 
 ```cer
-fold<T, A>(f: Fn<T, A, A>, acc: A, root: Tree<T>): Result<A, String>
+fold<T, A>(root: Tree<T>, acc: A, f: Fn<A, T, A>): Result<A, String>
 ```
 
-中序遍历。依次处理左子树、当前值和右子树，堆读取错误向调用方传播。
+中序遍历。依次处理左子树、当前值和右子树，回调接收 `(acc, value)`，堆读取错误向调用方传播。
 
 ### `tree:to_list/1`
 

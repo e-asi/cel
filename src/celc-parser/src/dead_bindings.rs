@@ -277,7 +277,7 @@ fn is_pure_trap_free(expr: &Expr, enum_owners: &HashSet<&str>) -> bool {
                     })
                 })
         }
-        Expr::Index { .. } | Expr::Slice { .. } => false,
+        Expr::Index { .. } | Expr::Slice { .. } | Expr::Try(_) => false,
     }
 }
 
@@ -468,6 +468,24 @@ fn add_expr_reads(expr: &Expr, live: &mut HashSet<String>) {
             }
             live.extend(arms_live);
             add_expr_reads(scrutinee, live);
+        }
+        Expr::Try(t) => {
+            let body_live = compute_block_liveness(&t.body, &HashSet::new(), None);
+            live.extend(body_live);
+            if let Some((scrut, matcher)) = &t.of_matcher {
+                let mut sub = HashSet::new();
+                add_expr_reads(matcher, &mut sub);
+                sub.remove(scrut);
+                live.extend(sub);
+            }
+            if let Some((scrut, _, matcher)) = &t.catch_matcher {
+                let mut sub = HashSet::new();
+                add_expr_reads(matcher, &mut sub);
+                sub.remove(scrut);
+                live.extend(sub);
+            }
+            let after_live = compute_block_liveness(&t.after_body, &HashSet::new(), None);
+            live.extend(after_live);
         }
         Expr::Comprehension { output, qualifiers } => {
             let mut comp_live = HashSet::new();
@@ -712,6 +730,16 @@ fn expr_mentions_var(expr: &Expr, target: &str) -> bool {
                     !bound && stmts_mention_var(&arm.body, target)
                 })
         }
+        Expr::Try(t) => {
+            stmts_mention_var(&t.body, target)
+                || t.of_matcher
+                    .as_ref()
+                    .is_some_and(|(s, e)| s != target && expr_mentions_var(e, target))
+                || t.catch_matcher
+                    .as_ref()
+                    .is_some_and(|(s, _, e)| s != target && expr_mentions_var(e, target))
+                || stmts_mention_var(&t.after_body, target)
+        }
         Expr::Comprehension { output, qualifiers } => {
             let mut shadowed = false;
             for q in qualifiers {
@@ -912,6 +940,58 @@ impl<'a> Eliminator<'a> {
                     self.eliminate_block(&arm.body, live_after, Some(ctx), &arm_locals, true);
                 arm.body = rewritten;
             }
+            return;
+        }
+        if let Expr::Try(t) = expr {
+            let after_reads = compute_block_liveness(&t.after_body, live_after, None);
+            let mut handler_reads = after_reads.clone();
+            if let Some((scrut, _, matcher)) = &t.catch_matcher {
+                let mut sub = HashSet::new();
+                add_expr_reads(matcher, &mut sub);
+                sub.remove(scrut);
+                handler_reads.extend(sub);
+            }
+            let mut of_reads = HashSet::new();
+            if let Some((scrut, matcher)) = &t.of_matcher {
+                add_expr_reads(matcher, &mut of_reads);
+                of_reads.remove(scrut);
+            }
+            let mut body_live_out = live_after.clone();
+            body_live_out.extend(after_reads.iter().cloned());
+            body_live_out.extend(of_reads);
+            body_live_out.extend(handler_reads.iter().cloned());
+            let mut body_outer = outer_locals.clone();
+            for v in &handler_reads {
+                body_outer.remove(v);
+            }
+            let mut body_ret_keep = return_keep.clone();
+            body_ret_keep.extend(after_reads.iter().cloned());
+            let body_ctx = LoopLive {
+                break_out: &body_live_out,
+                continue_out: &body_live_out,
+                return_keep: &body_ret_keep,
+            };
+            let (new_body, _) =
+                self.eliminate_block(&t.body, &body_live_out, Some(body_ctx), &body_outer, true);
+            t.body = new_body;
+            if let Some((_, matcher)) = &mut t.of_matcher {
+                let mut of_live = live_after.clone();
+                of_live.extend(after_reads.iter().cloned());
+                self.eliminate_expr(matcher, &of_live, &body_ret_keep, outer_locals);
+            }
+            if let Some((_, _, matcher)) = &mut t.catch_matcher {
+                let mut catch_live = live_after.clone();
+                catch_live.extend(after_reads.iter().cloned());
+                self.eliminate_expr(matcher, &catch_live, &body_ret_keep, outer_locals);
+            }
+            let after_ctx = LoopLive {
+                break_out: live_after,
+                continue_out: live_after,
+                return_keep,
+            };
+            let (new_after, _) =
+                self.eliminate_block(&t.after_body, live_after, Some(after_ctx), outer_locals, false);
+            t.after_body = new_after;
             return;
         }
         // Conservative sibling-read preservation: any variable read anywhere inside this
@@ -1547,6 +1627,82 @@ fn collect_warnings_in_expr(
                 warnings,
             );
         }
+        return;
+    }
+    if let Expr::Try(t) = expr {
+        let empty = HashSet::new();
+        let ctx = LoopLive {
+            break_out: &empty,
+            continue_out: &empty,
+            return_keep,
+        };
+        let synthesized_spans = spans.map(|s| FunctionSpans {
+            file: s.file.clone(),
+            decl: fallback_loc.unwrap_or(s.decl),
+            statements: Vec::new(),
+            body_statements: Vec::new(),
+            calls: Vec::new(),
+        });
+        let mut body_live_out = HashSet::new();
+        collect_all_reads_in_stmts(&t.after_body, &mut body_live_out);
+        if let Some((scrut, matcher)) = &t.of_matcher {
+            let mut sub = HashSet::new();
+            add_expr_reads(matcher, &mut sub);
+            sub.remove(scrut);
+            body_live_out.extend(sub);
+        }
+        if let Some((scrut, _, matcher)) = &t.catch_matcher {
+            let mut sub = HashSet::new();
+            add_expr_reads(matcher, &mut sub);
+            sub.remove(scrut);
+            body_live_out.extend(sub);
+        }
+        collect_warnings_in_block(
+            fn_name,
+            &t.body,
+            &body_live_out,
+            Some(ctx),
+            scope_names,
+            synthesized_spans.as_ref().or(spans),
+            false,
+            warnings,
+        );
+        if let Some((scrut, matcher)) = &t.of_matcher {
+            let mut sub_scope = scope_names.to_vec();
+            sub_scope.push(scrut.clone());
+            collect_warnings_in_expr(
+                fn_name,
+                matcher,
+                return_keep,
+                &sub_scope,
+                spans,
+                fallback_loc,
+                warnings,
+            );
+        }
+        if let Some((scrut, _, matcher)) = &t.catch_matcher {
+            let mut sub_scope = scope_names.to_vec();
+            sub_scope.push(scrut.clone());
+            collect_warnings_in_expr(
+                fn_name,
+                matcher,
+                return_keep,
+                &sub_scope,
+                spans,
+                fallback_loc,
+                warnings,
+            );
+        }
+        collect_warnings_in_block(
+            fn_name,
+            &t.after_body,
+            &empty,
+            Some(ctx),
+            scope_names,
+            synthesized_spans.as_ref().or(spans),
+            false,
+            warnings,
+        );
         return;
     }
     let mut children = Vec::new();

@@ -221,7 +221,7 @@ impl DeduplicatedInbox{
    Err(Fault::Cancelled|Fault::DeadlineExceeded)=>ResponseStatus::Cancelled,
    Err(Fault::InvalidPlan(_)|Fault::InvalidValue(_)|Fault::WrongVariant|Fault::DepthExceeded|Fault::MemoryExceeded|Fault::OutputExceeded)=>
     ResponseStatus::Rejected,
-   Err(Fault::Arithmetic|Fault::ExplicitTrap|Fault::AlreadyFinished)=>
+   Err(Fault::Arithmetic|Fault::ExplicitTrap|Fault::AlreadyFinished|Fault::Exception{..})=>
     ResponseStatus::Internal,
   };
   let payload=match &receipt.result{

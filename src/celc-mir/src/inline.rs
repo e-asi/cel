@@ -125,7 +125,9 @@ fn eligible_callee(f: &Function) -> Option<CalleePlan> {
     if f.blocks.is_empty() || f.blocks.len() > MAX_INLINE_BLOCKS {
         return None;
     }
-    if f.blocks[0].operations.iter().any(|op| matches!(op, Op::Phi { .. })) {
+    if f.blocks[0].operations.iter().any(|op| matches!(op, Op::Phi { .. }))
+        || f.blocks.iter().any(|b| b.fault_target.is_some())
+    {
         return None;
     }
     let touches_container = f.signature.parameters.iter().any(contains_heap_container)
@@ -323,8 +325,16 @@ fn allocate_reg_map(
     map
 }
 
-fn rewrite_phi_predecessor(blocks: &mut [BasicBlock], old_pred: Block, new_pred: Block) {
-    for block in blocks {
+fn rewrite_phi_predecessor(
+    blocks: &mut [BasicBlock],
+    old_pred: Block,
+    new_pred: Block,
+    skip_fault_target: Option<Block>,
+) {
+    for (idx, block) in blocks.iter_mut().enumerate() {
+        if skip_fault_target == Some(Block(idx)) {
+            continue;
+        }
         for op in &mut block.operations {
             match op {
                 Op::Phi { sources, .. } => {
@@ -503,6 +513,7 @@ pub fn inline_small_helpers(functions: &mut [Function]) -> usize {
                         callee_blocks.push(BasicBlock {
                             operations: ops,
                             exit: Some(exit),
+                            fault_target: caller.blocks[block_idx].fault_target,
                         });
                     }
 
@@ -537,15 +548,32 @@ pub fn inline_small_helpers(functions: &mut [Function]) -> usize {
                         .exit
                         .replace(Exit::Jump(Block(callee_base)));
 
+                    let caller_ft = caller.blocks[block_idx].fault_target;
                     rewrite_phi_predecessor(
                         &mut caller.blocks[..cont_idx],
                         Block(block_idx),
                         cont_block,
+                        caller_ft,
                     );
+                    if let Some(ft) = caller_ft {
+                        let callee_len = callee_blocks.len();
+                        for op in &mut caller.blocks[ft.0].operations {
+                            let Op::Phi { sources, .. } = op else { break };
+                            if let Some(&(_, src_reg)) =
+                                sources.iter().find(|(p, _)| *p == Block(block_idx))
+                            {
+                                sources.push((cont_block, src_reg));
+                                for ci in 0..callee_len {
+                                    sources.push((Block(callee_base + ci), src_reg));
+                                }
+                            }
+                        }
+                    }
 
                     caller.blocks.push(BasicBlock {
                         operations: cont_ops,
                         exit: old_exit,
+                        fault_target: caller_ft,
                     });
                     caller.blocks.extend(callee_blocks);
                     if has_locs {

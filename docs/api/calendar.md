@@ -107,7 +107,7 @@ datetime_to_unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64
 digit_str(d: i64): String
 ```
 
-将十进制数字 0 到 9 转为对应的单字符字符串。
+将十进制数字 0 到 9 转为对应的单字符字符串（对负值先取绝对值防误输出 `"9"`）。
 
 ### `calendar:pad2/1`
 
@@ -115,7 +115,7 @@ digit_str(d: i64): String
 pad2(v: i64): String
 ```
 
-将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。
+将整数的末两位写成两位十进制数，不足两位时在左侧补零。
 
 ### `calendar:pad4/1`
 
@@ -123,7 +123,7 @@ pad2(v: i64): String
 pad4(v: i64): String
 ```
 
-将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。
+将整数的末四位写成四位十进制数，不足四位时在左侧补零。
 
 ### `calendar:rfc3339_format/6`
 
@@ -131,7 +131,7 @@ pad4(v: i64): String
 rfc3339_format(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64): String
 ```
 
-格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`）。
+格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`，20–21B 落入 `CowText::Inline` 单趟构建零堆重分配）。
 
 ### `calendar:unix_seconds_to_rfc3339/1`
 

@@ -54,3 +54,42 @@ snapshot(): ClusterSnapshot
 
 获取当前节点的集群连接快照。
 
+### `distributed:connect/1`
+
+```cer
+connect(target: String): Result<bool, String>
+```
+
+主动连接指定远程节点（如 `"beta@127.0.0.1"`）；若已连接则直接返回 `Ok(true)`。
+
+### `distributed:disconnect/1`
+
+```cer
+disconnect(target: String): Result<bool, String>
+```
+
+主动断开与指定远程节点的连接；若当前未连接返回 `Ok(false)`。
+
+### `distributed:watch/1`
+
+```cer
+watch(target: String): NodeMonitorRef
+```
+
+监视指定远程节点的存活状态，返回可用于等待 `nodedown` 的监视句柄（对应内建原语 `monitor_node`）。
+
+### `distributed:await_down/2`
+
+```cer
+await_down(mon: NodeMonitorRef, timeout_ms: u64): Option<NodeDown>
+```
+
+等待被监视节点掉线事件，超时（毫秒）返回 `None`（对应内建原语 `node_down`）。
+
+### `distributed:unwatch/1`
+
+```cer
+unwatch(mon: NodeMonitorRef): bool
+```
+
+取消节点监视；若句柄有效返回 `true`（对应内建原语 `demonitor_node`）。

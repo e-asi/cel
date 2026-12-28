@@ -26,6 +26,10 @@ fn writes_old_state(body: &[Statement], old: &str) -> bool {
                     && matches!(root(left), Expr::Variable(name) if name == old)
                     || visit(left) || visit(right),
             Expr::Case { scrutinee, arms } => visit(scrutinee) || arms.iter().any(|arm| writes_old_state(&arm.body, old)),
+            Expr::Try(t) => writes_old_state(&t.body, old)
+                || t.of_matcher.as_ref().is_some_and(|(_, e)| visit(e))
+                || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| visit(e))
+                || writes_old_state(&t.after_body, old),
             Expr::Typed { expression, .. } | Expr::Unary { operand: expression, .. }
             | Expr::Field { base: expression, .. } | Expr::Group(expression) => visit(expression),
             Expr::Call { callee, arguments } => visit(callee) || arguments.iter().any(visit),

@@ -22,6 +22,12 @@ fn inspect_expr(expr:&Expr,context:Context,diags:&mut Vec<Diagnostic>){
    inspect_expr(scrutinee,context,diags);
    for arm in arms{inspect_body(&arm.body,context,diags);}
   }
+  Expr::Try(t)=>{
+   inspect_body(&t.body,context,diags);
+   if let Some((_,e))=&t.of_matcher{inspect_expr(e,context,diags);}
+   if let Some((_,_,e))=&t.catch_matcher{inspect_expr(e,context,diags);}
+   inspect_body(&t.after_body,context,diags);
+  }
   Expr::Typed{expression,..}=>inspect_expr(expression,context,diags),
   Expr::MapLiteral(..)|Expr::BinaryLiteral(..)|Expr::Comprehension{..}=>{
    if !context.allows_collections(){

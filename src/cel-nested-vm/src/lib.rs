@@ -105,6 +105,21 @@ pub enum Fault{
  ExplicitTrap,Cancelled,DeadlineExceeded,AlreadyFinished,
  DepthExceeded,MemoryExceeded,
  OutputExceeded,
+ Exception{class:String,reason:String},
+}
+impl Fault{
+ pub fn normalize_uncaught_top_level(self)->Self{
+  match self{
+   Self::Exception{class,..} if class=="throw"=>Self::Exception{class:"error".into(),reason:"nocatch".into()},
+   other=>other,
+  }
+ }
+}
+#[derive(Clone,Debug)]
+pub(crate) struct MachineExcState{
+ pub(crate) class:celc_mir::atom::AtomId,
+ pub(crate) reason:celc_mir::atom::AtomId,
+ pub(crate) trace:String,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Completed{
@@ -130,6 +145,7 @@ pub struct Machine{
  jit:Option<Arc<resumable_jit::Cache>>,
  active_body:Option<(Arc<Function>,Arc<resumable_jit::Body>)>,
  pub(crate) vectors:Option<Arc<celc_mir::vector_liveness::VectorPlan>>,
+ pub(crate) exc:Option<Box<MachineExcState>>,
 }
 struct RegisterBudget{costs:Vec<usize>,live:usize,views:Option<resumable_jit::ViewCache>}
 impl Machine {
@@ -276,7 +292,10 @@ impl Machine{
   }
   if !allow_calls{frame_budget(&function.kinds)?;}
   for block in &function.blocks{
-   if !allow_calls&&block.operations.iter().any(|op|matches!(op,Op::Call{..}|Op::CallUnit{..})){
+   if !allow_calls&&block.operations.iter().any(|op|match op{
+    Op::Call{name,..}|Op::CallUnit{name,..}=>nested::exc_intrinsic_signature(name).is_none(),
+    _=>false,
+   }){
     return Err(Fault::InvalidPlan(
      "effectful/native helper calls require resumable call frames".into()
     ));
@@ -285,7 +304,7 @@ impl Machine{
   let (registers,memory)=Self::argument_registers(&function,parameters.into_iter().map(Ok),verified,buffers)?;
   Ok(Self{code,function,registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},
-   terminal:false,memory:Some(memory),calls:None,vectors:None,jit:None,active_body:None})
+   terminal:false,memory:Some(memory),calls:None,vectors:None,jit:None,active_body:None,exc:None})
  }
  fn argument_registers(function:&Function,arguments:impl Iterator<Item=Result<Value,Fault>>,verified:bool,buffers:RegisterBuffers)
   ->Result<(Vec<Option<Value>>,RegisterBudget),Fault>{
@@ -335,6 +354,7 @@ impl Machine{
   }
   if let Some(calls)=&mut self.calls{calls.clear();}
   if let Some(memory)=&mut self.memory{memory.costs.clear();memory.live=0;memory.views=None;}
+  self.exc=None;
  }
  /// Clear live values and extract backing register/cost buffers for reuse by
  /// the next segment or Actor turn without reallocating `Vec`s.
@@ -349,6 +369,7 @@ impl Machine{
   }else{Vec::new()};
   costs.clear();
   if let Some(calls)=&mut self.calls{calls.clear();}
+  self.exc=None;
   RegisterBuffers{registers,costs}
  }
  /// Reset a single-segment Machine in-place for the next fire-and-forget turn
@@ -386,6 +407,7 @@ impl Machine{
   }
   self.cursor=Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;
+  self.exc=None;
   Ok(live)
  }
  /// Zero-clone variant of `reset_single_segment`: validates parameter counts,
@@ -480,6 +502,7 @@ impl Machine{
   }
   self.cursor=Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;
+  self.exc=None;
   Ok((live,initial))
  }
  pub(crate) fn rebudget(&mut self)->Result<(),Fault>{
@@ -860,7 +883,19 @@ impl Machine{
     Ok(resumable_jit::Stop::Await)=>return Poll::Failed(Fault::InvalidPlan("inline await outside async frame".into())),
     Ok(resumable_jit::Stop::Switched)=>{},
     Ok(resumable_jit::Stop::Complete(out))=>{self.terminal=true;self.clear_values();return Poll::Complete(out);}
-    Err(e)=>{self.terminal=true;self.clear_values();return Poll::Failed(e);}
+    Err(e)=>{
+     match self.try_catch_fault(&e,false){
+      Ok(true)=>continue,
+      Ok(false)=>{
+       let e=e.normalize_uncaught_top_level();
+       self.terminal=true;self.clear_values();return Poll::Failed(e);
+      }
+      Err(fatal)=>{
+       let fatal=fatal.normalize_uncaught_top_level();
+       self.terminal=true;self.clear_values();return Poll::Failed(fatal);
+      }
+     }
+    }
    }
   }
  }

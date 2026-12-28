@@ -21,7 +21,7 @@ fn source_name(name: &str) -> Result<()> {
     Ok(())
 }
 fn pure_intrinsic(name: &str) -> bool {
-    matches!(name, "Some"|"None"|"Ok"|"Err"|"clone"|"assert"|"len"|
+    matches!(name, "Some"|"None"|"Ok"|"Err"|"clone"|"assert"|"throw"|"raise"|celc_parser::RETHROW_INTRINSIC|celc_parser::TRY_CLAUSE_INTRINSIC|"len"|
         "str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
         "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
         "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
@@ -102,6 +102,18 @@ impl Rewrite {
                 scrutinee: Box::new(self.expr(scrutinee, false, depth + 1)?),
                 arms: self.arms(arms, depth + 1)?,
             }),
+            Expr::Try(t) => Ok(Expr::Try(Box::new(celc_parser::TryCatchExpr {
+                body: self.body(&t.body, depth + 1)?,
+                of_matcher: match &t.of_matcher {
+                    Some((s, e)) => Some((s.clone(), Box::new(self.expr(e, false, depth + 1)?))),
+                    None => None,
+                },
+                catch_matcher: match &t.catch_matcher {
+                    Some((s, ht, e)) => Some((s.clone(), *ht, Box::new(self.expr(e, false, depth + 1)?))),
+                    None => None,
+                },
+                after_body: self.body(&t.after_body, depth + 1)?,
+            }))),
             Expr::Unary{operator,operand} if operator=="await"&&self.async_mode=>{
                 let Expr::Call{callee,arguments}=operand.as_ref() else{return fail("Actor await requires a named call");};
                 if !matches!(callee.as_ref(),Expr::Variable(_)){return fail("Actor await requires a named call");}

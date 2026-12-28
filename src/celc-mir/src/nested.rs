@@ -201,7 +201,7 @@ pub enum Exit{
  Branch{condition:Reg,yes:Block,no:Block},Trap,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct BasicBlock{pub operations:Vec<Op>,pub exit:Option<Exit>}
+pub struct BasicBlock{pub operations:Vec<Op>,pub exit:Option<Exit>,pub fault_target:Option<Block>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Signature{
  pub parameters:Vec<ValueShape>,
@@ -210,6 +210,13 @@ pub struct Signature{
 pub use celc_parser::SourceLoc;
 pub const STACKTRACE: &str = "std::debug::stacktrace";
 pub const CODE_APPLY: &str = celc_parser::runtime_primitives::CODE_APPLY;
+pub const EXC_CLASS_INTRINSIC: &str = "__cel_exc_class";
+pub const EXC_REASON_INTRINSIC: &str = "__cel_exc_reason";
+pub const EXC_TRACE_INTRINSIC: &str = "__cel_exc_trace";
+pub const EXC_SAVED_TRACE_INTRINSIC: &str = "__cel_exc_saved_trace";
+pub const EXC_RAISE_INTRINSIC: &str = "__cel_exc_raise";
+pub const EXC_RETHROW_INTRINSIC: &str = "__cel_exc_rethrow";
+pub const EXC_RETHROW_SAVED_INTRINSIC: &str = "__cel_exc_rethrow_saved";
 
 #[derive(Clone,Debug)]
 pub struct Function{
@@ -267,7 +274,7 @@ pub fn small_aggregate_leaf(f: &Function) -> bool {
                 Some(Exit::Return(_) | Exit::Trap) => true,
                 _ => false,
             };
-            forward && b.operations.iter().all(|op| matches!(op, Op::Const { .. } |
+            b.fault_target.is_none() && forward && b.operations.iter().all(|op| matches!(op, Op::Const { .. } |
                 Op::Field { .. } | Op::Extract { .. } | Op::Test { .. } | Op::Make { .. } |
                 Op::Record { .. } | Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. }))
         })
@@ -279,6 +286,7 @@ pub fn unsigned_identity_base(f:&Function)->Option<(Block,u64)> {
  let [arg]=f.parameters.as_slice() else{return None;};
  if f.signature.result!=Some(ValueShape::U64)||f.kinds.get(arg.0)!=Some(&ValueShape::U64){return None;}
  let entry=f.blocks.first()?;
+ if entry.fault_target.is_some(){return None;}
  let [Op::Const{dest:limit,value:Value::U64(n)},Op::Binary{dest,op:Binary::Less,left,right}]
    =entry.operations.as_slice() else{return None;};
  let Some(Exit::Branch{condition,yes,no})=entry.exit else{return None;};
@@ -321,12 +329,29 @@ fn vector_element(shape:&ValueShape)->Result<&ValueShape>{
 }
 /// Compiler-owned numeric output signatures, shared by MIR verification
 /// and native emission. These names cannot be redefined by user functions.
+pub fn exc_intrinsic_signature(name:&str)->Option<Signature>{
+ match name{
+  EXC_CLASS_INTRINSIC|EXC_REASON_INTRINSIC=>Some(Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)}),
+  EXC_TRACE_INTRINSIC|EXC_SAVED_TRACE_INTRINSIC=>Some(Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)}),
+  EXC_RAISE_INTRINSIC=>Some(Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom],result:None}),
+  EXC_RETHROW_INTRINSIC=>Some(Signature{parameters:Vec::new(),result:None}),
+  EXC_RETHROW_SAVED_INTRINSIC=>Some(Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom,ValueShape::HeapText],result:None}),
+  _=>None,
+ }
+}
 pub fn try_intrinsic_signatures()->Result<HashMap<String,Signature>>{
  let mut signatures:HashMap<_,_>=[("print_i64",ValueShape::I64),("print_u64",ValueShape::U64),
   ("print_bool",ValueShape::Bool),("print",ValueShape::HeapText)].into_iter().map(|(name,kind)|
    (name.to_owned(),Signature{parameters:vec![kind],result:None})
   ).collect();
  signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+ signatures.insert(EXC_CLASS_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
+ signatures.insert(EXC_REASON_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
+ signatures.insert(EXC_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+ signatures.insert(EXC_SAVED_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+ signatures.insert(EXC_RAISE_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom],result:None});
+ signatures.insert(EXC_RETHROW_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:None});
+ signatures.insert(EXC_RETHROW_SAVED_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom,ValueShape::HeapText],result:None});
  signatures.extend(try_value_intrinsic_signatures()?);
  Ok(signatures)
 }
@@ -337,6 +362,13 @@ pub fn intrinsic_signatures()->HashMap<String,Signature>{
     (name.to_owned(),Signature{parameters:vec![kind],result:None})
    ).collect();
   signatures.insert(STACKTRACE.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+  signatures.insert(EXC_CLASS_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
+  signatures.insert(EXC_REASON_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::Atom)});
+  signatures.insert(EXC_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+  signatures.insert(EXC_SAVED_TRACE_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:Some(ValueShape::HeapText)});
+  signatures.insert(EXC_RAISE_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom],result:None});
+  signatures.insert(EXC_RETHROW_INTRINSIC.to_owned(),Signature{parameters:Vec::new(),result:None});
+  signatures.insert(EXC_RETHROW_SAVED_INTRINSIC.to_owned(),Signature{parameters:vec![ValueShape::Atom,ValueShape::Atom,ValueShape::HeapText],result:None});
   signatures.extend(value_intrinsic_signatures());
   signatures
  })
@@ -393,7 +425,7 @@ fn signature_table(program:&Program,cache:&ShapeCache)->Result<HashMap<String,Si
   if f.is_async||!f.type_params.is_empty(){
    return fail("nested native profile requires concrete synchronous functions");
   }
-  if matches!(f.name.as_str(),"Some"|"None"|"Ok"|"Err"|"assert"|"len"|"clone"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
+  if matches!(f.name.as_str(),"Some"|"None"|"Ok"|"Err"|"assert"|"throw"|"raise"|celc_parser::RETHROW_INTRINSIC|celc_parser::TRY_CLAUSE_INTRINSIC|"len"|"clone"|"str_len"|"str_eq"|"str_concat"|"str_slice"|"str_clone"|
     "str_push"|"str_insert"|"str_remove_range"|"str_replace_range"|"str_truncate"|"str_clear"|
     "str_contains"|"str_starts_with"|"str_ends_with"|"str_find"|"str_is_empty"|
     "vec_new"|"vec_with_capacity"|"vec_from"|"vec_clone"|"vec_capacity"|"vec_push"|"vec_insert"|
@@ -419,11 +451,104 @@ struct LoopFrame{
  continue_edges:Vec<(Block,HashMap<String,Reg>)>,
  break_edges:Vec<(Block,HashMap<String,Reg>)>,
 }
+struct FaultFrame{
+ target_block:Option<Block>,
+ outer_vars:Vec<String>,
+ block_fault_edges:Vec<(Block,HashMap<String,Reg>)>,
+}
+#[derive(Clone)]
+struct ActiveTryCleanup{
+ after_body:Vec<Statement>,
+ outer_fault_target:Option<usize>,
+ loop_depth_at_entry:usize,
+}
+fn infer_non_faulting_functions(program:&Program)->HashSet<String>{
+ fn expr_ok(e:&Expr,safe:&HashSet<String>)->bool{
+  match e{
+   Expr::Integer(_)|Expr::UnsignedInteger(_)|Expr::WideInteger(_)|Expr::Float(_)|
+   Expr::Boolean(_)|Expr::Char(_)|Expr::String(_)|Expr::Atom(_)|Expr::Variable(_)=>true,
+   Expr::Group(inner)|Expr::Typed{expression:inner,..}|Expr::Field{base:inner,..}=>expr_ok(inner,safe),
+   Expr::Unary{operator,operand}=>matches!(operator.as_str(),"!"|"not"|"bnot")&&expr_ok(operand,safe),
+   Expr::Binary{operator,left,right}=>
+    matches!(operator.as_str(),"=="|"!="|"=:="|"=/="|"<"|"<="|">"|">="|"&&"|"||"|"andalso"|"orelse"|"="|"band"|"bor"|"bxor")
+    &&expr_ok(left,safe)&&expr_ok(right,safe),
+   Expr::Record{fields,..}=>fields.iter().all(|(_,v)|expr_ok(v,safe)),
+   Expr::Array(vs)|Expr::BinaryLiteral(vs)=>vs.iter().all(|v|expr_ok(v,safe)),
+   Expr::MapLiteral(kvs)=>kvs.iter().all(|(k,v)|expr_ok(k,safe)&&expr_ok(v,safe)),
+   Expr::Call{callee,arguments}=>{
+    let Expr::Variable(name)=callee.as_ref() else{return false;};
+    arguments.iter().all(|a|expr_ok(a,safe))&&(
+     matches!(name.as_str(),
+      "print"|"print_i64"|"print_u64"|"print_bool"|"Some"|"None"|"Ok"|"Err"|
+      "len"|"clone"|"str_len"|"str_eq"|"str_concat"|"str_clone"|"str_is_empty"|
+      "vec_new"|"vec_from"|"vec_clone"|"vec_capacity"|"vec_push"|"vec_clear"|"vec_pop"|"vec_is_empty"|
+      "map_new"|"map_put"|"map_get"|"map_has"|"map_remove"|"map_clear"|"map_is_empty"|
+      "binary_new"|"binary_push"|"binary_concat"|"binary_clear"
+     )||safe.contains(name.as_str())
+    )
+   }
+   _=>false,
+  }
+ }
+ fn block_ok(stmts:&[Statement],safe:&HashSet<String>)->bool{
+  stmts.iter().all(|st|match st{
+   Statement::Let{value,..}|Statement::Expr(value)=>expr_ok(value,safe),
+   Statement::Return(v)=>v.as_ref().is_none_or(|e|expr_ok(e,safe)),
+   Statement::Block(b)=>block_ok(b,safe),
+   Statement::If{condition,then_body,else_body}=>
+    expr_ok(condition,safe)&&block_ok(then_body,safe)&&block_ok(else_body,safe),
+   Statement::Break|Statement::Continue=>true,
+   _=>false,
+  })
+ }
+ let mut safe=HashSet::new();
+ loop{
+  let mut changed=false;
+  for item in &program.items{
+   let Item::Function(f)=item else{continue;};
+   if !f.is_async&&f.type_params.is_empty()&&!safe.contains(&f.name)&&block_ok(&f.body,&safe){
+    safe.insert(f.name.clone());
+    changed=true;
+   }
+  }
+  if !changed{break;}
+ }
+ safe
+}
+
+fn op_can_fault(op:&Op,non_faulting:&HashSet<String>)->bool{
+ match op{
+  Op::Const{..}|Op::Phi{..}|Op::Test{..}|Op::Make{..}|Op::Record{..}|Op::Array{..}
+  |Op::Field{..}|Op::WithField{..}|Op::Len{..}|Op::Capacity{..}|Op::Equal{..}
+  |Op::Clone{..}|Op::VecClone{..}|Op::TextClone{..}|Op::VecNew{..}|Op::VecFrom{..}
+  |Op::VecPush{..}|Op::VecPop{..}|Op::VecClear{..}|Op::VecReserve{..}|Op::VecExtend{..}
+  |Op::VecTruncate{..}|Op::VecReverse{..}|Op::MapNew{..}|Op::MapPut{..}|Op::MapGet{..}
+  |Op::MapRemove{..}|Op::BinaryNew{..}|Op::BinaryPush{..}|Op::BinaryConcat{..}
+  |Op::TextConcat{..}|Op::TextTruncate{..}|Op::TextQuery{..}=>false,
+  Op::Unary{op:Unary::Neg|Unary::IntCast,..}=>true,
+  Op::Unary{..}=>false,
+  Op::Binary{op:Binary::Add|Binary::Subtract|Binary::Multiply|Binary::Divide|Binary::Remainder|Binary::Bits(_),..}=>true,
+  Op::Binary{..}=>false,
+  Op::Index{..}|Op::WithIndex{..}|Op::Slice{..}|Op::Extract{..}
+  |Op::VecInsert{..}|Op::VecRemove{..}|Op::VecSwap{..}|Op::TextSplice{..}=>true,
+  Op::Call{name,..}|Op::CallUnit{name,..}=>!matches!(
+   name.as_str(),
+   EXC_CLASS_INTRINSIC
+    |EXC_REASON_INTRINSIC
+    |EXC_TRACE_INTRINSIC
+    |EXC_SAVED_TRACE_INTRINSIC
+    |"print"
+    |"print_i64"
+    |"print_u64"
+    |"print_bool"
+  )&&!non_faulting.contains(name.as_str()),
+ }
+}
 struct Lower<'a>{
- signature:Signature,all:&'a HashMap<String,Signature>,
+ signature:Signature,all:&'a HashMap<String,Signature>,non_faulting:&'a HashSet<String>,
  defs:&'a [TypeDecl],shape_cache:&'a ShapeCache,
  kinds:Vec<ValueShape>,parameters:Vec<Reg>,op_count:usize,
- blocks:Vec<BasicBlock>,current:Block,locals:HashMap<String,Reg>,
+ blocks:Vec<BasicBlock>,block_can_fault:Vec<bool>,current:Block,locals:HashMap<String,Reg>,
  loops:Vec<LoopFrame>,capture_names:Vec<String>,recoverable:bool,actor_vm:bool,
  // Managed session state lives in a side table, never in Function's native
  // captures or in a synthetic source-language aggregate result.
@@ -435,6 +560,10 @@ struct Lower<'a>{
  stmt_locs:std::collections::VecDeque<SourceLoc>,
  decl_loc:Option<SourceLoc>,
  current_loc:Option<SourceLoc>,
+ fault_frames:Vec<FaultFrame>,
+ current_fault_frame:Option<usize>,
+ try_cleanups:Vec<ActiveTryCleanup>,
+ saw_diverging_expr:bool,
 }
 struct Retained{names:Vec<String>,returns:Vec<session::ReturnSite>}
 enum PlaceStep<'a>{Field(&'a str),Index(&'a Expr)}
@@ -454,15 +583,77 @@ impl<'program> Lower<'program>{
  fn block(&mut self)->Result<Block>{
   if self.blocks.len()>=MAX_BLOCKS{return fail("nested MIR block budget exceeded");}
   let id=self.blocks.len();
-  self.blocks.push(BasicBlock{operations:Vec::new(),exit:None});
+  self.blocks.push(BasicBlock{operations:Vec::new(),exit:None,fault_target:None});
+  self.block_can_fault.push(false);
   self.locations.push(Vec::new());
   Ok(Block(id))
+ }
+ fn push_fault_frame(&mut self,outer_vars:Vec<String>)->usize{
+  let idx=self.fault_frames.len();
+  self.fault_frames.push(FaultFrame{
+   target_block:None,
+   outer_vars,
+   block_fault_edges:Vec::new(),
+  });
+  idx
+ }
+ fn is_fault_tracked_var(&self,name:&str)->bool{
+  let Some(f_idx)=self.current_fault_frame else{return false;};
+  self.fault_frames[f_idx].outer_vars.binary_search_by(|k|k.as_str().cmp(name)).is_ok()
+ }
+ fn attach_fault_edge_if_needed(&mut self)->Result<()>{
+  let Some(f_idx)=self.current_fault_frame else{return Ok(());};
+  let b=self.current.0;
+  if self.block_can_fault[b]{return Ok(());}
+  let target=match self.fault_frames[f_idx].target_block{
+   Some(tb)=>tb,
+   None=>{
+    let tb=self.block()?;
+    self.fault_frames[f_idx].target_block=Some(tb);
+    tb
+   }
+  };
+  self.block_can_fault[b]=true;
+  self.blocks[b].fault_target=Some(target);
+  let mut snap=HashMap::with_capacity(self.fault_frames[f_idx].outer_vars.len());
+  for name in &self.fault_frames[f_idx].outer_vars{
+   if let Some(&reg)=self.locals.get(name){
+    snap.insert(name.clone(),reg);
+   }
+  }
+  self.fault_frames[f_idx].block_fault_edges.push((Block(b),snap));
+  Ok(())
+ }
+ fn split_if_faulted(&mut self)->Result<()>{
+  if self.current_fault_frame.is_some()
+   &&self.block_can_fault[self.current.0]
+   &&self.blocks[self.current.0].exit.is_none()
+  {
+   let next=self.block()?;
+   self.exit(Exit::Jump(next))?;
+   self.current=next;
+  }
+  Ok(())
+ }
+ fn update_local(&mut self,name:String,reg:Reg)->Result<()>{
+  if self.locals.get(&name)!=Some(&reg)&&self.is_fault_tracked_var(&name){
+   self.split_if_faulted()?;
+  }
+  self.locals.insert(name,reg);
+  Ok(())
  }
  fn charge_op(&mut self)->Result<()>{
   if self.op_count>=MAX_OPS{return fail("nested MIR instruction budget exceeded");}
   self.op_count+=1;Ok(())
  }
  fn op(&mut self,op:Op)->Result<()>{
+  if self.blocks[self.current.0].exit.is_some(){
+   if self.saw_diverging_expr{return Ok(());}
+   return fail("nested native block already terminated");
+  }
+  if op_can_fault(&op,self.non_faulting){
+   self.attach_fault_edge_if_needed()?;
+  }
   self.charge_op()?;
   let loc=match &op{
    Op::Call{name,..}|Op::CallUnit{name,..}=>
@@ -489,7 +680,7 @@ impl<'program> Lower<'program>{
   Ok((header,locals))
  }
  fn tail_jump(&mut self,value:&Expr)->Result<bool>{
-  if self.tail_headers.is_empty(){return Ok(false);}
+  if self.tail_headers.is_empty()||self.current_fault_frame.is_some()||!self.try_cleanups.is_empty(){return Ok(false);}
   let Some((target,arguments))=super::tail_calls::direct_call(value) else{return Ok(false);};
   let Some(&header)=self.tail_headers.get(target) else{return Ok(false);};
   let kinds=&self.all[target].parameters;
@@ -511,7 +702,7 @@ impl<'program> Lower<'program>{
   }
   while let Expr::Group(inner)=expr{expr=inner;}
   if let Expr::Case{scrutinee,arms}=expr{
-   if !self.tail_headers.is_empty(){
+   if !self.tail_headers.is_empty()&&self.current_fault_frame.is_none()&&self.try_cleanups.is_empty(){
     return self.tail_case(scrutinee,arms);
    }
    let expected=kind.clone();
@@ -532,7 +723,10 @@ impl<'program> Lower<'program>{
    return Ok(());
   }
   let value=self.expr(expr,kind)?;
-  self.ret(Some(value))
+  if self.blocks[self.current.0].exit.is_none(){
+   self.ret(Some(value))?;
+  }
+  Ok(())
  }
  fn tail_case(&mut self,scrutinee:&Expr,arms:&[MatchArm])->Result<()>{
   let result=self.signature.result.clone();
@@ -548,9 +742,14 @@ impl<'program> Lower<'program>{
   Ok(())
  }
  fn exit(&mut self,exit:Exit)->Result<()>{
-  let block=&mut self.blocks[self.current.0];
-  if block.exit.is_some(){return fail("nested native block already terminated");}
-  block.exit=Some(exit);Ok(())
+  if self.blocks[self.current.0].exit.is_some(){
+   if self.saw_diverging_expr{return Ok(());}
+   return fail("nested native block already terminated");
+  }
+  if matches!(exit,Exit::Trap){
+   self.attach_fault_edge_if_needed()?;
+  }
+  self.blocks[self.current.0].exit=Some(exit);Ok(())
  }
  fn kind(&self,r:Reg)->Result<&ValueShape>{
   self.kinds.get(r.0).ok_or_else(||Error("missing typed nested register".into()))
@@ -771,7 +970,7 @@ impl<'program> Lower<'program>{
     }
    }
   }
-  self.locals.insert(place.root,value);Ok(())
+  self.update_local(place.root,value)
  }
  fn vector_mutation(&mut self,name:&str,args:&[Expr])->Result<Option<Reg>>{
   let arity=match name{"vec_push"|"vec_reserve"|"vec_remove"|"vec_extend"|"vec_truncate"=>2,
@@ -916,10 +1115,11 @@ impl<'program> Lower<'program>{
    fields:vec![("key".into(),key),("value".into(),value)]}))
  }
  fn comprehension_scope(&self,qualifiers:&[Qualifier])->Result<Lower<'_>>{
-  let mut scope=Lower{signature:self.signature.clone(),all:self.all,defs:self.defs,shape_cache:self.shape_cache,kinds:Vec::with_capacity(self.locals.len()),
-   parameters:Vec::new(),op_count:0,blocks:Vec::new(),current:Block(0),locals:HashMap::with_capacity(self.locals.len()),
+  let mut scope=Lower{signature:self.signature.clone(),all:self.all,non_faulting:self.non_faulting,defs:self.defs,shape_cache:self.shape_cache,kinds:Vec::with_capacity(self.locals.len()),
+   parameters:Vec::new(),op_count:0,blocks:Vec::new(),block_can_fault:Vec::new(),current:Block(0),locals:HashMap::with_capacity(self.locals.len()),
    loops:Vec::new(),capture_names:Vec::new(),recoverable:self.recoverable,actor_vm:self.actor_vm,retained:None,tail_headers:HashMap::new(),
-   locations:Vec::new(),const_tables:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None};
+   locations:Vec::new(),const_tables:Vec::new(),call_locs:HashMap::new(),stmt_locs:Default::default(),decl_loc:None,current_loc:None,
+   fault_frames:Vec::new(),current_fault_frame:None,try_cleanups:Vec::new(),saw_diverging_expr:false};
   // Inference needs only live bindings, not every temporary SSA register.
   for (name,reg) in &self.locals{
    let local=scope.reg(self.kind(*reg)?.clone())?;
@@ -1108,15 +1308,35 @@ impl<'program> Lower<'program>{
   }
   match expr{
    Expr::Case{scrutinee,arms}=>{
-    self.lower_match(scrutinee,arms,Some(expected),|lower,body|{
+    let matched=self.lower_match(scrutinee,arms,Some(expected),|lower,body|{
      let Some((Statement::Expr(value),prefix))=body.split_last() else{
       lower.body(body)?;
       return Ok(None);
      };
      lower.body(prefix)?;
      if lower.blocks[lower.current.0].exit.is_some(){return Ok(None);}
-     lower.expr(value,expected).map(Some)
-    })?.ok_or_else(||Error("case has no reachable result".into()))
+     let r=lower.expr(value,expected)?;
+     if lower.blocks[lower.current.0].exit.is_some(){return Ok(None);}
+     Ok(Some(r))
+    })?;
+    if let Some(r)=matched{
+     Ok(r)
+    }else if self.blocks[self.current.0].exit.is_some(){
+     self.saw_diverging_expr=true;
+     self.reg(expected.clone())
+    }else{
+     Err(Error("case has no reachable result".into()))
+    }
+   }
+   Expr::Try(t)=>{
+    if let Some(r)=self.lower_try(t,Some(expected))?{
+     Ok(r)
+    }else if self.blocks[self.current.0].exit.is_some(){
+     self.saw_diverging_expr=true;
+     self.reg(expected.clone())
+    }else{
+     Err(Error("try has no reachable result".into()))
+    }
    }
    Expr::Group(inner)=>self.expr(inner,expected),
    Expr::Atom(name) if *expected==ValueShape::Atom=>{
@@ -1292,7 +1512,7 @@ impl<'program> Lower<'program>{
       self.op(Op::Phi{dest:joined,sources:vec![(skip_end,skipped),(eval_end,evaluated)]})?;
       joined
      };
-     self.locals.insert(name,chosen);
+     self.update_local(name,chosen)?;
     }
     Ok(dest)
    }
@@ -1411,6 +1631,11 @@ impl<'program> Lower<'program>{
     let Expr::Variable(name)=callee.as_ref() else{
      return fail("nested native call needs a statically known function name");
     };
+    if celc_parser::is_diverging_exception_intrinsic(name){
+     self.emit_diverging_exception_call(name,arguments)?;
+     self.saw_diverging_expr=true;
+     return self.reg(expected.clone());
+    }
     use celc_parser::list_patterns::{MATCH_INDEXED_ITEM,MATCH_INDEXED_TAIL};
     match (name.as_str(),arguments.as_slice()){
      ("nif_call",[Expr::String(mod_name),Expr::String(func_name),rest @ ..])=>{
@@ -1697,9 +1922,34 @@ impl<'program> Lower<'program>{
        scope.locals.insert(name.clone(),reg);
       }
      }
-     return scope.infer(value);
+     if let Ok(inferred)=scope.infer(value){
+      return Ok(inferred);
+     }
     }
     fail("case has no branch with a value")
+   }
+   Expr::Try(t)=>{
+    if let Some((s,of_e))=&t.of_matcher{
+     let bt=self.infer_try_body_shape(&t.body)?;
+     let mut of_scope=self.comprehension_scope(&[])?;
+     let reg=of_scope.reg(bt)?;
+     of_scope.locals.insert(s.clone(),reg);
+     if let Ok(inferred)=of_scope.infer(of_e){
+      return Ok(inferred);
+     }
+    }else if let Ok(bt)=self.infer_try_body_shape(&t.body){
+     return Ok(bt);
+    }
+    if let Some((s,ht,catch_e))=&t.catch_matcher{
+     let mut c_scope=self.comprehension_scope(&[])?;
+     let tup_shape=Self::catch_tuple_shape(*ht);
+     let reg=c_scope.reg(tup_shape)?;
+     c_scope.locals.insert(s.clone(),reg);
+     if let Ok(inferred)=c_scope.infer(catch_e){
+      return Ok(inferred);
+     }
+    }
+    fail("try expression has no value-producing branch")
    }
    Expr::Typed{..}=>fail("unexpanded nominal specialization in MIR"),
    Expr::Group(inner)=>self.infer(inner),
@@ -1795,6 +2045,9 @@ impl<'program> Lower<'program>{
     let Expr::Variable(name)=callee.as_ref() else{
      return fail("native nested indirect calls are unsupported");
     };
+    if celc_parser::is_diverging_exception_intrinsic(name){
+     return fail("diverging exception expression has no intrinsic type");
+    }
     match name.as_str(){
      celc_parser::list_patterns::MATCH_INDEXED_ITEM|celc_parser::list_patterns::MATCH_INDEXED_TAIL=>{
       let [value,_]=arguments.as_slice()else{return fail("invalid indexed pattern extraction arguments");};
@@ -2815,7 +3068,387 @@ impl<'program> Lower<'program>{
   if let Some(target)=frame.continue_target{return Ok(target);}
   let target=self.block()?;self.loops.last_mut().expect("loop frame").continue_target=Some(target);Ok(target)
  }
+ fn run_cleanups_slice(&mut self,cleanups:&[ActiveTryCleanup])->Result<bool>{
+  if cleanups.is_empty(){return Ok(true);}
+  let saved_cleanups=std::mem::take(&mut self.try_cleanups);
+  let saved_ff=self.current_fault_frame;
+  let mut completed=true;
+  for (idx,c) in cleanups.iter().enumerate().rev(){
+   self.try_cleanups=cleanups[..idx].to_vec();
+   self.current_fault_frame=c.outer_fault_target;
+   if !c.after_body.is_empty(){
+    self.split_if_faulted()?;
+    let outer=self.locals.clone();
+    self.body(&c.after_body)?;
+    let inner=self.locals.clone();
+    self.locals=outer.clone();
+    for k in outer.keys(){
+     if let Some(&v)=inner.get(k){
+      self.locals.insert(k.clone(),v);
+     }
+    }
+    if self.blocks[self.current.0].exit.is_some(){
+     completed=false;
+     break;
+    }
+   }
+  }
+  self.current_fault_frame=saved_ff;
+  self.try_cleanups=saved_cleanups;
+  Ok(completed)
+ }
+ fn catch_tuple_shape(has_trace:bool)->ValueShape{
+  if has_trace{
+   ValueShape::Struct{
+    name:celc_parser::TUPLE_TYPE.into(),
+    fields:vec![
+     (celc_parser::tuple_field(3,0),ValueShape::Atom),
+     (celc_parser::tuple_field(3,1),ValueShape::Atom),
+     (celc_parser::tuple_field(3,2),ValueShape::HeapText),
+    ],
+   }
+  }else{
+   ValueShape::Struct{
+    name:celc_parser::TUPLE_TYPE.into(),
+    fields:vec![
+     (celc_parser::tuple_field(2,0),ValueShape::Atom),
+     (celc_parser::tuple_field(2,1),ValueShape::Atom),
+    ],
+   }
+  }
+ }
+ fn infer_try_body_shape(&self,body:&[Statement])->Result<ValueShape>{
+  let Some((Statement::Expr(tail),prefix))=body.split_last() else{
+   return fail("try body has no tail value expression");
+  };
+  let mut scope=self.comprehension_scope(&[])?;
+  for st in prefix{
+   if let Statement::Let{name,ty,value}=st{
+    let kind=match ty{
+     Some(ty)=>cached_shape(self.shape_cache,ty,self.defs)?,
+     None=>scope.infer(value)?,
+    };
+    let reg=scope.reg(kind)?;
+    scope.locals.insert(name.clone(),reg);
+   }
+  }
+  scope.infer(tail)
+ }
+ fn emit_diverging_exception_call(&mut self,name:&str,arguments:&[Expr])->Result<()>{
+  match name{
+   n if celc_parser::is_throw_intrinsic_name(n)=>{
+    if arguments.len()!=1{return fail("throw expects 1 atom argument");}
+    let cls=self.expr(&Expr::Atom("throw".into()),&ValueShape::Atom)?;
+    let rsn=self.expr(&arguments[0],&ValueShape::Atom)?;
+    self.op(Op::CallUnit{name:EXC_RAISE_INTRINSIC.into(),args:vec![cls,rsn]})?;
+    self.exit(Exit::Trap)
+   }
+   n if celc_parser::is_raise_intrinsic_name(n)=>{
+    if arguments.len()!=2{return fail("raise expects 2 atom arguments");}
+    let cls=self.expr(&arguments[0],&ValueShape::Atom)?;
+    let rsn=self.expr(&arguments[1],&ValueShape::Atom)?;
+    self.op(Op::CallUnit{name:EXC_RAISE_INTRINSIC.into(),args:vec![cls,rsn]})?;
+    self.exit(Exit::Trap)
+   }
+   celc_parser::TRY_CLAUSE_INTRINSIC=>{
+    let cls=self.expr(&Expr::Atom("error".into()),&ValueShape::Atom)?;
+    let rsn=self.expr(&Expr::Atom("try_clause".into()),&ValueShape::Atom)?;
+    self.op(Op::CallUnit{name:EXC_RAISE_INTRINSIC.into(),args:vec![cls,rsn]})?;
+    self.exit(Exit::Trap)
+   }
+   celc_parser::RETHROW_INTRINSIC=>{
+    self.op(Op::CallUnit{name:EXC_RETHROW_INTRINSIC.into(),args:Vec::new()})?;
+    self.exit(Exit::Trap)
+   }
+   _=>fail(format!("unknown diverging exception intrinsic {name}")),
+  }
+ }
+ fn merge_fault_edges(&mut self,f_idx:usize,fallback_locals:&HashMap<String,Reg>)->Result<()>{
+  let outer_vars=self.fault_frames[f_idx].outer_vars.clone();
+  let edges=self.fault_frames[f_idx].block_fault_edges.clone();
+  let mut merged=fallback_locals.clone();
+  for name in outer_vars{
+   let mut sources=Vec::with_capacity(edges.len());
+   for (pred,snap) in &edges{
+    let reg=snap.get(&name).or_else(||fallback_locals.get(&name)).copied()
+     .ok_or_else(||Error(format!("missing outer local {name} on fault edge")))?;
+    sources.push((*pred,reg));
+   }
+   let first=sources[0].1;
+   let chosen=if sources.iter().all(|(_,r)|*r==first){
+    first
+   }else{
+    let ty=self.kind(first)?.clone();
+    let dest=self.reg(ty)?;
+    self.op(Op::Phi{dest,sources})?;
+    dest
+   };
+   merged.insert(name,chosen);
+  }
+  self.locals=merged;
+  Ok(())
+ }
+ fn lower_try(&mut self,t:&celc_parser::TryCatchExpr,expected:Option<&ValueShape>)->Result<Option<Reg>>{
+  let outer_locals=self.locals.clone();
+  let mut outer_names:Vec<String>=outer_locals.keys().cloned().collect();
+  outer_names.sort();
+  let outer_ff=self.current_fault_frame;
+  let has_catch=t.catch_matcher.is_some();
+  let has_after=!t.after_body.is_empty();
+
+  self.split_if_faulted()?;
+
+  let after_ff=if has_after{
+   Some(self.push_fault_frame(outer_names.clone()))
+  }else{
+   outer_ff
+  };
+  let catch_ff=if has_catch{
+   Some(self.push_fault_frame(outer_names.clone()))
+  }else{
+   None
+  };
+  let body_ff=catch_ff.or(after_ff);
+
+  if has_after{
+   self.try_cleanups.push(ActiveTryCleanup{
+    after_body:t.after_body.clone(),
+    outer_fault_target:outer_ff,
+    loop_depth_at_entry:self.loops.len(),
+   });
+  }
+
+  // 1. Lower `t.body`
+  self.current_fault_frame=body_ff;
+  self.locals=outer_locals.clone();
+  let mut body_val:Option<Reg>=None;
+  if t.of_matcher.is_some(){
+   let body_shape=self.infer_try_body_shape(&t.body)?;
+   if let Some((Statement::Expr(tail),prefix))=t.body.split_last(){
+    self.body(prefix)?;
+    if self.blocks[self.current.0].exit.is_none(){
+     let v=self.expr(tail,&body_shape)?;
+     if self.blocks[self.current.0].exit.is_none(){body_val=Some(v);}
+    }
+   }else{
+    self.body(&t.body)?;
+   }
+  }else if let Some(exp)=expected{
+   if let Some((Statement::Expr(tail),prefix))=t.body.split_last(){
+    self.body(prefix)?;
+    if self.blocks[self.current.0].exit.is_none(){
+     let v=self.expr(tail,exp)?;
+     if self.blocks[self.current.0].exit.is_none(){body_val=Some(v);}
+    }
+   }else{
+    self.body(&t.body)?;
+   }
+  }else{
+   self.body(&t.body)?;
+  }
+  let mut post_body_locals=outer_locals.clone();
+  for k in &outer_names{
+   if let Some(&r)=self.locals.get(k){post_body_locals.insert(k.clone(),r);}
+  }
+  let body_open=self.blocks[self.current.0].exit.is_none();
+
+  // 2. Lower `t.of_matcher` (if present and `body_open`; faults skip sibling `catch` and go to `after_ff`!)
+  let (normal_open,normal_end_bb,normal_end_locals,normal_val)=if let Some((of_var,of_expr))=&t.of_matcher{
+   if body_open{
+    if body_ff!=after_ff{
+     self.split_if_faulted()?;
+    }
+    self.current_fault_frame=after_ff;
+    self.locals=post_body_locals;
+    self.locals.insert(of_var.clone(),body_val.expect("open try body before of_matcher has value"));
+    let mut oval=None;
+    if let Some(exp)=expected{
+     let v=self.expr(of_expr,exp)?;
+     if self.blocks[self.current.0].exit.is_none(){oval=Some(v);}
+    }else if let Expr::Case{scrutinee,arms}=of_expr.as_ref(){
+     self.match_statement(scrutinee,arms)?;
+    }else{
+     let k=self.infer(of_expr)?;
+     self.expr(of_expr,&k)?;
+    }
+    let open=self.blocks[self.current.0].exit.is_none();
+    let mut end_locs=outer_locals.clone();
+    for k in &outer_names{
+     if let Some(&r)=self.locals.get(k){end_locs.insert(k.clone(),r);}
+    }
+    (open,self.current,end_locs,oval)
+   }else{
+    (false,self.current,post_body_locals,None)
+   }
+  }else{
+   (body_open,self.current,post_body_locals,body_val)
+  };
+
+  let normal_tail_bb=if normal_open&&self.block_can_fault[normal_end_bb.0]{
+   let clean_norm=self.block()?;
+   self.current=normal_end_bb;
+   self.exit(Exit::Jump(clean_norm))?;
+   clean_norm
+  }else{
+   normal_end_bb
+  };
+
+  // 3. Lower `t.catch_matcher`
+  let (catch_open,catch_tail_bb,catch_end_locals,catch_val)=if let Some((catch_var,has_trace,catch_expr))=&t.catch_matcher{
+   let c_idx=catch_ff.expect("catch_ff allocated");
+   if let Some(catch_bb)=self.fault_frames[c_idx].target_block{
+    self.current=catch_bb;
+    self.current_fault_frame=after_ff;
+    self.merge_fault_edges(c_idx,&outer_locals)?;
+    let cls=self.reg(ValueShape::Atom)?;
+    self.op(Op::Call{dest:cls,name:EXC_CLASS_INTRINSIC.into(),args:Vec::new()})?;
+    let rsn=self.reg(ValueShape::Atom)?;
+    self.op(Op::Call{dest:rsn,name:EXC_REASON_INTRINSIC.into(),args:Vec::new()})?;
+    let tup_shape=Self::catch_tuple_shape(*has_trace);
+    let fields=if *has_trace{
+     let tr=self.reg(ValueShape::HeapText)?;
+     self.op(Op::Call{dest:tr,name:EXC_TRACE_INTRINSIC.into(),args:Vec::new()})?;
+     vec![cls,rsn,tr]
+    }else{
+     vec![cls,rsn]
+    };
+    let tup=self.reg(tup_shape)?;
+    self.op(Op::Record{dest:tup,fields})?;
+    self.locals.insert(catch_var.clone(),tup);
+    let mut cval=None;
+    if let Some(exp)=expected{
+     let v=self.expr(catch_expr,exp)?;
+     if self.blocks[self.current.0].exit.is_none(){cval=Some(v);}
+    }else if let Expr::Case{scrutinee,arms}=catch_expr.as_ref(){
+     self.match_statement(scrutinee,arms)?;
+    }else{
+     let k=self.infer(catch_expr)?;
+     self.expr(catch_expr,&k)?;
+    }
+    let open=self.blocks[self.current.0].exit.is_none();
+    let end_bb=self.current;
+    let mut end_locs=outer_locals.clone();
+    for k in &outer_names{
+     if let Some(&r)=self.locals.get(k){end_locs.insert(k.clone(),r);}
+    }
+    let clean_catch=if open&&self.block_can_fault[end_bb.0]{
+     let cb=self.block()?;
+     self.current=end_bb;
+     self.exit(Exit::Jump(cb))?;
+     cb
+    }else{
+     end_bb
+    };
+    (open,clean_catch,end_locs,cval)
+   }else{
+    (false,self.current,outer_locals.clone(),None)
+   }
+  }else{
+   (false,self.current,outer_locals.clone(),None)
+  };
+
+  if has_after{
+   self.try_cleanups.pop();
+  }
+  self.current_fault_frame=outer_ff;
+
+  // 4a. Emit `after_fault_bb` ONLY when >= 1 block in the protected region attached to `after_ff`!
+  if has_after{
+   let a_idx=after_ff.expect("after_ff allocated");
+   if let Some(after_fault_bb)=self.fault_frames[a_idx].target_block{
+    self.current=after_fault_bb;
+    self.merge_fault_edges(a_idx,&outer_locals)?;
+    let s_cls=self.reg(ValueShape::Atom)?;
+    self.op(Op::Call{dest:s_cls,name:EXC_CLASS_INTRINSIC.into(),args:Vec::new()})?;
+    let s_rsn=self.reg(ValueShape::Atom)?;
+    self.op(Op::Call{dest:s_rsn,name:EXC_REASON_INTRINSIC.into(),args:Vec::new()})?;
+    let s_tr=self.reg(ValueShape::HeapText)?;
+    self.op(Op::Call{dest:s_tr,name:EXC_SAVED_TRACE_INTRINSIC.into(),args:Vec::new()})?;
+    self.body(&t.after_body)?;
+    if self.blocks[self.current.0].exit.is_none(){
+     self.op(Op::CallUnit{name:EXC_RETHROW_SAVED_INTRINSIC.into(),args:vec![s_cls,s_rsn,s_tr]})?;
+     self.exit(Exit::Trap)?;
+    }
+   }
+  }
+
+  // 4b. Normal join + normal `after_body`
+  let result_reg=match (normal_open,catch_open){
+   (false,false)=>{
+    self.locals=outer_locals;
+    return Ok(None);
+   }
+   (true,false)=>{
+    self.current=normal_tail_bb;
+    self.locals=normal_end_locals;
+    normal_val
+   }
+   (false,true)=>{
+    self.current=catch_tail_bb;
+    self.locals=catch_end_locals;
+    catch_val
+   }
+   (true,true)=>{
+    let join_bb=self.block()?;
+    self.current=normal_tail_bb;
+    self.exit(Exit::Jump(join_bb))?;
+    self.current=catch_tail_bb;
+    self.exit(Exit::Jump(join_bb))?;
+    self.current=join_bb;
+    let mut joined_locs=outer_locals.clone();
+    for name in &outer_names{
+     let r1=normal_end_locals[name];
+     let r2=catch_end_locals[name];
+     let chosen=if r1==r2{
+      r1
+     }else{
+      let ty=self.kind(r1)?.clone();
+      let dest=self.reg(ty)?;
+      self.op(Op::Phi{dest,sources:vec![(normal_tail_bb,r1),(catch_tail_bb,r2)]})?;
+      dest
+     };
+     joined_locs.insert(name.clone(),chosen);
+    }
+    self.locals=joined_locs;
+    if let Some(exp)=expected{
+     let v1=normal_val.expect("normal value");
+     let v2=catch_val.expect("catch value");
+     if v1==v2{
+      Some(v1)
+     }else{
+      let dest=self.reg(exp.clone())?;
+      self.op(Op::Phi{dest,sources:vec![(normal_tail_bb,v1),(catch_tail_bb,v2)]})?;
+      Some(dest)
+     }
+    }else{
+     None
+    }
+   }
+  };
+
+  if has_after{
+   let pre_after=self.locals.clone();
+   self.body(&t.after_body)?;
+   let post_after=self.locals.clone();
+   self.locals=pre_after.clone();
+   for k in &outer_names{
+    if let Some(&r)=post_after.get(k){
+     self.locals.insert(k.clone(),r);
+    }
+   }
+   if self.blocks[self.current.0].exit.is_some(){
+    return Ok(None);
+   }
+  }
+  Ok(result_reg)
+ }
  fn ret(&mut self,reply:Option<Reg>)->Result<()>{
+  if !self.try_cleanups.is_empty(){
+   let all=self.try_cleanups.clone();
+   if !self.run_cleanups_slice(&all)?{
+    return Ok(());
+   }
+  }
   if !self.recoverable{
    let retained=self.retained.as_ref().map(|retained|retained.names.iter().map(|name|
     self.locals.get(name).copied().ok_or_else(||Error(format!("missing live session binding {name}")))
@@ -2921,8 +3554,7 @@ impl<'program> Lower<'program>{
     if self.locals.get(&name)!=Some(&old){
      return fail("indexed assignment cannot also mutate its Vec binding inside bounds or value");
     }
-    self.locals.insert(name,updated);
-    Ok(())
+    self.update_local(name,updated)
    }
    Statement::Expr(Expr::Call{callee,arguments})=>{
     let Expr::Variable(name)=callee.as_ref() else{
@@ -2938,6 +3570,9 @@ impl<'program> Lower<'program>{
      self.exit(Exit::Branch{condition,yes:passed,no:failed})?;
      self.current=failed;self.exit(Exit::Trap)?;
      self.current=passed;return Ok(());
+    }
+    if celc_parser::is_diverging_exception_intrinsic(name){
+     return self.emit_diverging_exception_call(name,arguments);
     }
     if matches!(name.as_str(),"vec_push"|"vec_insert"|"vec_reserve"|"vec_clear"|"vec_pop"|"vec_remove"|
       "vec_extend"|"vec_truncate"|"vec_reverse"|"vec_swap"){
@@ -2983,6 +3618,7 @@ impl<'program> Lower<'program>{
     self.if_statement(condition,then_body,else_body,false),
    Statement::Match{scrutinee,arms}=>self.match_statement(scrutinee,arms),
    Statement::Expr(Expr::Case{scrutinee,arms})=>self.match_statement(scrutinee,arms),
+   Statement::Expr(Expr::Try(t))=>{self.lower_try(t,None)?;Ok(())}
    Statement::Expr(expr)
     if {
      let mut inner=expr;
@@ -3002,6 +3638,15 @@ impl<'program> Lower<'program>{
    Statement::While{condition,body}=>self.while_statement(condition,body),
    Statement::For{name,iterable,body}=>self.for_statement(name,iterable,body,None),
    Statement::Break=>{
+    let cur_depth=self.loops.len();
+    let start=self.try_cleanups.iter().rposition(|c|c.loop_depth_at_entry!=cur_depth).map_or(0,|i|i+1);
+    if start<self.try_cleanups.len(){
+     let slice=self.try_cleanups[start..].to_vec();
+     let saved=self.try_cleanups.split_off(start);
+     let ok=self.run_cleanups_slice(&slice)?;
+     self.try_cleanups.extend(saved);
+     if !ok{return Ok(());}
+    }
     let after=self.loops.last().map(|frame|frame.after).ok_or_else(||
      Error("break outside nested while".into())
     )?;
@@ -3013,6 +3658,15 @@ impl<'program> Lower<'program>{
     Ok(())
    }
    Statement::Continue=>{
+    let cur_depth=self.loops.len();
+    let start=self.try_cleanups.iter().rposition(|c|c.loop_depth_at_entry!=cur_depth).map_or(0,|i|i+1);
+    if start<self.try_cleanups.len(){
+     let slice=self.try_cleanups[start..].to_vec();
+     let saved=self.try_cleanups.split_off(start);
+     let ok=self.run_cleanups_slice(&slice)?;
+     self.try_cleanups.extend(saved);
+     if !ok{return Ok(());}
+    }
     let target=self.continue_target()?;
     let edge=self.current;
     let values=self.locals.clone();
@@ -3025,10 +3679,15 @@ impl<'program> Lower<'program>{
     let outer=self.locals.clone();
     self.body(statements)?;
     let inner=self.locals.clone();
+    let open=self.blocks[self.current.0].exit.is_none();
     self.locals=outer.clone();
     for name in outer.keys(){
      if let Some(value)=inner.get(name){
-      self.locals.insert(name.clone(),*value);
+      if open{
+       self.update_local(name.clone(),*value)?;
+      }else{
+       self.locals.insert(name.clone(),*value);
+      }
      }
     }
     Ok(())
@@ -3061,7 +3720,7 @@ impl<'program> Lower<'program>{
      continue;
     }
    }
-   if tail_returns&&self.signature.result.is_none()&&!self.tail_headers.is_empty(){
+   if tail_returns&&self.signature.result.is_none()&&!self.tail_headers.is_empty()&&self.current_fault_frame.is_none()&&self.try_cleanups.is_empty(){
     let rest=&body[index+1..];
     if matches!(rest,[]|[Statement::Return(None)]){
      match statement{
@@ -3119,7 +3778,7 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
   let exit=block.exit.as_ref().ok_or_else(||
    Error("unterminated nested native block".into())
   )?;
-  let targets=match exit{
+  let mut targets=match exit{
    Exit::Return(_)|Exit::ReturnUnit|Exit::ReturnCaptured{..}|Exit::Trap=>vec![],
    Exit::Jump(b)=>vec![b.0],
    Exit::Branch{yes,no,..}=>{
@@ -3127,6 +3786,9 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
     vec![yes.0,no.0]
    }
   };
+  if let Some(ft)=block.fault_target{
+   if !targets.contains(&ft.0){targets.push(ft.0);}
+  }
   for j in targets{
    if j>=len{return fail("nested branch target out of bounds");}
    successors[i].push(j);preds[j].push(i);
@@ -3533,7 +4195,15 @@ pub fn verify(function:&Function,all:&HashMap<String,Signature>)->Result<()>{
       continue;
      }
      // Codec schemas own their ABI; a caller-supplied table cannot override it.
-     let sig=if crate::const_table::is_const_table(name){function.const_table(name).map(|t|t.signature())}else if crate::codecs::is_builtin(name){value_intrinsic_signature(name)}else{all.get(name).cloned()}.ok_or_else(||
+     let sig=if crate::const_table::is_const_table(name){
+       function.const_table(name).map(|t|t.signature())
+      }else if crate::codecs::is_builtin(name){
+       value_intrinsic_signature(name)
+      }else if let Some(es)=exc_intrinsic_signature(name){
+       Some(es)
+      }else{
+       all.get(name).cloned()
+      }.ok_or_else(||
       Error("unknown nested call signature".into())
      )?;
      if args.len()!=sig.parameters.len(){
@@ -3667,6 +4337,7 @@ fn lower_profiles(
  let program=dce.as_ref().unwrap_or(program);
  let shape_cache=ShapeCache::default();
  let signatures=signature_table(program,&shape_cache)?;
+ let non_faulting=infer_non_faulting_functions(program);
  for name in captures.keys(){
   if !signatures.contains_key(name){
    return fail(format!("capture table names unknown native function {name}"));
@@ -3687,19 +4358,20 @@ fn lower_profiles(
  };
  let mut result=Vec::new();let mut returns=Vec::new();
  if dce.is_some(){
+  let pre_dce_nf=infer_non_faulting_functions(pre_dce_program);
   for item in &pre_dce_program.items{
    let Item::Function(orig_f)=item else{continue;};
    if orig_f.name==CODE_APPLY{continue;}
    if let Some(dce_f)=functions.iter().copied().find(|df|df.name==orig_f.name){
     if orig_f.body!=dce_f.body{
-     let _=lower_entry(orig_f,pre_dce_program,(&signatures,&shape_cache),captures.get(&orig_f.name).map(Vec::as_slice),retains(&orig_f.name),actor_vm,&[],vec![false;orig_f.params.len()])?;
+     let _=lower_entry(orig_f,pre_dce_program,(&signatures,&shape_cache,&pre_dce_nf),captures.get(&orig_f.name).map(Vec::as_slice),retains(&orig_f.name),actor_vm,&[],vec![false;orig_f.params.len()])?;
     }
    }
   }
  }
  for f in &functions{
   let bp=borrowed_for(&f.name,f.params.len());
-  let (lowered,sites)=lower_entry(f,program,(&signatures,&shape_cache),captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[],bp)?;
+  let (lowered,sites)=lower_entry(f,program,(&signatures,&shape_cache,&non_faulting),captures.get(&f.name).map(Vec::as_slice),retains(&f.name),actor_vm,&[],bp)?;
   result.push(lowered);
   returns.extend(sites);
  }
@@ -3721,7 +4393,7 @@ fn lower_profiles(
   let combined=group.iter().map(|&index|{
    let partners=group.iter().copied().filter(|&peer|peer!=index).map(|peer|functions[peer]).collect::<Vec<_>>();
    let bp=borrowed_for(&functions[index].name,functions[index].params.len());
-   lower_entry(functions[index],program,(&signatures,&shape_cache),None,None,actor_vm,&partners,bp).map(|(function,_)|function)
+   lower_entry(functions[index],program,(&signatures,&shape_cache,&non_faulting),None,None,actor_vm,&partners,bp).map(|(function,_)|function)
   }).collect::<Result<Vec<_>>>();
   // The original functions have already passed verification. A size or
   // control-flow limit on the combined graph cannot reject valid source.
@@ -3744,11 +4416,11 @@ fn lower_profiles(
 }
 #[allow(clippy::too_many_arguments)]
 fn lower_entry(
- f:&celc_parser::Function,program:&Program,context:(&HashMap<String,Signature>,&ShapeCache),
+ f:&celc_parser::Function,program:&Program,context:(&HashMap<String,Signature>,&ShapeCache,&HashSet<String>),
  captures:Option<&[String]>,retained:Option<&[String]>,actor_vm:bool,partners:&[&celc_parser::Function],
  borrowed_params:Vec<bool>,
  )->Result<(Function,Vec<session::ReturnSite>)>{
-  let (signatures,shape_cache)=context;
+  let (signatures,shape_cache,non_faulting)=context;
   let signature=signatures.get(&f.name).expect("indexed signature").clone();
   let recoverable=captures.is_some();
   let capture_names=captures.unwrap_or_default().to_vec();
@@ -3772,15 +4444,17 @@ fn lower_entry(
   let decl_loc=fn_spans.map(|s|s.decl).filter(|l|l.line!=0);
   let file=fn_spans.map(|s|s.file.clone()).filter(|s|!s.is_empty());
   let mut builder=Lower{
-   signature:signature.clone(),all:signatures,defs:&program.types,shape_cache,
+   signature:signature.clone(),all:signatures,non_faulting,defs:&program.types,shape_cache,
    parameters:Vec::new(),kinds:Vec::new(),op_count:0,
-   blocks:vec![BasicBlock{operations:Vec::new(),exit:None}],
+   blocks:vec![BasicBlock{operations:Vec::new(),exit:None,fault_target:None}],
+   block_can_fault:vec![false],
    current:Block(0),locals:HashMap::new(),loops:Vec::new(),
    capture_names,recoverable,actor_vm,
    retained:retained.map(|names|Retained{names:names.to_vec(),returns:Vec::new()}),
    tail_headers:HashMap::new(),
    locations:vec![Vec::new()],const_tables:Vec::new(),
    call_locs,stmt_locs,decl_loc,current_loc:decl_loc,
+   fault_frames:Vec::new(),current_fault_frame:None,try_cleanups:Vec::new(),saw_diverging_expr:false,
   };
   for (p,ty) in f.params.iter().zip(&signature.parameters){
    let r=builder.reg(ty.clone())?;
@@ -3802,12 +4476,16 @@ fn lower_entry(
    builder.lower_function_body(f)?;
   }
   let returns=builder.retained.take().map_or_else(Vec::new,|retained|retained.returns);
-  let lowered=Function{
+  let saw_diverging=builder.saw_diverging_expr;
+  let mut lowered=Function{
    name:f.name.clone(),signature,
    parameters:builder.parameters,kinds:builder.kinds,blocks:builder.blocks,
    captures:captured,recoverable,file,locations:builder.locations,const_tables:builder.const_tables,
    borrowed_params,
   };
+  if saw_diverging{
+   crate::simplify_cfg::prune_unreachable_and_compact(&mut lowered);
+  }
   verify(&lowered,signatures)?;
   Ok((lowered,returns))
 }
@@ -4442,5 +5120,49 @@ mod tests{
   assert!(main.blocks.iter().flat_map(|b|b.operations.iter())
    .any(|o|matches!(o,Op::CallUnit{name,..} if name=="touch")));
   assert!(main.blocks.iter().any(|b|b.exit==Some(Exit::ReturnUnit)));
+ }
+
+ #[test]
+ fn try_catch_after_lowers_verified_ssa_fault_edges_and_roundtrips_cexe() {
+  let program = parse(r#"
+   risky(x: i64): i64 -> 100 / x.
+   run(x: i64): i64 ->
+    acc = 10,
+    res = try
+     acc = acc + risky(x),
+     acc
+    of
+     v when v > 20 -> v + 1;
+     v -> v
+    catch
+     'error':'badarith' -> acc + 500;
+     _:'boom' -> 0
+    after
+     print_i64(acc)
+    end,
+    res + acc.
+   non_faulting_defer(flag: bool): i64 ->
+    defer print("A"),
+    defer print("B"),
+    if flag -> return 1 end,
+    return 2.
+  "#).unwrap();
+  let functions = lower(&program).unwrap();
+  let mut table = intrinsic_signatures();
+  table.extend(symbols(&functions));
+  for f in &functions {
+   verify(f, &table).unwrap();
+  }
+  let run_fn = functions.iter().find(|f| f.name == "run").unwrap();
+  assert!(run_fn.blocks.iter().any(|b| b.fault_target.is_some()));
+  let encoded = crate::exec_wire::encode_sync_functions(&functions, true).unwrap();
+  let decoded = crate::exec_wire::decode_sync_functions(&encoded).unwrap();
+  let decoded_run = decoded.iter().find(|f| f.name == "run").unwrap();
+  assert_eq!(
+   run_fn.blocks.iter().map(|b| b.fault_target).collect::<Vec<_>>(),
+   decoded_run.blocks.iter().map(|b| b.fault_target).collect::<Vec<_>>(),
+  );
+  let nf = functions.iter().find(|f| f.name == "non_faulting_defer").unwrap();
+  assert!(nf.blocks.iter().all(|b| b.fault_target.is_none()));
  }
 }

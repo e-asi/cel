@@ -65,6 +65,35 @@ pub mod proc_syntax;
 mod receive_selectors;
 #[cfg(test)] mod trait_tests;
 pub fn is_defer_marker_name(name:&str)->bool{name==lc_sugar_ext::DEFER_MARKER}
+pub const RETHROW_INTRINSIC: &str = "__cel_rethrow";
+pub const TRY_CLAUSE_INTRINSIC: &str = "__cel_try_clause";
+pub fn is_throw_intrinsic_name(name: &str) -> bool {
+ matches!(
+  name,
+  "throw"
+   | "exception:throw"
+   | "std_exception:throw"
+   | "std::exception::throw"
+   | "__cel_mod_3_std_9_exception__throw"
+   | "__cel_mod_9_exception__throw"
+ )
+}
+pub fn is_raise_intrinsic_name(name: &str) -> bool {
+ matches!(
+  name,
+  "raise"
+   | "exception:raise"
+   | "std_exception:raise"
+   | "std::exception::raise"
+   | "__cel_mod_3_std_9_exception__raise"
+   | "__cel_mod_9_exception__raise"
+ )
+}
+pub fn is_diverging_exception_intrinsic(name: &str) -> bool {
+ is_throw_intrinsic_name(name)
+  || is_raise_intrinsic_name(name)
+  || matches!(name, RETHROW_INTRINSIC | TRY_CLAUSE_INTRINSIC)
+}
 pub fn is_default_helper_name(name:&str)->bool{call_lowering::is_default_helper(name)}
 pub const DEFAULT_ARITY_MARKER:&str="__cel_default_arity_";
 pub fn default_arity_name(name:&str,arity:usize)->String{format!("{name}{DEFAULT_ARITY_MARKER}{arity}")}
@@ -259,6 +288,10 @@ pub fn block_has_return(body:&[Statement])->bool{
  fn embedded(expr:&Expr)->bool{
   match expr{
    Expr::Case{scrutinee,arms}=>embedded(scrutinee)||arms.iter().any(|arm|block_has_return(&arm.body)),
+   Expr::Try(t)=>block_has_return(&t.body)
+    ||t.of_matcher.as_ref().is_some_and(|(_,e)|embedded(e))
+    ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|embedded(e))
+    ||block_has_return(&t.after_body),
    Expr::Typed{expression,..}|Expr::Group(expression)|Expr::Unary{operand:expression,..}|Expr::Field{base:expression,..}=>embedded(expression),
    Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>embedded(left)||embedded(right),
    Expr::Call{callee,arguments}=>embedded(callee)||arguments.iter().any(embedded),
@@ -292,9 +325,17 @@ pub enum Qualifier{
  BinaryGenerate{name:String,iterable:Expr},Filter(Expr),
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
+pub struct TryCatchExpr{
+ pub body:Vec<Statement>,
+ pub of_matcher:Option<(String,Box<Expr>)>,
+ pub catch_matcher:Option<(String,bool,Box<Expr>)>,
+ pub after_body:Vec<Statement>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Expr{
  Integer(i64),UnsignedInteger(u64),WideInteger(u128),Float(String),Boolean(bool),String(String),Atom(String),Char(char),Variable(String),
  Case{scrutinee:Box<Expr>,arms:Vec<MatchArm>},
+ Try(Box<TryCatchExpr>),
  /// Explicit nominal constructor/Actor specialization, eliminated before HIR.
  Typed{ty:Type,expression:Box<Expr>},
  Unary{operator:String,operand:Box<Expr>},
@@ -1761,6 +1802,283 @@ impl Parser<'_>{
   })
  }
 
+ fn expr_block_body_until(&mut self,stops:&[&str])->Result<Vec<Statement>,Diagnostic>{
+  let mut statements=Vec::new();
+  let at_stop=|p:&Self|stops.iter().any(|s|p.at(s));
+  while !at_stop(self)&&!self.eof(){
+   let stmt_start=self.current().span.start;
+   let mut compound=false;
+   if self.at("{")&&matches!(self.tokens.get(self.pos+1).map(|t|&t.kind),Some(Kind::Symbol("}")))&&!self.brace_has_expression_suffix(){
+    self.advance();self.advance();
+    statements.push(Statement::Block(Vec::new()));
+    compound=true;
+   }else if self.starts_defer_statement(){
+    statements.push(self.parse_defer_arrow()?);
+    compound=self.pos>0&&matches!(self.tokens[self.pos-1].kind,Kind::Keyword("end")|Kind::Symbol("}"));
+   }else if self.at("while")||self.at("for"){
+    statements.push(self.statement()?);
+    compound=true;
+   }else if self.starts_return_statement(){
+    statements.push(self.parse_inline_return()?);
+   }else if self.eat("break"){
+    statements.push(self.parse_loop_jump(true,false)?);
+   }else if self.eat("continue"){
+    statements.push(self.parse_loop_jump(false,false)?);
+   }else if self.starts_pattern_assignment(){
+    statements.extend(self.pattern_bindings()?);
+   }else{
+    statements.push(Statement::Expr(self.expression(0)?));
+    compound=self.pos>0&&matches!(self.tokens[self.pos-1].kind,Kind::Keyword("end")|Kind::Symbol("}"));
+   }
+   if self.at(","){
+    let comma=self.current().span.clone();
+    self.advance();
+    if at_stop(self){
+     if Self::is_migrating(){self.record_migration_edit(comma,"");break;}
+     return self.fail("unexpected trailing ',' before try section keyword");
+    }
+    continue;
+   }
+   if self.at(";"){
+    if Self::is_migrating(){
+     let start=self.current().span.start;
+     let mut end=self.current().span.end;
+     self.advance();
+     while self.at(";"){end=self.current().span.end;self.advance();}
+     self.record_migration_edit(start..end,if at_stop(self){""}else{","});
+     continue;
+    }
+    return self.fail("sequential blocks use ',' as separator, not ';'");
+   }
+   if at_stop(self){break;}
+   let stmt_end=self.prev_token_end(stmt_start);
+   if Self::is_migrating()&&compound{self.record_migration_edit(stmt_end..stmt_end,",");continue;}
+   return self.fail("expected ',' or try section keyword ('of', 'catch', 'after', 'end')");
+  }
+  Ok(statements)
+ }
+ fn parse_catch_pattern_triple(&mut self,has_trace:&mut bool)->Result<(list_patterns::ListElement,list_patterns::ListElement,Option<list_patterns::ListElement>),Diagnostic>{
+  let cls=self.list_element_pattern(0)?;
+  if !self.eat(":"){
+   if matches!(&cls,list_patterns::ListElement::Binding(name) if name=="_"){
+    return Ok((list_patterns::ListElement::Binding("_".into()),list_patterns::ListElement::Binding("_".into()),None));
+   }
+   return self.fail("E_PARSE: specify exception class in catch pattern, e.g. 'error':'badarith' or _:'badarith'");
+  }
+  if let list_patterns::ListElement::Literal(Pattern::Atom(c))=&cls{
+   if !matches!(c.as_str(),"error"|"exit"|"throw"){
+    return self.fail(format!("invalid exception class '{c}' in catch pattern; expected 'error', 'exit', or 'throw'"));
+   }
+  }
+  let reason=self.list_element_pattern(0)?;
+  let stack=if self.eat(":"){
+   let st=self.list_element_pattern(0)?;
+   if !matches!(&st,list_patterns::ListElement::Binding(name) if name=="_"){
+    *has_trace=true;
+   }
+   Some(st)
+  }else{None};
+  Ok((cls,reason,stack))
+ }
+ fn try_expression(&mut self)->Result<Expr,Diagnostic>{
+  let id=self.binding_id();
+  self.expect("try")?;
+  let body=self.expr_block_body_until(&["of","catch","after","end"])?;
+  if body.is_empty(){return self.fail("try body requires at least one expression");}
+  let of_matcher=if self.eat("of"){
+   let of_id=format!("{id}_of");
+   let scrutinee_var=format!("__cel_try_of_{id}");
+   let whole_var=format!("__cel_try_of_whole_{id}");
+   let mut has_alias=false;
+   let mut arms=Vec::new();
+   type OrPatternTypeCheck=(Vec<(list_patterns::CasePattern,Option<String>)>,Vec<String>);
+   let mut or_type_checks:Vec<OrPatternTypeCheck>=Vec::new();
+   let mut has_or_guard=false;
+   let mut or_guard_counter:usize=0;
+   let at_of_end=|p:&Self|p.at("catch")||p.at("after")||p.at("end");
+   if at_of_end(self){return self.fail("try 'of' requires at least one pattern clause");}
+   loop{
+    let first=self.mailbox_receive_pattern()?;
+    let mut alternatives=vec![first];
+    while self.eat("|"){alternatives.push(self.mailbox_receive_pattern()?);}
+    let mut binding_list:Vec<String>=Vec::new();
+    if alternatives.len()>1{
+     let expected=alternatives[0].0.binding_names(alternatives[0].1.as_deref());
+     if alternatives.iter().skip(1).any(|(p,a)|p.binding_names(a.as_deref())!=expected){
+      return self.fail("try 'of' pattern alternatives must bind identical names");
+     }
+     binding_list=expected.into_iter().collect();
+     binding_list.sort();
+    }
+    let alt_count=alternatives.len();
+    let alt_snapshot=if alt_count>1&&!binding_list.is_empty(){Some(alternatives.clone())}else{None};
+    let mut iter=alternatives.into_iter();
+    let (first_pat,first_alias)=iter.next().expect("at least one of pattern");
+    let mut first_arm=self.pattern_branch(first_pat,true)?;
+    if let Some(alts)=alt_snapshot{or_type_checks.push((alts,binding_list));}
+    self.charge_pattern_expansion(&first_arm.body,first_arm.guard.as_ref(),iter.len())?;
+    let guard_template=if iter.len()>0{first_arm.guard.clone()}else{None};
+    let body_template=if iter.len()>0{first_arm.body.clone()}else{Vec::new()};
+    let mut prior_patterns:Vec<list_patterns::CasePattern>=Vec::new();
+    if alt_count>1&&guard_template.is_some(){has_or_guard=true;prior_patterns.push(first_arm.pattern.clone());}
+    if let Some(alias)=first_alias{has_alias=true;first_arm.bind_reply(alias,&whole_var);}
+    arms.push(first_arm);
+    for (extra_pat,extra_alias) in iter{
+     let extra_guard=if let Some(ref orig_guard)=guard_template{
+      let mut prior_arms=Vec::with_capacity(prior_patterns.len()+1);
+      for pp in &prior_patterns{
+       prior_arms.push(list_patterns::CaseArm{pattern:pp.clone(),guard:None,body:vec![Statement::Expr(Expr::Boolean(true))]});
+      }
+      prior_arms.push(list_patterns::CaseArm{pattern:list_patterns::CasePattern::Ordinary(Pattern::Wildcard),guard:None,body:vec![Statement::Expr(Expr::Boolean(false))]});
+      let sub_id=format!("{of_id}_orguard_{or_guard_counter}");
+      or_guard_counter+=1;
+      let probe=Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(whole_var.clone())]};
+      let prior_matched=self.lower_list_case(probe,prior_arms,&sub_id)?;
+      prior_patterns.push(extra_pat.clone());
+      Some(Expr::Binary{operator:"&&".into(),left:Box::new(Expr::Unary{operator:"!".into(),operand:Box::new(prior_matched)}),right:Box::new(orig_guard.clone())})
+     }else{None};
+     let mut extra_arm=list_patterns::CaseArm{pattern:extra_pat,guard:extra_guard,body:body_template.clone()};
+     if let Some(alias)=extra_alias{has_alias=true;extra_arm.bind_reply(alias,&whole_var);}
+     arms.push(extra_arm);
+    }
+    for kw in ["catch","after","end"]{self.eat_migrated_trailing_semi_before(kw);}
+    if at_of_end(self){break;}
+    self.expect(";")?;
+    if at_of_end(self){return self.fail("unexpected trailing ';' at end of try 'of' clauses");}
+   }
+   let has_bool_complete=arms.iter().any(|a|a.guard.is_none()&&matches!(a.pattern,list_patterns::CasePattern::Ordinary(Pattern::Bool(true))))
+    &&arms.iter().any(|a|a.guard.is_none()&&matches!(a.pattern,list_patterns::CasePattern::Ordinary(Pattern::Bool(false))));
+   let has_opt_complete=arms.iter().any(|a|a.guard.is_none()&&matches!(&a.pattern,list_patterns::CasePattern::Ordinary(Pattern::Variant{name,..}) if name=="Some"))
+    &&arms.iter().any(|a|a.guard.is_none()&&matches!(&a.pattern,list_patterns::CasePattern::Ordinary(Pattern::Variant{name,..}) if name=="None"));
+   let has_res_complete=arms.iter().any(|a|a.guard.is_none()&&matches!(&a.pattern,list_patterns::CasePattern::Ordinary(Pattern::Variant{name,..}) if name=="Ok"))
+    &&arms.iter().any(|a|a.guard.is_none()&&matches!(&a.pattern,list_patterns::CasePattern::Ordinary(Pattern::Variant{name,..}) if name=="Err"));
+   if !arms.iter().any(|a|a.is_exhaustive_single())&&!has_bool_complete&&!has_opt_complete&&!has_res_complete{
+    arms.push(list_patterns::CaseArm{
+     pattern:list_patterns::CasePattern::Ordinary(Pattern::Wildcard),
+     guard:None,
+     body:vec![Statement::Expr(Expr::Call{callee:Box::new(Expr::Variable(TRY_CLAUSE_INTRINSIC.into())),arguments:Vec::new()})],
+    });
+   }
+   let needs_whole=has_alias||!or_type_checks.is_empty()||has_or_guard;
+   let mut prefix_stmts:Vec<Statement>=Vec::new();
+   if needs_whole{
+    prefix_stmts.push(Statement::Let{name:whole_var.clone(),ty:None,value:Expr::Variable(scrutinee_var.clone())});
+   }
+   for (check_idx,(alts,bindings)) in or_type_checks.into_iter().enumerate(){
+    prefix_stmts.push(self.build_or_binding_type_check(&whole_var,&of_id,check_idx,alts,&bindings)?);
+   }
+   let of_expr=if !prefix_stmts.is_empty(){
+    let subject=if has_alias{
+     Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![Expr::Variable(whole_var)]}
+    }else{Expr::Variable(whole_var)};
+    let inner=self.lower_list_case(subject,arms,&of_id)?;
+    prefix_stmts.push(Statement::Expr(inner));
+    Expr::Case{scrutinee:Box::new(Expr::Boolean(true)),arms:vec![MatchArm{pattern:Pattern::Wildcard,body:prefix_stmts}]}
+   }else{
+    self.lower_list_case(Expr::Variable(scrutinee_var.clone()),arms,&of_id)?
+   };
+   Some((scrutinee_var,Box::new(of_expr)))
+  }else{None};
+  let catch_matcher=if self.eat("catch"){
+   let catch_id=format!("{id}_catch");
+   let catch_var=format!("__cel_try_catch_{id}");
+   let mut has_trace=false;
+   type RawCatchTriple=(list_patterns::ListElement,list_patterns::ListElement,Option<list_patterns::ListElement>);
+   type RawCatchClause=(Vec<RawCatchTriple>,Option<Expr>,Vec<Statement>);
+   let mut raw_clauses:Vec<RawCatchClause>=Vec::new();
+   let at_catch_end=|p:&Self|p.at("after")||p.at("end");
+   if at_catch_end(self){return self.fail("try 'catch' requires at least one exception clause");}
+   loop{
+    let first_triple=self.parse_catch_pattern_triple(&mut has_trace)?;
+    let mut triples=vec![first_triple];
+    while self.eat("|"){triples.push(self.parse_catch_pattern_triple(&mut has_trace)?);}
+    let guard=if self.eat("when"){Some(self.expression(0)?)}else{None};
+    self.expect("->")?;
+    let arm_body=self.branch_body(true)?;
+    self.charge_pattern_expansion(&arm_body,guard.as_ref(),triples.len().saturating_sub(1))?;
+    raw_clauses.push((triples,guard,arm_body));
+    for kw in ["after","end"]{self.eat_migrated_trailing_semi_before(kw);}
+    if at_catch_end(self){break;}
+    self.expect(";")?;
+    if at_catch_end(self){return self.fail("unexpected trailing ';' at end of try 'catch' clauses");}
+   }
+   let arity=if has_trace{3}else{2};
+   let build_pat=|p:&mut Self,cls:list_patterns::ListElement,reason:list_patterns::ListElement,stack:Option<list_patterns::ListElement>|->list_patterns::CasePattern{
+    let all_wild=matches!(&cls,list_patterns::ListElement::Binding(n) if n=="_")
+     &&matches!(&reason,list_patterns::ListElement::Binding(n) if n=="_")
+     &&stack.as_ref().is_none_or(|s|matches!(s,list_patterns::ListElement::Binding(n) if n=="_"));
+    if all_wild{
+     return list_patterns::CasePattern::Ordinary(Pattern::Wildcard);
+    }
+    let mut fields=vec![(tuple_field(arity,0),cls),(tuple_field(arity,1),reason)];
+    if arity==3{
+     fields.push((tuple_field(3,2),stack.unwrap_or_else(||list_patterns::ListElement::Binding("_".into()))));
+    }
+    list_patterns::CasePattern::Aggregate(list_patterns::ListElement::Record(list_patterns::RecordPattern{
+     name:TUPLE_TYPE.into(),fields,id:p.binding_id(),
+    }))
+   };
+   let mut catch_arms:Vec<list_patterns::CaseArm>=Vec::new();
+   let mut or_guard_counter:usize=0;
+   for (triples,guard,arm_body) in raw_clauses{
+    let pats:Vec<list_patterns::CasePattern>=triples.into_iter().map(|(c,r,s)|build_pat(self,c,r,s)).collect();
+    if pats.len()>1{
+     let expected=pats[0].binding_names(None);
+     if pats.iter().skip(1).any(|p|p.binding_names(None)!=expected){
+      return self.fail("catch pattern alternatives must bind identical names");
+     }
+    }
+    let mut prior_patterns:Vec<list_patterns::CasePattern>=Vec::new();
+    let alt_count=pats.len();
+    let mut iter=pats.into_iter();
+    let first_pat=iter.next().unwrap();
+    if alt_count>1&&guard.is_some(){prior_patterns.push(first_pat.clone());}
+    catch_arms.push(list_patterns::CaseArm{pattern:first_pat,guard:guard.clone(),body:arm_body.clone()});
+    for extra_pat in iter{
+     let extra_guard=if let Some(ref orig_guard)=guard{
+      let mut prior_arms=Vec::with_capacity(prior_patterns.len()+1);
+      for pp in &prior_patterns{
+       prior_arms.push(list_patterns::CaseArm{pattern:pp.clone(),guard:None,body:vec![Statement::Expr(Expr::Boolean(true))]});
+      }
+      prior_arms.push(list_patterns::CaseArm{pattern:list_patterns::CasePattern::Ordinary(Pattern::Wildcard),guard:None,body:vec![Statement::Expr(Expr::Boolean(false))]});
+      let sub_id=format!("{catch_id}_orguard_{or_guard_counter}");
+      or_guard_counter+=1;
+      let prior_matched=self.lower_list_case(Expr::Variable(catch_var.clone()),prior_arms,&sub_id)?;
+      prior_patterns.push(extra_pat.clone());
+      Some(Expr::Binary{operator:"&&".into(),left:Box::new(Expr::Unary{operator:"!".into(),operand:Box::new(prior_matched)}),right:Box::new(orig_guard.clone())})
+     }else{None};
+     catch_arms.push(list_patterns::CaseArm{pattern:extra_pat,guard:extra_guard,body:arm_body.clone()});
+    }
+   }
+   if !catch_arms.iter().any(|a|a.is_exhaustive_single()){
+    catch_arms.push(list_patterns::CaseArm{
+     pattern:list_patterns::CasePattern::Ordinary(Pattern::Wildcard),
+     guard:None,
+     body:vec![Statement::Expr(Expr::Call{callee:Box::new(Expr::Variable(RETHROW_INTRINSIC.into())),arguments:Vec::new()})],
+    });
+   }
+   let catch_expr=self.lower_list_case(Expr::Variable(catch_var.clone()),catch_arms,&catch_id)?;
+   Some((catch_var,has_trace,Box::new(catch_expr)))
+  }else{None};
+  let (has_after,mut after_body)=if self.eat("after"){
+   let b=self.expr_block_body("end")?;
+   if b.is_empty(){return self.fail("try 'after' block requires at least one expression");}
+   (true,b)
+  }else{
+   self.expect("end")?;
+   (false,Vec::new())
+  };
+  if catch_matcher.is_none()&&!has_after{
+   return self.fail("try expression requires at least a 'catch' or 'after' section");
+  }
+  if !after_body.is_empty(){
+   ast_budget::block_cost(&after_body)?;
+   if Self::cleanup_escapes(&mut after_body,0){
+    return self.fail("after cleanup cannot return, propagate ?, or exit an outer loop");
+   }
+  }
+  Ok(Expr::Try(Box::new(TryCatchExpr{body,of_matcher,catch_matcher,after_body})))
+ }
  fn case_expression(&mut self)->Result<Expr,Diagnostic>{
   let id=self.binding_id();
   self.expect("case")?;
@@ -2009,7 +2327,7 @@ impl Parser<'_>{
     expressions.push(Statement::Expr(self.expression(0)?));
    }
    if self.eat(","){
-    if self.at(";")||self.at("end")||self.at("after"){
+    if self.at(";")||self.at("end")||self.at("after")||self.at("catch"){
      if Self::is_migrating(){
       let comma=self.tokens[self.pos-1].span.clone();
       self.record_migration_edit(comma,"");
@@ -2191,7 +2509,7 @@ impl Parser<'_>{
  }
  fn parse_loop_jump(&mut self,is_break:bool,require_semi:bool)->Result<Statement,Diagnostic>{
   let label=if let Kind::Ident(name)=&self.current().kind{
-   let is_receive_after=name=="after"&&!self.loop_stack.iter().any(|f|f.label.as_deref()==Some("after"));
+   let is_receive_after=matches!(name.as_str(),"after"|"catch")&&!self.loop_stack.iter().any(|f|f.label.as_deref()==Some(name.as_str()));
    if is_receive_after{None}else{let lbl=name.clone();self.advance();Some(lbl)}
   }else{None};
   if require_semi{self.expect(";")?;}
@@ -2599,6 +2917,8 @@ impl Parser<'_>{
   }else if self.eat("<<"){self.binary_expression()?
   }else if let Some(actor_call)=self.try_actor_call_sugar()?{
    return self.expression_tail(actor_call,min_power,followed_by_block);
+  }else if syntax_boundaries::starts_try_block(&self.tokens[self.pos..]){
+   self.try_expression()?
   }else if self.starts_maybe_expression(){
    self.maybe_expression()?
   }else if self.at("("){
@@ -2635,6 +2955,7 @@ impl Parser<'_>{
         "remove_range" | "replace_range" | "truncate" | "clear" |
         "contains" | "starts_with" | "ends_with" | "find" | "is_empty") => Some(format!("str_{member}")),
        ("binary", "new" | "push" | "extend" | "clear") => Some(format!("binary_{member}")),
+       ("exception", "throw" | "raise") => Some(member.clone()),
        _ => None,
       };
       if let Some(target)=builtin_alias{
@@ -2656,6 +2977,8 @@ if !self.eat(","){break;}}
        self.type_close()?;specialization=Some(Type{name:name.clone(),arguments});
       }else{name.push_str("::");name.push_str(&self.name()?);}
      }
+     if name=="std::exception::throw"{name="throw".into();}
+     else if name=="std::exception::raise"{name="raise".into();}
      // A typed binding can start with the same tokens as a record field
      // when a loop body directly follows an identifier.
      let next_state=self.code_change&&name=="State"&&specialization.is_none();
@@ -4385,5 +4708,65 @@ mod c1m_proc_syntax_tests {
   assert!(fn_names.contains(&"start_monitor"), "{fn_names:?}");
   assert!(fn_names.contains(&"__cel_gs_loop"), "{fn_names:?}");
   assert!(fn_names.iter().filter(|n| proc_syntax::is_gs_reply_meta(n)).count() == 2, "{fn_names:?}");
+ }
+
+ #[test]
+ fn parses_erlang_four_part_try_and_validates_catch_and_after_contracts() {
+  let src = r#"
+   demo(x: i64): i64 ->
+    y = 0,
+    res = try
+     10 / x
+    of
+     0 -> 100;
+     v when v > 0 -> v
+    catch
+     'error':'badarith' -> -1;
+     'throw':tag -> if tag == 'zero' -> 0; _ -> -2 end;
+     _ -> -9
+    after
+     y = y + 1
+    end,
+    res + y.
+  "#;
+  let prog = parse(src).expect("valid 4-part try");
+  let empty_macros = MacroDefinitions::default();
+  let (bytes, _) = ccm_codec::encode_ccm2(&ccm_codec::Ccm2EncodeInput {
+   module_name: "demo",
+   program: &prog,
+   exported_macros: &empty_macros,
+   macro_refs: &[],
+   referenced_modules: &[],
+   artifact_info_json: "{}",
+   source_digest64: 0,
+   deterministic: true,
+   include_line_table: true,
+   include_debug_locals: false,
+   strip_private_symbols: false,
+   embedded_source: None,
+  });
+  let decoded = ccm_codec::decode_ccm2(&bytes, Some("demo")).expect("decode ccm");
+  assert_eq!(decoded.program.items.len(), 1);
+
+  let bare_err = parse("f(): i64 -> try 1 catch 'badarith' -> 0 end.").unwrap_err();
+  assert!(
+   bare_err[0].message.contains("specify exception class in catch pattern"),
+   "unexpected error: {}",
+   bare_err[0].message
+  );
+
+  let missing_err = parse("f(): i64 -> try 1 of x -> x end.").unwrap_err();
+  assert!(
+   missing_err[0].message.contains("requires at least a 'catch' or 'after'"),
+   "unexpected error: {}",
+   missing_err[0].message
+  );
+
+  let escape_err = parse("f(): i64 -> try 1 after return 2 end.").unwrap_err();
+  assert!(
+   escape_err[0].message.contains("after cleanup cannot return"),
+   "unexpected error: {}",
+   escape_err[0].message
+  );
  }
 }

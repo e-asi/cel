@@ -331,6 +331,10 @@ fn scan_expr(expr: &Expr, record: &mut References<'_>) {
             scan_expr(scrutinee, record);
             for arm in arms { scan_arm(arm, record); }
         }
+        Expr::Try(t) => {
+            celc_parser::ast_walk::visit_children(expr, &mut |child| scan_expr(child, record));
+            let _ = t;
+        }
         Expr::MapLiteral(_) | Expr::BinaryLiteral(_) | Expr::Comprehension { .. } => {
             for child in celc_parser::comprehension::children(expr) {
                 scan_expr(child, record);

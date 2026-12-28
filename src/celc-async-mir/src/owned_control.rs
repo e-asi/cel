@@ -22,7 +22,7 @@ pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueS
     (SegmentExit::Match{targets},Some(ty))
    },
    control::Exit::Complete=>(SegmentExit::Complete,source.output.clone()),
-   control::Exit::Await{callee,arguments,result,carry,bind_result,next}=>{
+   control::Exit::Await{callee,arguments,result,carry,bind_result,next,normal_slots,fault}=>{
     let mut argument_shapes=Vec::new();
     // Evaluate all await arguments before reading the updated carried locals.
     for (ordinal,(parameter,value)) in arguments.into_iter().enumerate(){
@@ -33,7 +33,7 @@ pub(super) fn lower(program:&Program,source:&ast::Function,parameters:Vec<ValueS
     }
     for parameter in &carry{push(parameter.ty.clone(),clone_value(&parameter.name));}
     (SegmentExit::Await{callee,arguments:argument_shapes,result:result.as_ref().map(|ty|shape(ty,&program.types).map(std::sync::Arc::new)).transpose()?,
-     carry:shapes(&carry,&program.types)?,bind_result,next},None)
+     carry:shapes(&carry,&program.types)?,bind_result,next,normal_slots,fault},None)
    }
    control::Exit::Jump{next,carry}=>{
     for parameter in &carry{push(parameter.ty.clone(),clone_value(&parameter.name));}

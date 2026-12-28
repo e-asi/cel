@@ -135,7 +135,7 @@ holder(pool: LockPool, bytes: Binary): Result<Option<u64>, String>
 holders(pool: LockPool, keys: Vec<Binary>): Result<Vec<Option<u64>>, String>
 ```
 
-按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。
+按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None（JIT 编译期自动消去只读克隆）。
 
 ### `glock:try_lock_many/2`
 

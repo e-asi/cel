@@ -6,11 +6,11 @@ cel 是一门静态类型的 Actor 编程语言（源文件扩展名 `.cer`）�
 
 ## 核心特性
 
-- **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod:MACRO`）、**多子句函数头模式匹配**（配置表自动 O(1) `ConstTable` 查表 / 动态分支 O(log₂ N) 二分树）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、**Erlang 风格二进制位域与段语法**（整字节边界内 `1..=64` 位任意位宽位域 `<<Fin:1, Rsv:3, Op:4, Len:24/big, Body:Len/binary, Rest/binary>>`、有符号/无符号、`utf8`/`utf16`/`utf32`、`CowBinary` 零拷贝切片与 `PendingBinary` 头部寄存器融合）、**表达式级块** `( a = o + 1, a + 2 )`、3×3 跨容器与分段二进制推导式（`<<... || <<...>> <= bin>>`）、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
+- **纯 Erlang 风格 + 静态类型**：扁平唯一模块名（`module math.` 可省略）、显式导出列表（`export [add/2, User].` / `export_all.`）、免 `import` 跨模块调用（`mod:func()`、`mod::Type`、`?mod::MACRO`）、**多子句函数头模式匹配**（配置表自动 O(1) `ConstTable` 查表 / 动态分支 O(log₂ N) 二分树）、`if` / `case` 模式匹配（支持 `A | B` 或模式与 `x @ Pat` 整值绑定）、**Erlang 四段式 `try ... of ... catch ... after ... end` 与抗崩溃 `defer` 逆序清理**（热路径零登记指令、CoW 异常边零半截写穿、按需堆栈 `:Stack` 与 `exception` 模块）、**Erlang 风格二进制位域与段语法**（整字节边界内 `1..=64` 位任意位宽位域 `<<Fin:1, Rsv:3, Op:4, Len:24/big, Body:Len/binary, Rest/binary>>`、有符号/无符号、`utf8`/`utf16`/`utf32`、`CowBinary` 零拷贝切片与 `PendingBinary` 头部寄存器融合）、**表达式级块** `( a = o + 1, a + 2 )`、3×3 跨容器与分段二进制推导式（`<<... || <<...>> <= bin>>`）、区间循环 `for i in 0..n` / `0..=n`、字符串插值 `"hi ${name}"`、严格比较 `=:=` / `=/=`、系统宏 `?CASE` / `?IF`。
 - **VM 默认使用 Cranelift JIT**。从首次调用起，普通函数、Actor 计算段和 Shell 提交都执行机器码；MIR 与字节码解释器供显式对照测试。网络层支持 `std::net::tcp_write_vectored` 零拷贝向量写（`writev`/`WSASend`）。[执行器契约](docs/architecture/执行器共同约束与后端契约.md)
-- **统一工程与内置工具**。支持 `cel.config`、Git／路径依赖和 `cel.lock`。工具链提供测试、源码格式化、API 文档生成、增量模块 `.ccm`、便携包 `.cpl`、脚本包 `.cps` 与签名发布包 `.cpr`。[构建和部署](docs/deployment/README.md)
+- **统一工程与内置工具**。支持 `cel.config`、Git／路径依赖和 `cel.lock`。工具链提供测试、源码格式化、形式化语法导出（`cel grammar`）、API 文档生成、增量模块 `.ccm`、便携包 `.cpl`、脚本包 `.cps` 与签名发布包 `.cpr`。[构建和部署](docs/deployment/README.md)
 - **Rust NIF 原生扩展（`cel-nif`）**：在 `cel.config` 中声明 `{nifs, [{lib, "native/lib"}]}`，直接编译 Rust `cdylib` 并在 `.cer` 中以 `lib:func(...)` 原生调用。
-- **64 个内置标准库模块（841 个导出函数，含 OTP 抽象层与 Erlang 高频模块）**：涵盖 `lists`/`maps`/`proplists`/`sets`/`ordsets`/`queue`/`filename`/`calendar`/`uri_string`/`zlib`/`zip`/`base64`/`crypto`（含 AEAD/PBKDF2）/`re`/`timer`/`rand`/`logger`/`pg`/`std_term` 以及 `std_gen_server`、`std_supervisor`、`std_application`、`std_distributed`，支持短名与 `std_*` 别名免 `import` 直调，配套 `cel doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
+- **88 个内置标准库模块（1,312 个导出函数，含 OTP 抽象层与 Erlang 高频模块）**：涵盖 `cel`/`exception`/`process`/`lists`/`maps`/`proplists`/`sets`/`ordsets`/`queue`/`filename`/`calendar`/`uri_string`/`zlib`/`zip`/`base64`/`crypto`（含 AEAD/PBKDF2）/`re`/`timer`/`rand`/`logger`/`pg`/`term` 以及 `gen_server`、`supervisor`、`application`、`distributed`，支持免 `import` 直调，配套 `cel doc` 自动生成 [标准库 API 文档](docs/api/README.md)。
 
 ## 快速开始
 
@@ -64,7 +64,7 @@ Actor 工程热发布时，在工程根目录提供与节点一致的 [metadata/
 | 目录 | 用途 |
 | --- | --- |
 | [src/](src/README.md) | Rust 系统实现：CLI、编译器、VM / Cranelift JIT、Actor 调度、I/O、网络、热更新与 Rust NIF |
-| [stdlib/](stdlib/README.md) | 64 个内置 `.cer` 标准库模块源码（含 OTP 4 模块、Erlang 风格高频模块与 `std_term`） |
+| [stdlib/](stdlib/README.md) | 88 个内置 `.cer` 标准库模块源码（含 OTP 模块、Erlang 风格高频模块、`exception` 与 `term`） |
 | [docs/api/](docs/api/README.md) | 由 `cel doc` 自动生成的标准库 API 参考文档 |
 | [tests/](tests/README.md) | 功能、语法、端到端回归和四语言性能对照 |
 | [examples/](examples/README.md) | 可运行的 `.cer` 示例（含 `otp-demo`、`rust-nif`、HTTP/TCP、热更新与 Rust 嵌入） |

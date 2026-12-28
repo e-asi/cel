@@ -1,26 +1,18 @@
 # 模块 `maps`
 
-仿 Erlang `maps` 的纯 `.cer` 映射操作模块（100% 走 Cranelift JIT）。
+持久化有序映射 `Map<K, V>` 标准库模块（纯 `.cer`，100% 走 Cranelift JIT，零中间 `Vec` 物化迭代）。
 
 ## 导出类型
 
 ### `struct Iterator<K, V>`
 
 ```cer
-struct Iterator<K, V> { pending: Vec<{K, V}> }
+struct Iterator<K, V> { source: Map<K, V>, index: u64, total: u64 }
 ```
 
-迭代器持有创建时的键值快照。迭代过程中不依赖原 Map 的生命周期。
+迭代器持有创建时的 O(1) CoW Map 快照与当前游标。
 
 ## 导出函数
-
-### `maps:new/0`
-
-```cer
-new<K, V>(): Map<K, V>
-```
-
-创建空 Map，对应 Erlang `maps:new/0`。
 
 ### `maps:size/1`
 
@@ -28,55 +20,23 @@ new<K, V>(): Map<K, V>
 size<K, V>(m: Map<K, V>): u64
 ```
 
-返回 Map 键数量，对应 Erlang `maps:size/1`。
+返回 Map 键数量（等价于 `maps:len(m)` / `len(m)`）。
 
-### `maps:is_key/2`
-
-```cer
-is_key<K, V>(key: K, m: Map<K, V>): bool
-```
-
-判断键是否存在，对应 Erlang `maps:is_key/2`。
-
-### `maps:find/2`
+### `maps:get_or/3`
 
 ```cer
-find<K, V>(key: K, m: Map<K, V>): Option<V>
+get_or<K, V>(m: Map<K, V>, key: K, default_val: V): V
 ```
 
-查找键值，不存在返回 `None`，对应 Erlang `maps:find/2`。
+查找键值，不存在时返回 `default_val`。
 
-### `maps:get/3`
+### `maps:fetch/2`
 
 ```cer
-get<K, V>(key: K, m: Map<K, V>, default_val: V): V
+fetch<K, V>(m: Map<K, V>, key: K): Result<V, String>
 ```
 
-查找键值，不存在返回 `default_val`，对应 Erlang `maps:get/3`。
-
-### `maps:put/3`
-
-```cer
-put<K, V>(key: K, value: V, m: Map<K, V>): Map<K, V>
-```
-
-写入或更新键值并返回新 Map，对应 Erlang `maps:put/3`。
-
-### `maps:remove/2`
-
-```cer
-remove<K, V>(key: K, m: Map<K, V>): Map<K, V>
-```
-
-删除键并返回新 Map，对应 Erlang `maps:remove/2`。
-
-### `maps:take/2`
-
-```cer
-take<K, V>(key: K, m: Map<K, V>): Option<{V, Map<K, V>}>
-```
-
-取出并删除指定键，对应 Erlang `maps:take/2`。
+查找必需键，缺键时返回 `Err`。可选读取请直接使用 `maps:get(m, key)`。
 
 ### `maps:keys/1`
 
@@ -84,7 +44,7 @@ take<K, V>(key: K, m: Map<K, V>): Option<{V, Map<K, V>}>
 keys<K, V>(m: Map<K, V>): Vec<K>
 ```
 
-返回所有键列表，对应 Erlang `maps:keys/1`。
+返回所有键列表（按插入顺序）。
 
 ### `maps:values/1`
 
@@ -92,7 +52,7 @@ keys<K, V>(m: Map<K, V>): Vec<K>
 values<K, V>(m: Map<K, V>): Vec<V>
 ```
 
-返回所有值列表，对应 Erlang `maps:values/1`。
+返回所有值列表（按插入顺序）。
 
 ### `maps:to_list/1`
 
@@ -100,7 +60,7 @@ values<K, V>(m: Map<K, V>): Vec<V>
 to_list<K, V>(m: Map<K, V>): Vec<{K, V}>
 ```
 
-转换为 `{K, V}` 列表，对应 Erlang `maps:to_list/1`。
+转换为 `{K, V}` 列表（按插入顺序）。
 
 ### `maps:from_list/1`
 
@@ -108,95 +68,87 @@ to_list<K, V>(m: Map<K, V>): Vec<{K, V}>
 from_list<K, V>(pairs: Vec<{K, V}>): Map<K, V>
 ```
 
-从 `{K, V}` 列表构造 Map，对应 Erlang `maps:from_list/1`。
+从 `{K, V}` 列表构造 Map。
 
 ### `maps:merge/2`
 
 ```cer
-merge<K, V>(a: Map<K, V>, b: Map<K, V>): Map<K, V>
+merge<K, V>(m: Map<K, V>, other: Map<K, V>): Map<K, V>
 ```
 
-合并两个 Map（`b` 覆盖 `a` 的同名键），对应 Erlang `maps:merge/2`。
+将 `other` 原地合并进 `m`（同名键由 `other` 覆盖，零中间 `Vec` 物化）并返回 `m`。
 
 ### `maps:with/2`
 
 ```cer
-with<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V>
+with<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V>
 ```
 
-仅保留 `ks` 中出现的键，对应 Erlang `maps:with/2`。
+构造仅保留 `ks` 中出现键的新 Map。
 
 ### `maps:without/2`
 
 ```cer
-without<K, V>(ks: Vec<K>, m: Map<K, V>): Map<K, V>
+without<K, V>(m: Map<K, V>, ks: Vec<K>): Map<K, V>
 ```
 
-排除 `ks` 中出现的键，对应 Erlang `maps:without/2`。
-
-### `maps:get/2`
-
-```cer
-get<K, V>(key: K, m: Map<K, V>): Result<V, String>
-```
-
-查找必需键，缺键返回 Err。可选读取使用 find/2。
+从 `m` 中原地排除 `ks` 中出现的键并返回 `m`。
 
 ### `maps:update/3`
 
 ```cer
-update<K, V>(key: K, value: V, m: Map<K, V>): Result<Map<K, V>, String>
+update<K, V>(m: Map<K, V>, key: K, value: V): Result<Map<K, V>, String>
 ```
 
-只更新已有键，缺键时返回 Err。
+只更新已有键，缺键时返回 `Err`。
 
 ### `maps:update_with/3`
 
 ```cer
-update_with<K, V>(key: K, f: Fn<V, V>, m: Map<K, V>): Result<Map<K, V>, String>
+update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>): Result<Map<K, V>, String>
 ```
 
-对已有值应用回调，缺键时返回 Err。
+对已有值原地应用回调，缺键时返回 `Err`。
 
 ### `maps:update_with/4`
 
 ```cer
-update_with<K, V>(key: K, f: Fn<V, V>, initial: V, m: Map<K, V>): Map<K, V>
+update_with<K, V>(m: Map<K, V>, key: K, f: Fn<V, V>, initial: V): Map<K, V>
 ```
 
-缺键时直接插入 initial，只有命中时调用 f。
+缺键时直接插入 `initial`，命中时调用 `f(old)` 原地更新并返回 `m`。
 
 ### `maps:merge_with/3`
 
 ```cer
-merge_with<K, V>(f: Fn<K, V, V, V>, left: Map<K, V>, right: Map<K, V>): Map<K, V>
+merge_with<K, V>(left: Map<K, V>, right: Map<K, V>, f: Fn<K, V, V, V>): Map<K, V>
 ```
 
-合并两张表，仅在键冲突时调用 f(key, left, right)。
+原地合并两张表到 `left`，仅在键冲突时调用 `f(key, left_val, right_val)`（零中间 `Vec` 物化）。
 
 ### `maps:map/2`
 
 ```cer
-map<K, V, U>(f: Fn<K, V, U>, m: Map<K, V>): Map<K, U>
+map<K, V, U>(m: Map<K, V>, f: Fn<K, V, U>): Map<K, U>
 ```
 
-用 f(key, value) 转换值，保留所有键。
+用 `f(key, value)` 转换值并构造新 Map，保留所有键（零中间 `Vec` 物化）。
 
 ### `maps:filter/2`
 
 ```cer
-filter<K, V>(f: Fn<K, V, bool>, m: Map<K, V>): Map<K, V>
+filter<K, V>(m: Map<K, V>, f: Fn<K, V, bool>): Map<K, V>
 ```
 
-保留 f(key, value) 为真的条目。
+保留 `f(key, value)` 为真的条目并构造新 Map（零中间 `Vec` 物化）。
 
 ### `maps:fold/3`
 
 ```cer
-fold<K, V, A>(f: Fn<K, V, A, A>, initial: A, m: Map<K, V>): A
+fold<K, V, A>(m: Map<K, V>, initial: A, f: Fn<A, K, V, A>): A
 ```
 
-逐项调用 f(key, value, acc)，调用方不应依赖键的遍历顺序。
+按插入顺序折叠，回调签名为 `f(acc, key, value) -> next_acc`（零中间 `Vec` 物化）。
 
 ### `maps:iterator/1`
 
@@ -204,7 +156,7 @@ fold<K, V, A>(f: Fn<K, V, A, A>, initial: A, m: Map<K, V>): A
 iterator<K, V>(m: Map<K, V>): Iterator<K, V>
 ```
 
-创建一个可逐项消费的快照迭代器。
+创建一个可逐项消费的惰性快照迭代器（O(1) 初始化，零 `Vec` 预物化）。
 
 ### `maps:next/1`
 

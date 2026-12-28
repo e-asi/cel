@@ -652,7 +652,7 @@ impl std::ops::Index<usize> for TextArena {
 
 use celc_mir::sum_layout::{max_heap_bytes, MAX_TEXT_BYTES};
 
-use super::{JitContext, FAULT_INVALID_VALUE, FAULT_MEMORY};
+use super::{JitContext, FAULT_BOUNDS, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
 pub(super) const CONST_TEXT_TAG: u64 = 1u64 << 63;
 pub(super) const BORROWED_TEXT_TAG: u64 = 1u64 << 62;
@@ -744,6 +744,31 @@ pub(super) fn export_shared_arc(ctx: &mut JitContext<'_>, handle: u64) -> Option
 /// - `<= 23` bytes -> `CowText::Inline` (0 heap allocations)
 /// - `> 23` bytes from `CONST_TEXT_TAG` (with `const_text_arcs`) or `TextArena` `Owned`/`Shared`
 ///   -> `CowText::Shared { arc, start, end }` ($O(1)$ `Arc::clone`, 0 byte copies!).
+
+pub(super) fn push_host_str_checked(ctx: &mut JitContext<'_>, s: &str) -> u64 {
+    ctx.sync_text_fast();
+    if s.len() <= INLINE_TEXT_CAP {
+        let inline = CowText::from_inline_str(s);
+        if !check_mem(ctx, std::mem::size_of::<CowText>()) {
+            return 0;
+        }
+        return ctx.texts.push_cow(inline) as u64;
+    }
+    if !precheck_mem(ctx, s.len()) {
+        return 0;
+    }
+    let Some(mut out) = try_alloc_string(ctx, s.len()) else {
+        return 0;
+    };
+    out.push_str(s);
+    if !check_mem(ctx, out.capacity()) {
+        return 0;
+    }
+    let id = ctx.texts.len() as u64;
+    ctx.texts.push(out);
+    id
+}
+
 pub(super) fn slice_handle_checked(
     ctx: &mut JitContext<'_>,
     handle: u64,
@@ -861,12 +886,12 @@ fn check_mem(ctx: &mut JitContext, extra_bytes: usize) -> bool {
 fn parse_index(ctx: &mut JitContext, raw: u64, is_signed: u8) -> Option<usize> {
     if is_signed != 0 {
         usize::try_from(raw as i64).ok().or_else(|| {
-            ctx.fault = FAULT_INVALID_VALUE;
+            ctx.fault = FAULT_BOUNDS;
             None
         })
     } else {
         usize::try_from(raw).ok().or_else(|| {
-            ctx.fault = FAULT_INVALID_VALUE;
+            ctx.fault = FAULT_BOUNDS;
             None
         })
     }

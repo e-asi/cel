@@ -80,7 +80,7 @@
           "name": "keyword.operator.word.cel"
         },
         {
-          "match": "\\b(module|import|export|export_all|struct|enum|actor|trait|impl|fn|async|on|while|for|in|break|continue|return|defer|maybe|move|by|where|codec|spawn|send|await|receive|fn_ref|true|false|Ok|Err|Some|None)\\b",
+          "match": "\\b(module|import|export|export_all|struct|enum|actor|trait|impl|fn|async|on|while|for|in|break|continue|return|defer|try|catch|after|maybe|move|by|where|codec|spawn|send|await|receive|fn_ref|true|false|Ok|Err|Some|None)\\b",
           "name": "keyword.other.contextual.cel"
         }
       ]

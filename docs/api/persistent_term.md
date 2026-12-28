@@ -4,6 +4,14 @@
 
 ## 导出函数
 
+### `persistent_term:get/0`
+
+```cer
+get(): Result<Vec<{Binary, Binary}>, String>
+```
+
+列出当前运行域内全部 `{键, 值}` 常量项，对应 Erlang `persistent_term:get/0`。
+
 ### `persistent_term:get/1`
 
 ```cer
@@ -35,3 +43,11 @@ erase(key: Binary): Result<bool, String>
 ```
 
 原子地移除键，原先存在时返回 true。
+
+### `persistent_term:info/0`
+
+```cer
+info(): Result<{u64, u64}, String>
+```
+
+返回 `{条目总数, 已占用字节数}`，对应 Erlang `persistent_term:info/0`。

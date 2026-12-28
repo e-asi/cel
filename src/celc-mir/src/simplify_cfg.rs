@@ -24,6 +24,11 @@ pub fn simplify_function(func: &mut Function) {
     }
 }
 
+pub(crate) fn prune_unreachable_and_compact(func: &mut Function) {
+    prune_unreachable_blocks(func);
+    compact_registers(func);
+}
+
 /// Simplifies CFGs (including functions with loops) for JIT lowering while preserving
 /// `func.kinds` (logical frame-size metering) and loop-header structure (safepoints/backedges).
 pub fn simplify_acyclic_for_jit(func: &mut Function) -> bool {
@@ -139,6 +144,11 @@ fn compute_preds(func: &Function) -> Vec<Vec<usize>> {
                 }
             }
             _ => {}
+        }
+        if let Some(ft) = b.fault_target {
+            if !preds[ft.0].contains(&bi) {
+                preds[ft.0].push(bi);
+            }
         }
     }
     preds
@@ -555,6 +565,9 @@ fn reachable_from(func: &Function, start: usize) -> HashSet<usize> {
             }
             _ => {}
         }
+        if let Some(ft) = func.blocks[b].fault_target {
+            stack.push(ft.0);
+        }
     }
     visited
 }
@@ -671,7 +684,7 @@ fn thread_bool_phi_branches(func: &mut Function) -> bool {
 
         let mut reach_cache: [Option<HashSet<usize>>; 2] = [None, None];
         for &p in &preds[m] {
-            if p == m || touched_blocks.contains(&p) {
+            if p == m || touched_blocks.contains(&p) || func.blocks[p].fault_target == Some(Block(m)) {
                 continue;
             }
             // Determine if `condition` is known constant on edge `p -> m`.
@@ -745,7 +758,11 @@ fn collapse_empty_jumps(func: &mut Function) -> bool {
     let loop_headers = find_loop_headers(func);
     let mut changed = false;
     for m in 1..func.blocks.len() {
-        if loop_headers[m] || !func.blocks[m].operations.is_empty() {
+        if loop_headers[m]
+            || !func.blocks[m].operations.is_empty()
+            || func.blocks[m].fault_target.is_some()
+            || func.blocks.iter().any(|b| b.fault_target == Some(Block(m)))
+        {
             continue;
         }
         let Some(Exit::Jump(target)) = func.blocks[m].exit else {
@@ -790,17 +807,31 @@ fn collapse_empty_jumps(func: &mut Function) -> bool {
 
 fn prune_unreachable_blocks(func: &mut Function) {
     let reach = reachable_from(func, 0);
-    if reach.len() == func.blocks.len() {
+    let old_len = func.blocks.len();
+    if reach.len() == old_len {
         return;
     }
-    let mut old_to_new: Vec<Option<usize>> = vec![None; func.blocks.len()];
+    let has_aligned_locs = func.locations.len() == old_len;
+    let mut old_locs = if has_aligned_locs {
+        std::mem::take(&mut func.locations).into_iter().map(Some).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut old_to_new: Vec<Option<usize>> = vec![None; old_len];
     let mut new_blocks = Vec::with_capacity(reach.len());
+    let mut new_locs = Vec::with_capacity(if has_aligned_locs { reach.len() } else { 0 });
     for (old_idx, block) in func.blocks.drain(..).enumerate() {
         if reach.contains(&old_idx) {
             let new_idx = new_blocks.len();
             old_to_new[old_idx] = Some(new_idx);
             new_blocks.push(block);
+            if has_aligned_locs {
+                new_locs.push(old_locs[old_idx].take().unwrap_or_default());
+            }
         }
+    }
+    if has_aligned_locs {
+        func.locations = new_locs;
     }
     for b in &mut new_blocks {
         for op in &mut b.operations {
@@ -824,6 +855,9 @@ fn prune_unreachable_blocks(func: &mut Function) {
                 *no = Block(old_to_new[no.0].expect("reachable branch no"));
             }
             _ => {}
+        }
+        if let Some(ft) = &mut b.fault_target {
+            *ft = Block(old_to_new[ft.0].expect("reachable fault target"));
         }
     }
     func.blocks = new_blocks;
@@ -1120,7 +1154,7 @@ pub fn fuse_vec_producer_consumer_for_jit(
     func: &mut Function,
     is_pure_scalar_callee: &dyn Fn(&str) -> bool,
 ) -> bool {
-    if func.blocks.len() < 8 || func.blocks.iter().any(|b| b.exit.is_none()) {
+    if func.blocks.len() < 8 || func.blocks.iter().any(|b| b.exit.is_none() || b.fault_target.is_some()) {
         return false;
     }
     let preds = compute_preds(func);
@@ -1802,17 +1836,17 @@ mod tests {
                 name: "Frame".into(),
                 fields: vec![("saved".into(), ValueShape::U64)],
             };
-            let entry = BasicBlock { operations: vec![], exit: Some(Exit::Jump(first)) };
+            let entry = BasicBlock { operations: vec![], exit: Some(Exit::Jump(first)), fault_target: None };
             let forward = BasicBlock {
                 operations: vec![Op::Phi { dest: Reg(1), sources: vec![(Block(0), Reg(0))] }],
-                exit: Some(Exit::Jump(last)),
+                exit: Some(Exit::Jump(last)), fault_target: None,
             };
             let pack = BasicBlock {
                 operations: vec![
                     Op::Phi { dest: Reg(2), sources: vec![(first, Reg(1))] },
                     Op::Record { dest: Reg(3), fields: vec![Reg(2)] },
                 ],
-                exit: Some(Exit::Return(Reg(3))),
+                exit: Some(Exit::Return(Reg(3))), fault_target: None,
             };
             let mut func = Function {
                 name: "pack".into(),

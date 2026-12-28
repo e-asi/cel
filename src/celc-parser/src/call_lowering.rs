@@ -179,6 +179,28 @@ impl Lower{
     fn expr(&mut self,expr:&mut Expr,scope:&mut Scope){
         match expr{
             Expr::Case{scrutinee,arms}=>self.arms(scrutinee,arms,scope),
+            Expr::Try(t)=>{
+                let mark=scope.mark();
+                self.body(&mut t.body,scope);
+                scope.restore(mark);
+                if let Some((of_var,of_expr))=&mut t.of_matcher{
+                    let mark=scope.mark();
+                    scope.insert(of_var);
+                    self.expr(of_expr,scope);
+                    scope.restore(mark);
+                }
+                if let Some((catch_var,_,catch_expr))=&mut t.catch_matcher{
+                    let mark=scope.mark();
+                    scope.insert(catch_var);
+                    self.expr(catch_expr,scope);
+                    scope.restore(mark);
+                }
+                if !t.after_body.is_empty(){
+                    let mark=scope.mark();
+                    self.body(&mut t.after_body,scope);
+                    scope.restore(mark);
+                }
+            }
             Expr::Comprehension{output,qualifiers}=>{
                 let mark=scope.mark();
                 for q in qualifiers{match q{

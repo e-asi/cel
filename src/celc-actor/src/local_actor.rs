@@ -296,6 +296,14 @@ impl Rewrite{
    return Ok(Expr::Case{scrutinee:Box::new(self.expr_with_env(scrutinee,env)?),arms:arms.iter().map(|arm|
     Ok(MatchArm{pattern:arm.pattern.clone(),body:self.body_with_env(&arm.body,env)?})).collect::<Result<_>>()?});
   }
+  if let Expr::Try(t)=expr{
+   return Ok(Expr::Try(Box::new(celc_parser::TryCatchExpr{
+    body:self.body_with_env(&t.body,env)?,
+    of_matcher:match &t.of_matcher{Some((s,e))=>Some((s.clone(),Box::new(self.expr_with_env(e,env)?))),None=>None},
+    catch_matcher:match &t.catch_matcher{Some((s,ht,e))=>Some((s.clone(),*ht,Box::new(self.expr_with_env(e,env)?))),None=>None},
+    after_body:self.body_with_env(&t.after_body,env)?,
+   })));
+  }
   if matches!(expr,Expr::Variable(name)if self.trusted_operations.contains(name)){return Ok(expr.clone());}
   // Source operations suspend implicitly where necessary. The internal await
   // node is a VM continuation detail, not the source request/reply protocol.
@@ -1036,6 +1044,7 @@ pub fn infer_suspension(program:&mut Program)->Result<()>{receive_calls::prepare
 pub(crate) fn suspends(statement:&Statement)->bool{
  fn expr(value:&Expr)->bool{match value{
   Expr::Case{scrutinee,arms}=>expr(scrutinee)||arms.iter().any(|arm|arm.body.iter().any(suspends)),
+  Expr::Try(t)=>t.body.iter().any(suspends)||t.of_matcher.as_ref().is_some_and(|(_,e)|expr(e))||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|expr(e))||t.after_body.iter().any(suspends),
   Expr::Unary{operator,operand}=>operator=="await"||expr(operand),
   Expr::Group(value)|Expr::Field{base:value,..}|Expr::Typed{expression:value,..}=>expr(value),
   Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>expr(left)||expr(right),
@@ -1087,6 +1096,7 @@ fn uses_calls(program:&Program,predicate:&impl Fn(&str,&[Expr])->bool)->bool{
   let visit=|value|scan(value,predicate);
   match expr{
    Expr::Case{scrutinee,arms}=>visit(scrutinee)||arms.iter().any(|arm|body(&arm.body,predicate)),
+   Expr::Try(t)=>body(&t.body,predicate)||t.of_matcher.as_ref().is_some_and(|(_,e)|visit(e))||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|visit(e))||body(&t.after_body,predicate),
    Expr::Typed{expression,..}=>visit(expression),
    Expr::Call{callee,arguments}=>celc_parser::runtime_primitives::direct_callee(callee).is_some_and(|name|predicate(name,arguments))||visit(callee)||arguments.iter().any(visit),
    Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}=>visit(operand),

@@ -297,6 +297,11 @@ impl FunctionAliasFacts {
                     | Exit::Trap => {}
                 }
             }
+            if let Some(ft) = block.fault_target {
+                if ft.0 < bcount && !succs[b_idx].contains(&ft.0) {
+                    succs[b_idx].push(ft.0);
+                }
+            }
         }
 
         let dom = if has_non_copy_phi {
@@ -935,6 +940,11 @@ fn compute_non_copy_liveness(function: &Function) -> Option<NonCopyLiveness> {
                 _ => {}
             }
         }
+        if let Some(ft) = block.fault_target {
+            if !succs[idx].contains(&ft.0) {
+                succs[idx].push(ft.0);
+            }
+        }
     }
 
     let mut live_in: Vec<HashSet<Reg>> = vec![HashSet::new(); count];
@@ -1255,7 +1265,7 @@ mod disjoint_field_tests {
                         fields: vec![Reg(4), Reg(5), Reg(6)],
                     },
                 ],
-                exit: Some(Exit::Return(Reg(7))),
+                exit: Some(Exit::Return(Reg(7))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1311,7 +1321,7 @@ mod disjoint_field_tests {
                         value: Reg(3),
                     },
                 ],
-                exit: Some(Exit::Return(Reg(0))),
+                exit: Some(Exit::Return(Reg(0))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1372,7 +1382,7 @@ mod disjoint_field_tests {
                         index: 0,
                     },
                 ],
-                exit: Some(Exit::Return(Reg(5))),
+                exit: Some(Exit::Return(Reg(5))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1413,7 +1423,7 @@ mod disjoint_field_tests {
             blocks: vec![
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1437,11 +1447,11 @@ mod disjoint_field_tests {
                         condition: Reg(2),
                         yes: Block(1),
                         no: Block(2),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Return(Reg(4))),
+                    exit: Some(Exit::Return(Reg(4))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -1510,7 +1520,7 @@ mod disjoint_field_tests {
                             fields: vec![Reg(3)],
                         },
                     ],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1527,7 +1537,7 @@ mod disjoint_field_tests {
                         condition: Reg(0),
                         yes: Block(2),
                         no: Block(3),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1549,11 +1559,11 @@ mod disjoint_field_tests {
                             fields: vec![Reg(9)],
                         },
                     ],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Return(Reg(6))),
+                    exit: Some(Exit::Return(Reg(6))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -1617,15 +1627,15 @@ mod disjoint_field_tests {
                         condition: Reg(0),
                         yes: Block(2),
                         no: Block(1),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(3))),
+                    exit: Some(Exit::Jump(Block(3))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(3))),
+                    exit: Some(Exit::Jump(Block(3))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1643,7 +1653,7 @@ mod disjoint_field_tests {
                             value: Reg(5),
                         },
                     ],
-                    exit: Some(Exit::Return(Reg(4))),
+                    exit: Some(Exit::Return(Reg(4))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -1694,7 +1704,7 @@ mod disjoint_field_tests {
             blocks: vec![
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Phi {
@@ -1705,7 +1715,7 @@ mod disjoint_field_tests {
                         condition: Reg(2),
                         yes: Block(2),
                         no: Block(3),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1744,11 +1754,11 @@ mod disjoint_field_tests {
                             fields: vec![Reg(7), Reg(8), Reg(9)],
                         },
                     ],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Return(Reg(3))),
+                    exit: Some(Exit::Return(Reg(3))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -1805,7 +1815,7 @@ mod disjoint_field_tests {
             blocks: vec![
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Phi {
@@ -1816,7 +1826,7 @@ mod disjoint_field_tests {
                         condition: Reg(1),
                         yes: Block(2),
                         no: Block(3),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1846,11 +1856,11 @@ mod disjoint_field_tests {
                             value: Reg(4),
                         },
                     ],
-                    exit: Some(Exit::Jump(Block(1))),
+                    exit: Some(Exit::Jump(Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Return(Reg(2))),
+                    exit: Some(Exit::Return(Reg(2))), fault_target: None,
                 },
             ],
             captures: vec![],

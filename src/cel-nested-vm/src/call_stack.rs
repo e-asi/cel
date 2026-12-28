@@ -76,7 +76,7 @@ impl DynamicModule{
     let mut sites=Vec::new();
     for (pc,op) in block.operations.iter().enumerate(){
      if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
-      if !(celc_mir::codecs::is_builtin(name)||celc_async_mir::owned::is_host_intrinsic(name)){
+      if !(celc_mir::codecs::is_builtin(name)||celc_async_mir::owned::is_host_intrinsic(name)||nested::exc_intrinsic_signature(name).is_some()){
        if let Some(&id)=ids_u16.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
         sites.resize(pc+1,NO_CALL);sites[pc]=id;
        }
@@ -259,7 +259,7 @@ impl Machine{
    nested::verify(body,&signatures).map_err(|error|invalid(error.0))?;
    for operation in body.blocks.iter().flat_map(|block|&block.operations){
     if let Op::Call{name,..}|Op::CallUnit{name,..}=operation{
-     if output&&celc_async_mir::owned::is_host_intrinsic(name)||celc_mir::codecs::is_builtin(name)||celc_mir::const_table::is_const_table(name){continue;}
+     if output&&celc_async_mir::owned::is_host_intrinsic(name)||celc_mir::codecs::is_builtin(name)||celc_mir::const_table::is_const_table(name)||nested::exc_intrinsic_signature(name).is_some(){continue;}
      let callee=functions.get(name).ok_or_else(||invalid(format!("unresolved helper {name}")))?;
      if callee.recoverable||!callee.captures.is_empty(){
       return Err(invalid("ordinary helpers cannot invoke an Actor capture entry"));
@@ -279,7 +279,7 @@ impl Machine{
     let mut sites=Vec::new();
     for (pc,op) in block.operations.iter().enumerate(){
      if let Op::Call{name,..}|Op::CallUnit{name,..}=op{
-      if !(celc_mir::codecs::is_builtin(name) || output && celc_async_mir::owned::is_host_intrinsic(name)) {
+      if !(celc_mir::codecs::is_builtin(name) || nested::exc_intrinsic_signature(name).is_some() || output && celc_async_mir::owned::is_host_intrinsic(name)) {
        if let Some(&id)=ids.get(name.as_str()).filter(|_|crate::nif::parse_nif_callee(name).is_none()){
         sites.resize(pc+1,NO_CALL);sites[pc]=id;
        }
@@ -345,6 +345,7 @@ impl Machine{
   }else{None};
   self.cursor=crate::Cursor{block:0,next_op:0,entered:false,predecessor:None};
   self.terminal=false;
+  self.exc=None;
   Ok(())
  }
  /// Rebind an inline-suspended machine to an identical newer `CodeImage` and
@@ -415,6 +416,7 @@ impl Machine{
   if let Some(id)=self.calls.as_ref().and_then(|calls|calls.callee(self.cursor)){
    return self.begin_helper(id,args,destination);
   }
+  if nested::exc_intrinsic_signature(name).is_some(){return self.execute_exc_intrinsic(name,args,destination);}
   if celc_mir::codecs::is_builtin(name){return self.value_builtin(name,args,destination);}
   if let Some(table)=self.function.const_table(name).cloned(){
    return self.execute_value_builtin(&table.signature(),args,destination,|values|{
@@ -623,6 +625,169 @@ impl Machine{
   }
   Ok(None)
  }
+ fn format_active_trace(&self)->String{
+  let mut locations=Vec::new();
+  if let Some(calls)=&self.calls{
+   let p_len=calls.parents.len();
+   for parent in calls.parents.iter().skip(p_len.saturating_sub(63)){
+    let op=parent.cursor.next_op.saturating_sub(1);
+    let loc=parent.function.location(parent.cursor.block,op);
+    locations.push(crate::owned_async::FrameLocation{
+     function:crate::service_events::clipped(&parent.function.name,512),
+     segment:0,waiting_for:None,block:Some(parent.cursor.block),operation:Some(parent.cursor.next_op),
+     precision:"continuation",file:parent.function.file.clone(),
+     line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+    });
+   }
+  }
+  let loc=self.function.location(self.cursor.block,self.cursor.next_op);
+  locations.push(crate::owned_async::FrameLocation{
+   function:crate::service_events::clipped(&self.function.name,512),
+   segment:0,waiting_for:None,block:Some(self.cursor.block),operation:Some(self.cursor.next_op),
+   precision:"interpreter",file:self.function.file.clone(),
+   line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+  });
+  crate::owned_async::format_stacktrace(&locations)
+ }
+ pub(crate) fn execute_exc_intrinsic(&mut self,name:&str,args:&[Reg],destination:Option<Reg>)->Result<(),Fault>{
+  use celc_mir::atom::AtomId;
+  match name{
+   nested::EXC_CLASS_INTRINSIC=>{
+    let dest=destination.ok_or_else(||invalid("__cel_exc_class needs destination"))?;
+    let atom=self.exc.as_ref().map_or_else(||AtomId::from("error"),|e|e.class);
+    self.write(dest,Value::Atom(atom))?;
+    self.cursor.next_op+=1;
+    Ok(())
+   }
+   nested::EXC_REASON_INTRINSIC=>{
+    let dest=destination.ok_or_else(||invalid("__cel_exc_reason needs destination"))?;
+    let atom=self.exc.as_ref().map_or_else(||AtomId::from("badarg"),|e|e.reason);
+    self.write(dest,Value::Atom(atom))?;
+    self.cursor.next_op+=1;
+    Ok(())
+   }
+   nested::EXC_TRACE_INTRINSIC|nested::EXC_SAVED_TRACE_INTRINSIC=>{
+    let dest=destination.ok_or_else(||invalid("__cel_exc_trace needs destination"))?;
+    let need_fmt=name==nested::EXC_TRACE_INTRINSIC&&self.exc.as_ref().is_none_or(|e|e.trace.is_empty());
+    let fresh=if need_fmt{Some(self.format_active_trace())}else{None};
+    let text=if let Some(exc)=&mut self.exc{
+     if let Some(tr)=fresh{exc.trace=tr;}
+     exc.trace.clone()
+    }else{
+     fresh.unwrap_or_default()
+    };
+    self.write(dest,Value::Text(text))?;
+    self.cursor.next_op+=1;
+    Ok(())
+   }
+   nested::EXC_RAISE_INTRINSIC=>{
+    let [cls_r,rsn_r]=args else{return Err(invalid("__cel_exc_raise expects 2 args"));};
+    let Value::Atom(cls)=self.read(*cls_r)? else{return Err(invalid("__cel_exc_raise class must be Atom"));};
+    let Value::Atom(rsn)=self.read(*rsn_r)? else{return Err(invalid("__cel_exc_raise reason must be Atom"));};
+    let trace=self.format_active_trace();
+    self.exc=Some(Box::new(crate::MachineExcState{class:cls,reason:rsn,trace}));
+    Err(Fault::Exception{class:cls.as_str().to_owned(),reason:rsn.as_str().to_owned()})
+   }
+   nested::EXC_RETHROW_INTRINSIC=>{
+    let (cls,rsn)=self.exc.as_ref().map_or_else(
+     ||(AtomId::from("error"),AtomId::from("badarg")),
+     |e|(e.class,e.reason),
+    );
+    Err(Fault::Exception{class:cls.as_str().to_owned(),reason:rsn.as_str().to_owned()})
+   }
+   nested::EXC_RETHROW_SAVED_INTRINSIC=>{
+    let [cls_r,rsn_r,tr_r]=args else{return Err(invalid("__cel_exc_rethrow_saved expects 3 args"));};
+    let Value::Atom(cls)=self.read(*cls_r)? else{return Err(invalid("__cel_exc_rethrow_saved class must be Atom"));};
+    let Value::Atom(rsn)=self.read(*rsn_r)? else{return Err(invalid("__cel_exc_rethrow_saved reason must be Atom"));};
+    let Value::Text(tr)=self.read(*tr_r)? else{return Err(invalid("__cel_exc_rethrow_saved trace must be String"));};
+    self.exc=Some(Box::new(crate::MachineExcState{class:cls,reason:rsn,trace:tr}));
+    Err(Fault::Exception{class:cls.as_str().to_owned(),reason:rsn.as_str().to_owned()})
+   }
+   _=>Err(invalid(format!("unknown exception intrinsic {name}"))),
+  }
+ }
+ pub(crate) fn classify_catchable_fault(fault:&Fault)->Option<(&'static str,&'static str)>{
+  match fault{
+   Fault::Arithmetic=>Some(("error","badarith")),
+   Fault::WrongVariant=>Some(("error","case_clause")),
+   Fault::ExplicitTrap=>Some(("error","assert")),
+   Fault::DepthExceeded=>Some(("error","system_limit")),
+   Fault::InvalidValue(msg)=>{
+    if msg.contains("out of bounds")||msg.contains("sequence index"){
+     Some(("error","bounds"))
+    }else{
+     Some(("error","badarg"))
+    }
+   }
+   Fault::Exception{..}=>Some(("", "")),
+   Fault::InvalidPlan(_)|Fault::Cancelled|Fault::DeadlineExceeded
+    |Fault::AlreadyFinished|Fault::MemoryExceeded|Fault::OutputExceeded=>None,
+  }
+ }
+ pub(crate) fn try_catch_fault(&mut self,fault:&Fault,already_popped:bool)->Result<bool,Fault>{
+  use celc_mir::atom::AtomId;
+  let Some((static_cls,static_rsn))=Self::classify_catchable_fault(fault) else{
+   return Ok(false);
+  };
+  // Check whether any active frame before a dynamic-module boundary has a fault_target!
+  let mut target_pop_count=None;
+  if self.function.blocks.get(self.cursor.block).and_then(|b|b.fault_target).is_some()
+   &&(!matches!(fault,Fault::DepthExceeded)||already_popped)
+  {
+   target_pop_count=Some(0usize);
+  }
+  if target_pop_count.is_none(){
+   if let Some(calls)=&self.calls{
+    for (rev_i,parent) in calls.parents.iter().rev().enumerate(){
+     // parent.cursor.next_op was incremented by 1 in begin_helper before pushing parent.
+     if parent.function.blocks.get(parent.cursor.block).and_then(|b|b.fault_target).is_some(){
+      target_pop_count=Some(rev_i+1);
+      break;
+     }
+     if parent.saved_module.is_some(){
+      break;
+     }
+    }
+   }
+  }
+  let Some(pops)=target_pop_count else{return Ok(false);};
+  let (cls_atom,rsn_atom)=if let Fault::Exception{class,reason}=fault{
+   let ca=AtomId::try_intern(class).map_err(|_|Fault::MemoryExceeded)?;
+   let ra=AtomId::try_intern(reason).map_err(|_|Fault::MemoryExceeded)?;
+   (ca,ra)
+  }else{
+   (AtomId::from(static_cls),AtomId::from(static_rsn))
+  };
+  let keep_existing_trace=matches!(fault,Fault::Exception{..})
+   &&self.exc.as_ref().is_some_and(|e|e.class==cls_atom&&e.reason==rsn_atom&&!e.trace.is_empty());
+  let trace=if keep_existing_trace{
+   self.exc.as_ref().unwrap().trace.clone()
+  }else{
+   self.format_active_trace()
+  };
+  self.exc=Some(Box::new(crate::MachineExcState{class:cls_atom,reason:rsn_atom,trace}));
+  if pops>0{
+   let calls=self.calls.as_mut().expect("verified call stack");
+   calls.parents_dirty=true;
+   for _ in 0..pops{
+    let parent=calls.parents.pop().expect("verified parent frame");
+    calls.bytes-=parent.memory.as_ref().map_or(0,|memory|memory.live);
+    calls.storage_bytes-=register_storage(parent.registers.len());
+    let registers=std::mem::replace(&mut self.registers,parent.registers);
+    let memory=self.memory.take().expect("metered helper frame");
+    calls.current=parent.target;
+    calls.recycle(RegisterBuffers{registers,costs:memory.costs});
+    self.function=parent.function;
+    self.cursor=parent.cursor;
+    self.memory=parent.memory;
+    self.vectors=parent.vectors;
+   }
+   self.active_body=None;
+  }
+  let ft=self.function.blocks[self.cursor.block].fault_target.expect("verified fault_target");
+  self.jump(ft.0)?;
+  Ok(true)
+ }
 }
 
 #[cfg(test)]
@@ -808,6 +973,23 @@ impl FunctionLiveness {
                         }
                     }
                     Some(Exit::ReturnUnit | Exit::Trap) | None => {}
+                }
+                if let Some(ft) = blk.fault_target {
+                    let succ = ft.0;
+                    if succ < n_blocks {
+                        for k in 0..w {
+                            out_slice[k] |= live_after_phis[succ * w + k] & !phi_defs[succ * w + k];
+                        }
+                        for op in &func.blocks[succ].operations[..phi_ends[succ]] {
+                            if let Op::Phi { sources, .. } = op {
+                                for &(pred_b, src_r) in sources {
+                                    if pred_b.0 == bi && src_r.0 < n_regs {
+                                        out_slice[src_r.0 / 64] |= 1u64 << (src_r.0 % 64);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 scratch.copy_from_slice(out_slice);
@@ -1139,6 +1321,7 @@ impl Machine {
             vectors: leaf_vectors,
             jit: Some(Arc::clone(&prepared.jit)),
             active_body,
+            exc: None,
         };
         Ok((machine, decode_dest(leaf_m), leaf_tid))
     }

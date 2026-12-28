@@ -14,6 +14,19 @@ order_cost_with_audit(audit: u64, text: String, unit_price: i64): Result<i64, St
     amount = quantity(text)?,
     Ok(amount * unit_price).
 
+safe_unit_share(total: i64, slots: i64, after_ticks: u64): {atom, i64} ->
+    try
+        if slots < 0 -> exception:throw('negative_slots'); _ -> total / slots end
+    of
+        share when share > 100 -> {'capped', 100};
+        share -> {'ok', share}
+    catch
+        'error':'badarith' -> {'badarith', 0};
+        'throw':tag -> {tag, -1}
+    after
+        _ = std::atomic::fetch_add_u64(after_ticks, 1)
+    end.
+
 perform(id: u64, attempt: u64): Result<u64, String> ->
     if
         id == 2 andalso attempt == 1 -> Err("temporary failure");
@@ -42,6 +55,11 @@ main(): Result<Vec<String>, String> ->
     io:println_i64(ok_cost),
     io:println_u64(cleanup_flag),
     assert(result:is_err(bad_cost)),
+    after_ticks = std::atomic::new_u64(0)?,
+    {'ok', 25} = safe_unit_share(100, 4, after_ticks),
+    {'badarith', 0} = safe_unit_share(100, 0, after_ticks),
+    {'negative_slots', -1} = safe_unit_share(100, -2, after_ticks),
+    assert(std::atomic::load_u64(after_ticks)? == 3),
     outcomes: Vec<String> = vec:new(),
     vec:push(outcomes, describe(decide(1, 1))),
     vec:push(outcomes, describe(decide(2, 1))),

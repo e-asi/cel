@@ -516,6 +516,9 @@ impl Code {
         // A Phi merges owned registers through the same plan the MIR
         // interpreter uses, so carrying a Vec, Binary or record across a loop
         // no longer forces the whole function back to MIR.
+        if function.blocks.iter().any(|b| b.fault_target.is_some()) {
+            return None;
+        }
         if !function.blocks.is_empty()
             && matches!(function.blocks[0].operations.first(), Some(Op::Phi { .. }))
         {

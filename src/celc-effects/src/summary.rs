@@ -76,6 +76,16 @@ impl Local{
                     self.body(&arm.body);
                 }
             }
+            Expr::Try(t)=>{
+                self.body(&t.body);
+                if let Some((scrut,e))=&t.of_matcher{self.bind(scrut);self.expr(e);}
+                if let Some((scrut,has_tr,e))=&t.catch_matcher{
+                    if *has_tr{self.effects.add(Effects::ALLOCATE);}
+                    self.bind(scrut);
+                    self.expr(e);
+                }
+                self.body(&t.after_body);
+            }
             Expr::Unary{operator,operand}=>{
                 match operator.as_str(){
                     op if celc_parser::list_patterns::pack_word_endian(op).is_some()=>self.effects.add(Effects::ALLOCATE.union(Effects::MAY_FAIL)),
@@ -143,7 +153,7 @@ impl Local{
 fn builtin(name:&str)->Effects{
     match name{
         "Some"|"None"|"Ok"|"Err"=>Effects::ALLOCATE,
-        "len"|"str_len"|"str_eq"|"vec_capacity"|"map_has"|"assert"=>Effects::MAY_FAIL,
+        "len"|"str_len"|"str_eq"|"vec_capacity"|"map_has"|"assert"|"throw"|"raise"|celc_parser::RETHROW_INTRINSIC|celc_parser::TRY_CLAUSE_INTRINSIC=>Effects::MAY_FAIL,
         "print"|"print_i64"|"print_u64"|"print_bool"=>Effects::IO.union(Effects::MAY_FAIL),
         n if runtime_primitives::source_effect(n).is_some()=>match runtime_primitives::source_effect(n).unwrap(){
             SourceEffect::ActorSubmission=>Effects::WRITE.union(Effects::IO).union(Effects::MAY_FAIL),

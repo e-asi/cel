@@ -9,6 +9,10 @@ fn writes(expr:&Expr,target:&str)->bool{match bare(expr){
  Expr::Binary{operator,left,..}if matches!(operator.as_str(),"="|"+="|"-="|"*="|"/="|"%=")&&root(left).is_ok_and(|name|name==target)=>true,
  Expr::Call{callee,arguments}if matches!(bare(callee),Expr::Variable(name)if mutator(name))&&arguments.first().is_some_and(|place|root(place).is_ok_and(|name|name==target))=>true,
  Expr::Case{scrutinee,arms}=>writes(scrutinee,target)||arms.iter().any(|arm|arm.body.iter().any(|s|stmt_writes(s,target))),
+ Expr::Try(t)=>t.body.iter().any(|s|stmt_writes(s,target))
+  ||t.of_matcher.as_ref().is_some_and(|(_,e)|writes(e,target))
+  ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|writes(e,target))
+  ||t.after_body.iter().any(|s|stmt_writes(s,target)),
  _=>children(expr).into_iter().any(|value|writes(value,target)),
 }}
 pub(super) fn validate(place:&Expr,values:&[Expr])->Result<()>{let name=root(place)?;if children(place).into_iter().any(|e|writes(e,name))||values.iter().any(|e|writes(e,name)){return fail("suspending mutation cannot also mutate its root inside bounds or arguments");}Ok(())}

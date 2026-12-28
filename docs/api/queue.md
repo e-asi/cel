@@ -57,7 +57,7 @@ pop<T>(queue: Queue<T>): {Queue<T>, Option<T>}
 ### `queue:in_back/2`
 
 ```cer
-in_back<T>(item: T, q: Queue<T>): Queue<T>
+in_back<T>(q: Queue<T>, item: T): Queue<T>
 ```
 
 将元素插入队尾（参数顺序对齐 Erlang `queue:in/2`，因 `in` 为循环保留字命名为 `in_back`）。
@@ -65,7 +65,7 @@ in_back<T>(item: T, q: Queue<T>): Queue<T>
 ### `queue:in_r/2`
 
 ```cer
-in_r<T>(item: T, q: Queue<T>): Queue<T>
+in_r<T>(q: Queue<T>, item: T): Queue<T>
 ```
 
 将元素插入队首（参数顺序对齐 Erlang `queue:in_r/2`）。
@@ -137,7 +137,7 @@ join<T>(q1: Queue<T>, q2: Queue<T>): Queue<T>
 ### `queue:member/2`
 
 ```cer
-member<T>(item: T, q: Queue<T>): bool
+member<T>(q: Queue<T>, item: T): bool
 ```
 
 判断元素是否在队列中，对应 Erlang `queue:member/2`。
@@ -145,15 +145,15 @@ member<T>(item: T, q: Queue<T>): bool
 ### `queue:fold/3`
 
 ```cer
-fold<T, A>(f: Fn<T, A, A>, initial: A, q: Queue<T>): A
+fold<T, A>(q: Queue<T>, initial: A, f: Fn<A, T, A>): A
 ```
 
-按出队顺序累加，空队列返回 initial。
+按出队顺序累加（双栈直接遍历，零 `to_list` 临时 `Vec` 物化），空队列返回 initial。
 
 ### `queue:split/2`
 
 ```cer
-split<T>(n: u64, q: Queue<T>): Result<{Queue<T>, Queue<T>}, String>
+split<T>(q: Queue<T>, n: u64): Result<{Queue<T>, Queue<T>}, String>
 ```
 
 按出队顺序拆成两队，n 大于长度时返回 Err。

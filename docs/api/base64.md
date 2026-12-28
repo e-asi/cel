@@ -1,6 +1,6 @@
 # 模块 `base64`
 
-仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块。
+仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块（直通 Rust `&[u8]` 零中间 `String` 转码）。
 
 ## 导出函数
 
@@ -51,4 +51,3 @@ decode_url(text: String): Result<Binary, String>
 ```
 
 解码无填充 URL 安全 Base64 字符串。
-

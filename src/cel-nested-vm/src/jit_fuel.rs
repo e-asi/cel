@@ -147,7 +147,8 @@ pub(crate) fn fixed_instruction(f: &Function, op: &Op) -> bool {
             ) && small(*dest)
         }
         Op::Call { name, .. } | Op::CallUnit { name, .. } => {
-            celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
+            celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                || celc_parser::value_builtins::ValueBuiltin::from_name(name).is_some()
                 || (!celc_mir::heap_codec::is_builtin(name)
                     && !crate::cranelift_jit::is_host_call(name))
         }
@@ -169,6 +170,9 @@ impl Schedule {
                 continue;
             }
             pending.push((i, true));
+            if let Some(ft) = f.blocks[i].fault_target {
+                pending.push((ft.0, false));
+            }
             match f.blocks[i].exit {
                 Some(Exit::Jump(t)) => pending.push((t.0, false)),
                 Some(Exit::Branch { yes, no, .. }) => {
@@ -208,6 +212,9 @@ impl Schedule {
                     }
                 }
             };
+            if let Some(ft) = f.blocks[i].fault_target {
+                edge(ft.0);
+            }
             match f.blocks[i].exit {
                 Some(Exit::Jump(t)) => edge(t.0),
                 Some(Exit::Branch { yes, no, .. }) => {

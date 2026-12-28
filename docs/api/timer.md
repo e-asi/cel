@@ -1,12 +1,26 @@
 # 模块 `timer`
 
-仿 Erlang `timer` 的异步定时、时间单位换算与截止时间工具模块。
-
-Actor 内部延时投递请直接使用内建原语：
-- `tref: u64 = send_after(delay_ms, self(MyActor), MyActor::Tick(1))`
-- `cancelled: bool = cancel_timer(tref)`
+仿 Erlang `timer` 的异步定时消息投递（Per-Worker `biz_wheel` 96B 节点）、时间单位换算与截止时间工具模块。
 
 ## 导出函数
+
+### `timer:send_after/3`
+
+```cer
+send_after<M>(ms: u64, target: Pid, msg: M): TimerRef
+```
+
+在 `ms` 毫秒后向目标进程 `target: Pid` 异步投递消息 `msg`（挂载于当前 Worker 的 96B `biz_wheel` 分片），
+返回可跨任意核 $O(1)$ 取消的 `TimerRef`。
+
+### `timer:cancel/1`
+
+```cer
+cancel(tref: TimerRef): bool
+```
+
+通过 `TimerRef` 位域 $O(1)$ 定位所属分片摘除未触发的业务定时器；
+精确返回是否赶在到期投递前取消成功。
 
 ### `timer:sleep/1`
 
@@ -111,4 +125,3 @@ is_expired(deadline: u64): bool
 ```
 
 判断单调截止时间 `deadline` 是否已过期。
-

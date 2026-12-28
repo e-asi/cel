@@ -7,12 +7,24 @@ pub(super) fn has_try(expr:&Expr)->bool{
  if let Expr::Case{scrutinee,arms}=expr{
   return has_try(scrutinee)||arms.iter().any(|arm|ast::block_has_expression(&arm.body,&has_try));
  }
+ if let Expr::Try(t)=expr{
+  return ast::block_has_expression(&t.body,&has_try)
+   ||t.of_matcher.as_ref().is_some_and(|(_,e)|has_try(e))
+   ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|has_try(e))
+   ||ast::block_has_expression(&t.after_body,&has_try);
+ }
  matches!(expr,Expr::Unary{operator,..}if operator=="try")||children(expr).into_iter().any(has_try)
 }
 fn work(expr:&Expr)->bool{
  if let Expr::Case{scrutinee,arms}=expr{
   return has_await(expr)||work(scrutinee)||arms.iter().any(|arm|
    needed(&arm.body)||ast::block_has_return(&arm.body));
+ }
+ if let Expr::Try(t)=expr{
+  return has_await(expr)||needed(&t.body)||ast::block_has_return(&t.body)
+   ||t.of_matcher.as_ref().is_some_and(|(_,e)|work(e))
+   ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|work(e))
+   ||needed(&t.after_body)||ast::block_has_return(&t.after_body);
  }
  has_try(expr)||matches!(bare(expr),Expr::Comprehension{..}if has_await(expr))||children(expr).into_iter().any(work)
 }

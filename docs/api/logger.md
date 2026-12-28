@@ -60,6 +60,60 @@ should_log(min_level: u64, level: u64): bool
 
 判断当前级别是否达到最小输出阈值。
 
+### `logger:parse_level/1`
+
+```cer
+parse_level(name: String): u64
+```
+
+将级别名字符串（`debug`/`info`/`notice`/`warn`/`warning`/`error`/`off`）解析为数字阈值，未知时默认 `INFO (20)`。
+
+### `logger:set_level/1`
+
+```cer
+set_level(level: u64): Result<bool, String>
+```
+
+设置当前运行域的全局默认日志阈值（写入 `persistent_term`，影响不带 `min_level` 的日志入口）。
+
+### `logger:reset_level/0`
+
+```cer
+reset_level(): Result<bool, String>
+```
+
+清除通过 `set_level` 设置的全局日志阈值，恢复读取 `CEL_LOG_LEVEL` 或默认 `INFO (20)`。
+
+### `logger:global_level/0`
+
+```cer
+global_level(): u64
+```
+
+返回当前生效的全局最小日志阈值：优先 `set_level` 设定，其次环境变量 `CEL_LOG_LEVEL`，默认 `INFO (20)`。
+
+### `logger:build_json_obj/4`
+
+```cer
+build_json_obj(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): Map<String, Json>
+```
+
+### `logger:format_json/4`
+
+```cer
+format_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String
+```
+
+格式化单行结构化 JSON 日志：`{"level":"...","tag":"...","msg":"...","fields":{...}}`。
+
+### `logger:log_json/4`
+
+```cer
+log_json(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): bool
+```
+
+按全局阈值输出单行 JSON 日志（若 `level < global_level()` 则静默返回 `false`）。
+
 ### `logger:format/3`
 
 ```cer
@@ -74,7 +128,7 @@ format(level: u64, tag: String, msg: String): String
 format_kv(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): String
 ```
 
-格式化带结构化 `key=value` 字段的日志行。
+格式化带结构化 `key=value` 字段的日志行（单趟缓冲拼接，消除循环 4 层 `string:concat` O(N^2)）。
 
 ### `logger:log/4`
 
@@ -122,7 +176,7 @@ ERROR 便捷输出。
 debug<A>(pattern: String, args: A): bool
 ```
 
-以 debug 级别记录格式化消息，自动追加换行。
+以 debug 级别记录格式化消息，受全局阈值（`set_level` / `CEL_LOG_LEVEL`）过滤，自动追加换行。
 
 ### `logger:info/2`
 
@@ -130,7 +184,7 @@ debug<A>(pattern: String, args: A): bool
 info<A>(pattern: String, args: A): bool
 ```
 
-以 info 级别记录格式化消息，自动追加换行。
+以 info 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 
 ### `logger:notice/2`
 
@@ -138,7 +192,7 @@ info<A>(pattern: String, args: A): bool
 notice<A>(pattern: String, args: A): bool
 ```
 
-以 notice 级别记录格式化消息，自动追加换行。
+以 notice 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 
 ### `logger:warning/2`
 
@@ -146,7 +200,7 @@ notice<A>(pattern: String, args: A): bool
 warning<A>(pattern: String, args: A): bool
 ```
 
-以 warning 级别记录格式化消息，自动追加换行。
+以 warning 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 
 ### `logger:error/2`
 
@@ -154,7 +208,7 @@ warning<A>(pattern: String, args: A): bool
 error<A>(pattern: String, args: A): bool
 ```
 
-以 error 级别记录格式化消息，自动追加换行。
+以 error 级别记录格式化消息，受全局阈值过滤，自动追加换行。
 
 ### `logger:debug/1`
 
@@ -162,7 +216,7 @@ error<A>(pattern: String, args: A): bool
 debug(pattern: String): bool
 ```
 
-记录不带数据参数的 DEBUG 格式串，仍解释 ~~ 和 ~n。
+记录不带数据参数的 DEBUG 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
 
 ### `logger:info/1`
 
@@ -170,7 +224,7 @@ debug(pattern: String): bool
 info(pattern: String): bool
 ```
 
-记录不带数据参数的 INFO 格式串，仍解释 ~~ 和 ~n。
+记录不带数据参数的 INFO 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
 
 ### `logger:notice/1`
 
@@ -178,7 +232,7 @@ info(pattern: String): bool
 notice(pattern: String): bool
 ```
 
-记录不带数据参数的 NOTICE 格式串，仍解释 ~~ 和 ~n。
+记录不带数据参数的 NOTICE 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
 
 ### `logger:warning/1`
 
@@ -186,7 +240,7 @@ notice(pattern: String): bool
 warning(pattern: String): bool
 ```
 
-记录不带数据参数的 WARNING 格式串，仍解释 ~~ 和 ~n。
+记录不带数据参数的 WARNING 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
 
 ### `logger:error/1`
 
@@ -194,7 +248,7 @@ warning(pattern: String): bool
 error(pattern: String): bool
 ```
 
-记录不带数据参数的 ERROR 格式串，仍解释 ~~ 和 ~n。
+记录不带数据参数的 ERROR 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。
 
 ### `logger:set_process_metadata/1`
 
@@ -229,10 +283,54 @@ remove_handler(id: String): Result<bool, String>
 
 注销一个日志设备，返回是否存在该名称。
 
+### `logger:emit_raw/2`
+
+```cer
+emit_raw(level: u64, line: String): Result<bool, String>
+```
+
 ### `logger:emit/2`
 
 ```cer
 emit(level: u64, line: String): Result<bool, String>
 ```
 
-将同一条日志连同当前 Actor 元数据写给各个已登记的设备。
+将同一条日志连同当前 Actor 已缓存规范化 JSON 元数据写给各个已登记的设备（零每条重解析/重序列化）。
+
+### `logger:is_hex_range_nonzero/3`
+
+```cer
+is_hex_range_nonzero(s: String, start: u64, count: u64): bool
+```
+
+### `logger:is_valid_hex_id/2`
+
+```cer
+is_valid_hex_id(value: String, expected_len: u64): bool
+```
+
+校验字符串是否为指定长度的十六进制串且不全为 0。
+
+### `logger:traceparent_format/3`
+
+```cer
+traceparent_format(trace_id: String, span_id: String, sampled: bool): Result<String, String>
+```
+
+构造 W3C `traceparent` 头（`00-<32hex>-<16hex>-<01|00>`）。
+
+### `logger:traceparent_parse/1`
+
+```cer
+traceparent_parse(header: String): Result<{String, String, bool}, String>
+```
+
+解析 W3C `traceparent` 头，基于 `byte_at` 原地校验并仅在末尾切取 `trace_id/span_id` 2 段切片。
+
+### `logger:set_trace_context/4`
+
+```cer
+set_trace_context(req_id: String, trace_id: String, parent_span: String, sampled: bool): Result<bool, String>
+```
+
+将跨节点请求关联上下文写入当前 Actor 日志元数据，后续 `emit` 自动携带。

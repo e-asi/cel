@@ -16,6 +16,10 @@ fn uses_patterns(expr:&Expr)->bool{
    uses_patterns(callee)||arguments.iter().any(uses_patterns),
   Expr::Case{scrutinee,arms}=>uses_patterns(scrutinee)||arms.iter().any(|arm|
    celc_parser::block_has_expression(&arm.body,&uses_patterns)),
+  Expr::Try(t)=>t.of_matcher.as_ref().is_some_and(|(_,e)|uses_patterns(e))
+   ||t.catch_matcher.as_ref().is_some_and(|(_,_,e)|uses_patterns(e))
+   ||celc_parser::block_has_expression(&t.body,&uses_patterns)
+   ||celc_parser::block_has_expression(&t.after_body,&uses_patterns),
   Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>uses_patterns(left)||uses_patterns(right),
   Expr::Typed{expression,..}|Expr::Group(expression)|Expr::Unary{operand:expression,..}|
   Expr::Field{base:expression,..}=>uses_patterns(expression),
@@ -121,6 +125,12 @@ fn map_expr(e:&Expr,ty:&mut impl FnMut(&Type)->Result<Type>)->Result<Expr>{
    arms:arms.iter().map(|arm|Ok(celc_parser::MatchArm{
     pattern:arm.pattern.clone(),body:map_body(&arm.body,ty)?,
    })).collect::<Result<_>>()?},
+  Expr::Try(t)=>Expr::Try(Box::new(celc_parser::TryCatchExpr{
+   body:map_body(&t.body,ty)?,
+   of_matcher:match &t.of_matcher{Some((s,e))=>Some((s.clone(),Box::new(map_expr(e,ty)?))),None=>None},
+   catch_matcher:match &t.catch_matcher{Some((s,ht,e))=>Some((s.clone(),*ht,Box::new(map_expr(e,ty)?))),None=>None},
+   after_body:map_body(&t.after_body,ty)?,
+  })),
   Expr::Typed{ty:t,expression}=>Expr::Typed{ty:ty(t)?,expression:Box::new(map_expr(expression,ty)?)},
   Expr::Call{callee,arguments}=>Expr::Call{callee:Box::new(map_expr(callee,ty)?),arguments:arguments.iter().map(|e|map_expr(e,ty)).collect::<Result<_>>()?},
   Expr::Unary{operator,operand}=>Expr::Unary{operator:operator.clone(),operand:Box::new(map_expr(operand,ty)?)},
@@ -237,6 +247,21 @@ if let Some(t)=self.cache.get(&key){return Ok(t.clone());}
     let mut arms=arms.clone();
     for arm in &mut arms{self.body(&mut arm.body)?;}
     Expr::Case{scrutinee:Box::new(self.expr(scrutinee)?),arms}
+   },
+   Expr::Try(t)=>{
+    let mut body=t.body.clone();
+    self.body(&mut body)?;
+    let of_matcher=match &t.of_matcher{
+     Some((s,e))=>Some((s.clone(),Box::new(self.expr(e)?))),
+     None=>None,
+    };
+    let catch_matcher=match &t.catch_matcher{
+     Some((s,ht,e))=>Some((s.clone(),*ht,Box::new(self.expr(e)?))),
+     None=>None,
+    };
+    let mut after_body=t.after_body.clone();
+    self.body(&mut after_body)?;
+    Expr::Try(Box::new(celc_parser::TryCatchExpr{body,of_matcher,catch_matcher,after_body}))
    },
    Expr::Call{callee,arguments}=>Expr::Call{callee:Box::new(self.expr(callee)?),arguments:arguments.iter().map(|e|self.expr(e)).collect::<Result<_>>()?},
    Expr::Unary{operator,operand}=>Expr::Unary{operator:operator.clone(),operand:Box::new(self.expr(operand)?)},

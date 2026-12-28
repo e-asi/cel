@@ -112,6 +112,7 @@ fn vuln1_struct_field_projection_concat_never_mutates_live_owner() {
                 Op::TextConcat { dest: Reg(5), left: Reg(3), right: Reg(4) },
             ],
             exit: Some(Exit::Return(Reg(5))),
+            fault_target: None,
         }],
         captures: Vec::new(),
         recoverable: false,

@@ -95,6 +95,12 @@ impl Error{
   Self::ShutdownTimeout=>"E_SHUTDOWN_TIMEOUT",
   Self::Runtime(_)=>"E_RUNTIME",
  }}
+ pub fn normalize_uncaught_top_level(self)->Self{
+  match self{
+   Self::Runtime(f)=>Self::Runtime(f.normalize_uncaught_top_level()),
+   other=>other,
+  }
+ }
 }
 impl fmt::Display for Error{
  fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
@@ -192,7 +198,7 @@ impl SessionProgram{
   let output_spare=output.capacity().saturating_sub(output.len());
   options.max_memory_bytes=options.max_memory_bytes.saturating_sub(output_spare);
   let mut runner=Runner{program:&self.program,session:Some(self),allow_native_callees:true,caller_prefix:Vec::new(),options,frames:Vec::new(),
-   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default()};
+   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output,stats:Stats{backend:"cranelift-jit",jit_frames:"resumable",..Stats::default()},spare:FrameBuffers::default(),exc_class:None,exc_reason:None,exc_trace:String::new()};
   let result=if runner.output.len()>runner.options.max_output_bytes{Err(Error::OutputExceeded)}
    else if runner.output.capacity()>memory_limit{Err(Error::MemoryExceeded)}
    else{
@@ -201,7 +207,7 @@ impl SessionProgram{
   runner.stats.peak_memory_bytes=runner.stats.peak_memory_bytes.saturating_add(output_spare).max(runner.output.capacity());
   let (reply,error,bindings)=match result{
    Ok(reply)=>(reply,None,std::mem::take(&mut runner.retained)),
-   Err(error)=>{runner.retained.clear();(None,Some(error),Vec::new())},
+   Err(error)=>{runner.retained.clear();(None,Some(error.normalize_uncaught_top_level()),Vec::new())},
   };
   SessionOutcome{outcome:Outcome{reply,output:runner.output,stats:runner.stats,error},bindings}
  }
@@ -246,6 +252,30 @@ struct PreparedFunction{
  registers:ScalarRegisters,
 }
 #[derive(Clone,Copy)]
+enum ExcIntrinsic{
+ Class,
+ Reason,
+ Trace,
+ SavedTrace,
+ Raise,
+ Rethrow,
+ RethrowSaved,
+}
+impl ExcIntrinsic{
+ fn from_name(name:&str)->Option<Self>{
+  Some(match name{
+   nested::EXC_CLASS_INTRINSIC=>Self::Class,
+   nested::EXC_REASON_INTRINSIC=>Self::Reason,
+   nested::EXC_TRACE_INTRINSIC=>Self::Trace,
+   nested::EXC_SAVED_TRACE_INTRINSIC=>Self::SavedTrace,
+   nested::EXC_RAISE_INTRINSIC=>Self::Raise,
+   nested::EXC_RETHROW_INTRINSIC=>Self::Rethrow,
+   nested::EXC_RETHROW_SAVED_INTRINSIC=>Self::RethrowSaved,
+   _=>return None,
+  })
+ }
+}
+#[derive(Clone,Copy)]
 enum CallTarget{
  Function(usize),
  Value(ValueBuiltin),
@@ -253,6 +283,7 @@ enum CallTarget{
  ConstTable(usize),
  Print(Print),
  Stacktrace,
+ Exc(ExcIntrinsic),
  Nif(usize),
 }
 #[derive(Clone,Copy)]
@@ -305,6 +336,7 @@ impl Program{
      let target=if let Some(builtin)=ValueBuiltin::from_name(name){CallTarget::Value(builtin)}
      else if let Some(print)=Print::from_name(name){CallTarget::Print(print)}
      else if name==nested::STACKTRACE{CallTarget::Stacktrace}
+     else if let Some(exc)=ExcIntrinsic::from_name(name){CallTarget::Exc(exc)}
      else if let Some((module,func))=crate::nif::parse_nif_callee(name){
       let id=if let Some(&id)=nif_ids.get(name){id}else{
        let id=nif_targets.len();
@@ -344,7 +376,8 @@ impl Program{
    let vectors=VectorPlan::build(&function,returns).map(Arc::new);
    // Only the diagnostic interpreters use bundles, physical scalar
    // slots and threaded edges. Shell submissions always compile their graph.
-   let (registers,bundles,flow)=if retained.is_some(){
+   let has_fault_targets=function.blocks.iter().any(|b|b.fault_target.is_some());
+   let (registers,bundles,flow)=if retained.is_some()||has_fault_targets{
     (ScalarRegisters::default(),None,Flow::default())
    }else{
     let registers=ScalarRegisters::build(&function);
@@ -441,10 +474,12 @@ impl Program{
  }
  pub fn run_with_engine(&self,entry:&str,parameters:&[Value],options:Options,engine:Engine)->Outcome{
   if engine==Engine::CraneliftJit{
-   return self.jit_entry(entry).and_then(|compiled|match compiled{
+   let mut out=self.jit_entry(entry).and_then(|compiled|match compiled{
     Some(image)=>image.run_with_resumable_host(entry,parameters,&options,Some(self),||self.run_resumable_with_native(entry,parameters,options.clone())).ok_or_else(||Error::InvalidPlan(format!("missing prepared JIT entry {entry}"))),
     None=>Ok(self.run_resumable_with_native(entry,parameters,options)),
    }).unwrap_or_else(|error|Outcome{reply:None,output:Vec::new(),stats:Stats::default(),error:Some(error)});
+   out.error=out.error.map(Error::normalize_uncaught_top_level);
+   return out;
   }
   if engine==Engine::Tiered{
    let threshold=self.jit_promotion_threshold.load(Ordering::Relaxed);
@@ -454,7 +489,8 @@ impl Program{
      let fuel_acc=self.fuel_counts[id].load(Ordering::Relaxed);
      let fuel_threshold=threshold.saturating_mul(JIT_FUEL_PROMOTION_MULTIPLIER);
      if calls>=threshold||fuel_acc>=fuel_threshold{
-      if let Some(out)=self.cranelift_program(entry).ok().and_then(|prog|prog.run_with_resumable_host(entry,parameters,&options,Some(self),||self.run_resumable_with_native(entry,parameters,options.clone()))){
+      if let Some(mut out)=self.cranelift_program(entry).ok().and_then(|prog|prog.run_with_resumable_host(entry,parameters,&options,Some(self),||self.run_resumable_with_native(entry,parameters,options.clone()))){
+       out.error=out.error.map(Error::normalize_uncaught_top_level);
        return out;
       }
      }
@@ -475,9 +511,9 @@ impl Program{
    }
   }
   let mut runner=Runner{program:self,session:None,allow_native_callees:false,caller_prefix:Vec::new(),options,frames:Vec::new(),
-   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default()};
+   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats{backend:"mir",..Stats::default()},spare:FrameBuffers::default(),exc_class:None,exc_reason:None,exc_trace:String::new()};
   let result=runner.execute(entry,parameters);
-  let (reply,error)=match result{Ok(reply)=>(reply,None),Err(error)=>(None,Some(error))};
+  let (reply,error)=match result{Ok(reply)=>(reply,None),Err(error)=>(None,Some(error.normalize_uncaught_top_level()))};
   if engine==Engine::Tiered{
    if let Some(&id)=self.function_ids.get(entry){
     self.fuel_counts[id].fetch_add(runner.stats.fuel_used,Ordering::Relaxed);
@@ -658,7 +694,7 @@ impl<'a> Frame<'a>{
   buffers.slots.resize(function.kinds.len(),RegisterSlot::default());
   Ok(Self{machine:Machine{code:pin,function:Arc::clone(function),registers:buffers.registers,
    cursor:Cursor{block:0,next_op:0,entered:false,predecessor:None},terminal:false,memory:None,calls:None,jit:None,active_body:None,
-   vectors:if inline_scalars{None}else{prepared.vectors.clone()}},
+   vectors:if inline_scalars{None}else{prepared.vectors.clone()},exc:None},
    prepared,slots:buffers.slots,bytes,return_to,inline_scalars,scalar_validated:None})
  }
  fn store_parameter(&mut self,reg:Reg,shape:&ValueShape,value:Value)->Result<(),Error>{
@@ -836,6 +872,7 @@ struct Runner<'a>{
  program:&'a Program,options:Options,prepaid:bool,checks:u32,frames:Vec<Frame<'a>>,live_bytes:usize,
  session:Option<&'a SessionProgram>,allow_native_callees:bool,caller_prefix:Vec<crate::owned_async::FrameLocation>,retained:Vec<Value>,retained_bytes:usize,
  output:Vec<u8>,stats:Stats,spare:FrameBuffers,
+ exc_class:Option<celc_mir::atom::AtomId>,exc_reason:Option<celc_mir::atom::AtomId>,exc_trace:String,
 }
 impl<'a> Runner<'a>{
  fn control(&self)->Result<(),Error>{
@@ -909,10 +946,79 @@ impl<'a> Runner<'a>{
    Arc::clone(&self.program.pin),FrameBuffers::default(),inline_scalars)?;
   self.push(frame)
  }
+ fn format_current_stacktrace(&self)->String{
+  let count=self.frames.len();
+  let mut locations:Vec<_>=self.caller_prefix.clone();
+  locations.extend(self.frames.iter().enumerate().skip(count.saturating_sub(64)).map(|(i,frame)|{
+   let m=&frame.machine;
+   let op=if i+1<count{m.cursor.next_op.saturating_sub(1)}else{m.cursor.next_op};
+   let loc=m.function.location(m.cursor.block,op);
+   crate::owned_async::FrameLocation{
+    function:crate::service_events::clipped(&m.function.name,512),segment:0,waiting_for:None,
+    block:Some(m.cursor.block),operation:Some(m.cursor.next_op),
+    precision:if i+1<count{"continuation"}else{"interpreter"},
+    file:m.function.file.clone(),line:loc.map(|l|l.line),column:loc.map(|l|l.column),
+   }
+  }));
+  if locations.len()>64{locations.drain(..locations.len()-64);}
+  crate::owned_async::format_stacktrace(&locations)
+ }
+ pub(super) fn try_catch_error(&mut self,err:&Error)->Result<bool,Error>{
+  use celc_mir::atom::AtomId;
+  let (cls_atom,rsn_atom,is_existing_exc)=match err{
+   Error::Runtime(Fault::Arithmetic)=>(AtomId::from("error"),AtomId::from("badarith"),false),
+   Error::Runtime(Fault::WrongVariant)=>(AtomId::from("error"),AtomId::from("case_clause"),false),
+   Error::Runtime(Fault::ExplicitTrap)=>(AtomId::from("error"),AtomId::from("assert"),false),
+   Error::DepthExceeded=>(AtomId::from("error"),AtomId::from("system_limit"),false),
+   Error::InvalidValue(msg)=>{
+    let rsn=if msg.contains("out of bounds")||msg.contains("sequence index"){"bounds"}else{"badarg"};
+    (AtomId::from("error"),AtomId::from(rsn),false)
+   }
+   Error::Runtime(Fault::Exception{class,reason})=>{
+    let ca=AtomId::try_intern(class).map_err(|_|Error::MemoryExceeded)?;
+    let ra=AtomId::try_intern(reason).map_err(|_|Error::MemoryExceeded)?;
+    (ca,ra,true)
+   }
+   Error::InvalidPlan(_)|Error::MemoryExceeded|Error::OutputExceeded
+    |Error::Cancelled|Error::DeadlineExceeded|Error::ShutdownTimeout
+    |Error::Runtime(_)=>return Ok(false),
+  };
+  let target_depth=self.frames.iter().rposition(|frame|{
+   frame.prepared.function.blocks.get(frame.machine.cursor.block).and_then(|b|b.fault_target).is_some()
+  });
+  let Some(target_idx)=target_depth else{return Ok(false);};
+  let keep_trace=is_existing_exc&&self.exc_class==Some(cls_atom)&&self.exc_reason==Some(rsn_atom)&&!self.exc_trace.is_empty();
+  if !keep_trace{
+   self.exc_trace=self.format_current_stacktrace();
+  }
+  self.exc_class=Some(cls_atom);
+  self.exc_reason=Some(rsn_atom);
+  while self.frames.len()>target_idx+1{
+   let mut popped=self.frames.pop().unwrap();
+   self.live_bytes=self.live_bytes.saturating_sub(popped.bytes);
+   self.spare=popped.recycle();
+  }
+  let frame=self.frames.last_mut().unwrap();
+  // Reconcile any register slot whose Value was moved out by a failing op before faulting.
+  let before_bytes=frame.bytes;
+  for r in 0..frame.prepared.function.kinds.len(){
+   if frame.scalar_kind(Reg(r)).is_none()&&frame.machine.registers[r].is_none()&&frame.slots[r].bytes!=0{
+    frame.release(Reg(r));
+   }
+  }
+  if frame.bytes<=before_bytes{
+   self.live_bytes=self.live_bytes.saturating_sub(before_bytes-frame.bytes);
+  }
+  frame.scalar_validated=None;
+  let ft=frame.prepared.function.blocks[frame.machine.cursor.block].fault_target.expect("verified fault_target");
+  frame.machine.jump(ft.0)?;
+  Ok(true)
+ }
  fn execute(&mut self,entry:&str,parameters:&[Value])->Result<Option<Value>,Error>{
   self.start(entry,parameters,true)?;
   let interruptible=self.options.cancel.is_some()||self.options.deadline.is_some();
   loop{
+   let step_res:Result<Option<Option<Value>>,Error>=(||{
    if interruptible{self.tick()?;}
    let frame=self.frames.last().unwrap();
    let prepared=frame.prepared;
@@ -944,16 +1050,16 @@ impl<'a> Runner<'a>{
     }else{
      self.enter_phis(&block.operations,cursor.predecessor)?;
     }
-    if interruptible{continue;}
+    if interruptible{return Ok(None);}
     cursor=self.frames.last().unwrap().machine.cursor;
    }
-   if self.execute_bundle(cursor.block,cursor.next_op,interruptible)?{continue;}
+   if self.execute_bundle(cursor.block,cursor.next_op,interruptible)?{return Ok(None);}
    if let Some(op)=block.operations.get(cursor.next_op){
     if let Op::Call{args,..}|Op::CallUnit{args,..}=op{
      let dest=if let Op::Call{dest,..}=op{Some(*dest)}else{None};
      let target=prepared.calls[cursor.block][cursor.next_op].expect("verified call target");
      self.call(target,args,dest)?;
-     continue;
+     return Ok(None);
     }
     if let Op::VecPush{dest,source,value}=op{
      if prepared.vectors.as_ref()
@@ -961,7 +1067,7 @@ impl<'a> Runner<'a>{
       self.push_vector(*dest,*source,*value)?;
       self.stats.steps=self.stats.steps.saturating_add(1);
       self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
-      continue;
+      return Ok(None);
      }
     }
     let consumed=prepared.vectors.as_ref()
@@ -969,23 +1075,23 @@ impl<'a> Runner<'a>{
      .and_then(|_|updated_source(op));
     if let (Some(source),Op::BinaryPush{dest,value,..})=(consumed,op){
      self.push_binary(*dest,source,*value)?;
-     continue;
+     return Ok(None);
     }
     if let Op::MapGet{dest,source,key}=op{
      self.map_get(*dest,*source,*key)?;
-     continue;
+     return Ok(None);
     }
     if let (Some(source),Op::MapPut{dest,key,value,..})=(consumed,op){
      self.map_put_moving(*dest,source,*key,*value)?;
-     continue;
+     return Ok(None);
     }
     if let (Some(source),Op::MapRemove{dest,updated,key,..})=(consumed,op){
      self.map_remove_moving(*dest,*updated,source,*key)?;
-     continue;
+     return Ok(None);
     }
     if let (Some(source),Op::WithIndex{dest,index,value,..})=(consumed,op){
      self.with_index_moving(*dest,source,*index,*value)?;
-     continue;
+     return Ok(None);
     }
     self.frames.last_mut().unwrap().materialize(operand_iter(op))?;
     if let Some(source)=consumed{
@@ -1007,14 +1113,14 @@ impl<'a> Runner<'a>{
     self.stats.steps=self.stats.steps.saturating_add(1);
     match exit{
      Exit::Return(reg)=>{
-      if self.finish_scalar(*reg)?{continue;}
+      if self.finish_scalar(*reg)?{return Ok(None);}
       let frame=self.frames.last_mut().unwrap();
       let value=if frame.scalar_kind(*reg).is_some(){frame.read_value(*reg)?}else{
        frame.machine.registers[reg.0].take().ok_or_else(||Error::InvalidPlan("return register unavailable".into()))?
       };
-      if let Some(reply)=self.finish(Some(value))?{self.control()?;return Ok(reply);}
+      if let Some(reply)=self.finish(Some(value))?{self.control()?;return Ok(Some(reply));}
      }
-     Exit::ReturnUnit=>if let Some(reply)=self.finish(None)?{self.control()?;return Ok(reply);},
+     Exit::ReturnUnit=>if let Some(reply)=self.finish(None)?{self.control()?;return Ok(Some(reply));},
      Exit::Jump(to)=>self.frames.last_mut().unwrap().machine.jump(to.0)?,
      Exit::Branch{condition,yes,no}=>{
       let Value::Bool(test)=self.frames.last().unwrap().read_value(*condition)? else{
@@ -1024,6 +1130,16 @@ impl<'a> Runner<'a>{
      }
      Exit::Trap=>return Err(Error::Runtime(Fault::ExplicitTrap)),
      Exit::ReturnCaptured{..}=>return Err(Error::InvalidPlan("Actor return in ordinary function".into())),
+    }
+   }
+   Ok(None)
+   })();
+   match step_res{
+    Ok(Some(reply))=>return Ok(reply),
+    Ok(None)=>{}
+    Err(err)=>{
+     if self.try_catch_error(&err)?{continue;}
+     return Err(err);
     }
    }
   }
@@ -1395,6 +1511,12 @@ impl<'a> Runner<'a>{
   let frame=self.frames.last_mut().unwrap();
   let before=frame.bytes;
   let pos=frame.machine.sequence_index(index)?;
+  let seq_len=match frame.machine.read_ref(source)?{
+   Value::Array(v)|Value::Slice(v)=>v.len(),
+   Value::Vector{elements,..}=>elements.len(),
+   _=>return Err(Error::InvalidPlan("index update requires an array or slice".into())),
+  };
+  if pos>=seq_len{return Err(Error::InvalidValue("sequence index out of bounds".into()));}
   let elem=frame.read_value(value)?;
   let new_elem_metric=metric(&elem)?;
   let (old_val,_)=frame.take(source)?;
@@ -1530,7 +1652,7 @@ impl<'a> Runner<'a>{
     }else{0};
     self.memory(add(bytes,expanded)?)?;
    }
-   CallTarget::Print(_)|CallTarget::Stacktrace=>self.preflight(inputs,size_of::<Value>()*4)?,
+   CallTarget::Print(_)|CallTarget::Stacktrace|CallTarget::Exc(_)=>self.preflight(inputs,size_of::<Value>()*4)?,
    CallTarget::Function(_)=>unreachable!(),
   }
   self.stats.steps=self.stats.steps.saturating_add(1);
@@ -1560,24 +1682,62 @@ impl<'a> Runner<'a>{
    }
    CallTarget::Stacktrace=>{
     if let Some(dest)=dest{
-     let count=self.frames.len();
-     let mut locations:Vec<_>=self.caller_prefix.clone();
-     locations.extend(self.frames.iter().enumerate().skip(count.saturating_sub(64)).map(|(i,frame)|{
-      let m=&frame.machine;
-      let op=if i+1<count{m.cursor.next_op.saturating_sub(1)}else{m.cursor.next_op};
-      let loc=m.function.location(m.cursor.block,op);
-      crate::owned_async::FrameLocation{
-       function:crate::service_events::clipped(&m.function.name,512),segment:0,waiting_for:None,
-       block:Some(m.cursor.block),operation:Some(m.cursor.next_op),
-       precision:if i+1<count{"continuation"}else{"interpreter"},
-       file:m.function.file.clone(),line:loc.map(|l|l.line),column:loc.map(|l|l.column),
-      }
-     }));
-     if locations.len()>64{locations.drain(..locations.len()-64);}
-     let trace=crate::owned_async::format_stacktrace(&locations);
+     let trace=self.format_current_stacktrace();
      self.frames.last_mut().unwrap().machine.write(dest,Value::Text(trace))?;
     }
     self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
+   }
+   CallTarget::Exc(exc)=>{
+    use celc_mir::atom::AtomId;
+    match exc{
+     ExcIntrinsic::Class=>{
+      let dest=dest.ok_or_else(||Error::InvalidPlan("__cel_exc_class needs dest".into()))?;
+      let atom=self.exc_class.unwrap_or_else(||AtomId::from("error"));
+      self.frames.last_mut().unwrap().machine.write(dest,Value::Atom(atom))?;
+      self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
+     }
+     ExcIntrinsic::Reason=>{
+      let dest=dest.ok_or_else(||Error::InvalidPlan("__cel_exc_reason needs dest".into()))?;
+      let atom=self.exc_reason.unwrap_or_else(||AtomId::from("badarg"));
+      self.frames.last_mut().unwrap().machine.write(dest,Value::Atom(atom))?;
+      self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
+     }
+     ExcIntrinsic::Trace|ExcIntrinsic::SavedTrace=>{
+      let dest=dest.ok_or_else(||Error::InvalidPlan("__cel_exc_trace needs dest".into()))?;
+      if matches!(exc,ExcIntrinsic::Trace)&&self.exc_trace.is_empty(){
+       self.exc_trace=self.format_current_stacktrace();
+      }
+      let tr=self.exc_trace.clone();
+      self.frames.last_mut().unwrap().machine.write(dest,Value::Text(tr))?;
+      self.frames.last_mut().unwrap().machine.cursor.next_op+=1;
+     }
+     ExcIntrinsic::Raise=>{
+      let [cls_r,rsn_r]=args else{return Err(Error::InvalidPlan("__cel_exc_raise expects 2 args".into()));};
+      let frame=self.frames.last().unwrap();
+      let Value::Atom(cls)=frame.read_value(*cls_r)? else{return Err(Error::InvalidPlan("__cel_exc_raise class must be Atom".into()));};
+      let Value::Atom(rsn)=frame.read_value(*rsn_r)? else{return Err(Error::InvalidPlan("__cel_exc_raise reason must be Atom".into()));};
+      self.exc_class=Some(cls);
+      self.exc_reason=Some(rsn);
+      self.exc_trace=self.format_current_stacktrace();
+      return Err(Error::Runtime(Fault::Exception{class:cls.as_str().to_owned(),reason:rsn.as_str().to_owned()}));
+     }
+     ExcIntrinsic::Rethrow=>{
+      let cls=self.exc_class.unwrap_or_else(||AtomId::from("error"));
+      let rsn=self.exc_reason.unwrap_or_else(||AtomId::from("badarg"));
+      return Err(Error::Runtime(Fault::Exception{class:cls.as_str().to_owned(),reason:rsn.as_str().to_owned()}));
+     }
+     ExcIntrinsic::RethrowSaved=>{
+      let [cls_r,rsn_r,tr_r]=args else{return Err(Error::InvalidPlan("__cel_exc_rethrow_saved expects 3 args".into()));};
+      let frame=self.frames.last().unwrap();
+      let Value::Atom(cls)=frame.read_value(*cls_r)? else{return Err(Error::InvalidPlan("__cel_exc_rethrow_saved class must be Atom".into()));};
+      let Value::Atom(rsn)=frame.read_value(*rsn_r)? else{return Err(Error::InvalidPlan("__cel_exc_rethrow_saved reason must be Atom".into()));};
+      let Value::Text(tr)=frame.read_value(*tr_r)? else{return Err(Error::InvalidPlan("__cel_exc_rethrow_saved trace must be String".into()));};
+      self.exc_class=Some(cls);
+      self.exc_reason=Some(rsn);
+      self.exc_trace=tr;
+      return Err(Error::Runtime(Fault::Exception{class:cls.as_str().to_owned(),reason:rsn.as_str().to_owned()}));
+     }
+    }
    }
    CallTarget::Function(_)=>unreachable!(),
   }
@@ -1672,8 +1832,8 @@ mod vector_tests{
    name:"entry".into(),signature:Signature{parameters:vec![],result:Some(ValueShape::U64)},
    parameters:vec![],kinds:vec![ValueShape::U64;4],captures:vec![],recoverable:false,file:None,locations:vec![],const_tables:Vec::new(),borrowed_params:Vec::new(),
    blocks:vec![
-    BasicBlock{operations:vec![constant(0,10),constant(1,20)],exit:Some(Exit::Jump(Block(1)))},
-    BasicBlock{operations:vec![constant(2,30),constant(3,42)],exit:Some(Exit::Return(Reg(3)))},
+    BasicBlock{operations:vec![constant(0,10),constant(1,20)],exit:Some(Exit::Jump(Block(1))),fault_target:None},
+    BasicBlock{operations:vec![constant(2,30),constant(3,42)],exit:Some(Exit::Return(Reg(3))),fault_target:None},
    ],
   }]).unwrap();
   let prepared=program.function("entry").unwrap();
@@ -1683,7 +1843,7 @@ mod vector_tests{
   let cancel=Arc::new(AtomicBool::new(false));
   let options=Options{cancel:Some(Arc::clone(&cancel)),..Default::default()};
   let mut runner=Runner{program:&program,session:None,allow_native_callees:false,caller_prefix:Vec::new(),options,frames:Vec::new(),
-   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default()};
+   prepaid:false,checks:CONTROL_INTERVAL,live_bytes:0,retained:Vec::new(),retained_bytes:0,output:Vec::new(),stats:Stats::default(),spare:FrameBuffers::default(),exc_class:None,exc_reason:None,exc_trace:String::new()};
   runner.push(frame).unwrap();
   runner.control().unwrap();
   // Simulate a flag set after dispatch has polled and the bundle has started.

@@ -89,6 +89,12 @@ impl<'a> Budget<'a>{
                         self.push(Node::Expr(scrutinee),d)?;
                         for arm in arms{self.push(Node::Arm(arm),d)?;}
                     }
+                    Expr::Try(t)=>{
+                        self.body(&t.body,d)?;
+                        if let Some((_,e))=&t.of_matcher{self.push(Node::Expr(e),d)?;}
+                        if let Some((_,_,e))=&t.catch_matcher{self.push(Node::Expr(e),d)?;}
+                        self.body(&t.after_body,d)?;
+                    }
                     Expr::Group(e)|Expr::Unary{operand:e,..}|Expr::Field{base:e,..}=>self.push(Node::Expr(e),d)?,
                     Expr::Binary{left,right,..}|Expr::Index{base:left,index:right}=>{
                         self.push(Node::Expr(left),d)?;self.push(Node::Expr(right),d)?;

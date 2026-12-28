@@ -477,18 +477,18 @@ select_delete_filter(table: u64, filter: String): Result<u64, String>
 ### `ets:foldl/3`
 
 ```cer
-foldl<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String>
+foldl<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String>
 ```
 
-从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。
+按分片游标流式累加全部行，免除 tab2list 全表一次性物化。表关闭或无权读取时返回 Err。
 
 ### `ets:foldr/3`
 
 ```cer
-foldr<A>(f: Fn<Term, A, A>, initial: A, table: u64): Result<A, String>
+foldr<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String>
 ```
 
-反向遍历 tab2list 返回的行，空表返回 initial。
+反向遍历表中全部行，空表返回 initial。小表走单页流式，大表按分页逆序归约。
 
 ### `ets:info/1`
 
@@ -537,7 +537,7 @@ match_object(table: u64, pattern: Term): Result<Vec<Term>, String>
 ```
 
 在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。
-Map 模式只要求列出的键存在。返回完整行。
+Map 模式只要求列出的键存在。按分片游标流式扫描，仅收集匹配行。
 
 ### `ets:matches_object/2`
 
@@ -558,15 +558,15 @@ OTP 的变量名是 $ 加规范十进制数字。$0 是变量，$01 是普通 at
 ### `ets:bind_object/3`
 
 ```cer
-bind_object(pattern: Term, value: Term, bindings: Map<atom, Binary>): Result<Option<Map<atom, Binary>>, String>
+bind_object(pattern: Term, value: Term, bindings: Map<atom, Term>): Result<Option<Map<atom, Term>>, String>
 ```
 
-递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。
+递归匹配动态值并直接在竞技场槽上以 term:eq 判等，零序列化开销。
 
 ### `ets:bind_sequence/3`
 
 ```cer
-bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom, Binary>): Result<Option<Map<atom, Binary>>, String>
+bind_sequence(items: Vec<Heap<Term>>, value: Term, bindings: Map<atom, Term>): Result<Option<Map<atom, Term>>, String>
 ```
 
 按字段顺序传递同一组变量绑定，遇到不匹配立即停止。

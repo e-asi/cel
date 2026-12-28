@@ -271,6 +271,18 @@ impl Groups {
             }
             return Ok(());
         }
+        if let Expr::Try(t) = e {
+            let body_exp = if t.of_matcher.is_some() { None } else { expected };
+            self.body(&t.body, p, fn_output, body_exp)?;
+            if let Some((_, of_e)) = &t.of_matcher {
+                self.expr(of_e, p, expected, fn_output)?;
+            }
+            if let Some((_, _, catch_e)) = &t.catch_matcher {
+                self.expr(catch_e, p, expected, fn_output)?;
+            }
+            self.body(&t.after_body, p, fn_output, None)?;
+            return Ok(());
+        }
         if let Expr::Call { callee, arguments } = e {
             if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref") {
                 let Some((target, captures)) = arguments.split_first() else {
@@ -471,6 +483,53 @@ impl Rewrite<'_> {
             let ty = self.hints.ty(scrutinee, None);
             let scrutinee = Box::new(self.expr(scrutinee)?);
             return Ok(Expr::Case { scrutinee, arms: self.arms(arms, ty.as_ref(), expected)? });
+        }
+        if let Expr::Try(t) = e {
+            let saved = self.hints.locals.clone();
+            let new_body = if t.of_matcher.is_some() {
+                self.body(&t.body, None)?
+            } else {
+                self.body(&t.body, expected)?
+            };
+            let body_ty = new_body.last().and_then(|st| match st {
+                Statement::Expr(tail) => self.hints.ty(tail, None),
+                _ => None,
+            });
+            self.hints.locals = saved.clone();
+            let of_matcher = if let Some((scrut, of_e)) = &t.of_matcher {
+                if let Some(bt) = body_ty {
+                    self.hints.locals.insert(scrut.clone(), bt);
+                }
+                let rw = self.expr_expected(of_e, expected)?;
+                self.hints.locals = saved.clone();
+                Some((scrut.clone(), Box::new(rw)))
+            } else {
+                None
+            };
+            let catch_matcher = if let Some((c_scrut, ht, catch_e)) = &t.catch_matcher {
+                let tup_ty = Type {
+                    name: ast::TUPLE_TYPE.into(),
+                    arguments: if *ht {
+                        vec![crate::control::hints::plain("atom"), crate::control::hints::plain("atom"), crate::control::hints::plain("String")]
+                    } else {
+                        vec![crate::control::hints::plain("atom"), crate::control::hints::plain("atom")]
+                    },
+                };
+                self.hints.locals.insert(c_scrut.clone(), tup_ty);
+                let rw = self.expr_expected(catch_e, expected)?;
+                self.hints.locals = saved.clone();
+                Some((c_scrut.clone(), *ht, Box::new(rw)))
+            } else {
+                None
+            };
+            let new_after = self.body(&t.after_body, None)?;
+            self.hints.locals = saved;
+            return Ok(Expr::Try(Box::new(ast::TryCatchExpr {
+                body: new_body,
+                of_matcher,
+                catch_matcher,
+                after_body: new_after,
+            })));
         }
         if let Expr::Call { callee, arguments } = e {
             if matches!(bare(callee), Expr::Variable(n) if n == "fn_ref") {

@@ -573,6 +573,12 @@ impl Session {
     fn prune_anonymous(&mut self){
         fn expr(e:&Expr,names:&mut Vec<String>){match e{
             Expr::Case{scrutinee,arms}=>{expr(scrutinee,names);for arm in arms{body(&arm.body,names);}},
+            Expr::Try(t)=>{
+                body(&t.body,names);
+                if let Some((_,e))=&t.of_matcher{expr(e,names);}
+                if let Some((_,_,e))=&t.catch_matcher{expr(e,names);}
+                body(&t.after_body,names);
+            }
             Expr::Variable(n)if celc_parser::is_anonymous_name(n)=>names.push(n.clone()),
             Expr::Call{callee,arguments}=>{expr(callee,names);for a in arguments{expr(a,names);}},
             Expr::Unary{operand,..}|Expr::Group(operand)|Expr::Field{base:operand,..}|Expr::Typed{expression:operand,..}=>expr(operand,names),
@@ -1574,6 +1580,18 @@ fn rewrite_dyn_expr(
                 let mut b = atom_bindings.clone();
                 rewrite_dyn_stmts(&mut arm.body, &mut b, shapes, shadowed, seq, used_term);
             }
+        }
+        Expr::Try(t) => {
+            let mut b1 = atom_bindings.clone();
+            rewrite_dyn_stmts(&mut t.body, &mut b1, shapes, shadowed, seq, used_term);
+            if let Some((_, e)) = &mut t.of_matcher {
+                rewrite_dyn_expr(e, atom_bindings, shapes, shadowed, seq, used_term);
+            }
+            if let Some((_, _, e)) = &mut t.catch_matcher {
+                rewrite_dyn_expr(e, atom_bindings, shapes, shadowed, seq, used_term);
+            }
+            let mut b2 = atom_bindings.clone();
+            rewrite_dyn_stmts(&mut t.after_body, &mut b2, shapes, shadowed, seq, used_term);
         }
         Expr::Typed { expression, .. }
         | Expr::Unary { operand: expression, .. }

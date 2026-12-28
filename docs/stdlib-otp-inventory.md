@@ -194,6 +194,7 @@ io:format("list=~p tuple=~p map=~p term=~p tree=~p~n", [xs, pair, m, t, tree]).
 | 能力 | 现有入口举例 | 在接口规划中的作用 |
 | --- | --- | --- |
 | 核心值和容器 | `len`、`clone`、`Some`、`Ok`、`vec:push`、`map:get`、`map:put`、元组解构、列表/映射推导 | 区分基础构造和面向应用的集合算法。 |
+| 异常与资源收尾 | `try ... of ... catch ... after ... end`、`defer`、`exception:throw/1`、`exception:raise/2`、`exception:stacktrace/0`、`process:exit_self/1` | 四段式局部容错与词法 LIFO 收尾同源归一；详见 [`exception`](api/exception.md) 与 [语言参考](language/语言参考.md#defer-清理)。 |
 | Actor 通信和监视 | `spawn`、`self`、`send`、`request`、`receive`、`monitor`、`demonitor`、`link`、`whereis`、`gen_server:call/2,3` | `gen_server:call` 由编译器识别。标准库函数计数不含这两个入口。 |
 | 定时、监督和远程 | `send_after`、`cancel_timer`、`supervise_start`、`child_status`、`restart_child`、`nodes`、`remote_request`、`monitor_node` | 新的模块 API 可以封装已有调度与生命周期操作。 |
 | 宿主 I/O | `std::fs::*`、`std::net::*`、`std::env::args`、`std::process::*` 等 | 只缺公共封装的条目可以先在 `.cer` 层实现。 |

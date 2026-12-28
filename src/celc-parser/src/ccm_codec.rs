@@ -644,6 +644,22 @@ fn rewrite_expr_symbols(
                 rewrite_expr_symbols(e, locals, module_name, fn_rename, ty_rename);
             }
         }
+        Expr::Try(t) => {
+            let mut try_locals = locals.clone();
+            rewrite_stmts_symbols(&mut t.body, &mut try_locals, module_name, fn_rename, ty_rename);
+            if let Some((scrut, matcher)) = &mut t.of_matcher {
+                let mut of_locals = locals.clone();
+                of_locals.insert(scrut.clone());
+                rewrite_expr_symbols(matcher, &of_locals, module_name, fn_rename, ty_rename);
+            }
+            if let Some((scrut, _, matcher)) = &mut t.catch_matcher {
+                let mut catch_locals = locals.clone();
+                catch_locals.insert(scrut.clone());
+                rewrite_expr_symbols(matcher, &catch_locals, module_name, fn_rename, ty_rename);
+            }
+            let mut after_locals = locals.clone();
+            rewrite_stmts_symbols(&mut t.after_body, &mut after_locals, module_name, fn_rename, ty_rename);
+        }
         Expr::Case { scrutinee, arms } => {
             rewrite_expr_symbols(scrutinee, locals, module_name, fn_rename, ty_rename);
             for arm in arms {
@@ -2151,6 +2167,28 @@ fn encode_expr(
             out.push(29);
             encode_expr(inner, strings, consts, out);
         }
+        Expr::Try(t) => {
+            out.push(30);
+            encode_stmts(&t.body, strings, consts, out);
+            match &t.of_matcher {
+                Some((scrut, matcher)) => {
+                    out.push(1);
+                    put_var_u32(out, strings.intern(scrut));
+                    encode_expr(matcher, strings, consts, out);
+                }
+                None => out.push(0),
+            }
+            match &t.catch_matcher {
+                Some((scrut, has_trace, matcher)) => {
+                    out.push(1);
+                    put_var_u32(out, strings.intern(scrut));
+                    out.push(u8::from(*has_trace));
+                    encode_expr(matcher, strings, consts, out);
+                }
+                None => out.push(0),
+            }
+            encode_stmts(&t.after_body, strings, consts, out);
+        }
     }
 }
 
@@ -2369,6 +2407,31 @@ fn decode_expr(
             Expr::Slice { base, start, end }
         }
         29 => Expr::Group(Box::new(decode_expr(bytes, pos, strings, consts)?)),
+        30 => {
+            let body = decode_stmts(bytes, pos, strings, consts)?;
+            let of_matcher = if read_bool(bytes, pos)? {
+                let scrut = strings.get_owned(get_var_u32(bytes, pos)?)?;
+                let matcher = Box::new(decode_expr(bytes, pos, strings, consts)?);
+                Some((scrut, matcher))
+            } else {
+                None
+            };
+            let catch_matcher = if read_bool(bytes, pos)? {
+                let scrut = strings.get_owned(get_var_u32(bytes, pos)?)?;
+                let has_trace = read_bool(bytes, pos)?;
+                let matcher = Box::new(decode_expr(bytes, pos, strings, consts)?);
+                Some((scrut, has_trace, matcher))
+            } else {
+                None
+            };
+            let after_body = decode_stmts(bytes, pos, strings, consts)?;
+            Expr::Try(Box::new(crate::TryCatchExpr {
+                body,
+                of_matcher,
+                catch_matcher,
+                after_body,
+            }))
+        }
         other => return Err(format!("invalid Expr tag {other}")),
     })
 }

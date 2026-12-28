@@ -215,7 +215,7 @@ impl PlanMachine{
  }
  fn eval(&mut self,expr:&Expr)->Result<Value,String>{
   match expr{
-   Expr::Case{..}=>Err("case requires the managed continuation backend".into()),
+   Expr::Case{..}|Expr::Try(_)=>Err("case/try requires the managed continuation backend".into()),
    Expr::Typed{..}=>Err("unexpanded nominal specialization".into()),
    Expr::Integer(n)=>Ok(Value::I64(*n)),
    Expr::UnsignedInteger(n)=>Ok(Value::U64(*n)),

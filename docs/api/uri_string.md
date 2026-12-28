@@ -1,6 +1,6 @@
 # 模块 `uri_string`
 
-仿 Erlang `uri_string` 的纯 `.cer` RFC 3986 URI 解析、重组与百分比编解码模块。
+仿 Erlang `uri_string` 的 RFC 3986 URI 解析、重组与百分比编解码模块（直通 Rust `&[u8]` 切片与零拷贝 `CowText`）。
 
 ## 导出函数
 
@@ -34,7 +34,7 @@ from_hex_byte(b: u64): Option<u64>
 percent_encode(text: String): String
 ```
 
-RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。
+RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`（直通 Rust 单趟缓冲）。
 
 ### `uri_string:percent_decode/1`
 
@@ -42,7 +42,7 @@ RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。
 percent_decode(text: String): Result<String, String>
 ```
 
-RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`。
+RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`（直通 Rust 单趟缓冲）。
 
 ### `uri_string:parse/1`
 
@@ -58,7 +58,7 @@ parse(uri: String): Map<String, String>
 recompose(parts: Map<String, String>): String
 ```
 
-从 URI 部件映射重组完整 URI，对应 Erlang `uri_string:recompose/1`。
+从 URI 部件映射单趟重组完整 URI，对应 Erlang `uri_string:recompose/1`。
 
 ### `uri_string:compose_query/1`
 

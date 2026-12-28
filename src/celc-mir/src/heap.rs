@@ -22,6 +22,12 @@ pub fn needed(p: &Program) -> bool {
     fn expr(e: &Expr) -> bool {
         match e {
             Expr::Case { scrutinee, arms } => expr(scrutinee) || arms.iter().any(|arm| body(&arm.body)),
+            Expr::Try(t) => {
+                body(&t.body)
+                    || t.of_matcher.as_ref().is_some_and(|(_, e)| expr(e))
+                    || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| expr(e))
+                    || body(&t.after_body)
+            }
             Expr::Typed { ty: t, expression } => ty(t) || expr(expression),
             Expr::Call { callee, arguments } => {
                 matches!(callee.as_ref(),Expr::Variable(n)if operation(n))

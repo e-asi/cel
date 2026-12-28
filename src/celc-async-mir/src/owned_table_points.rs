@@ -435,7 +435,7 @@ fn hoist_case_assignments_in_block(
                 right,
             }) if operator == "="
                 && matches!(left.as_ref(), Expr::Variable(_))
-                && matches!(right.as_ref(), Expr::Case { .. } | Expr::Call { .. }) =>
+                && matches!(right.as_ref(), Expr::Case { .. } | Expr::Call { .. } | Expr::Try(_)) =>
             {
                 let Expr::Variable(ref lhs_name) = *left else {
                     unreachable!()
@@ -512,6 +512,13 @@ fn hoist_case_assignments_in_block(
                 }
                 stmts.push(Statement::Match { scrutinee, arms });
             }
+            Statement::Expr(Expr::Try(mut t)) => {
+                let mut b_env = env.clone();
+                hoist_case_assignments_in_block(&mut t.body, &mut b_env, counter);
+                let mut a_env = env.clone();
+                hoist_case_assignments_in_block(&mut t.after_body, &mut a_env, counter);
+                stmts.push(Statement::Expr(Expr::Try(t)));
+            }
             other => stmts.push(other),
         }
     }
@@ -524,6 +531,256 @@ fn hoist_case_assignments(func: &mut Function, counter: &mut usize) {
         .map(|p| (p.name.clone(), p.ty.clone()))
         .collect();
     hoist_case_assignments_in_block(&mut func.body, &mut env, counter);
+}
+
+fn reify_inlined_await_trys_in_expr(expr: &mut Expr, counter: &mut usize) {
+    match expr {
+        Expr::Case { scrutinee, arms } => {
+            reify_inlined_await_trys_in_expr(scrutinee, counter);
+            for arm in arms {
+                reify_inlined_await_trys_in_block(&mut arm.body, counter);
+            }
+        }
+        Expr::Try(t) => {
+            reify_inlined_await_trys_in_block(&mut t.body, counter);
+            if let Some((_, e)) = &mut t.of_matcher {
+                reify_inlined_await_trys_in_expr(e, counter);
+            }
+            if let Some((_, _, e)) = &mut t.catch_matcher {
+                reify_inlined_await_trys_in_expr(e, counter);
+            }
+            reify_inlined_await_trys_in_block(&mut t.after_body, counter);
+        }
+        _ => {
+            ast::ast_walk::children(expr, &mut |child| {
+                reify_inlined_await_trys_in_expr(child, counter);
+            });
+        }
+    }
+}
+
+fn reify_inlined_await_trys_in_block(stmts: &mut Vec<Statement>, counter: &mut usize) {
+    let old = std::mem::take(stmts);
+    stmts.reserve(old.len());
+    for st in old {
+        match st {
+            Statement::If {
+                condition: Expr::Boolean(true),
+                mut then_body,
+                mut else_body,
+            } if matches!(
+                else_body.first(),
+                Some(Statement::Let { name, .. }) if name.starts_with("__cel_async_acls_")
+            ) && !then_body.is_empty()
+                && !crate::control::statement_await(&then_body[0]) =>
+            {
+                reify_inlined_await_trys_in_block(&mut then_body, counter);
+                reify_inlined_await_trys_in_block(&mut else_body, counter);
+                let Some(Statement::Let { name: cls_name, .. }) = else_body.first().cloned() else {
+                    unreachable!()
+                };
+                let Some(Statement::Let { name: rsn_name, .. }) = else_body.get(1).cloned() else {
+                    unreachable!()
+                };
+                let (trace_name, skip) = match else_body.get(2) {
+                    Some(Statement::Let { name, .. }) if name.starts_with("__cel_async_atr_") => {
+                        (Some(name.clone()), 3usize)
+                    }
+                    _ => (None, 2usize),
+                };
+                let has_trace = trace_name.is_some();
+                let arity = if has_trace { 3 } else { 2 };
+                let tup_var = format!("__cel_tp_ac_{}", *counter);
+                *counter += 1;
+                let mut catch_stmts = vec![
+                    Statement::Let {
+                        name: cls_name,
+                        ty: Some(ast::Type { name: "atom".into(), arguments: Vec::new() }),
+                        value: Expr::Field {
+                            base: Box::new(Expr::Variable(tup_var.clone())),
+                            name: ast::tuple_field(arity, 0),
+                        },
+                    },
+                    Statement::Let {
+                        name: rsn_name,
+                        ty: Some(ast::Type { name: "atom".into(), arguments: Vec::new() }),
+                        value: Expr::Field {
+                            base: Box::new(Expr::Variable(tup_var.clone())),
+                            name: ast::tuple_field(arity, 1),
+                        },
+                    },
+                ];
+                if let Some(tr_name) = trace_name {
+                    catch_stmts.push(Statement::Let {
+                        name: tr_name,
+                        ty: Some(ast::Type { name: "String".into(), arguments: Vec::new() }),
+                        value: Expr::Field {
+                            base: Box::new(Expr::Variable(tup_var.clone())),
+                            name: ast::tuple_field(3, 2),
+                        },
+                    });
+                }
+                catch_stmts.extend_from_slice(&else_body[skip..]);
+
+                let head = then_body.remove(0);
+                let rest = then_body;
+                match head {
+                    Statement::Let { name, ty: Some(var_ty), value }
+                        if name != "_" && var_ty.name != ast::VOID_TYPE && !rest.is_empty() =>
+                    {
+                        let opt_var = format!("__cel_tp_aopt_{}", *counter);
+                        *counter += 1;
+                        let opt_ty = ast::Type {
+                            name: "Option".into(),
+                            arguments: vec![var_ty],
+                        };
+                        catch_stmts.push(Statement::Expr(Expr::Call {
+                            callee: Box::new(Expr::Variable("None".into())),
+                            arguments: Vec::new(),
+                        }));
+                        let catch_case = Expr::Case {
+                            scrutinee: Box::new(Expr::Boolean(true)),
+                            arms: vec![ast::MatchArm {
+                                pattern: ast::Pattern::Wildcard,
+                                body: catch_stmts,
+                            }],
+                        };
+                        stmts.push(Statement::Let {
+                            name: opt_var.clone(),
+                            ty: Some(opt_ty),
+                            value: Expr::Try(Box::new(ast::TryCatchExpr {
+                                body: vec![Statement::Expr(Expr::Call {
+                                    callee: Box::new(Expr::Variable("Some".into())),
+                                    arguments: vec![value],
+                                })],
+                                of_matcher: None,
+                                catch_matcher: Some((tup_var, has_trace, Box::new(catch_case))),
+                                after_body: Vec::new(),
+                            })),
+                        });
+                        stmts.push(Statement::Match {
+                            scrutinee: Expr::Variable(opt_var),
+                            arms: vec![
+                                ast::MatchArm {
+                                    pattern: ast::Pattern::Variant {
+                                        name: "Some".into(),
+                                        binding: Some(name),
+                                    },
+                                    body: rest,
+                                },
+                                ast::MatchArm {
+                                    pattern: ast::Pattern::Variant {
+                                        name: "None".into(),
+                                        binding: None,
+                                    },
+                                    body: Vec::new(),
+                                },
+                            ],
+                        });
+                    }
+                    other_head => {
+                        let ok_var = format!("__cel_tp_aok_{}", *counter);
+                        *counter += 1;
+                        let first_stmt = match other_head {
+                            Statement::Let { value, .. } => Statement::Let {
+                                name: "_".into(),
+                                ty: None,
+                                value,
+                            },
+                            s => s,
+                        };
+                        catch_stmts.push(Statement::Expr(Expr::Boolean(false)));
+                        let catch_case = Expr::Case {
+                            scrutinee: Box::new(Expr::Boolean(true)),
+                            arms: vec![ast::MatchArm {
+                                pattern: ast::Pattern::Wildcard,
+                                body: catch_stmts,
+                            }],
+                        };
+                        stmts.push(Statement::Let {
+                            name: ok_var.clone(),
+                            ty: Some(ast::Type { name: "bool".into(), arguments: Vec::new() }),
+                            value: Expr::Try(Box::new(ast::TryCatchExpr {
+                                body: vec![first_stmt, Statement::Expr(Expr::Boolean(true))],
+                                of_matcher: None,
+                                catch_matcher: Some((tup_var, has_trace, Box::new(catch_case))),
+                                after_body: Vec::new(),
+                            })),
+                        });
+                        if !rest.is_empty() {
+                            stmts.push(Statement::If {
+                                condition: Expr::Variable(ok_var),
+                                then_body: rest,
+                                else_body: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            Statement::Let { name, ty, mut value } => {
+                reify_inlined_await_trys_in_expr(&mut value, counter);
+                stmts.push(Statement::Let { name, ty, value });
+            }
+            Statement::Expr(mut e) => {
+                reify_inlined_await_trys_in_expr(&mut e, counter);
+                stmts.push(Statement::Expr(e));
+            }
+            Statement::Return(Some(mut e)) => {
+                reify_inlined_await_trys_in_expr(&mut e, counter);
+                stmts.push(Statement::Return(Some(e)));
+            }
+            Statement::Block(mut b) => {
+                reify_inlined_await_trys_in_block(&mut b, counter);
+                stmts.push(Statement::Block(b));
+            }
+            Statement::If {
+                mut condition,
+                mut then_body,
+                mut else_body,
+            } => {
+                reify_inlined_await_trys_in_expr(&mut condition, counter);
+                reify_inlined_await_trys_in_block(&mut then_body, counter);
+                reify_inlined_await_trys_in_block(&mut else_body, counter);
+                stmts.push(Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                });
+            }
+            Statement::While {
+                mut condition,
+                mut body,
+            } => {
+                reify_inlined_await_trys_in_expr(&mut condition, counter);
+                reify_inlined_await_trys_in_block(&mut body, counter);
+                stmts.push(Statement::While { condition, body });
+            }
+            Statement::For {
+                name,
+                mut iterable,
+                mut body,
+            } => {
+                reify_inlined_await_trys_in_expr(&mut iterable, counter);
+                reify_inlined_await_trys_in_block(&mut body, counter);
+                stmts.push(Statement::For {
+                    name,
+                    iterable,
+                    body,
+                });
+            }
+            Statement::Match {
+                mut scrutinee,
+                mut arms,
+            } => {
+                reify_inlined_await_trys_in_expr(&mut scrutinee, counter);
+                for arm in &mut arms {
+                    reify_inlined_await_trys_in_block(&mut arm.body, counter);
+                }
+                stmts.push(Statement::Match { scrutinee, arms });
+            }
+            other => stmts.push(other),
+        }
+    }
 }
 
 pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
@@ -676,6 +933,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
             &mut used_helpers,
         )
     });
+    reify_inlined_await_trys_in_block(&mut source.body, &mut hoist_counter);
 
     // Transitively rewrite any referenced inline helpers and convert them to sync.
     let mut rewritten_helpers = HashMap::<String, Function>::new();
@@ -701,6 +959,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
                 &mut child_helpers,
             )
         });
+        reify_inlined_await_trys_in_block(&mut hfunc.body, &mut hoist_counter);
         for ch in child_helpers {
             if used_helpers.insert(ch.clone()) {
                 queue.push(ch);

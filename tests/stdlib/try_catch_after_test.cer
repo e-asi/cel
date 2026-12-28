@@ -1,0 +1,198 @@
+// Comprehensive stdlib & language contract test for Erlang 4-part `try ... of ... catch ... after ... end`,
+// `std.exception` (`throw/1`, `raise/2`, `stacktrace/0`), LIFO `defer`, and CoW container isolation.
+
+enum Pick { Left(i64), Right(i64) }
+
+load_u(c: u64): u64 ->
+    case std::atomic::load_u64(c) of Ok(v) -> v; Err(_) -> 0 end.
+
+push_digit(c: u64, d: u64) ->
+    cur = load_u(c),
+    _ = std::atomic::store_u64(c, cur * 10 + d).
+
+div_op(a: i64, b: i64): i64 ->
+    a / b.
+
+map_val_eq(m: Map<String, i64>, k: String, expected: i64): bool ->
+    case map_get(m, k) of
+        Some(v) -> v == expected;
+        None -> false
+    end.
+
+// 1. `try Expr of ... catch ... after ...`: `of` mismatch raises `'error':'try_clause'`
+//    and faults inside `of` body skip sibling `catch` while ALWAYS running sibling `after`.
+check_of_isolation(log: u64, x: i64): i64 ->
+    try
+        try
+            div_op(20, x)
+        of
+            10 -> push_digit(log, 1), 100;
+            4 -> push_digit(log, 2), div_op(1, 0)
+        catch
+            'error':'badarith' -> push_digit(log, 3), -1;
+            _:_ -> push_digit(log, 9), -999
+        after
+            push_digit(log, 4)
+        end
+    catch
+        'error':'try_clause' -> push_digit(log, 5), 777;
+        'error':'badarith' -> push_digit(log, 6), 888
+    end.
+
+// 2. Fault inside `catch` handler skips remaining sibling `catch` clauses and runs `after`.
+check_catch_rethrow_siblings(log: u64): {atom, atom} ->
+    try
+        _ = try
+            div_op(10, 0)
+        catch
+            'error':'badarith' ->
+                push_digit(log, 1),
+                exception:throw('from_handler');
+            'throw':'from_handler' ->
+                push_digit(log, 9),
+                0
+        after
+            push_digit(log, 2)
+        end,
+        {'ok', 'none'}
+    catch
+        cls:rsn ->
+            push_digit(log, 3),
+            {cls, rsn}
+    end.
+
+// 3. Fault E2 inside `after` replaces pending fault E1 (and normal return value).
+check_after_replaces_pending(mode: i64): {atom, atom} ->
+    try
+        _ = try
+            case mode == 0 of
+                true -> exception:throw('e1');
+                false -> 42
+            end
+        after
+            case mode <= 1 of
+                true -> exception:raise('error', 'e2_after');
+                false -> _ = 0
+            end
+        end,
+        {'ok', 'normal'}
+    catch
+        c:r -> {c, r}
+    end.
+
+// 4. CoW container zero-write-through across mid-`try` fault (`Vec`, `Map`, `String`, `Binary`).
+check_cow_containers_across_fault(zero: i64): bool ->
+    v_orig = vec_from([10, 20, 30]),
+    v_snap = clone(v_orig),
+    m_orig = #{"k1" => 100, "k2" => 200},
+    m_snap = clone(m_orig),
+    s_orig = "hello",
+    s_snap = clone(s_orig),
+    b_orig = <<1, 2, 3>>,
+    b_snap = clone(b_orig),
+    caught = try
+        v_work = clone(v_orig),
+        vec_push(v_work, 40),
+        v_work[0] = 999,
+        m_work = clone(m_orig),
+        map_put(m_work, "k1", 999),
+        map_put(m_work, "k3", 300),
+        s_work = clone(s_orig),
+        str_push(s_work, "_mutated"),
+        b_work = clone(b_orig),
+        binary_push(b_work, 99),
+        _ = div_op(50, zero),
+        false
+    catch
+        'error':'badarith':st ->
+            str_len(st) > 0
+                andalso len(v_snap) == 3
+                andalso v_snap[0] == 10
+                andalso map_val_eq(m_snap, "k1", 100)
+                andalso (not map_has(m_snap, "k3"))
+                andalso str_eq(s_snap, "hello")
+                andalso len(b_snap) == 3
+                andalso b_snap[0] == 1
+    after
+        assert(len(v_orig) == 3),
+        assert(v_orig[0] == 10),
+        assert(map_val_eq(clone(m_orig), "k1", 100)),
+        assert(str_eq(s_orig, "hello")),
+        assert(len(b_orig) == 3)
+    end,
+    caught.
+
+// 5. Multi-layer `defer` LIFO on runtime exceptions (`badarith`, `bounds`, `badmatch`, `throw`).
+fault_with_defers(log: u64, kind: i64): i64 ->
+    defer push_digit(log, 1),
+    defer push_digit(log, 2),
+    case kind of
+        0 -> div_op(1, 0);
+        1 ->
+            a = [7, 8],
+            idx = kind + 8,
+            a[idx];
+        2 ->
+            p = Pick::Right(5),
+            Pick::Left(v) = p,
+            v;
+        _ ->
+            exception:throw('bail'),
+            0
+    end.
+
+main(): Result<bool, String> ->
+    // 1. `of` clause isolation
+    l1 = std::atomic::new_u64(0)?,
+    assert(check_of_isolation(l1, 2) == 100),
+    assert(load_u(l1) == 14),
+
+    l2 = std::atomic::new_u64(0)?,
+    assert(check_of_isolation(l2, 4) == 777),
+    assert(load_u(l2) == 45),
+
+    l3 = std::atomic::new_u64(0)?,
+    assert(check_of_isolation(l3, 5) == 888),
+    assert(load_u(l3) == 246),
+
+    l4 = std::atomic::new_u64(0)?,
+    assert(check_of_isolation(l4, 0) == -1),
+    assert(load_u(l4) == 34),
+
+    // 2. Sibling catch skipped on handler raise + after runs
+    l5 = std::atomic::new_u64(0)?,
+    {c5, r5} = check_catch_rethrow_siblings(l5),
+    assert(c5 == 'throw' andalso r5 == 'from_handler'),
+    assert(load_u(l5) == 123),
+
+    // 3. `after` fault E2 replaces E1 and normal value
+    {ca0, ra0} = check_after_replaces_pending(0),
+    assert(ca0 == 'error' andalso ra0 == 'e2_after'),
+    {ca1, ra1} = check_after_replaces_pending(1),
+    assert(ca1 == 'error' andalso ra1 == 'e2_after'),
+    {ca2, ra2} = check_after_replaces_pending(2),
+    assert(ca2 == 'ok' andalso ra2 == 'normal'),
+
+    // 4. CoW Vec / Map / String / Binary immunity across fault
+    assert(check_cow_containers_across_fault(0)),
+
+    // 5. LIFO `defer` across all local exception classes + `exception:stacktrace()`
+    assert(str_len(exception:stacktrace()) >= 0),
+    k = 0,
+    expected_reasons = ['badarith', 'bounds', 'badmatch', 'bail'],
+    expected_classes = ['error', 'error', 'error', 'throw'],
+    while k < 4 {
+        lk = std::atomic::new_u64(0)?,
+        {gk_c, gk_r} = try
+            _ = fault_with_defers(lk, k),
+            {'ok', 'ok'}
+        catch
+            ec:er -> {ec, er}
+        end,
+        assert(gk_c == expected_classes[k]),
+        assert(gk_r == expected_reasons[k]),
+        assert(load_u(lk) == 21),
+        k = k + 1
+    },
+
+    Ok(true).

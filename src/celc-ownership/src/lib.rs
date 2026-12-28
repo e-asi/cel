@@ -165,6 +165,16 @@ fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
             expr_mentions_ident(scrutinee, target)
                 || arms.iter().any(|a| stmts_mention_ident(&a.body, target))
         }
+        Expr::Try(t) => {
+            stmts_mention_ident(&t.body, target)
+                || t.of_matcher
+                    .as_ref()
+                    .is_some_and(|(s, e)| s != target && expr_mentions_ident(e, target))
+                || t.catch_matcher
+                    .as_ref()
+                    .is_some_and(|(s, _, e)| s != target && expr_mentions_ident(e, target))
+                || stmts_mention_ident(&t.after_body, target)
+        }
         Expr::Comprehension { output, qualifiers } => {
             comprehension_any(output, qualifiers, |e| expr_mentions_ident(e, target))
         }
@@ -270,6 +280,9 @@ struct Scanner {
     scope_depth: usize,
     /// Pending future continuations `(cont_depth, mentioned_borrowed_views)` for NLL view expiration.
     view_continuations: Vec<(usize, Vec<String>)>,
+    /// Stack of active `try` protected regions `(entry_depth, moved_vars, moved_fields)` capturing any
+    /// outer Owned variable moved at any point before a potential fault or early exit.
+    try_move_trackers: Vec<(usize, HashSet<String>, HashMap<String, HashSet<String>>)>,
     /// Shared recursive/fixed-point budget. A per-loop cap alone would
     /// permit exponential scans of maliciously nested while loops.
     fuel: usize,
@@ -307,6 +320,7 @@ impl Scanner {
             active_call_borrows: Vec::new(),
             scope_depth: 0,
             view_continuations: Vec::new(),
+            try_move_trackers: Vec::new(),
             fuel: 100_000,
         }
     }
@@ -333,6 +347,24 @@ impl Scanner {
     fn pop_view_continuation(&mut self, pushed: bool) {
         if pushed {
             self.view_continuations.pop();
+        }
+    }
+
+    fn record_try_move(&mut self, name: &str, decl_depth: usize, field: Option<&str>) {
+        for (entry_depth, moved_vars, moved_fields) in &mut self.try_move_trackers {
+            if decl_depth <= *entry_depth {
+                match field {
+                    None => {
+                        moved_vars.insert(name.to_owned());
+                    }
+                    Some(f) => {
+                        moved_fields
+                            .entry(name.to_owned())
+                            .or_default()
+                            .insert(f.to_owned());
+                    }
+                }
+            }
         }
     }
 
@@ -485,6 +517,30 @@ impl Scanner {
                 .map(|binding| binding.borrowed_from.clone())
                 .unwrap_or_default(),
             Expr::Group(inner) | Expr::Typed { expression: inner, .. } => self.borrow_roots(inner),
+            Expr::Try(t) => {
+                let mut roots = Vec::new();
+                if let Some((_, of_e)) = &t.of_matcher {
+                    for r in self.borrow_roots(of_e) {
+                        if !roots.contains(&r) {
+                            roots.push(r);
+                        }
+                    }
+                } else if let Some(Statement::Expr(tail)) = t.body.last() {
+                    for r in self.borrow_roots(tail) {
+                        if !roots.contains(&r) {
+                            roots.push(r);
+                        }
+                    }
+                }
+                if let Some((_, _, catch_e)) = &t.catch_matcher {
+                    for r in self.borrow_roots(catch_e) {
+                        if !roots.contains(&r) {
+                            roots.push(r);
+                        }
+                    }
+                }
+                roots
+            }
             Expr::Case { arms, .. } => {
                 let mut roots = Vec::new();
                 for arm in arms {
@@ -826,6 +882,16 @@ impl Scanner {
                     }
                 }
             }
+            Expr::Try(t) => {
+                if let Some((_, of_e)) = &t.of_matcher {
+                    self.collect_uncloned_place_borrows(of_e, out);
+                } else if let Some(Statement::Expr(tail)) = t.body.last() {
+                    self.collect_uncloned_place_borrows(tail, out);
+                }
+                if let Some((_, _, catch_e)) = &t.catch_matcher {
+                    self.collect_uncloned_place_borrows(catch_e, out);
+                }
+            }
             Expr::Call { callee, arguments } => {
                 if let Expr::Variable(name) = callee.as_ref() {
                     if is_pattern_projection_intrinsic(name) {
@@ -858,6 +924,12 @@ impl Scanner {
                             self.contains_borrow(expr)
                         })
                     })
+            }
+            Expr::Try(t) => {
+                celc_parser::block_has_expression(&t.body, &|e| self.contains_borrow(e))
+                    || t.of_matcher.as_ref().is_some_and(|(_, e)| self.contains_borrow(e))
+                    || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| self.contains_borrow(e))
+                    || celc_parser::block_has_expression(&t.after_body, &|e| self.contains_borrow(e))
             }
             Expr::Typed { expression, .. } => self.contains_borrow(expression),
             Expr::Variable(name) => self
@@ -912,6 +984,12 @@ impl Scanner {
                     || arms.iter().any(|arm| {
                         celc_parser::block_has_expression(&arm.body, &Self::contains_actor_state)
                     })
+            }
+            Expr::Try(t) => {
+                celc_parser::block_has_expression(&t.body, &Self::contains_actor_state)
+                    || t.of_matcher.as_ref().is_some_and(|(_, e)| Self::contains_actor_state(e))
+                    || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| Self::contains_actor_state(e))
+                    || celc_parser::block_has_expression(&t.after_body, &Self::contains_actor_state)
             }
             Expr::Typed { expression, .. } => Self::contains_actor_state(expression),
             Expr::Variable(name) => name == "state",
@@ -1066,6 +1144,7 @@ impl Scanner {
     fn expr(&mut self, expression: &Expr, consume: bool) -> Kind {
         match expression {
             Expr::Case { scrutinee, arms } => self.scan_match(scrutinee, arms, Some(consume)).1,
+            Expr::Try(t) => self.scan_try(t, Some(consume)).1,
             Expr::Typed { expression, .. } => self.expr(expression, consume),
             Expr::Integer(_) | Expr::UnsignedInteger(_) | Expr::Boolean(_) => Kind::Copy,
             Expr::String(_) => Kind::Owned,
@@ -1246,8 +1325,11 @@ impl Scanner {
                     return Kind::Owned;
                 }
                 let kind = binding.kind.clone();
-                if consume && kind.is_owned() && !binding.borrowed_view {
+                let decl_depth = binding.decl_depth;
+                let do_move = consume && kind.is_owned() && !binding.borrowed_view;
+                if do_move {
                     binding.moved = true;
+                    self.record_try_move(name, decl_depth, None);
                 }
                 kind
             }
@@ -1302,8 +1384,13 @@ impl Scanner {
                                     ),
                                 );
                             }
+                            let mut moved_depth = None;
                             if let Some(binding) = self.bindings.get_mut(&root_owned) {
-                                binding.moved_fields.insert(path);
+                                moved_depth = Some(binding.decl_depth);
+                                binding.moved_fields.insert(path.clone());
+                            }
+                            if let Some(d) = moved_depth {
+                                self.record_try_move(&root_owned, d, Some(&path));
                             }
                         }
                         return kind;
@@ -1640,8 +1727,11 @@ impl Scanner {
                                 {
                                     existing.kind = rhs.clone();
                                 }
-                                existing.moved = consume && existing.kind.is_owned();
+                                let do_move = consume && existing.kind.is_owned();
+                                let decl_depth = existing.decl_depth;
+                                existing.moved = do_move;
                                 existing.moved_fields.clear();
+                                let _ = (do_move, decl_depth);
                                 existing.borrowed_view = false;
                                 existing.borrowed_from = if Self::has_borrow(&rhs) {
                                     roots
@@ -1974,8 +2064,11 @@ impl Scanner {
                 false
             }
             Statement::Expr(expression) => {
+                if let Expr::Try(t) = expression {
+                    return self.scan_try(t, None).0;
+                }
                 self.expr(expression, false);
-                true
+                !expr_diverges_ownership(expression)
             }
             Statement::Block(body) => self.block(body),
             Statement::If {
@@ -2364,6 +2457,263 @@ impl Scanner {
         self.bindings = live.unwrap_or(initial);
         (continues, result.unwrap_or(Kind::Copy))
     }
+
+    fn scan_try(
+        &mut self,
+        t: &celc_parser::TryCatchExpr,
+        consume: Option<bool>,
+    ) -> (bool, Kind) {
+        let initial = self.bindings.clone();
+        let entry_depth = self.scope_depth;
+        let visible: HashSet<String> = initial.keys().cloned().collect();
+        let apply_tracked_moves = |base: &HashMap<String, Binding>,
+                                   moved_vars: &HashSet<String>,
+                                   moved_fields: &HashMap<String, HashSet<String>>|
+         -> HashMap<String, Binding> {
+            let mut out = base.clone();
+            for name in moved_vars {
+                if let Some(b) = out.get_mut(name) {
+                    b.moved = true;
+                }
+            }
+            for (name, fields) in moved_fields {
+                if let Some(b) = out.get_mut(name) {
+                    b.moved_fields.extend(fields.iter().cloned());
+                }
+            }
+            out
+        };
+
+        let p_cont = self.push_view_continuation(entry_depth, |v| {
+            t.of_matcher.as_ref().is_some_and(|(s, e)| s != v && expr_mentions_ident(e, v))
+                || t.catch_matcher
+                    .as_ref()
+                    .is_some_and(|(s, _, e)| s != v && expr_mentions_ident(e, v))
+                || stmts_mention_ident(&t.after_body, v)
+        });
+
+        self.try_move_trackers
+            .push((entry_depth, HashSet::new(), HashMap::new()));
+        self.scope_depth += 1;
+        let body_tail_consume = if t.of_matcher.is_some() {
+            Some(true)
+        } else {
+            consume
+        };
+        let mut body_kind = Kind::Copy;
+        let body_continues = if let (
+            Some(consume_tail),
+            Some((last @ Statement::Expr(value), prefix)),
+        ) = (body_tail_consume, t.body.split_last())
+        {
+            let cont = self.statements_with_tail(prefix, Some(last), consume_tail);
+            if cont {
+                let k = self.expr(value, consume_tail);
+                if k == Kind::Borrow {
+                    self.diagnose(
+                        "EscapingBorrow",
+                        "try body cannot yield borrowed references",
+                    );
+                }
+                body_kind = k;
+                !expr_diverges_ownership(value)
+            } else {
+                false
+            }
+        } else {
+            self.block(&t.body)
+        };
+        self.scope_depth -= 1;
+        self.pop_view_continuation(p_cont);
+        let (_, body_moved_vars, body_moved_fields) = self
+            .try_move_trackers
+            .pop()
+            .expect("try_move_trackers balanced");
+
+        if body_continues {
+            let after_b = self.bindings.clone();
+            self.warn_escaping_roots(&after_b, &visible);
+        }
+        self.bindings.retain(|name, _| initial.contains_key(name));
+        let post_body_state = self.bindings.clone();
+
+        let mut all_moved_vars = body_moved_vars.clone();
+        let mut all_moved_fields = body_moved_fields.clone();
+        let mut result: Option<Kind> = None;
+
+        // `of` section (if present; runs only when `body_continues`, and its faults skip sibling `catch`!)
+        let (normal_continues, normal_exit_state) = if let Some((of_var, of_expr)) = &t.of_matcher {
+            if body_continues {
+                let p_of = self.push_view_continuation(entry_depth, |v| {
+                    stmts_mention_ident(&t.after_body, v)
+                });
+                self.try_move_trackers
+                    .push((entry_depth, HashSet::new(), HashMap::new()));
+                self.bindings = post_body_state;
+                self.scope_depth += 1;
+                let mut of_binding = Binding::owned_or_copy(body_kind);
+                of_binding.decl_depth = self.scope_depth;
+                self.bindings.insert(of_var.clone(), of_binding);
+                let of_k = self.expr(of_expr, consume.unwrap_or(false));
+                if consume.is_some() && of_k == Kind::Borrow {
+                    self.diagnose(
+                        "EscapingBorrow",
+                        "try `of` branches cannot yield borrowed references",
+                    );
+                }
+                let of_cont = !expr_diverges_ownership(of_expr);
+                if of_cont && consume.is_some() {
+                    result = Some(of_k);
+                }
+                self.scope_depth -= 1;
+                self.pop_view_continuation(p_of);
+                let (_, of_mv, of_mf) = self.try_move_trackers.pop().unwrap();
+                all_moved_vars.extend(of_mv);
+                for (k, v) in of_mf {
+                    all_moved_fields.entry(k).or_default().extend(v);
+                }
+                if of_cont {
+                    let mut vis = visible.clone();
+                    vis.remove(of_var);
+                    let after_of = self.bindings.clone();
+                    self.warn_escaping_roots(&after_of, &vis);
+                }
+                self.bindings.retain(|name, _| initial.contains_key(name));
+                if let Some(orig) = initial.get(of_var) {
+                    if !visible.contains(of_var) {
+                        let _ = orig;
+                    }
+                }
+                (of_cont, self.bindings.clone())
+            } else {
+                (false, post_body_state)
+            }
+        } else {
+            if body_continues && consume.is_some() {
+                result = Some(body_kind);
+            }
+            (body_continues, post_body_state)
+        };
+
+        // `catch` section (enters on fault anywhere inside `t.body`)
+        let (catch_continues, catch_exit_state) =
+            if let Some((catch_var, has_trace, catch_expr)) = &t.catch_matcher {
+                let catch_entry =
+                    apply_tracked_moves(&initial, &body_moved_vars, &body_moved_fields);
+                let p_catch = self.push_view_continuation(entry_depth, |v| {
+                    stmts_mention_ident(&t.after_body, v)
+                });
+                self.try_move_trackers
+                    .push((entry_depth, HashSet::new(), HashMap::new()));
+                self.bindings = catch_entry;
+                self.scope_depth += 1;
+                let tup_kind = if *has_trace {
+                    Kind::Tuple(vec![Kind::Copy, Kind::Copy, Kind::Owned])
+                } else {
+                    Kind::Copy
+                };
+                let mut cb = Binding::owned_or_copy(tup_kind);
+                cb.decl_depth = self.scope_depth;
+                self.bindings.insert(catch_var.clone(), cb);
+                let ck = self.expr(catch_expr, consume.unwrap_or(false));
+                if consume.is_some() && ck == Kind::Borrow {
+                    self.diagnose(
+                        "EscapingBorrow",
+                        "catch branches cannot yield borrowed references",
+                    );
+                }
+                let c_cont = !expr_diverges_ownership(catch_expr);
+                if c_cont && consume.is_some() {
+                    result = Some(match result {
+                        Some(prev) if prev != ck => Kind::Owned,
+                        _ => ck,
+                    });
+                }
+                self.scope_depth -= 1;
+                self.pop_view_continuation(p_catch);
+                let (_, cmv, cmf) = self.try_move_trackers.pop().unwrap();
+                all_moved_vars.extend(cmv);
+                for (k, v) in cmf {
+                    all_moved_fields.entry(k).or_default().extend(v);
+                }
+                if c_cont {
+                    let mut vis = visible.clone();
+                    vis.remove(catch_var);
+                    let after_c = self.bindings.clone();
+                    self.warn_escaping_roots(&after_c, &vis);
+                }
+                self.bindings.retain(|name, _| initial.contains_key(name));
+                (c_cont, self.bindings.clone())
+            } else {
+                (false, initial.clone())
+            };
+
+        // Join normal + catch post-states for normal continuation past `end`
+        let mut joined: Option<HashMap<String, Binding>> = None;
+        if normal_continues {
+            joined = Some(normal_exit_state);
+        }
+        if catch_continues {
+            if let Some(j) = joined.as_mut() {
+                Self::union(j, &catch_exit_state);
+            } else {
+                joined = Some(catch_exit_state);
+            }
+        }
+
+        // `after` section runs on BOTH normal/early exits AND uncaught faults
+        let after_continues = if !t.after_body.is_empty() {
+            let mut after_entry =
+                apply_tracked_moves(&initial, &all_moved_vars, &all_moved_fields);
+            if let Some(j) = &joined {
+                Self::union(&mut after_entry, j);
+            }
+            self.try_move_trackers
+                .push((entry_depth, HashSet::new(), HashMap::new()));
+            self.bindings = after_entry;
+            self.scope_depth += 1;
+            let a_cont = self.block(&t.after_body);
+            self.scope_depth -= 1;
+            let (_, amv, amf) = self.try_move_trackers.pop().unwrap();
+            if a_cont {
+                let after_a = self.bindings.clone();
+                self.warn_escaping_roots(&after_a, &visible);
+            }
+            self.bindings.retain(|name, _| initial.contains_key(name));
+            if let Some(j) = joined.as_mut() {
+                *j = apply_tracked_moves(j, &amv, &amf);
+                Self::union(j, &self.bindings);
+            }
+            a_cont
+        } else {
+            true
+        };
+
+        let continues = joined.is_some() && after_continues;
+        self.bindings = joined.unwrap_or(initial);
+        (continues, result.unwrap_or(Kind::Copy))
+    }
+}
+
+fn expr_diverges_ownership(expr: &Expr) -> bool {
+    match expr {
+        Expr::Group(inner) => expr_diverges_ownership(inner),
+        Expr::Call { callee, .. } => matches!(
+            callee.as_ref(),
+            Expr::Variable(n) if celc_parser::is_diverging_exception_intrinsic(n)
+        ),
+        Expr::Case { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().all(|a| {
+                    a.body.iter().any(|s| match s {
+                        Statement::Return(_) => true,
+                        Statement::Expr(e) => expr_diverges_ownership(e),
+                        _ => false,
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 
 fn callee_qualified_name(expr: &Expr) -> Option<String> {
@@ -2462,6 +2812,10 @@ fn is_scalar_result_readonly_builtin(name: &str) -> bool {
             | "print_u64"
             | "print_bool"
             | "assert"
+            | "throw"
+            | "raise"
+            | celc_parser::RETHROW_INTRINSIC
+            | celc_parser::TRY_CLAUSE_INTRINSIC
             | "len"
             | "str_len"
             | "str_eq"
@@ -2662,6 +3016,56 @@ fn infer_expr_kind(
     types: &AggregateTypes,
 ) -> Kind {
     match expr {
+        Expr::Try(t) => {
+            if let Some((s, of_e)) = &t.of_matcher {
+                let mut sub = locals.clone();
+                if let Some(Statement::Expr(tail)) = t.body.last() {
+                    for st in &t.body[..t.body.len() - 1] {
+                        if let Statement::Let { name, ty, value } = st {
+                            let k = ty
+                                .as_ref()
+                                .map(|ty| Scanner::ty(ty, types))
+                                .unwrap_or_else(|| infer_expr_kind(value, &sub, returns, types));
+                            sub.insert(name.clone(), k);
+                        }
+                    }
+                    let bk = infer_expr_kind(tail, &sub, returns, types);
+                    let mut of_loc = locals.clone();
+                    of_loc.insert(s.clone(), bk);
+                    let k = infer_expr_kind(of_e, &of_loc, returns, types);
+                    if !expr_diverges_ownership(of_e) {
+                        return k;
+                    }
+                }
+            } else if let Some(Statement::Expr(tail)) = t.body.last() {
+                let mut sub = locals.clone();
+                for st in &t.body[..t.body.len() - 1] {
+                    if let Statement::Let { name, ty, value } = st {
+                        let k = ty
+                            .as_ref()
+                            .map(|ty| Scanner::ty(ty, types))
+                            .unwrap_or_else(|| infer_expr_kind(value, &sub, returns, types));
+                        sub.insert(name.clone(), k);
+                    }
+                }
+                if !expr_diverges_ownership(tail) {
+                    return infer_expr_kind(tail, &sub, returns, types);
+                }
+            }
+            if let Some((s, ht, catch_e)) = &t.catch_matcher {
+                let mut c_loc = locals.clone();
+                c_loc.insert(
+                    s.clone(),
+                    if *ht {
+                        Kind::Tuple(vec![Kind::Copy, Kind::Copy, Kind::Owned])
+                    } else {
+                        Kind::Copy
+                    },
+                );
+                return infer_expr_kind(catch_e, &c_loc, returns, types);
+            }
+            Kind::Copy
+        }
         Expr::Case { scrutinee, arms } => {
             let source = infer_expr_kind(scrutinee, locals, returns, types);
             arms.iter()
@@ -2938,6 +3342,33 @@ fn expr_produces_tainted_alias(
                 )
             })
         }),
+        Expr::Try(t) => {
+            let body_tainted = t.body.last().is_some_and(|stmt| {
+                stmt_tail_produces_tainted_alias(
+                    stmt,
+                    tainted,
+                    locals,
+                    readonly_map,
+                    returns,
+                    types,
+                )
+            });
+            let of_tainted = t.of_matcher.as_ref().is_some_and(|(s, e)| {
+                let mut sub_t = tainted.clone();
+                if body_tainted {
+                    sub_t.insert(s.clone());
+                }
+                expr_produces_tainted_alias(e, &sub_t, locals, readonly_map, returns, types)
+            });
+            let catch_tainted = t.catch_matcher.as_ref().is_some_and(|(_, _, e)| {
+                expr_produces_tainted_alias(e, tainted, locals, readonly_map, returns, types)
+            });
+            if t.of_matcher.is_some() {
+                of_tainted || catch_tainted
+            } else {
+                body_tainted || catch_tainted
+            }
+        }
         Expr::Call { callee, arguments } => {
             if let Some(cname) = callee_qualified_name(callee) {
                 if is_fresh_snapshot_builtin(&cname) {
@@ -3253,6 +3684,59 @@ fn collect_expr_taint_step(
                 types,
             );
         }
+        Expr::Try(t) => {
+            changed |= collect_locals_and_taint_step(
+                &t.body,
+                tainted,
+                locals,
+                readonly_map,
+                returns,
+                types,
+            );
+            if let Some((s, of_e)) = &t.of_matcher {
+                let bk = t
+                    .body
+                    .last()
+                    .and_then(|st| match st {
+                        Statement::Expr(e) => Some(infer_expr_kind(e, locals, returns, types)),
+                        _ => None,
+                    })
+                    .unwrap_or(Kind::Copy);
+                changed |= upsert_local_kind(locals, s, bk.clone());
+                let bt = t.body.last().is_some_and(|st| {
+                    stmt_tail_produces_tainted_alias(st, tainted, locals, readonly_map, returns, types)
+                });
+                if bt && bk.is_owned() && tainted.insert(s.clone()) {
+                    changed = true;
+                }
+                changed |=
+                    collect_expr_taint_step(of_e, tainted, locals, readonly_map, returns, types);
+            }
+            if let Some((s, ht, catch_e)) = &t.catch_matcher {
+                let ck = if *ht {
+                    Kind::Tuple(vec![Kind::Copy, Kind::Copy, Kind::Owned])
+                } else {
+                    Kind::Copy
+                };
+                changed |= upsert_local_kind(locals, s, ck);
+                changed |= collect_expr_taint_step(
+                    catch_e,
+                    tainted,
+                    locals,
+                    readonly_map,
+                    returns,
+                    types,
+                );
+            }
+            changed |= collect_locals_and_taint_step(
+                &t.after_body,
+                tainted,
+                locals,
+                readonly_map,
+                returns,
+                types,
+            );
+        }
         Expr::Group(inner) | Expr::Typed { expression: inner, .. } | Expr::Field { base: inner, .. } => {
             changed |=
                 collect_expr_taint_step(inner, tainted, locals, readonly_map, returns, types);
@@ -3547,6 +4031,12 @@ fn local_is_strictly_readonly_in_scope(
                     go(scrutinee, suspending_fns)
                         || arms.iter().any(|a| a.body.iter().any(|s| stmt_go(s, suspending_fns)))
                 }
+                Expr::Try(t) => {
+                    t.body.iter().any(|s| stmt_go(s, suspending_fns))
+                        || t.of_matcher.as_ref().is_some_and(|(_, e)| go(e, suspending_fns))
+                        || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| go(e, suspending_fns))
+                        || t.after_body.iter().any(|s| stmt_go(s, suspending_fns))
+                }
                 Expr::Comprehension { output, qualifiers } => {
                     comprehension_any(output, qualifiers, |e| go(e, suspending_fns))
                 }
@@ -3616,6 +4106,18 @@ fn local_is_strictly_readonly_in_scope(
                     || arms
                         .iter()
                         .any(|a| a.body.iter().any(|s| stmt_mentions_tainted(s, tainted)))
+            }
+            Expr::Try(t) => {
+                t.body.iter().any(|s| stmt_mentions_tainted(s, tainted))
+                    || t.of_matcher
+                        .as_ref()
+                        .is_some_and(|(_, e)| expr_mentions_tainted(e, tainted))
+                    || t.catch_matcher
+                        .as_ref()
+                        .is_some_and(|(_, _, e)| expr_mentions_tainted(e, tainted))
+                    || t.after_body
+                        .iter()
+                        .any(|s| stmt_mentions_tainted(s, tainted))
             }
             Expr::Comprehension { output, qualifiers } => {
                 comprehension_any(output, qualifiers, |e| expr_mentions_tainted(e, tainted))
@@ -4076,6 +4578,16 @@ fn local_is_strictly_readonly_in_scope(
                 Expr::Case { scrutinee, arms } => {
                     self.check_match(scrutinee, arms, escapes_or_consumed);
                 }
+                Expr::Try(t) => {
+                    self.check_block(&t.body, t.of_matcher.is_none() && escapes_or_consumed);
+                    if let Some((_, of_e)) = &t.of_matcher {
+                        self.check_expr(of_e, escapes_or_consumed);
+                    }
+                    if let Some((_, _, catch_e)) = &t.catch_matcher {
+                        self.check_expr(catch_e, escapes_or_consumed);
+                    }
+                    self.check_block(&t.after_body, false);
+                }
                 Expr::Comprehension { output, qualifiers } => {
                     for q in qualifiers {
                         match q {
@@ -4163,6 +4675,16 @@ fn collect_direct_callees(stmts: &[Statement], out: &mut HashSet<String>) {
                 for arm in arms {
                     collect_direct_callees(&arm.body, out);
                 }
+            }
+            Expr::Try(t) => {
+                collect_direct_callees(&t.body, out);
+                if let Some((_, e)) = &t.of_matcher {
+                    walk_expr(e, out);
+                }
+                if let Some((_, _, e)) = &t.catch_matcher {
+                    walk_expr(e, out);
+                }
+                collect_direct_callees(&t.after_body, out);
             }
             Expr::Group(i) | Expr::Typed { expression: i, .. } | Expr::Field { base: i, .. } | Expr::Unary { operand: i, .. } => {
                 walk_expr(i, out);
@@ -5314,6 +5836,66 @@ mod tests{
   assert!(
    diags.iter().any(|d| d.code == "UseAfterMove"),
    "inner pattern `Some(x)` must not resurrect outer moved `x` after match exit: {diags:?}"
+  );
+ }
+
+ #[test]
+ fn try_catch_after_rejects_fault_edge_move_but_allows_cow_and_readonly_borrows() {
+  let bad_catch = parse(r#"
+   consume(v: Vec<i64>): Vec<i64> -> vec_push(v, 99), v.
+   f(x: i64): u64 ->
+    v: Vec<i64> = [1, 2, 3],
+    try
+     _n = consume(v),
+     _q = 10 / x,
+     v = [9],
+     len(v)
+    catch
+     _ -> len(v)
+    end.
+  "#).expect("parse bad_catch");
+  let diags = check(&bad_catch);
+  assert!(
+   diags.iter().any(|d| d.code == "UseAfterMove"),
+   "move before fault point must not be masked by post-fault reinit: {diags:?}"
+  );
+
+  let bad_post = parse(r#"
+   consume(v: Vec<i64>): Vec<i64> -> vec_push(v, 99), v.
+   f(x: i64): u64 ->
+    v: Vec<i64> = [1, 2, 3],
+    _r = try
+     _n = consume(v),
+     10 / x
+    catch
+     _ -> 0
+    end,
+    len(v).
+  "#).expect("parse bad_post");
+  let diags_post = check(&bad_post);
+  assert!(
+   diags_post.iter().any(|d| d.code == "UseAfterMove"),
+   "post-try read after catch recovery must see moved v: {diags_post:?}"
+  );
+
+  let good_cow = parse(r#"
+   peek(v: Vec<i64>): u64 -> len(v).
+   f(x: i64): u64 ->
+    v: Vec<i64> = [1, 2, 3],
+    r = try
+     vec_push(v, 4),
+     if 10 / x > 0 -> peek(v); _ -> 0u64 end
+    catch
+     _ -> peek(v)
+    after
+     vec_push(v, 5)
+    end,
+    r + len(v).
+  "#).expect("parse good_cow");
+  let diags_good = check(&good_cow);
+  assert!(
+   diags_good.is_empty(),
+   "in-place CoW mutation and readonly borrow across try/catch/after must pass without clone: {diags_good:?}"
   );
  }
 }

@@ -16,7 +16,7 @@
 4. [第 04 章 · 编译期铠甲：静态类型、代数类型与泛型 `Trait`](04-static-types-and-traits.md)（`examples/ch04_types_and_traits.cer`）
 5. [第 05 章 · 零拷贝的秘密：所有权、借用 `&` 与范围迭代](05-ownership-and-borrowing.md)（`examples/ch05_ownership_and_borrowing.cer`）
 6. [第 06 章 · 递归、尾调用优化与高阶闭包](06-recursion-and-higher-order.md)（`examples/ch06_recursion_and_closures.cer`）
-7. [第 07 章 · 与错误共舞：`Result`、`?`、`defer` 与故障边界](07-errors-exceptions-and-defer.md)（`examples/ch07_errors_and_defer.cer`）
+7. [第 07 章 · 与错误共舞：`Result`、`?`、`try / catch / after`、`defer` 与故障边界](07-errors-exceptions-and-defer.md)（`examples/ch07_errors_and_defer.cer`）
 8. [第 08 章 · 现代人体工学语法：插值、双管道、受检转型与模式流水线](08-modern-syntax-pipes-and-casts.md)（`examples/ch08_modern_syntax_and_pipes.cer`）
 9. [第 09 章 · 用函数式思维解题：逆波兰计算器与希思罗最优路径](09-solving-problems-functionally.md)（`examples/ch09_functional_algorithms.cer`）
 10. [第 10 章 · 线性数据结构与基础 API 全解：`Vec`、`List`、`String` 与 `Binary`](10-sequences-strings-and-binaries-api.md)（`examples/ch10_sequences_strings_and_binaries.cer`）

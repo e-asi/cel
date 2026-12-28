@@ -110,7 +110,7 @@ mod tests{
     fn function(name:&str,callees:&[&str])->Function{
         Function{name:name.into(),signature:Signature{parameters:vec![],result:None},
             parameters:vec![],kinds:vec![],captures:vec![],recoverable:false,
-            blocks:vec![BasicBlock{operations:callees.iter().map(|name|Op::CallUnit{name:(*name).into(),args:vec![]}).collect(),exit:Some(Exit::ReturnUnit)}],
+            blocks:vec![BasicBlock{operations:callees.iter().map(|name|Op::CallUnit{name:(*name).into(),args:vec![]}).collect(),exit:Some(Exit::ReturnUnit), fault_target: None}],
             file:None,locations:vec![],const_tables:vec![],borrowed_params:vec![]}
     }
     #[test]

@@ -30,6 +30,7 @@ fn guard_pure_handler_expr(expr:&Expr)->Result<()>{
    for bound in start.iter().chain(end){guard_pure_handler_expr(bound)?;}
    fail("recursive Actor does not support array/string slicing")
   }
+  Expr::Try(_)=>fail("recursive Actor native profile does not support try/catch/after"),
   Expr::Unary{operand,..}=>guard_pure_handler_expr(operand),
   Expr::Binary{left,right,..}=>{
    guard_pure_handler_expr(left)?;
@@ -55,6 +56,7 @@ fn guard_pure_handler_expr(expr:&Expr)->Result<()>{
 }
 fn rewrite_expr(expr:&Expr,fields:&HashMap<String,String>)->Result<Expr>{
  match expr{
+  Expr::Try(_)=>fail("recursive Actor native profile does not support try/catch/after"),
   Expr::Case{scrutinee,arms}=>Ok(Expr::Case{
    scrutinee:Box::new(rewrite_expr(scrutinee,fields)?),
    arms:arms.iter().map(|arm|{

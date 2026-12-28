@@ -15,6 +15,7 @@ struct Key{
     external_kinds:Vec<ValueShape>,
     returns_value:bool,
     capture_kinds:Option<Vec<ValueShape>>,
+    fault_target:Option<Block>,
 }
 struct Tail{
     block:usize,
@@ -81,7 +82,7 @@ fn candidate(f:&Function,index:usize)->Option<(Key,Tail)>{
         }
         remap_op_defs(&mut op,&map);remap_op_operands(&mut op,&map);ops.push(op);
     }
-    Some((Key{ops,kinds,external_kinds,returns_value:result.is_some(),capture_kinds},
+    Some((Key{ops,kinds,external_kinds,returns_value:result.is_some(),capture_kinds,fault_target:block.fault_target},
         Tail{block:index,start,defs,inputs,result,captures}))
 }
 
@@ -159,7 +160,28 @@ pub(crate) fn share(f:&Function)->Option<Function>{
             f.blocks[t.block].exit=Some(Exit::Jump(join));
             if aligned{f.locations[t.block].truncate(t.start);}
         }
-        f.blocks.push(BasicBlock{operations:ops,exit:Some(exit)});
+        let merged_ft=key.fault_target;
+        if let Some(ft)=merged_ft{
+            let tail_set:HashSet<Block>=tails.iter().map(|t|Block(t.block)).collect();
+            for op in &mut f.blocks[ft.0].operations{
+                if let Op::Phi{sources,..}=op{
+                    let mut first_val=None;
+                    sources.retain(|(pred,val)|{
+                        if tail_set.contains(pred){
+                            if first_val.is_none(){first_val=Some(*val);}
+                            false
+                        }else{true}
+                    });
+                    if let Some(v)=first_val{
+                        sources.push((join,v));
+                    }
+                }
+            }
+            for t in &tails{
+                f.blocks[t.block].fault_target=None;
+            }
+        }
+        f.blocks.push(BasicBlock{operations:ops,exit:Some(exit),fault_target:merged_ft});
         if aligned{f.locations.push(locations);}
     }
     if !aligned{f.locations.clear();}

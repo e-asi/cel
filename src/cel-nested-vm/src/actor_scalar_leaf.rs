@@ -331,7 +331,7 @@ impl Leaf {
                 !matches!(
                     segment.exit,
                     SegmentExit::Complete | SegmentExit::Jump { .. } | SegmentExit::Branch { .. }
-                ) || segment.function.kinds.len() > MAX_REGISTERS
+                ) || segment.function.blocks.iter().any(|b| b.fault_target.is_some()) || segment.function.kinds.len() > MAX_REGISTERS
                     || !acyclic(
                         segment
                             .function
@@ -665,7 +665,7 @@ impl StraightLine {
         let [block] = function.blocks.as_slice() else {
             return None;
         };
-        if function.kinds.len() > MAX_REGISTERS || block.operations.len() > MAX_OPERATIONS {
+        if block.fault_target.is_some() || function.kinds.len() > MAX_REGISTERS || block.operations.len() > MAX_OPERATIONS {
             return None;
         }
         let (Op::Record { dest, fields }, prefix) = block.operations.split_last()? else {
@@ -1151,6 +1151,7 @@ impl DirectSendLeaf {
         let f = &segment.function;
         let state_len = contract.state.len();
         if f.parameters.len() != state_len + handler.arguments.len()
+            || f.blocks.iter().any(|b| b.fault_target.is_some())
             || f.kinds.len() > MAX_SEND_REGS
             || f.blocks.len() > MAX_SEND_BLOCKS
         {

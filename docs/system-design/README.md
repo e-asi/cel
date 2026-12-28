@@ -18,7 +18,7 @@
 | [二进制动态位段与零分配广义推导式编译器架构设计 `[目标架构规范]`](binary-bit-segments-and-comprehensions-design.md) | `:(expr)` 受检动态长度表达式与动态整数位宽、静态类型驱动省略 `/binary`、单遍标量字节游标零分配推导、目标缓冲直写与寄存器级亚字节（1..=64b）位流累加器 |
 | [所有权、借用检查与 Clone 消除原理](ownership-and-borrowing.md) | AST 部分移动检查、MIR `borrow_shadow` 审计、`Adopt`/`Retain` RC 计划、`UCOW` 边界冻结、逆向活跃性 Clone 消除 |
 | [所有权内存安全加固与只读借用免 Clone 系统设计 `[目标架构规范]`](ownership-safety-and-clone-ergonomics-design.md) | 3 类 Arena 句柄静默串改漏洞根因修复、`VectorPlan` 投影根与入参别名唯一性守卫、移除 `READONLY_STD_PREFIXES` 的全程序单调不动点只读参数推导、根冻结只读 `case` 免 `clone` 机制 |
-| [进程内零开销 `try / catch / after` 与抗崩溃 `defer` 系统设计 `[目标架构规范]`](try-catch-after-and-defer-design.md) | Erlang 四段式异常语义闭合、`defer` 至 `try ... after` 同源归一、`BasicBlock.fault_target` CoW 别名唯一性与活跃期保护、`CodeImage.site_fault_resume` 零内存膨胀跨挂起帧展开、Cranelift 零开销状态码着陆与惰性堆栈轨迹 |
+| [进程内零开销 `try / catch / after` 与抗崩溃 `defer` 系统设计与实现](try-catch-after-and-defer-design.md) | Erlang 四段式异常语义闭合、`defer` 至 `try ... after` 同源归一、`BasicBlock.fault_target` CoW 别名唯一性与活跃期保护、`CodeImage.site_fault_resume` 零内存膨胀跨挂起帧展开、Cranelift 零开销状态码着陆与惰性堆栈轨迹 |
 | [泛型单态化、Trait 分发与尾调用优化](generics-traits-and-tail-calls.md) | 封闭世界单态化、128 位 FNV-1a 实例命名、Trait 静态选择与关联类型投影、Kosaraju SCC 互尾递归、MIR 小助手内联 |
 
 ## 三、Actor 运行时与并发执行原理

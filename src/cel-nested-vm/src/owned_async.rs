@@ -765,6 +765,10 @@ fn is_acyclic(func:&nested::Function)->bool{
   match state[node]{2=>continue,1=>return false,_=>{}}
   state[node]=1;
   stack.push((node,true));
+  if let Some(ft)=func.blocks[node].fault_target{
+   if ft.0>=n||state[ft.0]==1{return false;}
+   if state[ft.0]==0{stack.push((ft.0,false));}
+  }
   match func.blocks[node].exit.as_ref(){
    Some(nested::Exit::Jump(b))=>{
     if b.0>=n||state[b.0]==1{return false;}
@@ -2212,7 +2216,109 @@ impl Frame{
   if let Some(fault)=self.options.shared.as_ref().and_then(|budget|budget.failure()){return Err(Error::Machine(fault));}
   Ok(())
  }
- fn fail(&mut self,error:Error)->Poll{self.finished=true;self.clear();Poll::Failed(error)}
+ fn fail(&mut self,error:Error)->Poll{
+  let error=match error{
+   Error::Machine(f)=>Error::Machine(f.normalize_uncaught_top_level()),
+   other=>other,
+  };
+  self.finished=true;self.clear();Poll::Failed(error)
+ }
+ fn try_unwind_async_await(&mut self,error:&Error)->Option<Result<(),Error>>{
+  use celc_mir::atom::AtomId;
+  let (fault_ref,static_cls,static_rsn)=match error{
+   Error::Machine(f)=>{
+    let (sc,sr)=Machine::classify_catchable_fault(f)?;
+    (Some(f),sc,sr)
+   }
+   Error::DepthExceeded if self.waiting.is_some()||!self.parents.is_empty()=>{
+    (None,"error","system_limit")
+   }
+   _=>return None,
+  };
+  let direct_af=if self.waiting.is_some(){
+   match self.plan.segments().get(self.segment).map(|s|&s.exit){
+    Some(SegmentExit::Await{fault:Some(af),..})=>Some(af.clone()),
+    _=>None,
+   }
+  }else{None};
+  let parent_hit=if direct_af.is_none(){
+   self.parents.iter().rev().enumerate().find_map(|(rev_i,p)|{
+    match p.plan.segments().get(p.segment).map(|s|&s.exit){
+     Some(SegmentExit::Await{fault:Some(af),..})=>Some((rev_i,af.clone())),
+     _=>None,
+    }
+   })
+  }else{None};
+  if direct_af.is_none()&&parent_hit.is_none(){return None;}
+  let af=direct_af.as_ref().or_else(||parent_hit.as_ref().map(|(_,f)|f)).unwrap();
+  let (cls_atom,rsn_atom)=if let Some(Fault::Exception{class,reason})=fault_ref{
+   let ca=match AtomId::try_intern(class){Ok(a)=>a,Err(_)=>return Some(Err(Error::MemoryExceeded))};
+   let ra=match AtomId::try_intern(reason){Ok(a)=>a,Err(_)=>return Some(Err(Error::MemoryExceeded))};
+   (ca,ra)
+  }else{
+   (AtomId::from(static_cls),AtomId::from(static_rsn))
+  };
+  let trace=if af.has_trace{
+   format_stacktrace(&self.diagnostic_stack())
+  }else{
+   String::new()
+  };
+  let (af,carry)=if let Some(af)=direct_af{
+   let waiting=self.waiting.take().unwrap();
+   self.request=None;self.fast_proc_wait=None;self.fast_stackless_wait=None;
+   (af,waiting.carry)
+  }else{
+   let (rev_i,af)=parent_hit.unwrap();
+   self.native_fiber=None;
+   self.recycle_machine();
+   self.fast_proc_wait=None;self.fast_stackless_wait=None;self.waiting=None;self.request=None;
+   for _ in 0..rev_i{
+    let dropped=self.parents.pop().expect("intermediate async parent");
+    self.parent_bytes-=dropped.bytes;
+   }
+   let parent=self.parents.pop().expect("catching async parent");
+   self.parent_bytes-=parent.bytes;
+   self.plan=parent.plan;
+   self.segment=parent.segment;
+   self.invocation=parent.invocation;
+   self.ordinal=parent.ordinal;
+   self.prepared_segments=self.executable.as_ref().and_then(|exe|exe.machines.get(self.plan.name()).cloned());
+   (af,parent.waiting.carry)
+  };
+  let extra=if af.has_trace{3}else{2};
+  let mut inputs=Vec::with_capacity(af.slots.len()+extra);
+  let mut slots=af.slots.iter().copied().peekable();
+  for (idx,val) in carry.into_iter().enumerate(){
+   if slots.peek()==Some(&idx){inputs.push(val);slots.next();}
+  }
+  if slots.next().is_some(){
+   return Some(Err(Error::Plan("async await fault projection out of range".into())));
+  }
+  inputs.push(Value::Atom(cls_atom));
+  inputs.push(Value::Atom(rsn_atom));
+  if af.has_trace{inputs.push(Value::Text(trace));}
+  Some(self.load_segment(af.target,inputs))
+ }
+ fn fail_or_unwind(&mut self,error:Error)->Option<Poll>{
+  match self.try_unwind_async_await(&error){
+   Some(Ok(()))=>None,
+   Some(Err(e))=>Some(self.fail(e)),
+   None=>Some(self.fail(error)),
+  }
+ }
+ fn try_catch_machine_error(&mut self,error:&Error,already_popped:bool)->Option<Result<(),Error>>{
+  let machine=self.machine.as_mut()?;
+  let fault=match error{
+   Error::Machine(f)=>f.clone(),
+   Error::DepthExceeded=>Fault::DepthExceeded,
+   _=>return None,
+  };
+  match machine.try_catch_fault(&fault,already_popped){
+   Ok(true)=>Some(Ok(())),
+   Ok(false)=>None,
+   Err(e)=>Some(Err(Error::Machine(e))),
+  }
+ }
  fn try_catch_dynamic_error(&mut self,error:&Error)->Option<Result<(),Error>>{
   if !self.machine.as_ref().is_some_and(|m|m.in_dynamic_module()){return None;}
   if matches!(
@@ -2423,7 +2529,7 @@ impl Frame{
             return Poll::Yielded;
            }
            Ok(poll)=>return poll,
-           Err(error)=>return self.fail(error),
+           Err(error)=>match self.fail_or_unwind(error){Some(p)=>return p,None=>continue},
           }
          }
          Some(dest)=>{
@@ -2447,7 +2553,16 @@ impl Frame{
          self.options.fail_output_exceeded();
         }
         let _=self.charge(remaining_fuel);
-        return self.fail(map_jit_err(err));
+        let mapped=map_jit_err(err);
+        if active.helper_dest.is_some(){
+         if let Some(res)=self.try_catch_machine_error(&mapped,true){
+          match res{Ok(())=>continue,Err(e)=>return self.fail(e),}
+         }
+         if let Some(res)=self.try_catch_dynamic_error(&mapped){
+          match res{Ok(())=>continue,Err(e)=>return self.fail(e),}
+         }
+        }
+        match self.fail_or_unwind(mapped){Some(p)=>return p,None=>continue}
        }
       }
      }
@@ -2607,7 +2722,7 @@ impl Frame{
                return Poll::Yielded;
               }
               Ok(poll)=>return poll,
-              Err(error)=>return self.fail(error),
+              Err(error)=>match self.fail_or_unwind(error){Some(p)=>return p,None=>continue},
              }
             }
             Some(err) if non_replayable => {
@@ -2628,7 +2743,7 @@ impl Frame{
               crate::eval::Error::InvalidValue(m)=>Error::Machine(Fault::InvalidValue(m)),
               crate::eval::Error::InvalidPlan(m)=>Error::Plan(m),
              };
-             return self.fail(mapped);
+             match self.fail_or_unwind(mapped){Some(p)=>return p,None=>continue}
             }
             Some(_) => {}
            }
@@ -2657,8 +2772,9 @@ impl Frame{
     let ancestors=match self.ancestor_bytes(){Ok(bytes)=>bytes,Err(error)=>return self.fail(error)};
     let machine=self.machine.as_mut().unwrap();
     if let Err(error)=kernel.run(machine,&mut self.options,send_host,ancestors,self.parents.len(),&mut quantum,&mut self.stats){
-     if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>return self.fail(e),}}
-     return self.fail(error);
+     if let Some(res)=self.try_catch_machine_error(&error,false){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>match self.fail_or_unwind(e){Some(p)=>return p,None=>continue},}}
+     if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>match self.fail_or_unwind(e){Some(p)=>return p,None=>continue},}}
+     match self.fail_or_unwind(error){Some(p)=>return p,None=>continue}
     }
     scalar_progressed=quantum<q_before;
     if quantum==0&&body.yields_at(machine.cursor){machine.keep_jit_body(pin);return Poll::Yielded;}
@@ -2668,9 +2784,11 @@ impl Frame{
       Ok(true)=>{host.frame.machine.as_mut().unwrap().keep_jit_body(pin);continue;}
       Ok(false)=>(),
       Err(fault)=>{
+       let from_host=host.error.is_some();
        let error=host.error.unwrap_or(Error::Machine(fault));
-       if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>return self.fail(e),}}
-       return self.fail(error);
+       if let Some(res)=self.try_catch_machine_error(&error,from_host){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>match self.fail_or_unwind(e){Some(p)=>return p,None=>continue},}}
+       if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>{self.machine.as_mut().unwrap().keep_jit_body(pin);continue;},Err(e)=>match self.fail_or_unwind(e){Some(p)=>return p,None=>continue},}}
+       match self.fail_or_unwind(error){Some(p)=>return p,None=>continue}
       }
      }
     }
@@ -2699,13 +2817,15 @@ impl Frame{
        return Poll::Yielded;
       }
       Ok(poll)=>return poll,
-      Err(error)=>return self.fail(error),
+      Err(error)=>match self.fail_or_unwind(error){Some(p)=>return p,None=>continue},
      }
     }
     Err(error)=>{
+     let from_host=host.error.is_some();
      let error=host.error.unwrap_or(Error::Machine(error));
-     if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>continue,Err(e)=>return self.fail(e),}}
-     return self.fail(error);
+     if let Some(res)=self.try_catch_machine_error(&error,from_host){match res{Ok(())=>continue,Err(e)=>match self.fail_or_unwind(e){Some(p)=>return p,None=>continue},}}
+     if let Some(res)=self.try_catch_dynamic_error(&error){match res{Ok(())=>continue,Err(e)=>match self.fail_or_unwind(e){Some(p)=>return p,None=>continue},}}
+     match self.fail_or_unwind(error){Some(p)=>return p,None=>continue}
     }
    }
   }
@@ -2749,7 +2869,7 @@ impl Frame{
      Ok(Poll::Complete(reply))
     }else{self.return_async(reply)?;Ok(Poll::Yielded)}
    }
-   SegmentExit::Await{callee,arguments,result,carry,bind_result,next}=>{
+   SegmentExit::Await{callee,arguments,result,carry,bind_result,next,normal_slots,..}=>{
     let Some(Value::Record(mut values))=reply else{return Err(Error::Plan("Owned async boundary did not return a record".into()));};
     let expected=arguments.len()+carry.len();
     if values.len()!=expected.max(1){return Err(Error::Plan("Owned async boundary field count mismatch".into()));}
@@ -2767,6 +2887,14 @@ impl Frame{
      if let Some(cb)=sync_await {
       if let Some(sync_reply)=cb.try_sync_await(callee,&mut values[..argc]) {
        values.drain(..argc);
+       if let Some(slots)=normal_slots{
+        let mut projected=Vec::with_capacity(slots.len()+usize::from(*bind_result));
+        let mut it=slots.iter().copied().peekable();
+        for (idx,val) in values.into_iter().enumerate(){
+         if it.peek()==Some(&idx){projected.push(val);it.next();}
+        }
+        values=projected;
+       }
        if *bind_result {
         values.push(sync_reply.expect("bound sync await reply"));
        }
@@ -2911,7 +3039,8 @@ impl Frame{
   let waiting=self.waiting.as_ref().ok_or(Error::NotWaiting)?;
   if waiting.ticket!=ticket{return Err(Error::StaleTicket);}
   if self.request.is_some(){return Err(Error::RequestNotTaken);}
-  if self.native_fiber.is_some() || waiting.table_point || waiting.fast_tcp_read || waiting.fast_tcp_write || waiting.retry_after_load || waiting.inline_dest.is_some() || waiting.inline_unit || self.options.max_memory_bytes!=usize::MAX {
+  let has_normal_slots=matches!(self.plan.segments().get(self.segment).map(|s|&s.exit),Some(SegmentExit::Await{normal_slots:Some(_),..}));
+  if has_normal_slots || self.native_fiber.is_some() || waiting.table_point || waiting.fast_tcp_read || waiting.fast_tcp_write || waiting.retry_after_load || waiting.inline_dest.is_some() || waiting.inline_unit || self.options.max_memory_bytes!=usize::MAX {
    return self.resume_inner(ticket,reply,false);
   }
   self.charge(1)?;
@@ -3201,6 +3330,14 @@ impl Frame{
   self.stats.peak_memory_bytes=self.stats.peak_memory_bytes.max(memory);
   if let Err(error)=self.charge(loading){self.finished=true;self.clear();return Err(error);}
   let mut waiting=self.waiting.take().unwrap();
+  if let Some(SegmentExit::Await{normal_slots:Some(slots),..})=self.plan.segments().get(self.segment).map(|s|&s.exit){
+   let mut projected=Vec::with_capacity(slots.len()+usize::from(waiting.bind_result));
+   let mut it=slots.iter().copied().peekable();
+   for (idx,val) in waiting.carry.into_iter().enumerate(){
+    if it.peek()==Some(&idx){projected.push(val);it.next();}
+   }
+   waiting.carry=projected;
+  }
   if waiting.bind_result{waiting.carry.push(reply.unwrap());}
   let next=waiting.next;
   if let (Some(prepared),Some(machine))=(self.prepared_segments.as_ref().and_then(|s|s.get(next)),self.machine.as_mut()){

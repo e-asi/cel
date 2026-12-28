@@ -14,7 +14,7 @@ pub(super) fn lower(program:&ast::Program,source:&ast::Function,retained:&[Param
                 (Exit::Match{targets},Some(ty))
             },
             control::Exit::Complete=>{carried.extend_from_slice(retained);(Exit::Complete,source.output.clone())},
-            control::Exit::Await{callee,arguments,result,carry,bind_result,next}=>{
+            control::Exit::Await{callee,arguments,result,carry,bind_result,next,..}=>{
                 check_await_target(&callee)?;
                 let mut argument_shapes=Vec::new();
                 for (ordinal,(parameter,value)) in arguments.into_iter().enumerate(){

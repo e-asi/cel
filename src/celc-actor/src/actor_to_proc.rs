@@ -811,6 +811,18 @@ impl ActorLowerCtx {
                     None => None,
                 },
             }),
+            Expr::Try(t) => Some(Expr::Try(Box::new(celc_parser::TryCatchExpr {
+                body: self.rewrite_stmts(&t.body, env)?,
+                of_matcher: match &t.of_matcher {
+                    Some((s, e)) => Some((s.clone(), Box::new(self.rewrite_expr(e, env)?))),
+                    None => None,
+                },
+                catch_matcher: match &t.catch_matcher {
+                    Some((s, ht, e)) => Some((s.clone(), *ht, Box::new(self.rewrite_expr(e, env)?))),
+                    None => None,
+                },
+                after_body: self.rewrite_stmts(&t.after_body, env)?,
+            }))),
             Expr::Case { scrutinee, arms } => {
                 let opt_actor = match bare(scrutinee) {
                     Expr::Variable(v) => env.opt_var_actors.get(v).cloned(),

@@ -31,7 +31,7 @@ size<T>(s: Vec<T>): u64
 ### `ordsets:is_element/2`
 
 ```cer
-is_element<T>(elem: T, s: Vec<T>): bool
+is_element<T>(s: Vec<T>, elem: T): bool
 ```
 
 二分查找判断元素是否在有序集合中，对应 Erlang `ordsets:is_element/2`。
@@ -39,7 +39,7 @@ is_element<T>(elem: T, s: Vec<T>): bool
 ### `ordsets:add_element/2`
 
 ```cer
-add_element<T>(elem: T, s: Vec<T>): Vec<T>
+add_element<T>(s: Vec<T>, elem: T): Vec<T>
 ```
 
 有序插入元素（已存在则不重复），对应 Erlang `ordsets:add_element/2`。
@@ -47,7 +47,7 @@ add_element<T>(elem: T, s: Vec<T>): Vec<T>
 ### `ordsets:del_element/2`
 
 ```cer
-del_element<T>(elem: T, s: Vec<T>): Vec<T>
+del_element<T>(s: Vec<T>, elem: T): Vec<T>
 ```
 
 删除指定元素，对应 Erlang `ordsets:del_element/2`。
@@ -112,7 +112,7 @@ is_disjoint<T>(a: Vec<T>, b: Vec<T>): bool
 ### `ordsets:fold/3`
 
 ```cer
-fold<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A
+fold<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A
 ```
 
 按升序逐项调用回调。
@@ -120,7 +120,7 @@ fold<T, A>(f: Fn<T, A, A>, initial: A, xs: Vec<T>): A
 ### `ordsets:filter/2`
 
 ```cer
-filter<T>(pred: Fn<T, bool>, xs: Vec<T>): Vec<T>
+filter<T>(xs: Vec<T>, pred: Fn<T, bool>): Vec<T>
 ```
 
 筛选元素，保留升序与唯一性。

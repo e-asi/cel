@@ -386,6 +386,12 @@ fn expr_uses_module_info(expr: &Expr) -> bool {
         Expr::Case { scrutinee, arms } => {
             expr_uses_module_info(scrutinee) || arms.iter().any(|a| stmts_use_module_info(&a.body))
         }
+        Expr::Try(t) => {
+            stmts_use_module_info(&t.body)
+                || t.of_matcher.as_ref().is_some_and(|(_, e)| expr_uses_module_info(e))
+                || t.catch_matcher.as_ref().is_some_and(|(_, _, e)| expr_uses_module_info(e))
+                || stmts_use_module_info(&t.after_body)
+        }
         _ => false,
     }
 }

@@ -941,8 +941,8 @@ fn can_elide_readonly_borrow(
         let Some(exit) = &f.blocks[from_b].exit else {
             return false;
         };
-        let mut succs = [0usize; 2];
-        let succ_count = match exit {
+        let mut succs = [0usize; 3];
+        let mut succ_count = match exit {
             Exit::Jump(t) => {
                 succs[0] = t.0;
                 1
@@ -958,6 +958,12 @@ fn can_elide_readonly_borrow(
             }
             Exit::Return(_) | Exit::ReturnCaptured { .. } | Exit::ReturnUnit | Exit::Trap => 0,
         };
+        if let Some(ft) = f.blocks[from_b].fault_target {
+            if !succs[..succ_count].contains(&ft.0) {
+                succs[succ_count] = ft.0;
+                succ_count += 1;
+            }
+        }
         for &succ in &succs[..succ_count] {
             if succ >= nblocks {
                 return false;
@@ -1385,6 +1391,11 @@ fn compute_liveness_full_bitset(
                 }
                 _ => {}
             }
+            if let Some(ft) = block.fault_target {
+                if !successors[idx].contains(&ft.0) {
+                    successors[idx].push(ft.0);
+                }
+            }
             for &to in &successors[idx] {
                 predecessors.get_mut(to)?.push(idx);
             }
@@ -1602,7 +1613,7 @@ mod tests {
                         right: Reg(3),
                     },
                 ],
-                exit: Some(Exit::Return(Reg(4))),
+                exit: Some(Exit::Return(Reg(4))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1633,7 +1644,7 @@ mod tests {
                         source: Reg(1),
                     },
                 ],
-                exit: Some(Exit::Return(Reg(2))),
+                exit: Some(Exit::Return(Reg(2))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1668,7 +1679,7 @@ mod tests {
                     dest: Reg(1),
                     source: Reg(0),
                 }],
-                exit: Some(Exit::Return(Reg(1))),
+                exit: Some(Exit::Return(Reg(1))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1695,7 +1706,7 @@ mod tests {
                     dest: Reg(1),
                     source: Reg(0),
                 }],
-                exit: Some(Exit::Return(Reg(1))),
+                exit: Some(Exit::Return(Reg(1))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1725,7 +1736,7 @@ mod tests {
             blocks: vec![
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(nested::Block(1))),
+                    exit: Some(Exit::Jump(nested::Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -1742,11 +1753,11 @@ mod tests {
                         condition: Reg(1),
                         yes: nested::Block(1),
                         no: nested::Block(2),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Return(Reg(3))),
+                    exit: Some(Exit::Return(Reg(3))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -1782,22 +1793,22 @@ mod tests {
                         condition: Reg(1),
                         yes: nested::Block(1),
                         no: nested::Block(2),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(nested::Block(3))),
+                    exit: Some(Exit::Jump(nested::Block(3))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![],
-                    exit: Some(Exit::Jump(nested::Block(3))),
+                    exit: Some(Exit::Jump(nested::Block(3))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Phi {
                         dest: Reg(3),
                         sources: vec![(nested::Block(1), Reg(2)), (nested::Block(2), Reg(0))],
                     }],
-                    exit: Some(Exit::Return(Reg(3))),
+                    exit: Some(Exit::Return(Reg(3))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -1826,7 +1837,7 @@ mod tests {
                     Op::TextClone { dest: Reg(1), source: Reg(0) },
                     Op::TextClone { dest: Reg(2), source: Reg(1) },
                 ],
-                exit: Some(Exit::Return(Reg(2))),
+                exit: Some(Exit::Return(Reg(2))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -1886,7 +1897,7 @@ mod tests {
                         Op::Binary { dest: Reg(11), op: nested::Binary::Add, left: Reg(7), right: Reg(8) },
                         Op::Binary { dest: Reg(12), op: nested::Binary::Add, left: Reg(9), right: Reg(10) },
                     ],
-                    exit: Some(Exit::Return(Reg(12))),
+                    exit: Some(Exit::Return(Reg(12))), fault_target: None,
                 }],
                 captures: vec![],
                 recoverable: false,
@@ -1909,7 +1920,7 @@ mod tests {
                         Op::Len { dest: Reg(3), source: Reg(1) },
                         Op::Binary { dest: Reg(4), op: nested::Binary::Add, left: Reg(2), right: Reg(3) },
                     ],
-                    exit: Some(Exit::Return(Reg(4))),
+                    exit: Some(Exit::Return(Reg(4))), fault_target: None,
                 }],
                 captures: vec![],
                 recoverable: false,
@@ -2006,7 +2017,7 @@ mod tests {
                         Op::Clone { dest: Reg(2), source: Reg(0) },
                         Op::TextClone { dest: Reg(3), source: Reg(1) },
                     ],
-                    exit: Some(Exit::Jump(nested::Block(1))),
+                    exit: Some(Exit::Jump(nested::Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -2017,7 +2028,7 @@ mod tests {
                         condition: Reg(5),
                         yes: nested::Block(2),
                         no: nested::Block(3),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Extract {
@@ -2025,14 +2036,14 @@ mod tests {
                         source: Reg(4),
                         variant: crate::sum_layout::SumVariant::Some,
                     }],
-                    exit: Some(Exit::Jump(nested::Block(4))),
+                    exit: Some(Exit::Jump(nested::Block(4))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Const {
                         dest: Reg(7),
                         value: crate::sum_layout::Value::U64(0),
                     }],
-                    exit: Some(Exit::Jump(nested::Block(4))),
+                    exit: Some(Exit::Jump(nested::Block(4))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -2047,7 +2058,7 @@ mod tests {
                             value: Reg(8),
                         },
                     ],
-                    exit: Some(Exit::Return(Reg(9))),
+                    exit: Some(Exit::Return(Reg(9))), fault_target: None,
                 },
             ],
             captures: vec![],
@@ -2087,7 +2098,7 @@ mod tests {
                     Op::MapPut { dest: Reg(4), source: Reg(0), key: Reg(1), value: Reg(3) },
                     Op::MapGet { dest: Reg(5), source: Reg(2), key: Reg(1) },
                 ],
-                exit: Some(Exit::Return(Reg(5))),
+                exit: Some(Exit::Return(Reg(5))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -2136,7 +2147,7 @@ mod tests {
                     Op::MapPut { dest: Reg(6), source: Reg(4), key: Reg(1), value: Reg(5) },
                     Op::MapGet { dest: Reg(7), source: Reg(3), key: Reg(1) },
                 ],
-                exit: Some(Exit::Return(Reg(7))),
+                exit: Some(Exit::Return(Reg(7))), fault_target: None,
             }],
             captures: vec![],
             recoverable: false,
@@ -2183,7 +2194,7 @@ mod tests {
                         dest: Reg(3),
                         source: Reg(0),
                     }],
-                    exit: Some(Exit::Jump(nested::Block(1))),
+                    exit: Some(Exit::Jump(nested::Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -2200,7 +2211,7 @@ mod tests {
                         condition: Reg(2),
                         yes: nested::Block(2),
                         no: nested::Block(3),
-                    }),
+                    }), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![
@@ -2214,14 +2225,14 @@ mod tests {
                             value: Reg(7),
                         },
                     ],
-                    exit: Some(Exit::Jump(nested::Block(1))),
+                    exit: Some(Exit::Jump(nested::Block(1))), fault_target: None,
                 },
                 BasicBlock {
                     operations: vec![Op::Len {
                         dest: Reg(8),
                         source: Reg(3),
                     }],
-                    exit: Some(Exit::Return(Reg(8))),
+                    exit: Some(Exit::Return(Reg(8))), fault_target: None,
                 },
             ],
             captures: vec![],

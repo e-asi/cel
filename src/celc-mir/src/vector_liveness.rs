@@ -46,6 +46,9 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
             Some(Exit::Branch{yes,no,..})=>{edge(yes);edge(no);}
             _=>{}
         }
+        if let Some(ft) = block.fault_target {
+            edge(ft);
+        }
     }
     // Fixed-point propagation for length-preserving Phi loops:
     // e.g. `v_phi = Phi(v_init, WithIndex(v_phi, ...))` => `alias[v_phi] = v_init`.
@@ -553,6 +556,11 @@ impl VectorPlan {
                 ),
                 _ => {}
             }
+            if let Some(ft) = block.fault_target {
+                if !successors.contains(&ft.0) {
+                    successors.push(ft.0);
+                }
+            }
             if let Some(returned) = retained.and_then(|sites| sites.get(&index)) {
                 exit.extend(returned.iter().copied().filter(|reg| is_tracked(*reg)));
             }
@@ -805,7 +813,7 @@ struct BlockUses {
 mod guard_tests{
     use super::*;
     use crate::nested::{BasicBlock,Block,Signature};
-    fn block(operations:Vec<Op>,exit:Exit)->BasicBlock{BasicBlock{operations,exit:Some(exit)}}
+    fn block(operations:Vec<Op>,exit:Exit)->BasicBlock{BasicBlock{operations,exit:Some(exit),fault_target:None}}
     #[test]
     fn bounds_proof_crosses_single_predecessor_blocks_but_not_join(){
         let vector=ValueShape::Vector(Box::new(ValueShape::I64));

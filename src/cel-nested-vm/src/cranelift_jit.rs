@@ -99,6 +99,10 @@ pub(super) const FAULT_OUTPUT: u32 = 10;
 const FAULT_CODEC: u32 = 11;
 const FAULT_HOST_CALL: u32 = 12;
 pub(super) const FAULT_BRIDGE: u32 = 13;
+pub(super) const FAULT_BOUNDS: u32 = 14;
+pub(super) const FAULT_EXIT: u32 = 15;
+pub(super) const FAULT_THROW: u32 = 16;
+pub(super) const FAULT_USER_RAISE: u32 = 17;
 pub(crate) const STATUS_PROC_PARKED: u8 = 250;
 pub(crate) const STATUS_PROC_YIELDED: u8 = 251;
 
@@ -301,6 +305,9 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) captured_slots: Vec<u64>,
     pub(in crate::cranelift_jit) captured_slots_ptr: *mut u64,
     pub(in crate::cranelift_jit) recycled_single_bin0: Option<Box<binary::CowBinary>>,
+    pub(in crate::cranelift_jit) exc_class: u64,
+    pub(in crate::cranelift_jit) exc_reason_atom: u64,
+    pub(in crate::cranelift_jit) exc_trace: String,
 }
 
 const _: () = {
@@ -620,6 +627,197 @@ pub(super) const OFF_PROC_CKPT_PTR: i32 = offset_of!(JitContext, proc_ckpt_ptr) 
 pub(super) const OFF_PROC_RESUME_SITE: i32 = offset_of!(JitContext, proc_resume_site) as i32;
 pub(super) const OFF_PROC_CKPT_LEN: i32 = offset_of!(JitContext, proc_ckpt_len) as i32;
 pub(super) const OFF_PROC_ALLOW_YIELD: i32 = offset_of!(JitContext, proc_allow_yield) as i32;
+pub(super) const OFF_EXC_CLASS: i32 = offset_of!(JitContext, exc_class) as i32;
+pub(super) const OFF_EXC_REASON_ATOM: i32 = offset_of!(JitContext, exc_reason_atom) as i32;
+
+#[allow(dead_code)]
+pub(in crate::cranelift_jit) struct BuiltinExcAtoms {
+    pub error: u64,
+    pub throw: u64,
+    pub exit: u64,
+    badarith: u64,
+    case_clause: u64,
+    assert_rsn: u64,
+    bounds: u64,
+    badarg: u64,
+    system_limit: u64,
+}
+
+pub(in crate::cranelift_jit) fn builtin_exc_atoms() -> &'static BuiltinExcAtoms {
+    static ATOMS: std::sync::OnceLock<BuiltinExcAtoms> = std::sync::OnceLock::new();
+    ATOMS.get_or_init(|| {
+        use celc_mir::atom::AtomId;
+        BuiltinExcAtoms {
+            error: AtomId::from("error").raw(),
+            throw: AtomId::from("throw").raw(),
+            exit: AtomId::from("exit").raw(),
+            badarith: AtomId::from("badarith").raw(),
+            case_clause: AtomId::from("case_clause").raw(),
+            assert_rsn: AtomId::from("assert").raw(),
+            bounds: AtomId::from("bounds").raw(),
+            badarg: AtomId::from("badarg").raw(),
+            system_limit: AtomId::from("system_limit").raw(),
+        }
+    })
+}
+
+pub(in crate::cranelift_jit) extern "C" fn cel_jit_exc_raise(
+    ctx: *mut JitContext,
+    cls: u64,
+    rsn: u64,
+) {
+    let ctx = unsafe { &mut *ctx };
+    ctx.exc_class = cls;
+    ctx.exc_reason_atom = rsn;
+    ctx.exc_trace.clear();
+}
+
+pub(in crate::cranelift_jit) extern "C" fn cel_jit_classify_fault(
+    ctx: *mut JitContext,
+    code: u8,
+) -> u8 {
+    let ctx = unsafe { &mut *ctx };
+    let atoms = builtin_exc_atoms();
+    match u32::from(code) {
+        FAULT_ARITHMETIC => {
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = atoms.badarith;
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_WRONG_VARIANT => {
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = atoms.case_clause;
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_TRAP => {
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = atoms.assert_rsn;
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_DEPTH => {
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = atoms.system_limit;
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_INVALID_VALUE => {
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = atoms.badarg;
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_CODEC => {
+            let is_oob = ctx
+                .codec_error
+                .take()
+                .is_some_and(|m| m.contains("out of bounds") || m.contains("sequence index"));
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = if is_oob { atoms.bounds } else { atoms.badarg };
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_BOUNDS => {
+            ctx.exc_class = atoms.error;
+            ctx.exc_reason_atom = atoms.bounds;
+            ctx.exc_trace.clear();
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_EXIT | FAULT_THROW | FAULT_USER_RAISE => {
+            ctx.fault = FAULT_NONE;
+            1
+        }
+        FAULT_BRIDGE => {
+            use celc_mir::atom::AtomId;
+            let mapped = match ctx.bridge_error.as_ref() {
+                Some(Error::Runtime(Fault::Arithmetic)) => Some((atoms.error, atoms.badarith)),
+                Some(Error::Runtime(Fault::WrongVariant)) => Some((atoms.error, atoms.case_clause)),
+                Some(Error::Runtime(Fault::ExplicitTrap)) => Some((atoms.error, atoms.assert_rsn)),
+                Some(Error::DepthExceeded) => Some((atoms.error, atoms.system_limit)),
+                Some(Error::InvalidValue(msg)) => {
+                    let r = if msg.contains("out of bounds") || msg.contains("sequence index") {
+                        atoms.bounds
+                    } else {
+                        atoms.badarg
+                    };
+                    Some((atoms.error, r))
+                }
+                Some(Error::Runtime(Fault::Exception { class, reason })) => {
+                    match (AtomId::try_intern(class), AtomId::try_intern(reason)) {
+                        (Ok(ca), Ok(ra)) => Some((ca.raw(), ra.raw())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((ca, ra)) = mapped {
+                ctx.bridge_error = None;
+                ctx.exc_class = ca;
+                ctx.exc_reason_atom = ra;
+                ctx.exc_trace.clear();
+                ctx.fault = FAULT_NONE;
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn push_exc_trace_text(ctx: &mut JitContext) -> u64 {
+    let tmp = std::mem::take(&mut ctx.exc_trace);
+    let h = text::push_host_str_checked(ctx, &tmp);
+    ctx.exc_trace = tmp;
+    h
+}
+
+pub(in crate::cranelift_jit) extern "C" fn cel_jit_exc_saved_trace(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    push_exc_trace_text(ctx)
+}
+
+pub(in crate::cranelift_jit) extern "C" fn cel_jit_exc_trace(ctx: *mut JitContext) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.exc_trace.is_empty() {
+        if !ctx.native_frames.is_empty() {
+            ctx.exc_trace = crate::owned_async::format_stacktrace(&ctx.native_frames);
+        } else {
+            ctx.exc_trace = "  at <jit>".to_owned();
+        }
+    }
+    push_exc_trace_text(ctx)
+}
+
+pub(in crate::cranelift_jit) extern "C" fn cel_jit_exc_restore_saved(
+    ctx: *mut JitContext,
+    cls: u64,
+    rsn: u64,
+    tr_h: u64,
+) {
+    let ctx = unsafe { &mut *ctx };
+    ctx.exc_class = cls;
+    ctx.exc_reason_atom = rsn;
+    if let Some(s) = text::resolve_str(ctx, tr_h) {
+        if s.is_empty() {
+            ctx.exc_trace.clear();
+        } else {
+            let owned = s.to_owned();
+            ctx.exc_trace = owned;
+        }
+    } else {
+        ctx.exc_trace.clear();
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2869,7 +3067,10 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::Call { name, .. } => {
-                if codecs::operation(name).is_some() || host_call::recognizes(name) {
+                if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                    || codecs::operation(name).is_some()
+                    || host_call::recognizes(name)
+                {
                     continue;
                 }
                 if name == celc_mir::nested::STACKTRACE || name == celc_mir::nested::CODE_APPLY || is_unhandled_intrinsic(name) {
@@ -2880,7 +3081,11 @@ fn check_block(func: &Function, block: &BasicBlock, callees: &mut Vec<String>) -
                 }
             }
             Op::CallUnit { name, .. } => {
-                if host_call::recognizes(name) { continue; }
+                if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                    || host_call::recognizes(name)
+                {
+                    continue;
+                }
                 if name == celc_mir::nested::STACKTRACE || name == celc_mir::nested::CODE_APPLY || is_unhandled_intrinsic(name) {
                     return None;
                 }
@@ -2927,6 +3132,7 @@ pub(crate) fn explain_ineligible(func: &Function) -> String {
                 let probe = BasicBlock {
                     operations: vec![op.clone()],
                     exit: Some(Exit::ReturnUnit),
+                    fault_target: None,
                 };
                 if check_block(func, &probe, &mut Vec::new()).is_none() {
                     let detail = match op {
@@ -3419,6 +3625,11 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
                 "cel_jit_cons_pack" => Some(heap_cells::jit_cons_pack as *const u8),
                 "cel_jit_heap_unpack" => Some(heap_cells::jit_heap_unpack as *const u8),
                 "cel_jit_deep_clone" => Some(jit_deep_clone as *const u8),
+                "cel_jit_exc_raise" => Some(cel_jit_exc_raise as *const u8),
+                "cel_jit_classify_fault" => Some(cel_jit_classify_fault as *const u8),
+                "cel_jit_exc_saved_trace" => Some(cel_jit_exc_saved_trace as *const u8),
+                "cel_jit_exc_trace" => Some(cel_jit_exc_trace as *const u8),
+                "cel_jit_exc_restore_saved" => Some(cel_jit_exc_restore_saved as *const u8),
                 _ => None,
             }
         }));
@@ -4365,6 +4576,9 @@ impl CompiledProgram {
             captured_slots: Vec::new(),
             captured_slots_ptr: std::ptr::null_mut(),
             recycled_single_bin0: None,
+            exc_class: 0,
+            exc_reason_atom: 0,
+            exc_trace: String::new(),
         };
         let mut encoded = StackSlotBuf::new();
         for (shape, val) in info.param_shapes[..state_len].iter().zip(state.iter()) {
@@ -5119,6 +5333,9 @@ impl CompiledProgram {
             captured_slots: Vec::new(),
             captured_slots_ptr: std::ptr::null_mut(),
             recycled_single_bin0: None,
+            exc_class: 0,
+            exc_reason_atom: 0,
+            exc_trace: String::new(),
         };
         ctx.sync_pdict_fast_ptr();
         struct SlimCtxMountGuard<'ctx> {
@@ -5299,6 +5516,7 @@ impl CompiledProgram {
         // Guest prologues charge it themselves during machine-code execution.
         ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
         ctx.heap_bytes -= info.frame_bytes;
+        slim_guard.extra_bytes = extra;
         ctx.scalar_next_depth = ctx.max_depth;
         ctx.scalar_peak_bytes = ctx.heap_bytes;
         if info.capture_total_slots > 0 {
@@ -5310,6 +5528,7 @@ impl CompiledProgram {
         ctx.sync_pure_heap_bytes();
         if status == 0 && ctx.fault == FAULT_NONE {
             ctx.heap_bytes += info.frame_bytes;
+            slim_guard.extra_bytes = extra + info.frame_bytes;
             // The exported Value tree can be much larger than its packed slots.
             // A scalar reply has no host-side child allocation.
             if is_slim_params {
@@ -5397,11 +5616,21 @@ impl CompiledProgram {
                 FAULT_CANCELLED => Error::Cancelled,
                 FAULT_DEADLINE => Error::DeadlineExceeded,
                 FAULT_MEMORY => Error::MemoryExceeded,
+                FAULT_BOUNDS => Error::InvalidValue("sequence index out of bounds".into()),
                 FAULT_INVALID_VALUE => Error::InvalidValue("invalid value in JIT operation".into()),
                 FAULT_OUTPUT => Error::OutputExceeded,
                 FAULT_CODEC => Error::InvalidValue(ctx.codec_error.take().unwrap_or_default()),
                 FAULT_HOST_CALL => Error::InvalidPlan(ctx.codec_error.take().unwrap_or_default()),
                 FAULT_BRIDGE => ctx.bridge_error.take().unwrap_or(Error::Runtime(Fault::ExplicitTrap)),
+                FAULT_EXIT | FAULT_THROW | FAULT_USER_RAISE => {
+                    let cls = celc_mir::atom::AtomId::from_raw(ctx.exc_class)
+                        .map_or("error", |a| a.as_str())
+                        .to_owned();
+                    let rsn = celc_mir::atom::AtomId::from_raw(ctx.exc_reason_atom)
+                        .map_or("badarg", |a| a.as_str())
+                        .to_owned();
+                    Error::Runtime(Fault::Exception { class: cls, reason: rsn })
+                }
                 _ => Error::Runtime(Fault::ExplicitTrap),
             };
             return Some(Outcome {
@@ -6607,6 +6836,9 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
             captured_slots: Vec::new(),
             captured_slots_ptr: std::ptr::null_mut(),
             recycled_single_bin0: None,
+            exc_class: 0,
+            exc_reason_atom: 0,
+            exc_trace: String::new(),
     };
     f(&mut ctx)
 }

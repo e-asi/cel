@@ -8,6 +8,18 @@ pub const MAYBE_ELSE:&str="maybe-else-end";
 pub const LAMBDA:&str="lambda";
 pub const LAMBDA_TYPED:&str="lambda-typed";
 
+pub fn starts_try_block(tokens:&[Token])->bool{
+    let [Token{kind:Kind::Ident(name),..},next,..]=tokens else{return false;};
+    if name!="try"{return false;}
+    match &next.kind{
+        Kind::Eof=>false,
+        Kind::Symbol(sym)=>matches!(*sym,"("|"["|"{"|"<<"|"#"|"-"|"?"|"??"|"&"|"|"),
+        Kind::Keyword(kw)=>!matches!(*kw,"end"|"else"|"of"|"after"|"when"|"andalso"|"orelse"|"band"|"bor"|"bxor"|"bsl"|"bsr"),
+        Kind::Ident(id)=>!matches!(id.as_str(),"andalso"|"orelse"|"in"|"end"|"else"|"of"|"after"|"catch"|"when"),
+        Kind::Integer(_)|Kind::UnsignedInteger(_)|Kind::WideInteger(_)|Kind::TypedInteger{..}|Kind::Float(_)|Kind::String(_)|Kind::Atom(_)|Kind::Char(_)=>true,
+    }
+}
+
 pub fn starts_maybe_block(tokens:&[Token])->bool{
     let [Token{kind:Kind::Ident(name),..},next,..]=tokens else{return false;};
     if name!="maybe"{return false;}
@@ -42,6 +54,7 @@ pub fn word_boundary(tokens:&[Token],index:usize,top:Option<&str>)->Option<WordB
         Kind::Keyword("begin"|"case"|"if")=>Some(WordBoundary::Open("end")),
         Kind::Keyword("else") if top==Some(MAYBE)=>Some(WordBoundary::Switch(MAYBE_ELSE)),
         Kind::Keyword("else")=>Some(WordBoundary::Open("end")),
+        _ if !qualified&&starts_try_block(&tokens[index..])=>Some(WordBoundary::Open("end")),
         _ if !qualified&&starts_maybe_block(&tokens[index..])=>Some(WordBoundary::Open(MAYBE)),
         _ if !qualified&&super::starts_receive_block(&tokens[index..])=>Some(WordBoundary::Open("end")),
         _=>None,

@@ -299,3 +299,11 @@ match(subject: Binary, pattern: Binary): Option<{u64, u64}>
 ```
 
 返回首个非空模式的字节偏移和长度。空模式或未命中均返回 None。
+
+### `binary:read_i64/4`
+
+```cer
+read_i64(bytes: Binary, offset: u64, bits: u64, little_endian: bool): i64
+```
+
+按字节偏移、位宽（8/16/32/64）和字节序读取有符号整数。

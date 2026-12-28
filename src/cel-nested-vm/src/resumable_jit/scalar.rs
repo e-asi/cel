@@ -1490,6 +1490,14 @@ impl Plan {
     }
 
     pub(super) fn prepare(f: &Function, reductions: &[u64], helpers: Option<&HashMap<String, Arc<Function>>>, vectors: Option<&celc_mir::vector_liveness::VectorPlan>) -> Option<Self> {
+        if f.blocks.iter().any(|b| {
+            b.fault_target.is_some()
+                || b.operations.iter().any(|op| {
+                    matches!(op, Op::Call { name, .. } | Op::CallUnit { name, .. } if celc_mir::nested::exc_intrinsic_signature(name).is_some())
+                })
+        }) {
+            return None;
+        }
         if f.blocks.len() > 128 || f.blocks.iter().map(|b| b.operations.len()).sum::<usize>() > 1024
         {
             if crate::jit_fuel::diag_enabled() {

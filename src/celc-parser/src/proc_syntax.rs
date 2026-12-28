@@ -111,6 +111,11 @@ pub fn is_legacy_ref_receive(tokens: &[Token]) -> bool {
                     depth += 1;
                 }
             }
+            Kind::Ident(name) if name == "try" => {
+                if !matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(Kind::Symbol("(" | ":" | "::"))) {
+                    depth += 1;
+                }
+            }
             Kind::Symbol(")" | "]" | "}" | ">>") | Kind::Keyword("end") => {
                 if depth == 0 {
                     return false;
@@ -185,6 +190,16 @@ fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
         Expr::Case { scrutinee, arms } => {
             expr_mentions_ident(scrutinee, target)
                 || arms.iter().any(|a| stmts_mention_ident(&a.body, target))
+        }
+        Expr::Try(t) => {
+            stmts_mention_ident(&t.body, target)
+                || t.of_matcher
+                    .as_ref()
+                    .is_some_and(|(s, e)| s != target && expr_mentions_ident(e, target))
+                || t.catch_matcher
+                    .as_ref()
+                    .is_some_and(|(s, _, e)| s != target && expr_mentions_ident(e, target))
+                || stmts_mention_ident(&t.after_body, target)
         }
         Expr::BinaryLiteral(items) => items.iter().any(|e| expr_mentions_ident(e, target)),
         Expr::Comprehension { .. } => crate::comprehension::children(expr)
@@ -644,7 +659,7 @@ impl Parser<'_> {
         Ok(Self::wrap_expr_block(stmts))
     }
 
-    fn mailbox_receive_pattern(
+    pub(super) fn mailbox_receive_pattern(
         &mut self,
     ) -> Result<(list_patterns::CasePattern, Option<String>), Diagnostic> {
         if matches!(

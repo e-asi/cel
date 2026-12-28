@@ -28,17 +28,19 @@ final class CelHighlightLexer extends LexerBase {
     static final IElementType IDENTIFIER = new IElementType("CEL_HL_IDENTIFIER", CelLanguage.INSTANCE);
 
     private static final Set<String> KEYWORDS = Set.of(
-            "fn", "pub", "async", "return", "if", "else", "while", "for", "in", "case", "of", "end",
+            "begin", "fn", "fn_ref", "pub", "async", "return", "if", "else", "while", "for", "in", "by",
+            "case", "of", "end", "try", "catch", "after", "select",
             "break", "continue", "defer", "maybe", "move", "where", "spawn", "send", "await", "receive",
-            "on", "andalso", "orelse", "not", "is", "when", "let", "mut");
+            "on", "andalso", "orelse", "not", "band", "bnot", "bor", "bxor", "bsl", "bsr",
+            "is", "when", "let", "mut");
     private static final Set<String> DECLARATIONS = Set.of(
             "module", "import", "export", "export_all", "struct", "enum", "actor", "trait", "impl",
-            "const", "type", "codec");
+            "const", "type", "codec", "state");
     private static final Set<String> LITERALS = Set.of("true", "false", "Ok", "Err", "Some", "None");
     private static final Set<String> TYPES = Set.of(
             "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64",
-            "usize", "isize", "bool", "char", "String", "Binary", "Vec", "Map", "Option", "Result",
-            "List", "atom", "Self", "ActorRef", "RequestRef");
+            "usize", "isize", "bool", "char", "void", "String", "Binary", "Vec", "Map", "Set", "Option", "Result",
+            "List", "atom", "Atom", "Self", "ActorRef", "RequestRef", "Pid", "Port");
 
     private CharSequence buffer = "";
     private int bufferEnd;

@@ -18,7 +18,7 @@ pub const LEXER_KEYWORDS: &[&str] = &[
 pub const CONTEXTUAL_KEYWORDS: &[&str] = &[
     "module", "import", "export", "export_all", "struct", "enum", "actor",
     "trait", "impl", "fn", "async", "on", "while", "for", "in", "break",
-    "continue", "return", "defer", "maybe", "move", "by", "where", "codec",
+    "continue", "return", "defer", "try", "catch", "after", "maybe", "move", "by", "where", "codec",
     "spawn", "send", "await", "receive", "fn_ref", "true", "false",
     "Ok", "Err", "Some", "None",
 ];
