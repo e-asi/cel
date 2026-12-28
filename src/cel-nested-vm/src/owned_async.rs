@@ -813,13 +813,13 @@ enum HelperKind{
 fn is_read_only_table_point(callee:&str)->bool{
  let Some(point)=celc_async_mir::owned::table_point(callee) else{return false;};
  match point.module{
-  "table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"scan"),
-  "ordered_set_table"=>matches!(point.operation,"get"|"len"|"whereis"|"get_counter"|"first"|"last"|"next"|"prev"|"range"|"prefix"),
-  "bag_table"|"duplicate_bag_table"=>matches!(point.operation,"contains"|"count"|"len"|"whereis"|"lookup"),
-  "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"len"|"zrank"|"zrevrank"|"zrange"|"zrevrange"|"zrange_by_score"|"whereis"),
-  "cache_table"=>matches!(point.operation,"ttl"|"len"|"whereis"),
-  "ets"=>matches!(point.operation,"lookup_element_u64"|"member_u64"|"info"|"size"|"whereis"),
-  "atomic"=>matches!(point.operation,"load_u64"|"array_load_u64"|"array_load_i64"|"array_len"),
+  "table"=>matches!(point.operation,"get"|"get_versioned"|"len"|"used_bytes"|"whereis"|"get_counter"|"scan"),
+  "ordered_set_table"=>matches!(point.operation,"get"|"get_versioned"|"len"|"used_bytes"|"whereis"|"get_counter"|"first"|"last"|"next"|"prev"|"range"|"prefix"),
+  "bag_table"|"duplicate_bag_table"=>matches!(point.operation,"contains"|"count"|"len"|"used_bytes"|"whereis"|"lookup"),
+  "zset_table"=>matches!(point.operation,"zscore"|"zcard"|"len"|"used_bytes"|"zrank"|"zrevrank"|"zrange"|"zrevrange"|"zrange_by_score"|"whereis"),
+  "cache_table"=>matches!(point.operation,"ttl"|"len"|"used_bytes"|"stats"|"whereis"),
+  "ets"=>matches!(point.operation,"len"|"used_bytes"|"lookup"|"lookup_versioned"|"lookup_versioned_typed"|"lookup_element"|"member"|"count"|"first"|"last"|"next"|"prev"|"range"|"tab2list"|"lookup_element_u64"|"member_u64"|"select_filter"|"select_filter_page"|"select_count_filter"|"info"|"size"|"whereis"),
+  "atomic"=>matches!(point.operation,"load_u64"|"load_i64"|"load_bool"|"array_load_u64"|"array_load_i64"|"array_len"),
   "persistent_term"=>matches!(point.operation,"get"|"entries"|"info"),
   "process_dict"=>matches!(point.operation,"get"|"size"),
   _=>false,

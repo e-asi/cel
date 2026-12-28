@@ -253,6 +253,7 @@ pub(super) struct JitContext<'a> {
     map_strings: map::FastIndexSet<map::MapString<'a>>,
     string_key_cache: [Option<(u64, u64)>; map::KEY_CACHE_SIZE],
     pub(in crate::cranelift_jit) text_map_ords: arena::ArenaVec<u32>,
+    pub(in crate::cranelift_jit) last_text_clone: (u32, u32),
     pub output: Vec<u8>,
     pub max_output_bytes: usize,
     codec_error: Option<String>,
@@ -326,6 +327,7 @@ const _: () = {
 impl JitContext<'_> {
     #[inline(always)]
     pub(in crate::cranelift_jit) fn clear_string_key_cache_if_dirty(&mut self) {
+        self.last_text_clone = (u32::MAX, u32::MAX);
         if self.string_key_cache_dirty {
             self.string_key_cache = [None; map::KEY_CACHE_SIZE];
             self.text_map_ords.clear();
@@ -367,6 +369,21 @@ impl JitContext<'_> {
             self.text_map_ords.resize(target, u32::MAX);
         }
         self.text_map_ords[idx] = enc;
+        if self.last_text_clone.0 as usize == idx {
+            let parent = self.last_text_clone.1 as usize;
+            self.last_text_clone = (u32::MAX, u32::MAX);
+            if parent < self.texts.len() {
+                if parent >= self.text_map_ords.len() {
+                    let target = (parent + 1).max(self.texts.len());
+                    if self.text_map_ords.try_reserve(target - self.text_map_ords.len()).is_ok() {
+                        self.text_map_ords.resize(target, u32::MAX);
+                    }
+                }
+                if let Some(pslot) = self.text_map_ords.get_mut(parent) {
+                    *pslot = enc;
+                }
+            }
+        }
         self.string_key_cache_dirty = true;
     }
 
@@ -382,6 +399,9 @@ impl JitContext<'_> {
 
     #[inline(always)]
     pub(in crate::cranelift_jit) fn invalidate_text_map_ord(&mut self, idx: usize) {
+        if self.last_text_clone.0 as usize == idx || self.last_text_clone.1 as usize == idx {
+            self.last_text_clone = (u32::MAX, u32::MAX);
+        }
         self.string_key_cache[idx % map::KEY_CACHE_SIZE] = None;
         if let Some(slot) = self.text_map_ords.get_mut(idx) {
             *slot = u32::MAX;
@@ -527,6 +547,9 @@ impl JitContext<'_> {
             if let Some(dst) = self.texts.get_mut_unique(handle as usize) {
                 let new_len = self.text_fast_len as usize;
                 if dst.len() != new_len {
+                    if self.last_text_clone.0 as u64 == handle || self.last_text_clone.1 as u64 == handle {
+                        self.last_text_clone = (u32::MAX, u32::MAX);
+                    }
                     let mask = self.string_key_cache.len() - 1; self.string_key_cache[(handle as usize) & mask] = None;
                     if let Some(slot) = self.text_map_ords.get_mut(handle as usize) {
                         *slot = u32::MAX;
@@ -4521,6 +4544,7 @@ impl CompiledProgram {
             map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             text_map_ords: arena::ArenaVec::new_in(arena::Arena),
+            last_text_clone: (u32::MAX, u32::MAX),
             output: Vec::new(),
             max_output_bytes: options.max_output_bytes,
             heap_bytes: extra + info.frame_bytes,
@@ -4911,6 +4935,7 @@ impl CompiledProgram {
                 }
                 ctx.string_key_cache = [None; map::KEY_CACHE_SIZE];
                 ctx.text_map_ords.clear();
+                ctx.last_text_clone = (u32::MAX, u32::MAX);
             }
             if ctx.vecs.len() > 1 {
                 ctx.vecs.truncate(1);
@@ -5279,6 +5304,7 @@ impl CompiledProgram {
             map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             text_map_ords: arena::ArenaVec::new_in(arena::Arena),
+            last_text_clone: (u32::MAX, u32::MAX),
             output: Vec::new(),
             max_output_bytes: options.max_output_bytes,
             heap_bytes: extra + info.frame_bytes,
@@ -6783,6 +6809,7 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
         map_strings: map::FastIndexSet::default(),
         string_key_cache: [None; map::KEY_CACHE_SIZE],
             text_map_ords: arena::ArenaVec::new_in(arena::Arena),
+            last_text_clone: (u32::MAX, u32::MAX),
         output: Vec::new(),
         max_output_bytes: 16 * 1024 * 1024,
         heap_bytes: 0,

@@ -1274,6 +1274,7 @@ pub(super) extern "C" fn jit_loop_arena_rewind8(ctx: *mut JitContext, mark_ptr: 
 
     // 7. map_strings + string_key_cache + text_map_ords invalidation
     if saved_mstr < ctx.map_strings.len() {
+        ctx.last_text_clone = (u32::MAX, u32::MAX);
         ctx.map_strings.truncate(saved_mstr);
         for slot in &mut ctx.string_key_cache {
             if let Some((_, interned)) = *slot {

@@ -435,9 +435,7 @@ impl ClientInFlight {
                             }
                             if cur_len == 0 {
                                 let hint = content_length
-                                    .unwrap_or_else(|| {
-                                        (chunk_len * 16).clamp(64 * 1024, 1024 * 1024)
-                                    })
+                                    .unwrap_or(1024 * 1024)
                                     .min(self.limit)
                                     .min(4 * 1024 * 1024);
                                 if hint > 65536 && hint <= 4 * 1024 * 1024 {
@@ -637,9 +635,7 @@ impl ServerReadPhase {
                                 }
                                 if cur_len == 0 {
                                     let hint = content_length
-                                        .unwrap_or_else(|| {
-                                            (chunk_len * 16).clamp(64 * 1024, 1024 * 1024)
-                                        })
+                                        .unwrap_or(1024 * 1024)
                                         .min(limit)
                                         .min(4 * 1024 * 1024);
                                     if hint > 65536 && hint <= 4 * 1024 * 1024 {
@@ -1051,7 +1047,7 @@ async fn receive_body(
         }
         if cur_len == 0 {
             let hint = content_length
-                .unwrap_or_else(|| (chunk_len * 16).clamp(64 * 1024, 1024 * 1024))
+                .unwrap_or(1024 * 1024)
                 .min(limit)
                 .min(4 * 1024 * 1024);
             if hint > 65536 && hint <= 4 * 1024 * 1024 {

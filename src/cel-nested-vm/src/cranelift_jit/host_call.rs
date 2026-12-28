@@ -3062,17 +3062,30 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
         FastTableOp::BagLookup { duplicate } => {
             let (owner, reg) = ctx.table_registry?;
             let id = ctx.arg_slots[0];
-            let slot_opt = {
-                let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
-                if !hit {
-                    ctx.cached_table = reg.clone_table_slot(id);
-                }
-                ctx.cached_table.clone()
-            };
+            let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
+            if !hit {
+                ctx.cached_table = reg.clone_table_slot(id);
+            }
+            let slot_opt = ctx.cached_table.take();
             if let Some(slot) = slot_opt {
-                let key_buf = {
-                    let k = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize)?;
-                    cel_table::SmallBytes::from_slice(k)
+                let mut stack_key = [0u8; 256];
+                let mut heap_key = None;
+                let key_len = {
+                    let Some(k) = super::binary::binary_slice_headers(&ctx.binary_headers, ctx.arg_slots[1] as usize) else {
+                        ctx.cached_table = Some(slot);
+                        return None;
+                    };
+                    let kl = k.len();
+                    if kl <= 256 {
+                        stack_key[..kl].copy_from_slice(k);
+                    } else {
+                        heap_key = Some(cel_table::SmallBytes::from_slice(k));
+                    }
+                    kl
+                };
+                let key_slice = match &heap_key {
+                    Some(sb) => sb.as_slice(),
+                    None => &stack_key[..key_len],
                 };
                 let mut data = super::arena::ArenaVec::new_in(super::arena::Arena);
                 let mut mem_fault = false;
@@ -3080,15 +3093,19 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                     &slot,
                     owner,
                     duplicate,
-                    key_buf.as_slice(),
+                    key_slice,
                     |vs| -> Result<(), u8> {
                         if data.is_empty() {
-                            if !super::map::check_mem(ctx, 32 * 8) {
+                            if !super::map::check_mem(ctx, 4 * 8) {
                                 mem_fault = true;
                                 return Err(FAULT_MEMORY as u8);
                             }
-                            data.reserve(32);
-                            super::binary::reserve_additional(ctx, 32);
+                            data.reserve(4);
+                        } else if data.len() == data.capacity() {
+                            if !super::map::check_mem(ctx, data.capacity() * 8) {
+                                mem_fault = true;
+                                return Err(FAULT_MEMORY as u8);
+                            }
                         }
                         let need = size_of::<super::vec::VecHeader<u8>>()
                             + (if vs.len() > 23 { vs.len() } else { 0 });
@@ -3107,6 +3124,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                         Ok(())
                     },
                 );
+                ctx.cached_table = Some(slot);
                 if mem_fault {
                     return Some(FAULT_MEMORY as u8);
                 }
@@ -4366,16 +4384,20 @@ fn fast_direct_udp_recv(ctx: &mut JitContext<'_>) -> u8 {
     }
 }
 
-fn finish_result_vec_binaries(
+fn finish_result_binaries_iter<I>(
     ctx: &mut JitContext<'_>,
-    res: Result<Vec<celc_mir::sum_layout::SharedBytes>, String>,
-) -> u8 {
+    res: Result<I, String>,
+) -> u8
+where
+    I: ExactSizeIterator<Item = celc_mir::sum_layout::SharedBytes>,
+{
     match res {
         Ok(items) => {
             let count = items.len();
             let Some(mut data) = super::vec::try_alloc_words(ctx, count) else {
                 return FAULT_MEMORY as u8;
             };
+            super::binary::reserve_additional(ctx, count);
             for bytes in items {
                 let cap = bytes.capacity();
                 if !super::map::check_mem(ctx, cap) {
@@ -4414,6 +4436,42 @@ fn finish_result_vec_binaries(
     }
 }
 
+#[inline]
+fn finish_result_vec_binaries(
+    ctx: &mut JitContext<'_>,
+    res: Result<Vec<celc_mir::sum_layout::SharedBytes>, String>,
+) -> u8 {
+    finish_result_binaries_iter(ctx, res.map(Vec::into_iter))
+}
+
+fn finish_value_vector_binaries(
+    ctx: &mut JitContext<'_>,
+    mut elements: celc_mir::sum_layout::SharedVec,
+) -> Option<u8> {
+    if !elements.iter().all(|e| matches!(e, super::Value::Bytes(_))) {
+        return None;
+    }
+    Some(if elements.is_empty() {
+        finish_result_binaries_iter(ctx, Ok(std::iter::empty()))
+    } else if elements.is_unique() {
+        finish_result_binaries_iter(
+            ctx,
+            Ok(elements.make_mut().drain(..).map(|e| match e {
+                super::Value::Bytes(b) => b,
+                _ => unreachable!(),
+            })),
+        )
+    } else {
+        finish_result_binaries_iter(
+            ctx,
+            Ok(elements.as_slice().iter().map(|e| match e {
+                super::Value::Bytes(b) => b.clone(),
+                _ => unreachable!(),
+            })),
+        )
+    })
+}
+
 fn finish_ws_recv_reply(
     ctx: &mut JitContext<'_>,
     reply: super::fiber::FiberIoReply,
@@ -4422,14 +4480,7 @@ fn finish_ws_recv_reply(
         super::fiber::FiberIoReply::DirectVecBytes(res) => finish_result_vec_binaries(ctx, res),
         super::fiber::FiberIoReply::HostPayload(super::Value::Ok(inner)) => match crate::unbox_value(inner) {
             super::Value::Vector { elements, .. } => {
-                let mut out = Vec::with_capacity(elements.len());
-                for elem in elements.iter() {
-                    let super::Value::Bytes(b) = elem else {
-                        return FAULT_INVALID_VALUE as u8;
-                    };
-                    out.push(b.clone());
-                }
-                finish_result_vec_binaries(ctx, Ok(out))
+                finish_value_vector_binaries(ctx, elements).unwrap_or(FAULT_INVALID_VALUE as u8)
             }
             _ => FAULT_INVALID_VALUE as u8,
         },
@@ -4512,12 +4563,13 @@ fn fast_direct_ws_recv(ctx: &mut JitContext<'_>) -> u8 {
     let deadline = ctx.has_deadline.then_some(ctx.deadline);
     match host.ws_recv_or_arm_inline(handle, ticket, deadline) {
         Ok(crate::owned_async::WsRecvInlineOutcome::Immediate { opcode, body }) => {
-            finish_result_vec_binaries(
+            finish_result_binaries_iter(
                 ctx,
-                Ok(vec![
-                    celc_mir::sum_layout::SharedBytes::from_slice_pooled(&[opcode]),
+                Ok([
+                    celc_mir::sum_layout::SharedBytes::from([opcode].as_slice()),
                     body,
-                ]),
+                ]
+                .into_iter()),
             )
         }
         Ok(crate::owned_async::WsRecvInlineOutcome::Err(msg)) => {
@@ -4983,7 +5035,110 @@ fn fast_direct_proc_value_fallback(
     }
 }
 
+#[inline]
+fn decode_protocol_binary_vec(
+    ctx: &mut JitContext<'_>,
+    v_idx: usize,
+) -> Option<celc_mir::sum_layout::Value> {
+    super::vec::sync_vec_len(ctx, v_idx);
+    if ctx.fault != super::FAULT_NONE {
+        return None;
+    }
+    let vlen = ctx.vecs.get(v_idx)?.len();
+    let elem_slots = ctx.vecs.get(v_idx)?.elem_slots;
+    if elem_slots != 1 {
+        return None;
+    }
+    let mut handles_stack = [0u64; 32];
+    let mut handles_heap = Vec::new();
+    {
+        let slice = ctx.vecs.get(v_idx)?.data.as_slice().get(..vlen)?;
+        if vlen <= 32 {
+            handles_stack[..vlen].copy_from_slice(slice);
+        } else {
+            handles_heap.extend_from_slice(slice);
+        }
+    }
+    let handles = if vlen <= 32 {
+        &handles_stack[..vlen]
+    } else {
+        handles_heap.as_slice()
+    };
+    let mut out = Vec::with_capacity(vlen);
+    for &bh in handles {
+        let b_idx = bh as usize;
+        if b_idx >= ctx.binaries.len() {
+            return None;
+        }
+        out.push(celc_mir::sum_layout::Value::Bytes(
+            super::binary::export_shared_bytes(ctx, b_idx),
+        ));
+    }
+    Some(celc_mir::sum_layout::Value::Vector {
+        capacity: vlen,
+        elements: out.into(),
+    })
+}
+
+#[inline]
+fn decode_protocol_text(ctx: &mut JitContext<'_>, th: u64) -> Option<celc_mir::sum_layout::Value> {
+    if ctx.text_fast_handle == th {
+        ctx.sync_text_fast();
+    }
+    let s = super::text::resolve_str(ctx, th)?;
+    Some(celc_mir::sum_layout::Value::Text(s.to_owned()))
+}
+
+#[inline]
+fn finish_protocol_value_reply(
+    ctx: &mut JitContext<'_>,
+    shape: &ValueShape,
+    val: super::Value,
+) -> u8 {
+    match val {
+        super::Value::Ok(inner) => match crate::unbox_value(inner) {
+            super::Value::U64(v) => {
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = v;
+                0
+            }
+            super::Value::Bool(b) => {
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = u64::from(b);
+                0
+            }
+            super::Value::Vector { elements, capacity } => {
+                if elements.iter().all(|e| matches!(e, super::Value::Bytes(_))) {
+                    finish_value_vector_binaries(ctx, elements).unwrap()
+                } else {
+                    finish_generic_value_reply(
+                        ctx,
+                        shape,
+                        super::Value::Ok(Box::new(super::Value::Vector { elements, capacity })),
+                    )
+                }
+            }
+            other => finish_generic_value_reply(ctx, shape, super::Value::Ok(Box::new(other))),
+        },
+        super::Value::Err(inner) => match crate::unbox_value(inner) {
+            super::Value::Text(msg) => {
+                if !super::map::check_mem(ctx, msg.capacity()) {
+                    return FAULT_MEMORY as u8;
+                }
+                ctx.ret_slots[0] = 1;
+                ctx.ret_slots[1] = ctx.texts.len() as u64;
+                ctx.texts.push(msg);
+                0
+            }
+            other => finish_generic_value_reply(ctx, shape, super::Value::Err(Box::new(other))),
+        },
+        other => finish_generic_value_reply(ctx, shape, other),
+    }
+}
+
 fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static str) -> u8 {
+    use celc_async_mir::builtins;
+    use celc_mir::sum_layout::Value;
     if ctx.table_point_host.is_none() {
         ctx.codec_error = Some("direct protocol host not attached".into());
         return FAULT_HOST_CALL as u8;
@@ -4992,37 +5147,114 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
         return FAULT_INVALID_VALUE as u8;
     };
     ctx.slice_fuel -= 1;
-    ctx.sync_text_fast();
-    super::vec::sync_all_vec_lens(ctx);
-    super::binary::sync_all_binary_lens(ctx);
-    const EMPTY_ARG: celc_mir::sum_layout::Value = celc_mir::sum_layout::Value::Bool(false);
+    const EMPTY_ARG: Value = Value::Bool(false);
     let mut stack_args = [EMPTY_ARG; 6];
     let mut heap_args = Vec::new();
     let argc = call.arguments.len();
-    if argc <= stack_args.len() {
-        for (i, (shape, range)) in call.arguments.iter().enumerate() {
-            let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
-                super::binary::refresh_shared_write_caps(ctx);
+    let fast_decoded = match callee {
+        builtins::HTTP2_ACCEPT_REQUEST
+        | builtins::HTTP3_ACCEPT_REQUEST
+        | builtins::HTTP2_READ_REQUEST
+        | builtins::HTTP3_READ_REQUEST
+            if argc == 1 =>
+        {
+            stack_args[0] = Value::U64(ctx.arg_slots[0]);
+            true
+        }
+        builtins::HTTP2_ACCEPT_REQUEST_TIMEOUT
+        | builtins::HTTP3_ACCEPT_REQUEST_TIMEOUT
+        | builtins::HTTP2_READ_REQUEST_TIMEOUT
+        | builtins::HTTP3_READ_REQUEST_TIMEOUT
+            if argc == 2 =>
+        {
+            stack_args[0] = Value::U64(ctx.arg_slots[0]);
+            stack_args[1] = Value::U64(ctx.arg_slots[1]);
+            true
+        }
+        builtins::HTTP2_RESPOND
+        | builtins::HTTP3_RESPOND
+        | builtins::HTTP2_RESPOND_TIMEOUT
+        | builtins::HTTP3_RESPOND_TIMEOUT
+            if argc == 4 || argc == 5 =>
+        {
+            let Some(hdrs) = decode_protocol_binary_vec(ctx, ctx.arg_slots[2] as usize) else {
+                return if ctx.fault != super::FAULT_NONE { ctx.fault as u8 } else { FAULT_INVALID_VALUE as u8 };
+            };
+            let b_idx = ctx.arg_slots[3] as usize;
+            if b_idx >= ctx.binaries.len() {
+                return FAULT_INVALID_VALUE as u8;
+            }
+            let body = Value::Bytes(super::binary::export_shared_bytes(ctx, b_idx));
+            stack_args[0] = Value::U64(ctx.arg_slots[0]);
+            stack_args[1] = Value::U64(ctx.arg_slots[1]);
+            stack_args[2] = hdrs;
+            stack_args[3] = body;
+            if argc == 5 {
+                stack_args[4] = Value::U64(ctx.arg_slots[4]);
+            }
+            true
+        }
+        builtins::HTTP2_REQUEST
+        | builtins::HTTP3_REQUEST
+        | builtins::HTTP2_REQUEST_TIMEOUT
+        | builtins::HTTP3_REQUEST_TIMEOUT
+            if argc == 5 || argc == 6 =>
+        {
+            let Some(method) = decode_protocol_text(ctx, ctx.arg_slots[1]) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            stack_args[i] = value;
-        }
-    } else {
-        heap_args.reserve(argc);
-        for (shape, range) in &call.arguments {
-            let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
-                super::binary::refresh_shared_write_caps(ctx);
+            let Some(uri) = decode_protocol_text(ctx, ctx.arg_slots[2]) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            heap_args.push(value);
+            let Some(hdrs) = decode_protocol_binary_vec(ctx, ctx.arg_slots[3] as usize) else {
+                return if ctx.fault != super::FAULT_NONE { ctx.fault as u8 } else { FAULT_INVALID_VALUE as u8 };
+            };
+            let b_idx = ctx.arg_slots[4] as usize;
+            if b_idx >= ctx.binaries.len() {
+                return FAULT_INVALID_VALUE as u8;
+            }
+            let body = Value::Bytes(super::binary::export_shared_bytes(ctx, b_idx));
+            stack_args[0] = Value::U64(ctx.arg_slots[0]);
+            stack_args[1] = method;
+            stack_args[2] = uri;
+            stack_args[3] = hdrs;
+            stack_args[4] = body;
+            if argc == 6 {
+                stack_args[5] = Value::U64(ctx.arg_slots[5]);
+            }
+            true
         }
+        _ => false,
+    };
+    if !fast_decoded {
+        ctx.sync_text_fast();
+        super::vec::sync_all_vec_lens(ctx);
+        super::binary::sync_all_binary_lens(ctx);
+        if argc <= stack_args.len() {
+            for (i, (shape, range)) in call.arguments.iter().enumerate() {
+                let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                    super::binary::refresh_shared_write_caps(ctx);
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                stack_args[i] = value;
+            }
+        } else {
+            heap_args.reserve(argc);
+            for (shape, range) in &call.arguments {
+                let Some((value, _)) = decode_entry_value(ctx, shape, &ctx.arg_slots[range.clone()]) else {
+                    super::binary::refresh_shared_write_caps(ctx);
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                heap_args.push(value);
+            }
+        }
+        super::binary::refresh_shared_write_caps(ctx);
     }
-    super::binary::refresh_shared_write_caps(ctx);
     let Some(host) = ctx.table_point_host else {
         ctx.codec_error = Some("direct protocol host not attached".into());
         return FAULT_HOST_CALL as u8;
     };
-    let args_slice: &[celc_mir::sum_layout::Value] = if argc <= stack_args.len() {
+    let args_slice: &[Value] = if argc <= stack_args.len() {
         &stack_args[..argc]
     } else {
         heap_args.as_slice()
@@ -5034,7 +5266,7 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
     let deadline = ctx.has_deadline.then_some(ctx.deadline);
     match host.protocol_inline_or_park(callee, args_slice, Some(result_shape_ref), ticket, deadline) {
         Ok(crate::owned_async::ProtocolDirectOutcome::Ready(val)) => {
-            finish_generic_value_reply(ctx, result_shape_ref, val)
+            finish_protocol_value_reply(ctx, result_shape_ref, val)
         }
         Ok(crate::owned_async::ProtocolDirectOutcome::Parked) => {
             match super::fiber::suspend_for_io(
@@ -5042,7 +5274,7 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
                 super::fiber::FiberYieldKind::AwaitDirectTcp { ticket, is_read: true },
             ) {
                 Ok(super::fiber::FiberIoReply::HostPayload(val)) => {
-                    finish_generic_value_reply(ctx, result_shape_ref, val)
+                    finish_protocol_value_reply(ctx, result_shape_ref, val)
                 }
                 Ok(_) => FAULT_INVALID_VALUE as u8,
                 Err(code) => code,
@@ -5065,7 +5297,7 @@ fn fast_direct_protocol(ctx: &mut JitContext<'_>, call: &Call, callee: &'static 
                 },
             ) {
                 Ok(super::fiber::FiberIoReply::HostPayload(val)) => {
-                    finish_generic_value_reply(ctx, result_shape_ref, val)
+                    finish_protocol_value_reply(ctx, result_shape_ref, val)
                 }
                 Ok(_) => FAULT_INVALID_VALUE as u8,
                 Err(code) => code,
@@ -7237,22 +7469,18 @@ fn fast_term_words_to_scalar(
 }
 
 fn fast_term_words_to_var(
-    ctx: &mut JitContext,
+    ctx: &JitContext,
     kind: cel_table::ets::VarKind,
     words: [u64; 3],
 ) -> Option<Option<cel_table::SmallBytes>> {
     use cel_table::ets::VarKind;
     match (kind, words[0]) {
         (VarKind::String, 6) => {
-            if ctx.text_fast_handle == words[1] {
-                ctx.sync_text_fast();
-            }
             let s = super::text::resolve_str(ctx, words[1])?;
             Some(Some(cel_table::SmallBytes::from_slice(s.as_bytes())))
         }
         (VarKind::Binary | VarKind::Encoded, 7) => {
-            super::binary::sync_binary_len(ctx, words[1] as usize);
-            let b = super::binary::binary_slice(ctx, words[1] as usize)?;
+            let b = super::binary::binary_slice_headers(&ctx.binary_headers, words[1] as usize)?;
             Some(Some(cel_table::SmallBytes::from_slice(b)))
         }
         (VarKind::Term, _) => None,
@@ -7261,7 +7489,7 @@ fn fast_term_words_to_var(
 }
 
 fn fast_decode_ets_row_from_term(
-    ctx: &mut JitContext,
+    ctx: &JitContext,
     schema: &cel_table::ets::RowSchema,
     row_words: [u64; 3],
 ) -> Option<Result<cel_table::ets::RowPayload, String>> {
@@ -7293,28 +7521,21 @@ fn fast_decode_ets_row_from_term(
             schema.cols.len()
         )));
     }
-    let mut child_handles = [0u64; 16];
-    let mut child_vec = Vec::new();
-    {
-        let slice = ctx.vecs.get(v_idx)?.data.as_slice().get(..vlen)?;
-        if vlen <= 16 {
-            child_handles[..vlen].copy_from_slice(slice);
-        } else {
-            child_vec.extend_from_slice(slice);
-        }
-    }
-    let handles = if vlen <= 16 {
-        &child_handles[..vlen]
-    } else {
-        child_vec.as_slice()
-    };
+    let handles = ctx.vecs.get(v_idx)?.data.as_slice().get(..vlen)?;
     let mut fixed = [0u64; 8];
     let mut fixed_vec = if schema.fixed_count > 8 {
         vec![0u64; schema.fixed_count]
     } else {
         Vec::new()
     };
-    let mut vars = Vec::with_capacity(schema.var_count);
+    const EMPTY_SB: cel_table::SmallBytes = cel_table::SmallBytes::new();
+    let mut vars_stack = [EMPTY_SB; 8];
+    let mut vars_vec = if schema.var_count > 8 {
+        Vec::with_capacity(schema.var_count)
+    } else {
+        Vec::new()
+    };
+    let mut var_pos = 0usize;
     for (col_idx, (desc, &ch)) in schema.cols.iter().zip(handles.iter()).enumerate() {
         let (_, cw) = super::term_arena::read_term_node(ctx, ch)?;
         match desc.slot {
@@ -7332,7 +7553,12 @@ fn fast_decode_ets_row_from_term(
                 let Some(sb_opt) = fast_term_words_to_var(ctx, kind, cw)? else {
                     return Some(Err(format!("ets column {col_idx} var type mismatch")));
                 };
-                vars.push(sb_opt);
+                if schema.var_count <= 8 {
+                    vars_stack[var_pos] = sb_opt;
+                    var_pos += 1;
+                } else {
+                    vars_vec.push(sb_opt);
+                }
             }
         }
     }
@@ -7341,11 +7567,16 @@ fn fast_decode_ets_row_from_term(
     } else {
         fixed_vec.as_slice()
     };
-    Some(RowPayload::build(schema, fixed_slice, &vars).map_err(crate::concurrent::ets_bridge::err_msg))
+    let vars_slice = if schema.var_count <= 8 {
+        &vars_stack[..var_pos]
+    } else {
+        vars_vec.as_slice()
+    };
+    Some(RowPayload::build(schema, fixed_slice, vars_slice).map_err(crate::concurrent::ets_bridge::err_msg))
 }
 
 fn fast_with_ets_key_from_term<R>(
-    ctx: &mut JitContext,
+    ctx: &JitContext,
     schema: &cel_table::ets::RowSchema,
     key_words: [u64; 3],
     f: impl FnOnce(cel_table::ets::KeyRef<'_>) -> Result<R, String>,
@@ -7357,18 +7588,12 @@ fn fast_with_ets_key_from_term<R>(
         (KeyKind::SingleI64 { .. }, 2) => Some(f(KeyRef::I64(key_words[1] as i64))),
         (KeyKind::SingleF64 { .. }, 4) => Some(f(KeyRef::F64(f64::from_bits(key_words[1])))),
         (KeyKind::SingleBytes { .. }, 7) => {
-            super::binary::sync_binary_len(ctx, key_words[1] as usize);
-            let b = super::binary::binary_slice(ctx, key_words[1] as usize)?;
-            let sb = cel_table::SmallBytes::from_slice(b);
-            Some(f(KeyRef::Bytes(sb.as_slice())))
+            let b = super::binary::binary_slice_headers(&ctx.binary_headers, key_words[1] as usize)?;
+            Some(f(KeyRef::Bytes(b)))
         }
         (KeyKind::SingleBytes { .. }, 6) => {
-            if ctx.text_fast_handle == key_words[1] {
-                ctx.sync_text_fast();
-            }
             let s = super::text::resolve_str(ctx, key_words[1])?;
-            let sb = cel_table::SmallBytes::from_slice(s.as_bytes());
-            Some(f(KeyRef::Bytes(sb.as_slice())))
+            Some(f(KeyRef::Bytes(s.as_bytes())))
         }
         (KeyKind::Tuple(_) | KeyKind::SingleTerm { .. }, _) => None,
         _ => Some(Err("ets key type mismatch".into())),
@@ -7392,39 +7617,46 @@ fn try_fast_ets_insert_or_del_obj(
         return None;
     }
     let row_words = [ctx.arg_slots[r.start], ctx.arg_slots[r.start + 1], ctx.arg_slots[r.start + 2]];
-    let (owner, reg) = ctx.table_registry?;
-    let id = ctx.arg_slots[0];
-    let slot_opt = {
-        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
-        if !hit {
-            ctx.cached_table = reg.clone_table_slot(id);
-        }
-        ctx.cached_table.clone()
-    };
-    let Some(slot) = slot_opt else {
-        return Some(finish_result_bool(
-            ctx,
-            Err("closed, foreign or incorrect shared resource handle".into()),
-        ));
-    };
-    let crate::concurrent::Resource::Table(entry) = slot.value() else {
-        return None;
-    };
-    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
-    if !entry.check_access_fast(owner, creator, true) {
+    if !matches!(row_words[0], 8 | 9) {
         return None;
     }
-    let schema = entry.ets_schema()?.clone();
-    let row_res = fast_decode_ets_row_from_term(ctx, &schema, row_words)?;
-    let res = match row_res {
-        Ok(row) => {
-            if delete_obj {
-                Ok(entry.ets_delete_obj(&row)?)
-            } else {
-                Ok(entry.ets_insert_row(row, if_absent)?)
+    // Sync any JIT-inline Vec push (`vec_headers.len` -> `vecs.data.len`) before decoding tuple columns.
+    super::vec::sync_vec_len(ctx, row_words[1] as usize);
+    if ctx.fault != super::FAULT_NONE {
+        return None;
+    }
+    if ctx.text_fast_handle != u64::MAX {
+        ctx.sync_text_fast();
+    }
+    let (owner, reg) = ctx.table_registry?;
+    let id = ctx.arg_slots[0];
+    if !ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table = reg.clone_table_slot(id);
+    }
+    let res: Result<bool, String> = {
+        if let Some(slot) = ctx.cached_table.as_ref() {
+            let crate::concurrent::Resource::Table(entry) = slot.value() else {
+                return None;
+            };
+            let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+            if !entry.check_access_fast(owner, creator, true) {
+                return None;
             }
+            let schema = entry.ets_schema()?;
+            let row_res = fast_decode_ets_row_from_term(ctx, schema, row_words)?;
+            match row_res {
+                Ok(row) => {
+                    if delete_obj {
+                        Ok(entry.ets_delete_obj(&row)?)
+                    } else {
+                        Ok(entry.ets_insert_row(row, if_absent)?)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
         }
-        Err(e) => Err(e),
     };
     Some(finish_result_bool(ctx, res))
 }
@@ -7438,36 +7670,35 @@ fn try_fast_ets_key_bool(ctx: &mut JitContext, call: &Call, is_delete: bool) -> 
         return None;
     }
     let key_words = [ctx.arg_slots[r.start], ctx.arg_slots[r.start + 1], ctx.arg_slots[r.start + 2]];
+    if key_words[0] == 6 && ctx.text_fast_handle == key_words[1] {
+        ctx.sync_text_fast();
+    }
     let (owner, reg) = ctx.table_registry?;
     let id = ctx.arg_slots[0];
-    let slot_opt = {
-        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
-        if !hit {
-            ctx.cached_table = reg.clone_table_slot(id);
-        }
-        ctx.cached_table.clone()
-    };
-    let Some(slot) = slot_opt else {
-        return Some(finish_result_bool(
-            ctx,
-            Err("closed, foreign or incorrect shared resource handle".into()),
-        ));
-    };
-    let crate::concurrent::Resource::Table(entry) = slot.value() else {
-        return None;
-    };
-    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
-    if !entry.check_access_fast(owner, creator, is_delete) {
-        return None;
+    if !ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table = reg.clone_table_slot(id);
     }
-    let schema = entry.ets_schema()?.clone();
-    let res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
-        if is_delete {
-            entry.ets_delete_key(k).ok_or_else(|| "unsupported ets table kind".to_string())?
+    let res: Result<bool, String> = {
+        if let Some(slot) = ctx.cached_table.as_ref() {
+            let crate::concurrent::Resource::Table(entry) = slot.value() else {
+                return None;
+            };
+            let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+            if !entry.check_access_fast(owner, creator, is_delete) {
+                return None;
+            }
+            let schema = entry.ets_schema()?;
+            fast_with_ets_key_from_term(ctx, schema, key_words, |k| {
+                if is_delete {
+                    entry.ets_delete_key(k).ok_or_else(|| "unsupported ets table kind".to_string())?
+                } else {
+                    entry.ets_member_key(k).ok_or_else(|| "unsupported ets table kind".to_string())?
+                }
+            })?
         } else {
-            entry.ets_member_key(k).ok_or_else(|| "unsupported ets table kind".to_string())?
+            Err("closed, foreign or incorrect shared resource handle".into())
         }
-    })?;
+    };
     Some(finish_result_bool(ctx, res))
 }
 
@@ -7488,56 +7719,50 @@ fn try_fast_ets_update_element(ctx: &mut JitContext, call: &Call) -> Option<u8> 
     let key_words = [ctx.arg_slots[kr.start], ctx.arg_slots[kr.start + 1], ctx.arg_slots[kr.start + 2]];
     let col = ctx.arg_slots[cr.start] as usize;
     let val_words = [ctx.arg_slots[vr.start], ctx.arg_slots[vr.start + 1], ctx.arg_slots[vr.start + 2]];
+    if (key_words[0] == 6 && ctx.text_fast_handle == key_words[1])
+        || (val_words[0] == 6 && ctx.text_fast_handle == val_words[1])
+    {
+        ctx.sync_text_fast();
+    }
     let (owner, reg) = ctx.table_registry?;
     let id = ctx.arg_slots[0];
-    let slot_opt = {
-        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
-        if !hit {
-            ctx.cached_table = reg.clone_table_slot(id);
-        }
-        ctx.cached_table.clone()
-    };
-    let Some(slot) = slot_opt else {
-        return Some(finish_result_bool(
-            ctx,
-            Err("closed, foreign or incorrect shared resource handle".into()),
-        ));
-    };
-    let crate::concurrent::Resource::Table(entry) = slot.value() else {
-        return None;
-    };
-    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
-    if !entry.check_access_fast(owner, creator, true) {
-        return None;
+    if !ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table = reg.clone_table_slot(id);
     }
-    let schema = entry.ets_schema()?.clone();
-    let desc = schema.cols.get(col)?;
-    let cell = match desc.slot {
-        ColSlot::Fixed { kind, .. } => {
-            let Some(w) = fast_term_words_to_scalar(kind, val_words) else {
-                return Some(finish_result_bool(
-                    ctx,
-                    Err(format!("ets column {col} scalar type mismatch")),
-                ));
+    let res: Result<bool, String> = {
+        if let Some(slot) = ctx.cached_table.as_ref() {
+            let crate::concurrent::Resource::Table(entry) = slot.value() else {
+                return None;
             };
-            CellValue::Scalar(w)
-        }
-        ColSlot::Var { kind, .. } => {
-            let Some(sb_opt) = fast_term_words_to_var(ctx, kind, val_words)? else {
-                return Some(finish_result_bool(
-                    ctx,
-                    Err(format!("ets column {col} var type mismatch")),
-                ));
+            let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+            if !entry.check_access_fast(owner, creator, true) {
+                return None;
+            }
+            if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
+                return None;
+            }
+            let schema = entry.ets_schema()?;
+            let desc = schema.cols.get(col)?;
+            let cell_res: Result<CellValue, String> = match desc.slot {
+                ColSlot::Fixed { kind, .. } => match fast_term_words_to_scalar(kind, val_words) {
+                    Some(w) => Ok(CellValue::Scalar(w)),
+                    None => Err(format!("ets column {col} scalar type mismatch")),
+                },
+                ColSlot::Var { kind, .. } => match fast_term_words_to_var(ctx, kind, val_words)? {
+                    Some(sb_opt) => Ok(CellValue::Bytes(sb_opt)),
+                    None => Err(format!("ets column {col} var type mismatch")),
+                },
             };
-            CellValue::Bytes(sb_opt)
+            match cell_res {
+                Ok(cell) => fast_with_ets_key_from_term(ctx, schema, key_words, |k| {
+                    entry.ets_update_set_element(k, col, cell).unwrap()
+                })?,
+                Err(e) => Err(e),
+            }
+        } else {
+            Err("closed, foreign or incorrect shared resource handle".into())
         }
     };
-    if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
-        return None;
-    }
-    let res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
-        entry.ets_update_set_element(k, col, cell).unwrap()
-    })?;
     Some(finish_result_bool(ctx, res))
 }
 
@@ -7641,50 +7866,49 @@ fn try_fast_ets_lookup_element(
     }
     let key_words = [ctx.arg_slots[kr.start], ctx.arg_slots[kr.start + 1], ctx.arg_slots[kr.start + 2]];
     let col = ctx.arg_slots[cr.start] as usize;
+    if key_words[0] == 6 && ctx.text_fast_handle == key_words[1] {
+        ctx.sync_text_fast();
+    }
     let (owner, reg) = ctx.table_registry?;
     let id = ctx.arg_slots[0];
-    let slot_opt = {
-        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
-        if !hit {
-            ctx.cached_table = reg.clone_table_slot(id);
+    if !ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table = reg.clone_table_slot(id);
+    }
+    let (col_slot_opt, cell_res): (Option<ColSlot>, Result<Option<CellValue>, String>) = {
+        if let Some(slot) = ctx.cached_table.as_ref() {
+            let crate::concurrent::Resource::Table(entry) = slot.value() else {
+                return None;
+            };
+            let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+            if !entry.check_access_fast(owner, creator, false) {
+                return None;
+            }
+            if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
+                return None;
+            }
+            let schema = entry.ets_schema()?;
+            let col_slot = schema.cols.get(col).map(|d| d.slot);
+            if matches!(col_slot, Some(ColSlot::Var { kind: VarKind::Term, .. })) {
+                return None;
+            }
+            let res = fast_with_ets_key_from_term(ctx, schema, key_words, |k| {
+                entry.ets_lookup_set_element(k, col).unwrap()
+            })?;
+            (col_slot, res)
+        } else {
+            (None, Err("closed, foreign or incorrect shared resource handle".into()))
         }
-        ctx.cached_table.clone()
     };
-    let Some(slot) = slot_opt else {
-        return Some(finish_result_opt_term_words(
-            ctx,
-            Err("closed, foreign or incorrect shared resource handle".into()),
-        ));
-    };
-    let crate::concurrent::Resource::Table(entry) = slot.value() else {
-        return None;
-    };
-    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
-    if !entry.check_access_fast(owner, creator, false) {
-        return None;
-    }
-    if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
-        return None;
-    }
-    let schema = entry.ets_schema()?.clone();
-    if let Some(desc) = schema.cols.get(col) {
-        if matches!(desc.slot, ColSlot::Var { kind: VarKind::Term, .. }) {
-            return None;
-        }
-    }
-    let cell_res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
-        entry.ets_lookup_set_element(k, col).unwrap()
-    })?;
     match cell_res {
         Ok(None) => Some(finish_result_opt_term_words(ctx, Ok(None))),
         Ok(Some(cell)) => {
-            let desc = schema.cols.get(col)?;
+            let desc_slot = col_slot_opt?;
             let words = match cell {
-                CellValue::Scalar(w) => match encode_ets_col_to_term_words(ctx, desc.slot, w, None)? {
+                CellValue::Scalar(w) => match encode_ets_col_to_term_words(ctx, desc_slot, w, None)? {
                     Ok(w) => w,
                     Err(code) => return Some(code),
                 },
-                CellValue::Bytes(sb) => match encode_ets_col_to_term_words(ctx, desc.slot, 0, Some(&sb))? {
+                CellValue::Bytes(sb) => match encode_ets_col_to_term_words(ctx, desc_slot, 0, Some(&sb))? {
                     Ok(w) => w,
                     Err(code) => return Some(code),
                 },
@@ -7700,7 +7924,7 @@ fn try_fast_ets_lookup(
     call: &Call,
     term_shape_id: Option<u32>,
 ) -> Option<u8> {
-    use cel_table::ets::{ColSlot, VarKind};
+    use cel_table::ets::{ColSlot, RowPayload, ScalarKind, VarKind};
     let ts_id = term_shape_id?;
     if call.arguments.len() != 2 || !super::host_heap::is_std_term_shape(&call.arguments[1].0) {
         return None;
@@ -7722,46 +7946,56 @@ fn try_fast_ets_lookup(
         return None;
     };
     let key_words = [ctx.arg_slots[kr.start], ctx.arg_slots[kr.start + 1], ctx.arg_slots[kr.start + 2]];
+    if key_words[0] == 6 && ctx.text_fast_handle == key_words[1] {
+        ctx.sync_text_fast();
+    }
     let (owner, reg) = ctx.table_registry?;
     let id = ctx.arg_slots[0];
-    let slot_opt = {
-        let hit = ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed());
-        if !hit {
-            ctx.cached_table = reg.clone_table_slot(id);
+    if !ctx.cached_table.as_ref().is_some_and(|s| s.id == id && !s.is_closed()) {
+        ctx.cached_table = reg.clone_table_slot(id);
+    }
+    const DUMMY_SLOT: ColSlot = ColSlot::Fixed { slot: 0, kind: ScalarKind::U64 };
+    let mut stack_slots = [DUMMY_SLOT; 16];
+    let mut heap_slots = Vec::new();
+    let (ncols, row_res): (usize, Result<Option<RowPayload>, String>) = {
+        if let Some(slot) = ctx.cached_table.as_ref() {
+            let crate::concurrent::Resource::Table(entry) = slot.value() else {
+                return None;
+            };
+            let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
+            if !entry.check_access_fast(owner, creator, false) {
+                return None;
+            }
+            if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
+                return None;
+            }
+            let schema = entry.ets_schema()?;
+            if schema
+                .cols
+                .iter()
+                .any(|c| matches!(c.slot, ColSlot::Var { kind: VarKind::Term, .. }))
+            {
+                return None;
+            }
+            let ncols = schema.cols.len();
+            if ncols <= 16 {
+                for (i, d) in schema.cols.iter().enumerate() {
+                    stack_slots[i] = d.slot;
+                }
+            } else {
+                heap_slots.extend(schema.cols.iter().map(|d| d.slot));
+            }
+            let res = fast_with_ets_key_from_term(ctx, schema, key_words, |k| {
+                entry.ets_lookup_set_row(k).unwrap()
+            })?;
+            (ncols, res)
+        } else {
+            (0, Err("closed, foreign or incorrect shared resource handle".into()))
         }
-        ctx.cached_table.clone()
     };
-    let Some(slot) = slot_opt else {
-        return Some(finish_result_opt_term_words(
-            ctx,
-            Err("closed, foreign or incorrect shared resource handle".into()),
-        ));
-    };
-    let crate::concurrent::Resource::Table(entry) = slot.value() else {
-        return None;
-    };
-    let creator = slot.owner.load(std::sync::atomic::Ordering::Acquire);
-    if !entry.check_access_fast(owner, creator, false) {
-        return None;
-    }
-    if entry.ets_set().is_none() && entry.ets_ordered_set().is_none() {
-        return None;
-    }
-    let schema = entry.ets_schema()?.clone();
-    if schema
-        .cols
-        .iter()
-        .any(|c| matches!(c.slot, ColSlot::Var { kind: VarKind::Term, .. }))
-    {
-        return None;
-    }
-    let row_res = fast_with_ets_key_from_term(ctx, &schema, key_words, |k| {
-        entry.ets_lookup_set_row(k).unwrap()
-    })?;
     match row_res {
         Ok(None) => Some(finish_result_opt_term_words(ctx, Ok(None))),
         Ok(Some(row)) => {
-            let ncols = schema.cols.len();
             let base_bytes = ncols.saturating_mul(32).saturating_add(48);
             if !super::map::check_mem(ctx, base_bytes) {
                 return Some(FAULT_MEMORY as u8);
@@ -7770,16 +8004,21 @@ fn try_fast_ets_lookup(
             let Some(mut tuple_handles) = super::vec::try_alloc_words(ctx, ncols) else {
                 return Some(FAULT_MEMORY as u8);
             };
-            for desc in &schema.cols {
-                let words = match desc.slot {
+            let slots_slice = if ncols <= 16 {
+                &stack_slots[..ncols]
+            } else {
+                heap_slots.as_slice()
+            };
+            for &col_slot in slots_slice {
+                let words = match col_slot {
                     ColSlot::Fixed { slot: fslot, .. } => {
-                        match encode_ets_col_to_term_words(ctx, desc.slot, row.fixed_at(fslot as usize), None)? {
+                        match encode_ets_col_to_term_words(ctx, col_slot, row.fixed_at(fslot as usize), None)? {
                             Ok(w) => w,
                             Err(code) => return Some(code),
                         }
                     }
                     ColSlot::Var { slot: vslot, .. } => {
-                        match encode_ets_col_to_term_words(ctx, desc.slot, 0, Some(row.var_at(vslot as usize)))? {
+                        match encode_ets_col_to_term_words(ctx, col_slot, 0, Some(row.var_at(vslot as usize)))? {
                             Ok(w) => w,
                             Err(code) => return Some(code),
                         }

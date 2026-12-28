@@ -328,13 +328,23 @@ impl TextArena {
     }
 
     #[inline]
+    pub(super) fn push_cow_handle(&mut self, item: CowText) -> u64 {
+        self.push_cow(item)
+    }
+
+    #[inline]
     pub(super) fn push_shared(&mut self, arc: Arc<String>) {
+        let _ = self.push_shared_handle(arc);
+    }
+
+    #[inline]
+    pub(super) fn push_shared_handle(&mut self, arc: Arc<String>) -> u64 {
         let len = arc.len() as u32;
-        let _ = self.push_cow(CowText::Shared {
+        self.push_cow(CowText::Shared {
             arc,
             start: 0,
             end: len,
-        });
+        })
     }
 
     #[inline]
@@ -918,6 +928,8 @@ pub(super) extern "C" fn jit_text_clone(ctx: *mut JitContext, handle: u64) -> u6
     };
     if let Some(ord) = ctx.get_cached_text_map_ord(handle as usize) {
         ctx.set_cached_text_map_ord(id as usize, ord);
+    } else if id <= u32::MAX as u64 && handle <= u32::MAX as u64 {
+        ctx.last_text_clone = (id as u32, handle as u32);
     }
     id
 }
@@ -1319,6 +1331,11 @@ pub(super) fn rewind_texts(ctx: &mut JitContext, saved_text_len: usize) {
     ctx.peak_heap_bytes = ctx.peak_heap_bytes.max(ctx.heap_bytes);
     let freed = ctx.texts.truncate_reclaiming_bytes(saved_text_len);
     ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed);
+    if (ctx.last_text_clone.0 != u32::MAX && (ctx.last_text_clone.0 as usize) >= saved_text_len)
+        || (ctx.last_text_clone.1 != u32::MAX && (ctx.last_text_clone.1 as usize) >= saved_text_len)
+    {
+        ctx.last_text_clone = (u32::MAX, u32::MAX);
+    }
     if saved_text_len < ctx.text_map_ords.len() {
         ctx.text_map_ords.truncate(saved_text_len);
     }

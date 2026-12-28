@@ -3171,7 +3171,7 @@ fn pack_map_key_slots(
                         Arc::new(ctx.map_strings.get_index(ord)?.as_str().to_owned())
                     }
                 }
-                map::MapString::Owned(s) => Arc::new(s.as_ref().to_owned()),
+                map::MapString::Owned(arc) => Arc::clone(arc),
             };
             dst[0] = comp.push_text(arc);
             Some(())
@@ -10026,6 +10026,7 @@ impl ProcJitRunner {
             map_strings: map::FastIndexSet::default(),
             string_key_cache: [None; map::KEY_CACHE_SIZE],
             text_map_ords: ArenaVec::new_in(Arena),
+            last_text_clone: (u32::MAX, u32::MAX),
             output: Vec::new(),
             max_output_bytes: usize::MAX,
             codec_error: None,

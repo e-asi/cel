@@ -18,7 +18,7 @@ use super::{text::CONST_TEXT_TAG, JitContext, FAULT_BOUNDS, FAULT_INVALID_VALUE,
 /// both insertion and ordinal extraction avoid duplicate heap allocations.
 pub(super) enum MapString<'a> {
     Const(&'a str, u64),
-    Owned(Box<str>),
+    Owned(Arc<String>),
 }
 
 impl<'a> MapString<'a> {
@@ -26,7 +26,7 @@ impl<'a> MapString<'a> {
     pub(super) fn as_str(&self) -> &str {
         match self {
             Self::Const(s, _) => s,
-            Self::Owned(s) => s,
+            Self::Owned(s) => s.as_str(),
         }
     }
 
@@ -2130,7 +2130,7 @@ impl JitMap {
             if let Some(pos) = map_strings.get_index_of(st.as_str()) {
                 pos as u64
             } else {
-                map_strings.insert_full(MapString::Owned(Box::from(st.as_str()))).0 as u64
+                map_strings.insert_full(MapString::Owned(Arc::new(st.clone()))).0 as u64
             }
         };
         match self {
@@ -2502,12 +2502,20 @@ pub(super) extern "C" fn jit_map_at(ctx: *mut JitContext, handle: u64, index: u6
                     MapString::Const(_, const_handle) => {
                         ctx.vec_tmp[0] = *const_handle;
                     }
-                    MapString::Owned(s) => {
-                        let len = s.len();
-                        let text = s.to_string();
-                        if !check_mem(ctx, len) { return None; }
-                        ctx.vec_tmp[0] = ctx.texts.len() as u64;
-                        ctx.texts.push(text);
+                    MapString::Owned(arc) => {
+                        let cow = if arc.len() <= super::text::INLINE_TEXT_CAP {
+                            super::text::CowText::from_inline_str(arc.as_str())
+                        } else {
+                            super::text::CowText::Shared {
+                                arc: Arc::clone(arc),
+                                start: 0,
+                                end: arc.len() as u32,
+                            }
+                        };
+                        if !check_mem(ctx, size_of::<super::text::CowText>()) { return None; }
+                        let new_h = ctx.texts.push_cow_handle(cow);
+                        ctx.set_cached_text_map_ord(new_h as usize, id as u64);
+                        ctx.vec_tmp[0] = new_h;
                     }
                 }
             }
@@ -2615,6 +2623,7 @@ fn lookup_existing_str_key_id(ctx: &JitContext<'_>, key_str: &str) -> Option<u64
 
 pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>, insert: bool) -> Option<u64> {
     let mut const_ref: Option<(&'a str, u64)> = None;
+    let mut plain_text_idx: Option<usize> = None;
     let key: &str = match source {
         KeySource::Host(s) => s,
         KeySource::Text(handle) if (handle & CONST_TEXT_TAG) != 0 => {
@@ -2650,7 +2659,17 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
             if handle == ctx.text_fast_handle {
                 ctx.sync_text_fast();
             }
-            match ctx.texts.get(handle as usize) {
+            let h_idx = handle as usize;
+            if h_idx < ctx.texts.len() {
+                if let Some(cached) = ctx.get_cached_text_map_ord(h_idx) {
+                    return Some(cached);
+                }
+            } else {
+                ctx.fault = FAULT_INVALID_VALUE;
+                return None;
+            }
+            plain_text_idx = Some(h_idx);
+            match ctx.texts.get(h_idx) {
                 Some(s) => s,
                 None => { ctx.fault = FAULT_INVALID_VALUE; return None; }
             }
@@ -2661,11 +2680,19 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
     {
         let cset = unsafe { &*ctx.const_text_index };
         if let Some(cidx) = cset.get_index_of(key) {
-            return Some(CONST_MAP_KEY_BIT | (cidx as u64));
+            let ord = CONST_MAP_KEY_BIT | (cidx as u64);
+            if let Some(h_idx) = plain_text_idx {
+                ctx.set_cached_text_map_ord(h_idx, ord);
+            }
+            return Some(ord);
         }
     }
     if let Some(index) = ctx.map_strings.get_index_of(key) {
-        return Some(index as u64);
+        let ord = index as u64;
+        if let Some(h_idx) = plain_text_idx {
+            ctx.set_cached_text_map_ord(h_idx, ord);
+        }
+        return Some(ord);
     }
     if !insert {
         return Some(u64::MAX);
@@ -2682,15 +2709,25 @@ pub(super) fn string_key_id<'a>(ctx: &mut JitContext<'a>, source: KeySource<'_>,
         ctx.heap_bytes += METADATA;
         MapString::Const(s, handle)
     } else {
-        let bytes = key.len().saturating_add(METADATA);
+        let key_len = key.len();
+        let bytes = key_len.saturating_add(METADATA);
         if bytes > available {
             ctx.fault = FAULT_MEMORY;
             return None;
         }
         ctx.heap_bytes += bytes;
-        MapString::Owned(Box::<str>::from(key))
+        let arc = if let Some(h_idx) = plain_text_idx.filter(|_| key_len > super::text::INLINE_TEXT_CAP) {
+            ctx.texts.share_slot(h_idx)?
+        } else {
+            Arc::new(key.to_owned())
+        };
+        MapString::Owned(arc)
     };
-    Some(ctx.map_strings.insert_full(entry).0 as u64)
+    let ord = ctx.map_strings.insert_full(entry).0 as u64;
+    if let Some(h_idx) = plain_text_idx {
+        ctx.set_cached_text_map_ord(h_idx, ord);
+    }
+    Some(ord)
 }
 
 pub(in crate::cranelift_jit) fn take_map_strings_static(
@@ -2707,7 +2744,7 @@ pub(in crate::cranelift_jit) fn take_map_strings_static(
     for item in taken {
         match item {
             MapString::Const(s, _) => {
-                out.insert(MapString::Owned(Box::from(s)));
+                out.insert(MapString::Owned(Arc::new(s.to_owned())));
             }
             MapString::Owned(b) => {
                 out.insert(MapString::Owned(b));
@@ -2753,14 +2790,21 @@ pub(super) extern "C" fn jit_map_key_to_text(ctx: *mut JitContext, id: u64) -> u
     };
     match ctx.map_strings.get_index(idx) {
         Some(MapString::Const(_, const_handle)) => *const_handle,
-        Some(MapString::Owned(s)) => {
-            let len = s.len();
-            let text = s.to_string();
-            if !check_mem(ctx, len) {
+        Some(MapString::Owned(arc)) => {
+            let cow = if arc.len() <= super::text::INLINE_TEXT_CAP {
+                super::text::CowText::from_inline_str(arc.as_str())
+            } else {
+                super::text::CowText::Shared {
+                    arc: Arc::clone(arc),
+                    start: 0,
+                    end: arc.len() as u32,
+                }
+            };
+            if !check_mem(ctx, size_of::<super::text::CowText>()) {
                 return 0;
             }
-            let handle = ctx.texts.len() as u64;
-            ctx.texts.push(text);
+            let handle = ctx.texts.push_cow_handle(cow);
+            ctx.set_cached_text_map_ord(handle as usize, id);
             handle
         }
         None => {

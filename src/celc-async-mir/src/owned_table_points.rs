@@ -55,6 +55,11 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::table::put_if_absent", stub: "__cel_owned_async_table_put_if_absent", module: "table", operation: "put_if_absent", arguments: 3, output: "bool" },
     TablePoint { name: "std::table::remove", stub: "__cel_owned_async_table_remove", module: "table", operation: "remove", arguments: 2, output: "bool" },
     TablePoint { name: "std::table::len", stub: "__cel_owned_async_table_len", module: "table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::table::used_bytes", stub: "__cel_owned_async_table_used_bytes", module: "table", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::table::clear", stub: "__cel_owned_async_table_clear", module: "table", operation: "clear", arguments: 1, output: "u64" },
+    TablePoint { name: "std::table::get_versioned", stub: "__cel_owned_async_table_get_versioned", module: "table", operation: "get_versioned", arguments: 2, output: "Option<{u64, Binary}>" },
+    TablePoint { name: "std::table::compare_exchange", stub: "__cel_owned_async_table_compare_exchange", module: "table", operation: "compare_exchange", arguments: 4, output: "bool" },
+    TablePoint { name: "std::table::remove_if_version", stub: "__cel_owned_async_table_remove_if_version", module: "table", operation: "remove_if_version", arguments: 3, output: "bool" },
     TablePoint { name: "std::table::init_counter", stub: "__cel_owned_async_table_init_counter", module: "table", operation: "init_counter", arguments: 3, output: "bool" },
     TablePoint { name: "std::table::get_counter", stub: "__cel_owned_async_table_get_counter", module: "table", operation: "get_counter", arguments: 2, output: "Option<i64>" },
     TablePoint { name: "std::table::update_counter", stub: "__cel_owned_async_table_update_counter", module: "table", operation: "update_counter", arguments: 3, output: "i64" },
@@ -67,6 +72,12 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ordered_set_table::put_if_absent", stub: "__cel_owned_async_ord_put_if_absent", module: "ordered_set_table", operation: "put_if_absent", arguments: 3, output: "bool" },
     TablePoint { name: "std::ordered_set_table::remove", stub: "__cel_owned_async_ord_remove", module: "ordered_set_table", operation: "remove", arguments: 2, output: "bool" },
     TablePoint { name: "std::ordered_set_table::len", stub: "__cel_owned_async_ord_len", module: "ordered_set_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ordered_set_table::used_bytes", stub: "__cel_owned_async_ord_used_bytes", module: "ordered_set_table", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ordered_set_table::clear", stub: "__cel_owned_async_ord_clear", module: "ordered_set_table", operation: "clear", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ordered_set_table::get_versioned", stub: "__cel_owned_async_ord_get_versioned", module: "ordered_set_table", operation: "get_versioned", arguments: 2, output: "Option<{u64, Binary}>" },
+    TablePoint { name: "std::ordered_set_table::compare_exchange", stub: "__cel_owned_async_ord_compare_exchange", module: "ordered_set_table", operation: "compare_exchange", arguments: 4, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::remove_if_version", stub: "__cel_owned_async_ord_remove_if_version", module: "ordered_set_table", operation: "remove_if_version", arguments: 3, output: "bool" },
+    TablePoint { name: "std::ordered_set_table::remove_range", stub: "__cel_owned_async_ord_remove_range", module: "ordered_set_table", operation: "remove_range", arguments: 3, output: "u64" },
     TablePoint { name: "std::ordered_set_table::first", stub: "__cel_owned_async_ord_first", module: "ordered_set_table", operation: "first", arguments: 1, output: "Option<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::last", stub: "__cel_owned_async_ord_last", module: "ordered_set_table", operation: "last", arguments: 1, output: "Option<{Binary, Binary}>" },
     TablePoint { name: "std::ordered_set_table::next", stub: "__cel_owned_async_ord_next", module: "ordered_set_table", operation: "next", arguments: 2, output: "Option<{Binary, Binary}>" },
@@ -77,10 +88,16 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ordered_set_table::get_counter", stub: "__cel_owned_async_ord_get_counter", module: "ordered_set_table", operation: "get_counter", arguments: 2, output: "Option<i64>" },
     TablePoint { name: "std::ordered_set_table::update_counter", stub: "__cel_owned_async_ord_update_counter", module: "ordered_set_table", operation: "update_counter", arguments: 3, output: "i64" },
     // std::bag_table & std::duplicate_bag_table point operations
+    TablePoint { name: "std::bag_table::new_unbounded", stub: "__cel_owned_async_bag_new_unbounded", module: "bag_table", operation: "new_unbounded", arguments: 0, output: "u64" },
     TablePoint { name: "std::bag_table::new", stub: "__cel_owned_async_bag_new", module: "bag_table", operation: "new", arguments: 2, output: "u64" },
     TablePoint { name: "std::bag_table::close", stub: "__cel_owned_async_bag_close", module: "bag_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::bag_table::used_bytes", stub: "__cel_owned_async_bag_used_bytes", module: "bag_table", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::bag_table::clear", stub: "__cel_owned_async_bag_clear", module: "bag_table", operation: "clear", arguments: 1, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::new_unbounded", stub: "__cel_owned_async_dbag_new_unbounded", module: "duplicate_bag_table", operation: "new_unbounded", arguments: 0, output: "u64" },
     TablePoint { name: "std::duplicate_bag_table::new", stub: "__cel_owned_async_dbag_new", module: "duplicate_bag_table", operation: "new", arguments: 2, output: "u64" },
     TablePoint { name: "std::duplicate_bag_table::close", stub: "__cel_owned_async_dbag_close", module: "duplicate_bag_table", operation: "close", arguments: 1, output: "bool" },
+    TablePoint { name: "std::duplicate_bag_table::used_bytes", stub: "__cel_owned_async_dbag_used_bytes", module: "duplicate_bag_table", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::duplicate_bag_table::clear", stub: "__cel_owned_async_dbag_clear", module: "duplicate_bag_table", operation: "clear", arguments: 1, output: "u64" },
     TablePoint { name: "std::bag_table::insert", stub: "__cel_owned_async_bag_insert", module: "bag_table", operation: "insert", arguments: 3, output: "bool" },
     TablePoint { name: "std::bag_table::contains", stub: "__cel_owned_async_bag_contains", module: "bag_table", operation: "contains", arguments: 3, output: "bool" },
     TablePoint { name: "std::bag_table::count", stub: "__cel_owned_async_bag_count", module: "bag_table", operation: "count", arguments: 2, output: "u64" },
@@ -105,6 +122,11 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::cache_table::put_ex", stub: "__cel_owned_async_cache_put_ex", module: "cache_table", operation: "put_ex", arguments: 4, output: "bool" },
     TablePoint { name: "std::cache_table::ttl", stub: "__cel_owned_async_cache_ttl", module: "cache_table", operation: "ttl", arguments: 2, output: "Option<u64>" },
     TablePoint { name: "std::cache_table::touch", stub: "__cel_owned_async_cache_touch", module: "cache_table", operation: "touch", arguments: 2, output: "bool" },
+    TablePoint { name: "std::cache_table::used_bytes", stub: "__cel_owned_async_cache_used_bytes", module: "cache_table", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::cache_table::clear", stub: "__cel_owned_async_cache_clear", module: "cache_table", operation: "clear", arguments: 1, output: "u64" },
+    TablePoint { name: "std::cache_table::persist", stub: "__cel_owned_async_cache_persist", module: "cache_table", operation: "persist", arguments: 2, output: "bool" },
+    TablePoint { name: "std::cache_table::evict_expired", stub: "__cel_owned_async_cache_evict_expired", module: "cache_table", operation: "evict_expired", arguments: 2, output: "u64" },
+    TablePoint { name: "std::cache_table::stats", stub: "__cel_owned_async_cache_stats", module: "cache_table", operation: "stats", arguments: 1, output: "{u64,u64,u64,u64}" },
     // std::zset_table point operations
     TablePoint { name: "std::zset_table::new", stub: "__cel_owned_async_zset_new", module: "zset_table", operation: "new", arguments: 2, output: "u64" },
     TablePoint { name: "std::zset_table::close", stub: "__cel_owned_async_zset_close", module: "zset_table", operation: "close", arguments: 1, output: "bool" },
@@ -113,6 +135,8 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::zset_table::zscore", stub: "__cel_owned_async_zset_zscore", module: "zset_table", operation: "zscore", arguments: 2, output: "Option<f64>" },
     TablePoint { name: "std::zset_table::zrem", stub: "__cel_owned_async_zset_zrem", module: "zset_table", operation: "zrem", arguments: 2, output: "bool" },
     TablePoint { name: "std::zset_table::len", stub: "__cel_owned_async_zset_len", module: "zset_table", operation: "len", arguments: 1, output: "u64" },
+    TablePoint { name: "std::zset_table::used_bytes", stub: "__cel_owned_async_zset_used_bytes", module: "zset_table", operation: "used_bytes", arguments: 1, output: "u64" },
+    TablePoint { name: "std::zset_table::clear", stub: "__cel_owned_async_zset_clear", module: "zset_table", operation: "clear", arguments: 1, output: "u64" },
     TablePoint { name: "std::zset_table::zrank", stub: "__cel_owned_async_zset_zrank", module: "zset_table", operation: "zrank", arguments: 2, output: "Option<u64>" },
     TablePoint { name: "std::zset_table::zrevrank", stub: "__cel_owned_async_zset_zrevrank", module: "zset_table", operation: "zrevrank", arguments: 2, output: "Option<u64>" },
     TablePoint { name: "std::zset_table::zrange", stub: "__cel_owned_async_zset_zrange", module: "zset_table", operation: "zrange", arguments: 3, output: "Vec<{Binary, f64}>" },
@@ -185,6 +209,7 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::ets::safe_fixtable", stub: "__cel_owned_async_ets_safe_fixtable", module: "ets", operation: "safe_fixtable", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::insert", stub: "__cel_owned_async_ets_insert", module: "ets", operation: "insert", arguments: 2, output: "bool" },
     TablePoint { name: "std::ets::insert_new", stub: "__cel_owned_async_ets_insert_new", module: "ets", operation: "insert_new", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::insert_many", stub: "__cel_owned_async_ets_insert_many", module: "ets", operation: "insert_many", arguments: 2, output: "u64" },
     TablePoint { name: "std::ets::lookup", stub: "__cel_owned_async_ets_lookup", module: "ets", operation: "lookup", arguments: 2, output: "Option<Term>" },
     TablePoint { name: "std::ets::lookup_versioned", stub: "__cel_owned_async_ets_lookup_versioned", module: "ets", operation: "lookup_versioned", arguments: 2, output: "Option<Term>" },
     TablePoint { name: "std::ets::lookup_versioned_typed", stub: "__cel_owned_async_ets_lookup_versioned_typed", module: "ets", operation: "lookup_versioned_typed", arguments: 2, output: "Option<{u64, Term}>" },
@@ -1273,5 +1298,31 @@ mod tests {
             .filter_map(|op| match op { Op::Call { name, .. } => table_point_callee(name), _ => None })
             .collect();
         assert_eq!(helper_calls, ["std::table::get"]);
+    }
+
+    #[test]
+    fn defer_close_with_used_bytes_and_point_loops_stays_single_segment_helper() {
+        let source = ast::parse(r#"
+            async run_table(n:u64):Result<u64,String> ->
+                t = (await std::table::new_unbounded())?,
+                defer { _ = await std::table::close(t) },
+                i:u64 = 0,
+                while i < n {
+                    _ = (await std::table::put(t, <<i:64/big>>, <<i:64/big>>))?,
+                    i += 1
+                },
+                sz = (await std::table::used_bytes(t))?,
+                _ = (await std::table::clear(t))?,
+                return Ok(sz)
+            .
+            async entry(n:u64):Result<u64,String> ->
+                return await run_table(n)
+            .
+        "#).unwrap();
+        let managed = lower_managed_program(&source, "entry").unwrap();
+        let plan = managed.entry();
+        assert_eq!(plan.segments().len(), 1);
+        assert_eq!(plan.segments()[0].exit, SegmentExit::Complete);
+        assert!(plan.helpers().iter().any(|h| h.name == "run_table"));
     }
 }
