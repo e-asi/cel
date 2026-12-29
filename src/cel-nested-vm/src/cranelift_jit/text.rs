@@ -1344,10 +1344,12 @@ pub(super) fn rewind_texts(ctx: &mut JitContext, saved_text_len: usize) {
             }
         }
     }
+    ctx.invalidate_lazy_host_vm_cells(ctx.host_cells_len);
 }
 
 pub(super) extern "C" fn jit_text_mark(ctx: *mut JitContext) -> u64 {
-    let ctx = unsafe { &*ctx };
+    let ctx = unsafe { &mut *ctx };
+    ctx.materialize_all_host_maps();
     ctx.texts.len() as u64
 }
 

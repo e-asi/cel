@@ -364,12 +364,14 @@ pub(super) extern "C" fn jit_heap_unpack(
     0
 }
 
-/// Rewind pure-inline `heap_cells` back to `saved_len` on exit of a function
-/// proven not to escape any `Heap` handles through its parameters or return value.
+/// Rewind `heap_cells` (including wide cells in `heap_cell_words` and compact `cons_data`)
+/// and `host_cells` back to entry watermarks on exit of a function proven not to escape
+/// any `Heap` / `Owned` handles through its parameters or active return arm.
 pub(super) extern "C" fn jit_heap_rewind(
     ctx: *mut JitContext,
     saved_len: u64,
     saved_cons_bytes: u64,
+    saved_host_len: u64,
 ) {
     let ctx = unsafe { &mut *ctx };
     ctx.sync_pure_heap_bytes();
@@ -389,19 +391,38 @@ pub(super) extern "C" fn jit_heap_rewind(
             ctx.cons_bytes_cap = phys_bytes.min(saved_cons_bytes.saturating_add(mem_room));
         }
     }
-    if saved_len <= ctx.heap_cells_len && (ctx.heap_pure_cap != 0 || ctx.heap_cell_words.is_empty()) {
+    if saved_len < ctx.heap_cells_len {
+        ctx.heap_cells.sync_len(ctx.heap_cells_len as usize, ctx.heap_pure_prefix as usize);
+        let saved_idx = saved_len as usize;
+        if !ctx.heap_cell_words.is_empty() && saved_idx < ctx.heap_cells.meta.len() {
+            let mut first_wide_word_off = None;
+            for idx in saved_idx..ctx.heap_cells.meta.len() {
+                if matches!(ctx.heap_cells.meta[idx], META_WIDE_HEAP | META_WIDE_OWNED) {
+                    first_wide_word_off = Some(ctx.heap_cells.inline_data[idx][0] as usize);
+                    break;
+                }
+            }
+            if let Some(saved_words) = first_wide_word_off {
+                if saved_words < ctx.heap_cell_words.len() {
+                    let freed_word_bytes = (ctx.heap_cell_words.len() - saved_words)
+                        .saturating_mul(std::mem::size_of::<u64>());
+                    ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_word_bytes);
+                    ctx.heap_cell_words.truncate(saved_words);
+                }
+            }
+        }
         let freed = (ctx.heap_cells_len - saved_len) as usize;
         ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed.saturating_mul(33));
         ctx.heap_cells_len = saved_len;
         ctx.heap_pure_prefix = ctx.heap_pure_prefix.min(saved_len);
         ctx.heap_pure_base_len = ctx.heap_pure_base_len.min(saved_len);
-        if (saved_len as usize) < ctx.heap_cells.inline_data.len() {
-            ctx.heap_cells.inline_data.truncate(saved_len as usize);
+        if saved_idx < ctx.heap_cells.inline_data.len() {
+            ctx.heap_cells.inline_data.truncate(saved_idx);
         }
-        if (saved_len as usize) < ctx.heap_cells.meta.len() {
-            ctx.heap_cells.meta.truncate(saved_len as usize);
+        if saved_idx < ctx.heap_cells.meta.len() {
+            ctx.heap_cells.meta.truncate(saved_idx);
         }
-        if ctx.heap_pure_prefix == saved_len {
+        if ctx.heap_pure_prefix == saved_len && ctx.heap_cells.inline_data.capacity() > 0 {
             let phys = ctx.heap_cells.inline_data.capacity().min(ctx.heap_cells.meta.capacity()) as u64;
             let mem_room = (ctx.max_memory_bytes.saturating_sub(ctx.heap_bytes).saturating_sub(65536) / 33) as u64;
             ctx.heap_pure_cap = phys.min(saved_len.saturating_add(mem_room));
@@ -409,6 +430,20 @@ pub(super) extern "C" fn jit_heap_rewind(
             ctx.heap_pure_cap = 0;
         }
     }
+    let saved_host = saved_host_len as usize;
+    if saved_host < ctx.host_cells_len {
+        let freed_host = ctx.host_cells_len - saved_host;
+        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(freed_host.saturating_mul(24));
+        ctx.host_cells_len = saved_host;
+        if saved_host < ctx.host_cells.len() {
+            ctx.host_cells.truncate(saved_host);
+        }
+        ctx.host_cells_ptr = ctx.host_cells.as_mut_ptr();
+        if !ctx.host_vm_cells.is_empty() {
+            ctx.host_vm_cells.retain(|&k, _| k < saved_host);
+        }
+    }
+    ctx.invalidate_lazy_host_vm_cells(ctx.host_cells_len);
 }
 
 #[cfg(test)]

@@ -298,6 +298,7 @@ pub(super) struct JitContext<'a> {
     pub(in crate::cranelift_jit) io_read_slots_dirty: bool,
     pub(in crate::cranelift_jit) vecs_len_dirty: bool,
     pub(in crate::cranelift_jit) bins_len_dirty: bool,
+    pub(in crate::cranelift_jit) has_pending_host_maps: bool,
     pub(in crate::cranelift_jit) const_text_arcs: *const Vec<Arc<String>>,
     pub(in crate::cranelift_jit) const_static_strs: *const Vec<&'static str>,
     pub(in crate::cranelift_jit) const_text_index: *const map::FastIndexSet<Box<str>>,
@@ -512,7 +513,46 @@ impl Drop for JitContext<'_> {
 
 impl JitContext<'_> {
     #[inline]
+    pub(in crate::cranelift_jit) fn materialize_all_host_maps(&mut self) {
+        if !self.has_pending_host_maps {
+            return;
+        }
+        let mut map_cursor = 0;
+        let mut any_left = false;
+        while map_cursor < self.maps.len() {
+            if matches!(self.maps.get(map_cursor), Some(map::JitMap::Host { .. })) {
+                let _ = map::ensure_native_map(self, map_cursor);
+                if matches!(self.maps.get(map_cursor), Some(map::JitMap::Host { .. })) {
+                    any_left = true;
+                }
+            }
+            map_cursor += 1;
+        }
+        self.has_pending_host_maps = any_left;
+    }
+
+    #[inline]
+    pub(in crate::cranelift_jit) fn invalidate_lazy_host_vm_cells(&mut self, limit: usize) {
+        if !self.host_vm_cells.is_empty() {
+            for &k in self.host_vm_cells.keys() {
+                if k < limit
+                    && k < self.host_cells.len()
+                    && (self.host_cells[k].meta >> 32) as u32 == u32::MAX
+                {
+                    self.host_cells[k] = host_heap::FastHostCell {
+                        meta: 0,
+                        words: [0; host_heap::FAST_MAX_WORDS],
+                    };
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub(in crate::cranelift_jit) fn push_map(&mut self, map: map::JitMap) -> u64 {
+        if matches!(&map, map::JitMap::Host { .. }) {
+            self.has_pending_host_maps = true;
+        }
         let len = self.maps.len();
         let cap = self.maps.capacity();
         if len == cap {
@@ -3609,6 +3649,7 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
                 "cel_jit_loop_arena_rewind" => Some(binary::jit_loop_arena_rewind as *const u8),
                 "cel_jit_loop_arena_mark8" => Some(binary::jit_loop_arena_mark8 as *const u8),
                 "cel_jit_loop_arena_rewind8" => Some(binary::jit_loop_arena_rewind8 as *const u8),
+                "cel_jit_func_arena_rewind8" => Some(binary::jit_func_arena_rewind8 as *const u8),
                 "cel_jit_vec_ensure_owned_inplace" => Some(vec::jit_vec_ensure_owned_inplace as *const u8),
                 "cel_jit_host_heap" => Some(host_heap::jit_host_heap as *const u8),
                 "cel_jit_host_call" => Some(host_call::invoke as *const u8),
@@ -4596,6 +4637,7 @@ impl CompiledProgram {
             io_read_slots_dirty: false,
             vecs_len_dirty: false,
             bins_len_dirty: false,
+            has_pending_host_maps: false,
             const_text_arcs: std::ptr::null(),
             const_static_strs: std::ptr::null(),
             const_text_index: &self.const_text_index,
@@ -5356,6 +5398,7 @@ impl CompiledProgram {
             io_read_slots_dirty: false,
             vecs_len_dirty: false,
             bins_len_dirty: false,
+            has_pending_host_maps: false,
             const_text_arcs: std::ptr::null(),
             const_static_strs: std::ptr::null(),
             const_text_index: &self.const_text_index,
@@ -6861,6 +6904,7 @@ pub(crate) fn with_test_ctx<R>(f: impl FnOnce(&mut JitContext<'_>) -> R) -> R {
             io_read_slots_dirty: false,
             vecs_len_dirty: false,
             bins_len_dirty: false,
+            has_pending_host_maps: false,
         const_text_arcs: std::ptr::null(),
             const_static_strs: std::ptr::null(),
         const_text_index: std::ptr::null(),

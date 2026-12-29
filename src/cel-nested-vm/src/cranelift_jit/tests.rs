@@ -5495,3 +5495,287 @@ fn cold_enum_x_arena_rewinds_and_inline_leaves_orthogonality() {
     assert_matches_mir(&prog, "cold_inside_and_after_arena8_loop", &[Value::U64(0)]);
     assert_matches_mir(&prog, "cold_inside_and_after_arena8_loop", &[Value::U64(64)]);
 }
+#[test]
+fn p0_func_exit_arena_rewind_with_exc_wide_heap_readonly_params_and_err_preservation() {
+    // Covers P0 function-exit arena truncation rewind:
+    // 1. Wide >4-slot `Heap<WideNode>` (`heap_cell_words` non-empty) mixed with owned-handle
+    //    `Heap<TaggedEntry>` (`heap_pure_cap == 0`), `assert(...)` (`__cel_exc_raise`),
+    //    read-only composite `Dataset` parameter, and `Result<ScalarSample, String>` return;
+    // 2. `OnResultOk` conditional rewind: `Ok(ScalarSample)` rewinds temporary arenas so 2,000
+    //    trials run inside a strict 256 KiB memory cap (even when the caller mutates an outer
+    //    `results: Vec<u64>`, disabling loop-level back-edge rewind so ONLY function-exit rewind
+    //    can reclaim trial memory), whereas `Err(String)` skips rewind and preserves the dynamic
+    //    error string intact;
+    // 3. Soundness negative check: mutating a caller-owned `Vec<String>` parameter (directly or
+    //    projected out of a wrapper struct) must NOT rewind strings stored into that `Vec`.
+    let prog = build_program(
+        r#"
+        struct WidePayload { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 }
+        enum WideList {
+            Nil,
+            Cons({WidePayload, Heap<WideList>})
+        }
+        enum KvList {
+            Nil,
+            Cons({String, Binary, Heap<KvList>})
+        }
+        struct Dataset {
+            keys: Vec<String>,
+            blobs: Vec<Binary>
+        }
+        struct ScalarSample {
+            hits: u64,
+            wide_sum: u64
+        }
+
+        recursive_wide_build_and_sum(rem: u64, acc: Heap<WideList>): Result<u64, String> ->
+            assert(rem <= 64),
+            if rem == 0 ->
+                cur = acc,
+                total: u64 = 0,
+                while true {
+                    node: WideList = heap_unbox(cur)?,
+                    case node of
+                        WideList::Nil -> break;
+                        WideList::Cons({w, next}) -> begin
+                            total += w.a + w.f,
+                            cur = next
+                        end
+                    end
+                },
+                return Ok(total)
+            ; _ ->
+                wp = WidePayload {
+                    a: rem,
+                    b: rem + 1,
+                    c: rem + 2,
+                    d: rem + 3,
+                    e: rem + 4,
+                    f: rem * 2
+                },
+                next_h = heap_new(WideList::Cons({wp, acc}))?,
+                return recursive_wide_build_and_sum(rem - 1, next_h)
+            end
+        .
+
+        kv_find_hit(head: Heap<KvList>, needle: String): Result<bool, String> ->
+            assert(len(needle) > 0),
+            cur = head,
+            while true {
+                node: KvList = heap_unbox(cur)?,
+                case node of
+                    KvList::Nil -> return Ok(false);
+                    KvList::Cons({k, b, tail}) -> begin
+                        tmp = str_concat(clone(k), "_probe"),
+                        matched = if len(tmp) + len(b) > 0 -> k == clone(needle); _ -> false end,
+                        if matched ->
+                            return Ok(true)
+                        ; _ ->
+                            cur = tail
+                        end
+                    end
+                end
+            },
+            return Ok(false)
+        .
+
+        kv_rebuild_with_local_scratch(
+            head: Heap<KvList>,
+            scratch: Vec<{String, Binary}>,
+            extra_k: String,
+            extra_b: Binary
+        ): Result<{Heap<KvList>, Vec<{String, Binary}>}, String> ->
+            vec_clear(scratch),
+            cur = head,
+            while true {
+                node: KvList = heap_unbox(cur)?,
+                case node of
+                    KvList::Nil -> break;
+                    KvList::Cons({k, b, tail}) -> begin
+                        vec_push(scratch, {k, b}),
+                        cur = tail
+                    end
+                end
+            },
+            out = heap_new(KvList::Cons({extra_k, extra_b, heap_new(KvList::Nil)?}))?,
+            idx = len(scratch),
+            while idx > 0 {
+                idx -= 1,
+                pair: {String, Binary} = clone(scratch[idx]),
+                {sk, sb} = pair,
+                out = heap_new(KvList::Cons({sk, sb, out}))?
+            },
+            return Ok({out, scratch})
+        .
+
+        run_one_trial(d: Dataset, n: u64, fail_at_end: bool): Result<ScalarSample, String> ->
+            assert(n <= len(d.keys)),
+            // Seed a wide cell first so `heap_cell_words` is non-empty and `heap_pure_cap == 0`
+            nil_wide = heap_new(WideList::Nil)?,
+            wide_sum = recursive_wide_build_and_sum(8, nil_wide)?,
+
+            kv = heap_new(KvList::Nil)?,
+            i: u64 = 0,
+            while i < n {
+                dk = str_concat(clone(d.keys[i]), "_dyn_trial_key"),
+                db = binary_concat(clone(d.blobs[i]), <<1, 2, 3, 4, 5, 6, 7, 8, 9>>),
+                bs = binary_slice(d.blobs[i], 0, 4),
+                assert(len(bs) == 4),
+                kv = heap_new(KvList::Cons({dk, db, kv}))?,
+                i += 1
+            },
+
+            scratch: Vec<{String, Binary}> = vec_new(),
+            rebuilt: {Heap<KvList>, Vec<{String, Binary}>} = kv_rebuild_with_local_scratch(
+                kv,
+                scratch,
+                str_concat(clone(d.keys[0]), "_extra"),
+                clone(d.blobs[0])
+            )?,
+            {kv2, scratch2} = rebuilt,
+            _ = len(scratch2),
+
+            hits: u64 = 0,
+            j: u64 = 0,
+            while j < n {
+                probe = str_concat(clone(d.keys[j]), "_dyn_trial_key"),
+                if kv_find_hit(clone(kv2), probe)? -> begin hits += 1 end end,
+                j += 1
+            },
+            assert(hits == n),
+
+            if fail_at_end ->
+                msg = str_concat("deliberate_trial_error_for_", clone(d.keys[0])),
+                return Err(msg)
+            ; _ ->
+                return Ok(ScalarSample { hits: hits, wide_sum: wide_sum })
+            end
+        .
+
+        drive_trials(trials: u64, trigger_err: bool): Result<u64, String> ->
+            keys: Vec<String> = vec_from([
+                str_concat("alpha_key_", "0000"),
+                str_concat("beta_key__", "0001"),
+                str_concat("gamma_key_", "0002"),
+                str_concat("delta_key_", "0003")
+            ]),
+            blobs: Vec<Binary> = vec_from([
+                <<"0123456789abcdef0123">>,
+                <<"fedcba9876543210fedc">>,
+                <<"11223344556677889900">>,
+                <<"aabbccddeeff00112233">>
+            ]),
+            ds = Dataset { keys: keys, blobs: blobs },
+            // Mutate `history` in every iteration so outer loop back-edge rewind CANNOT fire;
+            // bounded memory relies strictly on function-exit rewind of `run_one_trial`!
+            history: Vec<u64> = vec_new(),
+            t: u64 = 0,
+            acc: u64 = 0,
+            while t < trials {
+                fail_now = if trigger_err -> t + 1 == trials; _ -> false end,
+                sample = run_one_trial(clone(ds), 4, fail_now)?,
+                vec_push(history, sample.hits),
+                if len(history) > 8 -> begin vec_clear(history) end end,
+                acc += sample.hits + sample.wide_sum,
+                t += 1
+            },
+            return Ok(acc + len(ds.keys) + len(ds.blobs[0]))
+        .
+
+        struct MutWrapper {
+            sink: Vec<String>
+        }
+
+        mutate_wrapped_vec(w: MutWrapper): Result<u64, String> ->
+            s = w.sink,
+            fresh = str_concat("persisted_item_payload_", "alive"),
+            vec_push(s, fresh),
+            return Ok(len(s))
+        .
+
+        verify_mutated_param_not_rewound(n: u64): Result<u64, String> ->
+            sink: Vec<String> = vec_new(),
+            w = MutWrapper { sink: sink },
+            i: u64 = 0,
+            while i < n {
+                _ = mutate_wrapped_vec(w)?,
+                i += 1
+            },
+            total_bytes: u64 = 0,
+            j: u64 = 0,
+            while j < len(w.sink) {
+                total_bytes += len(w.sink[j]),
+                j += 1
+            },
+            return Ok(total_bytes)
+        .
+        "#,
+    );
+
+    // 1. 1,500 trials inside a strict 256 KiB memory cap: without function-exit rewind,
+    //    this allocates several MiB across wide heap cells, texts, binaries, and vecs and OOMs!
+    let tight = Options {
+        max_memory_bytes: 256 * 1024,
+        ..Options::default()
+    };
+    assert_matches_mir(&prog, "drive_trials", &[Value::U64(8), Value::Bool(false)]);
+    let out_16 = prog.run_with_engine(
+        "drive_trials",
+        &[Value::U64(16), Value::Bool(false)],
+        tight.clone(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(out_16.error, None);
+    let ok_out = prog.run_with_engine(
+        "drive_trials",
+        &[Value::U64(1_500), Value::Bool(false)],
+        tight.clone(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(ok_out.stats.backend, "cranelift-jit");
+    assert_eq!(
+        ok_out.error, None,
+        "1,500 trials must run within 256 KiB via function-exit arena rewind: {:?}",
+        ok_out.error
+    );
+    // wide_sum for rem=8..1: sum(rem + 2*rem) = 3 * 36 = 108; hits = 4 => 112 per trial + 4 + 20 = 24
+    assert_eq!(
+        ok_out.reply,
+        Some(Value::Ok(Box::new(Value::U64(1_500 * 112 + 24))))
+    );
+    assert_eq!(
+        ok_out.stats.peak_memory_bytes, out_16.stats.peak_memory_bytes,
+        "peak memory must remain strictly O(1) from 16 to 1,500 trials"
+    );
+
+    // 2. `Err(String)` return from `run_one_trial` must skip rewind and preserve the dynamic error text!
+    let err_out = prog.run_with_engine(
+        "drive_trials",
+        &[Value::U64(16), Value::Bool(true)],
+        tight,
+        Engine::CraneliftJit,
+    );
+    assert_eq!(err_out.stats.backend, "cranelift-jit");
+    assert_eq!(err_out.error, None);
+    assert_eq!(
+        err_out.reply,
+        Some(Value::Err(Box::new(Value::Text(
+            "deliberate_trial_error_for_alpha_key_0000".into()
+        ))))
+    );
+
+    // 3. Negative soundness check: mutating a caller-owned `Vec<String>` projected from a struct parameter
+    //    must NOT rewind `ctx.texts`, matching the MIR interpreter bit-for-bit.
+    let mut_out = prog.run_with_engine(
+        "verify_mutated_param_not_rewound",
+        &[Value::U64(32)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert_eq!(mut_out.stats.backend, "cranelift-jit");
+    assert_eq!(mut_out.error, None);
+    assert_eq!(
+        mut_out.reply,
+        Some(Value::Ok(Box::new(Value::U64(32 * 28))))
+    );
+}

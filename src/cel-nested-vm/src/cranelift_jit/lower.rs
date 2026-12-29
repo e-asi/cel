@@ -180,6 +180,7 @@ pub(super) struct RuntimeHelperIds {
     vec_ensure_owned_inplace: Option<FuncId>,
     loop_arena_mark8: Option<FuncId>,
     loop_arena_rewind8: Option<FuncId>,
+    func_arena_rewind8: Option<FuncId>,
     exc_raise: Option<FuncId>,
     classify_fault: Option<FuncId>,
     exc_saved_trace: Option<FuncId>,
@@ -333,6 +334,7 @@ impl RuntimeHelperIds {
             vec_ensure_owned_inplace: None,
             loop_arena_mark8: None,
             loop_arena_rewind8: None,
+            func_arena_rewind8: None,
             exc_raise: None,
             classify_fault: None,
             exc_saved_trace: None,
@@ -712,7 +714,7 @@ impl RuntimeHelperIds {
     }
     fn id_heap_rewind(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
-        *self.heap_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_rewind", &[ptr_ty, types::I64, types::I64], &[]))
+        *self.heap_rewind.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_heap_rewind", &[ptr_ty, types::I64, types::I64, types::I64], &[]))
     }
     fn id_binary_mark(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -749,6 +751,10 @@ impl RuntimeHelperIds {
     fn id_loop_arena_rewind8(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.loop_arena_rewind8.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_loop_arena_rewind8", &[ptr_ty, ptr_ty], &[]))
+    }
+    fn id_func_arena_rewind8(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.func_arena_rewind8.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_func_arena_rewind8", &[ptr_ty, ptr_ty], &[]))
     }
     fn id_host_heap(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -1073,6 +1079,7 @@ pub(super) struct RuntimeHelperRefs<'a> {
     vec_ensure_owned_inplace: Option<FuncRef>,
     loop_arena_mark8: Option<FuncRef>,
     loop_arena_rewind8: Option<FuncRef>,
+    func_arena_rewind8: Option<FuncRef>,
     exc_raise: Option<FuncRef>,
     classify_fault: Option<FuncRef>,
     exc_saved_trace: Option<FuncRef>,
@@ -1226,6 +1233,7 @@ impl<'a> RuntimeHelperRefs<'a> {
             vec_ensure_owned_inplace: None,
             loop_arena_mark8: None,
             loop_arena_rewind8: None,
+            func_arena_rewind8: None,
             exc_raise: None,
             classify_fault: None,
             exc_saved_trace: None,
@@ -2332,6 +2340,18 @@ impl<'a> RuntimeHelperRefs<'a> {
                 let id = self.ids.id_loop_arena_rewind8(self.module);
                 let r = self.module.declare_func_in_func(id, builder.func);
                 self.loop_arena_rewind8 = Some(r);
+                r
+            }
+        };
+        builder.ins().call(r, args)
+    }
+    #[inline] pub(super) fn call_func_arena_rewind8(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let r = match self.func_arena_rewind8 {
+            Some(r) => r,
+            None => {
+                let id = self.ids.id_func_arena_rewind8(self.module);
+                let r = self.module.declare_func_in_func(id, builder.func);
+                self.func_arena_rewind8 = Some(r);
                 r
             }
         };
@@ -5427,27 +5447,6 @@ fn find_extra_cached_vecs(
 
 /// Thread jumps/branches across pure zero-cost constant-folding blocks (e.g.
 /// pattern_is_cons -> == 0 -> == 0 chains) when the target has no Phis.
-fn shape_contains_binary(shape: &ValueShape) -> bool {
-    match shape {
-        ValueShape::Binary => true,
-        ValueShape::Vector(e)
-        | ValueShape::Map(e)
-        | ValueShape::Array(e, _)
-        | ValueShape::Slice(e)
-        | ValueShape::Option(e) => shape_contains_binary(e),
-        ValueShape::Result(ok, err) => shape_contains_binary(ok) || shape_contains_binary(err),
-        ValueShape::Struct { name, fields } => {
-            name.starts_with("__cel_owned_")
-                || name.starts_with("__cel_heap_")
-                || fields.iter().any(|(_, f)| shape_contains_binary(f))
-        }
-        ValueShape::Enum { variants, .. } => {
-            variants.iter().any(|(_, v)| v.as_ref().is_some_and(shape_contains_binary))
-        }
-        _ => false,
-    }
-}
-
 fn list_fn_name(name: &str) -> Option<&str> {
     let base_name = name.strip_prefix("__cel_mono_").unwrap_or(name);
     base_name
@@ -5500,67 +5499,266 @@ fn is_readonly_param_depth(
     param_idx: usize,
     depth: u8,
 ) -> bool {
-    let Some(&param_reg) = func.parameters.get(param_idx) else {
+    let mut memo = HashMap::new();
+    let mut in_stack = std::collections::HashSet::new();
+    let (ro, ret_mask) = analyze_readonly_param(
+        func,
+        functions,
+        param_idx,
+        depth > 0,
+        &mut memo,
+        &mut in_stack,
+    );
+    ro && ret_mask == 0
+}
+
+#[inline]
+fn is_readonly_host_or_table_call(func: &Function, name: &str, args: &[Reg]) -> bool {
+    if args.iter().any(|a| shape_contains_owned_carrier(&func.kinds[a.0])) {
         return false;
+    }
+    super::host_call::direct_table_op(name).is_some()
+        || celc_async_mir::owned::table_point_callee(name).is_some()
+        || crate::nif::parse_nif_callee(name).is_some()
+        || super::codecs::operation(name).is_some()
+        || name.starts_with("std::ets::")
+}
+
+const RET_OK_OR_PLAIN: u8 = 1;
+const RET_ERR: u8 = 2;
+const RET_ANY: u8 = RET_OK_OR_PLAIN | RET_ERR;
+
+/// Returns `(readonly_no_mutate, ret_taint_mask)` for `func.parameters[param_idx]`.
+fn analyze_readonly_param(
+    func: &Function,
+    functions: Option<&HashMap<&str, &Function>>,
+    param_idx: usize,
+    allow_interproc: bool,
+    memo: &mut HashMap<(usize, usize), (bool, u8)>,
+    in_stack: &mut std::collections::HashSet<(usize, usize)>,
+) -> (bool, u8) {
+    let Some(&param_reg) = func.parameters.get(param_idx) else {
+        return (false, RET_ANY);
     };
     let param_shape = &func.kinds[param_reg.0];
-    if param_shape.is_copy_value() {
-        return true;
+    if is_pure_scalar_shape_deep(param_shape) {
+        return (true, 0);
     }
+    if shape_contains_owned_carrier(param_shape) {
+        return (false, RET_ANY);
+    }
+    let key = ((func as *const Function) as usize, param_idx);
+    if let Some(&res) = memo.get(&key) {
+        return res;
+    }
+    if !in_stack.insert(key) {
+        return (true, RET_ANY);
+    }
+    let empty_elided = std::collections::HashSet::new();
+    let conservative_bsp = analyze_binary_slices(func, &empty_elided);
+    let conservative_borrowed_seqs = compute_borrowed_binary_regs(func, &empty_elided);
+    let conservative_vp = VectorPlan::build(func, None);
+
+    fn mark_tainted(
+        func: &Function,
+        tainted: &mut std::collections::HashSet<Reg>,
+        changed: &mut bool,
+        r: Reg,
+    ) {
+        if !is_pure_scalar_shape_deep(&func.kinds[r.0]) && tainted.insert(r) {
+            *changed = true;
+        }
+    }
+
     let mut tainted = std::collections::HashSet::new();
+    let mut tainted_ok_only = std::collections::HashSet::new();
+    let mut err_makes = std::collections::HashSet::new();
     tainted.insert(param_reg);
     let mut changed = true;
     while changed {
         changed = false;
-        for block in &func.blocks {
-            for op in &block.operations {
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for (oi, op) in block.operations.iter().enumerate() {
                 match op {
                     Op::Field { dest, source, .. }
-                    | Op::Extract { dest, source, .. }
-                    | Op::Index { dest, source, .. }
-                    | Op::MapGet { dest, source, .. }
-                    | Op::Clone { dest, source }
-                    | Op::VecClone { dest, source }
-                        if tainted.contains(source) && !func.kinds[dest.0].is_copy_value() =>
+                        if tainted.contains(source) =>
                     {
-                        if tainted.insert(*dest) {
-                            changed = true;
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                    }
+                    Op::Extract { dest, source, variant }
+                        if tainted.contains(source) =>
+                    {
+                        if !(matches!(variant, celc_mir::sum_layout::SumVariant::Err)
+                            && tainted_ok_only.contains(source))
+                        {
+                            mark_tainted(func, &mut tainted, &mut changed, *dest);
                         }
                     }
-                    Op::Call { dest, name, args }
-                        if args.len() == 1
-                            && tainted.contains(&args[0])
-                            && !func.kinds[dest.0].is_copy_value()
-                            && (matches!(
-                                super::heap_cells::classify_heap_intrinsic(name),
-                                Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
-                            ) || is_std_term_unbox_fn(name)) =>
+                    Op::Index { dest, source, .. }
+                    | Op::MapGet { dest, source, .. }
+                        if tainted.contains(source) =>
                     {
-                        if tainted.insert(*dest) {
-                            changed = true;
+                        if shape_contains_owned_carrier(&func.kinds[dest.0])
+                            || !super::needs_deep_clone(&func.kinds[dest.0])
+                        {
+                            mark_tainted(func, &mut tainted, &mut changed, *dest);
+                        }
+                    }
+                    Op::Slice { dest, source, .. }
+                        if tainted.contains(source)
+                            && !(func.kinds[source.0] == ValueShape::Binary
+                                && conservative_bsp.moved.contains(&(bi, oi))) =>
+                    {
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                    }
+                    Op::Record { dest, fields }
+                        if fields.iter().any(|r| tainted.contains(r)) =>
+                    {
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                    }
+                    Op::Array { dest, elements }
+                        if matches!(&func.kinds[dest.0], ValueShape::Array(e, n) if super::is_inline_array(e, *n))
+                            && elements.iter().any(|r| tainted.contains(r)) =>
+                    {
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                    }
+                    Op::WithField { dest, source, value, .. }
+                        if tainted.contains(source) || tainted.contains(value) =>
+                    {
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                    }
+                    Op::Make { dest, variant, payload: Some(p) }
+                        if tainted.contains(p)
+                            && !super::has_indirect_enum_variant(&func.kinds[dest.0]) =>
+                    {
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                        if matches!(func.kinds[dest.0], ValueShape::Result(_, _)) {
+                            if matches!(variant, celc_mir::sum_layout::SumVariant::Ok) {
+                                tainted_ok_only.insert(*dest);
+                            } else if matches!(variant, celc_mir::sum_layout::SumVariant::Err) {
+                                err_makes.insert(*dest);
+                            }
+                        }
+                    }
+                    Op::Clone { dest, source }
+                    | Op::VecClone { dest, source }
+                    | Op::TextClone { dest, source }
+                        if tainted.contains(source)
+                            && shape_contains_owned_carrier(&func.kinds[dest.0]) =>
+                    {
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                    }
+                    Op::Call { dest, name, args }
+                        if args.iter().any(|a| tainted.contains(a)) =>
+                    {
+                        match super::heap_cells::classify_heap_intrinsic(name) {
+                            Some(super::heap_cells::HeapIntrinsic::HeapPack) => {
+                                mark_tainted(func, &mut tainted, &mut changed, *dest);
+                                if matches!(func.kinds[dest.0], ValueShape::Result(_, _)) {
+                                    tainted_ok_only.insert(*dest);
+                                }
+                            }
+                            Some(super::heap_cells::HeapIntrinsic::HeapUnpack) => {
+                                let needs_taint = match &func.kinds[dest.0] {
+                                    ValueShape::Result(ok, _) => {
+                                        shape_contains_owned_carrier(ok) || !super::needs_deep_clone(ok)
+                                    }
+                                    other => shape_contains_owned_carrier(other) || !super::needs_deep_clone(other),
+                                };
+                                if needs_taint {
+                                    mark_tainted(func, &mut tainted, &mut changed, *dest);
+                                    if matches!(func.kinds[dest.0], ValueShape::Result(_, _)) {
+                                        tainted_ok_only.insert(*dest);
+                                    }
+                                }
+                            }
+                            _ if is_std_term_box_fn(name) => {
+                                mark_tainted(func, &mut tainted, &mut changed, *dest);
+                            }
+                            _ if is_std_term_unbox_fn(name) => {
+                                if shape_contains_owned_carrier(&func.kinds[dest.0])
+                                    || !super::needs_deep_clone(&func.kinds[dest.0])
+                                {
+                                    mark_tainted(func, &mut tainted, &mut changed, *dest);
+                                }
+                            }
+                            _ if allow_interproc => {
+                                if let Some(&callee) = functions.and_then(|fns| fns.get(name.as_str())) {
+                                    let mut call_mask = 0u8;
+                                    for (idx, a) in args.iter().enumerate() {
+                                        if tainted.contains(a) {
+                                            let (ro, rmask) = analyze_readonly_param(
+                                                callee,
+                                                functions,
+                                                idx,
+                                                true,
+                                                memo,
+                                                in_stack,
+                                            );
+                                            if !ro {
+                                                in_stack.remove(&key);
+                                                memo.insert(key, (false, RET_ANY));
+                                                return (false, RET_ANY);
+                                            }
+                                            call_mask |= rmask;
+                                        }
+                                    }
+                                    if call_mask != 0 {
+                                        mark_tainted(func, &mut tainted, &mut changed, *dest);
+                                        if call_mask == RET_OK_OR_PLAIN
+                                            && matches!(func.kinds[dest.0], ValueShape::Result(_, _))
+                                        {
+                                            tainted_ok_only.insert(*dest);
+                                        } else {
+                                            tainted_ok_only.remove(dest);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     Op::Phi { dest, sources }
-                        if !func.kinds[dest.0].is_copy_value()
-                            && sources.iter().any(|(_, s)| tainted.contains(s))
-                        && tainted.insert(*dest) =>
+                        if sources.iter().any(|(_, s)| tainted.contains(s)) =>
                     {
-                        changed = true;
+                        mark_tainted(func, &mut tainted, &mut changed, *dest);
                     }
                     _ => {}
                 }
             }
         }
     }
-    for block in &func.blocks {
-        for op in &block.operations {
+
+    let mut ret_mask = 0u8;
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (oi, op) in block.operations.iter().enumerate() {
             match op {
                 Op::Field { .. }
                 | Op::Extract { .. }
                 | Op::Phi { .. }
                 | Op::Clone { .. }
                 | Op::TextClone { .. }
-                | Op::VecClone { .. } => {}
+                | Op::VecClone { .. }
+                | Op::Record { .. }
+                | Op::WithField { .. } => {}
+                Op::Make { dest, .. }
+                    if !super::has_indirect_enum_variant(&func.kinds[dest.0]) => {}
+                Op::Array { dest, .. }
+                    if matches!(&func.kinds[dest.0], ValueShape::Array(e, n) if super::is_inline_array(e, *n)) => {}
+                Op::Slice { source, .. }
+                    if !(tainted.contains(source)
+                        && func.kinds[source.0] == ValueShape::Binary
+                        && conservative_bsp.moved.contains(&(bi, oi))) => {}
+                Op::TextConcat { left, .. } | Op::BinaryConcat { left, .. }
+                    if !tainted.contains(left)
+                        || !op_moves_update_source(
+                            op,
+                            bi,
+                            oi,
+                            conservative_vp.as_ref(),
+                            &conservative_bsp,
+                            &conservative_borrowed_seqs,
+                        ) => {}
                 Op::Len { .. }
                 | Op::Capacity { .. }
                 | Op::Equal { .. }
@@ -5571,53 +5769,104 @@ fn is_readonly_param_depth(
                 Op::MapRemove { source, .. } if !tainted.contains(source) => {}
                 Op::MapPut { source, value, .. }
                     if !tainted.contains(source) && !tainted.contains(value) => {}
-                Op::Call { dest, name, args } => {
-                    let ok = (matches!(
-                        super::codecs::operation(name),
-                        Some(super::codecs::Codec::Value(_))
-                    ) && func.kinds[dest.0].is_copy_value())
-                        || super::host_call::direct_table_op(name).is_some()
-                        || matches!(
-                            super::heap_cells::classify_heap_intrinsic(name),
-                            Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
-                        )
-                        || is_std_term_unbox_fn(name)
-                        || (depth > 0
+                Op::CallUnit { name, args } => {
+                    let ok = celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                        || print_builtin_kind(name).is_some()
+                        || is_readonly_host_or_table_call(func, name, args)
+                        || (allow_interproc
                             && functions
                                 .and_then(|fns| fns.get(name.as_str()))
                                 .is_some_and(|callee| {
                                     args.iter().enumerate().all(|(idx, a)| {
                                         !tainted.contains(a)
-                                            || is_readonly_param_depth(
+                                            || analyze_readonly_param(
                                                 callee,
                                                 functions,
                                                 idx,
-                                                depth - 1,
+                                                true,
+                                                memo,
+                                                in_stack,
                                             )
+                                            .0
+                                    })
+                                }));
+                    if !ok && args.iter().any(|r| tainted.contains(r)) {
+                        in_stack.remove(&key);
+                        memo.insert(key, (false, RET_ANY));
+                        return (false, RET_ANY);
+                    }
+                }
+                Op::Call { dest, name, args } => {
+                    let ok = (matches!(
+                        super::codecs::operation(name),
+                        Some(super::codecs::Codec::Value(_))
+                    ) && func.kinds[dest.0].is_copy_value())
+                        || celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                        || print_builtin_kind(name).is_some()
+                        || is_readonly_host_or_table_call(func, name, args)
+                        || matches!(
+                            super::heap_cells::classify_heap_intrinsic(name),
+                            Some(
+                                super::heap_cells::HeapIntrinsic::HeapUnpack
+                                    | super::heap_cells::HeapIntrinsic::HeapPack
+                            )
+                        )
+                        || is_std_term_unbox_fn(name)
+                        || is_std_term_box_fn(name)
+                        || (allow_interproc
+                            && functions
+                                .and_then(|fns| fns.get(name.as_str()))
+                                .is_some_and(|callee| {
+                                    args.iter().enumerate().all(|(idx, a)| {
+                                        !tainted.contains(a)
+                                            || analyze_readonly_param(
+                                                callee,
+                                                functions,
+                                                idx,
+                                                true,
+                                                memo,
+                                                in_stack,
+                                            )
+                                            .0
                                     })
                                 }));
                     if !ok && celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r)) {
-                        return false;
+                        in_stack.remove(&key);
+                        memo.insert(key, (false, RET_ANY));
+                        return (false, RET_ANY);
                     }
                 }
                 _ => {
                     if celc_mir::nested::operand_iter(op).any(|r| tainted.contains(&r)) {
-                        return false;
+                        in_stack.remove(&key);
+                        memo.insert(key, (false, RET_ANY));
+                        return (false, RET_ANY);
                     }
                 }
             }
         }
         match &block.exit {
-            Some(Exit::Return(r)) if tainted.contains(r) => return false,
+            Some(Exit::Return(r)) if tainted.contains(r) => {
+                if tainted_ok_only.contains(r) {
+                    ret_mask |= RET_OK_OR_PLAIN;
+                } else if err_makes.contains(r) {
+                    ret_mask |= RET_ERR;
+                } else {
+                    ret_mask |= RET_ANY;
+                }
+            }
             Some(Exit::ReturnCaptured { reply, values })
                 if reply.iter().chain(values).any(|r| tainted.contains(r)) =>
             {
-                return false;
+                ret_mask |= RET_ANY;
             }
             _ => {}
         }
     }
-    true
+    in_stack.remove(&key);
+    let res = (true, ret_mask);
+    memo.insert(key, res);
+    res
 }
 
 
@@ -5776,10 +6025,11 @@ pub(super) fn find_elided_clones(
             {
                 !set.contains(source) && !set.contains(value)
             }
-            Op::Extract { .. } => true,
+            Op::Extract { .. } | Op::Record { .. } => true,
+            Op::Make { dest, .. } if !super::has_indirect_enum_variant(&func.kinds[dest.0]) => true,
             Op::Call { dest, name, args } => {
                 if (matches!(super::codecs::operation(name), Some(super::codecs::Codec::Value(_))) && func.kinds[dest.0].is_copy_value())
-                    || super::host_call::direct_table_op(name).is_some()
+                    || is_readonly_host_or_table_call(func, name, args)
                     || matches!(
                         super::heap_cells::classify_heap_intrinsic(name),
                         Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
@@ -5886,6 +6136,23 @@ pub(super) fn find_elided_clones(
                             | Op::MapGet { dest: d, source: s, .. }
                             | Op::Index { dest: d, source: s, .. }
                                 if tainted.contains(s) && !is_copy_or_heap_handle(&func.kinds[d.0]) =>
+                            {
+                                if tainted.insert(*d) {
+                                    changed = true;
+                                }
+                            }
+                            Op::Make { dest: d, payload: Some(p), .. }
+                                if tainted.contains(p)
+                                    && !super::has_indirect_enum_variant(&func.kinds[d.0])
+                                    && !is_copy_or_heap_handle(&func.kinds[d.0]) =>
+                            {
+                                if tainted.insert(*d) {
+                                    changed = true;
+                                }
+                            }
+                            Op::Record { dest: d, fields }
+                                if fields.iter().any(|r| tainted.contains(r))
+                                    && !is_copy_or_heap_handle(&func.kinds[d.0]) =>
                             {
                                 if tainted.insert(*d) {
                                     changed = true;
@@ -6072,10 +6339,45 @@ pub(super) fn find_elided_clones(
                             Op::Index { dest: d, source: s, .. }
                             | Op::MapGet { dest: d, source: s, .. }
                             | Op::Extract { dest: d, source: s, .. } => {
+                                if src_aliases.contains(s)
+                                    && !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && src_aliases.insert(*d)
+                                {
+                                    schanged = true;
+                                }
                                 if src_aliases.contains(d)
                                     && !tainted.contains(s)
                                     && !func.kinds[s.0].is_copy_value()
                                     && src_aliases.insert(*s)
+                                {
+                                    schanged = true;
+                                }
+                            }
+                            Op::Make { dest: d, payload: Some(p), .. } => {
+                                if src_aliases.contains(p)
+                                    && !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && src_aliases.insert(*d)
+                                {
+                                    schanged = true;
+                                }
+                            }
+                            Op::Record { dest: d, fields }
+                            | Op::Array { dest: d, elements: fields } => {
+                                if fields.iter().any(|r| src_aliases.contains(r))
+                                    && !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && src_aliases.insert(*d)
+                                {
+                                    schanged = true;
+                                }
+                            }
+                            Op::WithField { dest: d, source: s, value: v, .. } => {
+                                if (src_aliases.contains(s) || src_aliases.contains(v))
+                                    && !tainted.contains(d)
+                                    && !func.kinds[d.0].is_copy_value()
+                                    && src_aliases.insert(*d)
                                 {
                                     schanged = true;
                                 }
@@ -6476,26 +6778,493 @@ fn find_reverse_cons_loop(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewindMode {
+    Always,
+    OnResultOk,
+}
+
+#[inline]
+fn classify_return_rewind_mode(
+    result: Option<&ValueShape>,
+    forbids: fn(&ValueShape) -> bool,
+) -> Option<RewindMode> {
+    match result {
+        None => Some(RewindMode::Always),
+        Some(shape) if !forbids(shape) => Some(RewindMode::Always),
+        Some(ValueShape::Result(ok, _)) if !forbids(ok) => Some(RewindMode::OnResultOk),
+        _ => None,
+    }
+}
+
+fn is_pure_scalar_shape_deep(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::U64
+        | ValueShape::I64
+        | ValueShape::Bool
+        | ValueShape::Char
+        | ValueShape::Float(_)
+        | ValueShape::Narrow(_)
+        | ValueShape::Atom
+        | ValueShape::Wide(_) => true,
+        ValueShape::Array(elem, len) => {
+            super::is_inline_array(elem, *len) && is_pure_scalar_shape_deep(elem)
+        }
+        ValueShape::Option(inner) => is_pure_scalar_shape_deep(inner),
+        ValueShape::Result(ok, err) => {
+            is_pure_scalar_shape_deep(ok) && is_pure_scalar_shape_deep(err)
+        }
+        ValueShape::Struct { name, fields } => {
+            !name.starts_with("__cel_owned_")
+                && !name.starts_with("__cel_heap_")
+                && !super::is_json_shape(shape)
+                && fields.iter().all(|(_, f)| is_pure_scalar_shape_deep(f))
+        }
+        ValueShape::Enum { variants, .. } => {
+            !super::has_indirect_enum_variant(shape)
+                && variants
+                    .iter()
+                    .all(|(_, v)| v.as_ref().is_none_or(is_pure_scalar_shape_deep))
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_direct_mutable_container(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Vector(_)
+        | ValueShape::Slice(_)
+        | ValueShape::Map(_)
+        | ValueShape::Text
+        | ValueShape::HeapText
+        | ValueShape::Binary => true,
+        ValueShape::Array(elem, len) => !super::is_inline_array(elem, *len),
+        _ => false,
+    }
+}
+
+fn shape_contains_owned_carrier(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Vector(e)
+        | ValueShape::Array(e, _)
+        | ValueShape::Slice(e)
+        | ValueShape::Option(e) => shape_contains_owned_carrier(e),
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| shape_contains_owned_carrier(k) || shape_contains_owned_carrier(v)),
+        ValueShape::Result(ok, err) => {
+            shape_contains_owned_carrier(ok) || shape_contains_owned_carrier(err)
+        }
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || fields.iter().any(|(_, f)| shape_contains_owned_carrier(f))
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, v)| v.as_ref().is_some_and(shape_contains_owned_carrier)),
+        _ => false,
+    }
+}
+
+fn shape_forbids_heap_rewind(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Vector(e)
+        | ValueShape::Array(e, _)
+        | ValueShape::Slice(e)
+        | ValueShape::Option(e) => shape_forbids_heap_rewind(e),
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| shape_forbids_heap_rewind(k) || shape_forbids_heap_rewind(v)),
+        ValueShape::Result(ok, err) => {
+            shape_forbids_heap_rewind(ok) || shape_forbids_heap_rewind(err)
+        }
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || name.starts_with("__cel_heap_")
+                || fields.iter().any(|(_, f)| shape_forbids_heap_rewind(f))
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, v)| v.as_ref().is_some_and(shape_forbids_heap_rewind)),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_std_term_box_fn(fname: &str) -> bool {
+    strip_std_term_fn(fname).is_some_and(|tf| tf == "box_term" || tf.starts_with("box_term__"))
+}
+
+/// Interprocedural taint check proving `root_func` and all reachable callees never
+/// mutate any caller-owned pre-entry container handle (`Vec`, `Map`, `Text`, `Binary`,
+/// or out-of-line `Array`) passed via `root_func.parameters` in-place.
+fn params_never_mutated_in_place<'a>(
+    root_func: &'a Function,
+    functions: &HashMap<&'a str, &'a Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
+) -> bool {
+    if root_func.parameters.len() > 64 {
+        return false;
+    }
+    let mut root_pre_mask = 0u64;
+    let mut root_carries_mask = 0u64;
+    for (idx, &p) in root_func.parameters.iter().enumerate() {
+        let pshape = &root_func.kinds[p.0];
+        if !is_copy_or_heap_handle(pshape) && !is_pure_scalar_shape_deep(pshape) {
+            root_carries_mask |= 1u64 << idx;
+            if is_direct_mutable_container(pshape) {
+                root_pre_mask |= 1u64 << idx;
+            }
+        }
+    }
+    if root_carries_mask == 0 {
+        return true;
+    }
+
+    let mut visited: std::collections::HashSet<(&str, u64, u64)> = std::collections::HashSet::new();
+    let mut worklist: Vec<(&Function, u64, u64)> = vec![(root_func, root_pre_mask, root_carries_mask)];
+    let mut plan_cache: HashMap<
+        &str,
+        (
+            Option<VectorPlan>,
+            std::collections::HashSet<Reg>,
+            BinarySlicePlan,
+            std::collections::HashSet<Reg>,
+        ),
+    > = HashMap::new();
+
+    while let Some((f, pre_mask, carries_mask)) = worklist.pop() {
+        if carries_mask == 0 || !visited.insert((f.name.as_str(), pre_mask, carries_mask)) {
+            continue;
+        }
+        if !f.captures.is_empty() || f.parameters.len() > 64 {
+            return false;
+        }
+        let (vp, elided, bsp, borrowed_bins) = plan_cache.entry(f.name.as_str()).or_insert_with(|| {
+            let vp = VectorPlan::build(f, None);
+            let elided = find_elided_clones(f, functions);
+            let bsp = analyze_binary_slices(f, &elided);
+            let borrowed_bins = compute_borrowed_binary_regs(f, &elided);
+            (vp, elided, bsp, borrowed_bins)
+        });
+
+        let mut pre_container: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+        let mut carries_pre: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+        for (idx, &p) in f.parameters.iter().enumerate() {
+            if (carries_mask & (1u64 << idx)) != 0 {
+                carries_pre.insert(p);
+            }
+            if (pre_mask & (1u64 << idx)) != 0 {
+                pre_container.insert(p);
+            }
+        }
+
+        fn mark_extracted(
+            f: &Function,
+            carries_pre: &mut std::collections::HashSet<Reg>,
+            pre_container: &mut std::collections::HashSet<Reg>,
+            changed: &mut bool,
+            d: Reg,
+        ) {
+            let dshape = &f.kinds[d.0];
+            if !is_copy_or_heap_handle(dshape) && !is_pure_scalar_shape_deep(dshape) {
+                if carries_pre.insert(d) {
+                    *changed = true;
+                }
+                if is_direct_mutable_container(dshape) && pre_container.insert(d) {
+                    *changed = true;
+                }
+            }
+        }
+        fn mark_carries(
+            f: &Function,
+            carries_pre: &mut std::collections::HashSet<Reg>,
+            changed: &mut bool,
+            d: Reg,
+        ) {
+            let dshape = &f.kinds[d.0];
+            if !is_copy_or_heap_handle(dshape)
+                && !is_pure_scalar_shape_deep(dshape)
+                && carries_pre.insert(d)
+            {
+                *changed = true;
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+
+            for block in &f.blocks {
+                for op in &block.operations {
+                    match op {
+                        Op::Phi { dest, sources } => {
+                            if !is_pure_scalar_shape_deep(&f.kinds[dest.0]) {
+                                if sources.iter().any(|(_, s)| carries_pre.contains(s))
+                                    && carries_pre.insert(*dest)
+                                {
+                                    changed = true;
+                                }
+                                if sources.iter().any(|(_, s)| pre_container.contains(s))
+                                    && pre_container.insert(*dest)
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Op::Slice { dest, source, .. } => {
+                            if carries_pre.contains(source) && carries_pre.insert(*dest) {
+                                changed = true;
+                            }
+                            if pre_container.contains(source) && pre_container.insert(*dest) {
+                                changed = true;
+                            }
+                        }
+                        Op::Clone { dest, source }
+                        | Op::VecClone { dest, source }
+                        | Op::TextClone { dest, source } => {
+                            // Un-elided Clone/VecClone/TextClone always allocates a fresh post-entry
+                            // deep/COW copy; only elided clones alias pre-entry handles.
+                            if elided.contains(dest) {
+                                if carries_pre.contains(source) {
+                                    mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                                }
+                                if pre_container.contains(source) && pre_container.insert(*dest) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Op::VecFrom { dest, source } => {
+                            // VecFrom deep-clones elements unless element is copy/heap handle.
+                            if !super::needs_deep_clone(&f.kinds[dest.0]) && carries_pre.contains(source) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                            }
+                        }
+                        Op::Field { dest, source, .. }
+                        | Op::Extract { dest, source, .. } => {
+                            if carries_pre.contains(source) {
+                                mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                            }
+                        }
+                        Op::Index { dest, source, .. }
+                        | Op::MapGet { dest, source, .. } => {
+                            // Un-elided Index / MapGet on deep-cloned element shapes returns a fresh
+                            // post-entry deep/COW copy; only elided Index / MapGet (or non-deep-clone
+                            // element shapes) aliases pre-entry handles.
+                            if carries_pre.contains(source)
+                                && (elided.contains(dest) || !super::needs_deep_clone(&f.kinds[dest.0]))
+                            {
+                                mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                            }
+                        }
+                        Op::Record { dest, fields } | Op::Array { dest, elements: fields } => {
+                            if fields.iter().any(|r| carries_pre.contains(r)) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                            }
+                        }
+                        Op::WithField { dest, source, value, .. } => {
+                            if carries_pre.contains(source) || carries_pre.contains(value) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                            }
+                        }
+                        Op::Make { dest, payload: Some(p), .. } => {
+                            if carries_pre.contains(p) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                            }
+                        }
+                        Op::VecPush { dest, source, value }
+                        | Op::VecInsert { dest, source, value, .. }
+                        | Op::WithIndex { dest, source, value, .. } => {
+                            if pre_container.contains(source) && pre_container.insert(*dest) {
+                                changed = true;
+                            }
+                            if carries_pre.contains(source) || carries_pre.contains(value) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                                mark_carries(f, &mut carries_pre, &mut changed, *source);
+                            }
+                        }
+                        Op::VecExtend { dest, source, other } => {
+                            if pre_container.contains(source) && pre_container.insert(*dest) {
+                                changed = true;
+                            }
+                            if carries_pre.contains(source) || carries_pre.contains(other) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                                mark_carries(f, &mut carries_pre, &mut changed, *source);
+                            }
+                        }
+                        Op::VecReserve { dest, source, .. }
+                        | Op::VecClear { dest, source }
+                        | Op::VecTruncate { dest, source, .. }
+                        | Op::VecReverse { dest, source }
+                        | Op::VecSwap { dest, source, .. }
+                        | Op::TextSplice { dest, source, .. }
+                        | Op::TextTruncate { dest, source, .. }
+                        | Op::BinaryPush { dest, source, .. } => {
+                            if pre_container.contains(source) && pre_container.insert(*dest) {
+                                changed = true;
+                            }
+                            if carries_pre.contains(source) {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                            }
+                        }
+                        Op::VecPop { dest, updated, source }
+                        | Op::VecRemove { dest, updated, source, .. }
+                        | Op::MapRemove { dest, updated, source, .. } => {
+                            if pre_container.contains(source) && pre_container.insert(*updated) {
+                                changed = true;
+                            }
+                            if carries_pre.contains(source) {
+                                mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                                mark_carries(f, &mut carries_pre, &mut changed, *updated);
+                            }
+                        }
+                        Op::MapPut { dest, source, key, value } => {
+                            if pre_container.contains(source) && pre_container.insert(*dest) {
+                                changed = true;
+                            }
+                            if carries_pre.contains(source)
+                                || carries_pre.contains(key)
+                                || carries_pre.contains(value)
+                            {
+                                mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                                mark_carries(f, &mut carries_pre, &mut changed, *source);
+                            }
+                        }
+                        Op::Call { dest, name, args } => {
+                            if args.iter().any(|a| carries_pre.contains(a)) {
+                                match classify_heap_intrinsic(name) {
+                                    Some(HeapIntrinsic::HeapPack) => {}
+                                    Some(HeapIntrinsic::OwnedPack) => {
+                                        mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                                    }
+                                    Some(HeapIntrinsic::HeapUnpack) => {
+                                        if elided.contains(dest) {
+                                            mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                                        }
+                                    }
+                                    _ if is_std_term_box_fn(name) => {}
+                                    _ if is_std_term_unbox_fn(name) => {
+                                        if elided.contains(dest) {
+                                            mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                                        }
+                                    }
+                                    _ => {
+                                        mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for (bi, block) in f.blocks.iter().enumerate() {
+            for (oi, op) in block.operations.iter().enumerate() {
+                match op {
+                    Op::VecPush { source, .. }
+                    | Op::WithIndex { source, .. }
+                    | Op::VecInsert { source, .. }
+                    | Op::VecRemove { source, .. }
+                    | Op::VecPop { source, .. }
+                    | Op::VecClear { source, .. }
+                    | Op::VecReverse { source, .. }
+                    | Op::VecExtend { source, .. }
+                    | Op::VecReserve { source, .. }
+                    | Op::VecTruncate { source, .. }
+                    | Op::VecSwap { source, .. }
+                    | Op::MapPut { source, .. }
+                    | Op::MapRemove { source, .. }
+                    | Op::TextSplice { source, .. }
+                    | Op::TextTruncate { source, .. }
+                    | Op::BinaryPush { source, .. } => {
+                        if pre_container.contains(source) {
+                            return false;
+                        }
+                    }
+                    Op::TextConcat { left: source, .. }
+                    | Op::BinaryConcat { left: source, .. } => {
+                        let moved = op_moves_update_source(
+                            op,
+                            bi,
+                            oi,
+                            vp.as_ref(),
+                            bsp,
+                            borrowed_bins,
+                        );
+                        if moved && pre_container.contains(source) {
+                            return false;
+                        }
+                    }
+                    Op::Slice { source, .. } if f.kinds[source.0] == ValueShape::Binary => {
+                        if bsp.moved.contains(&(bi, oi)) && pre_container.contains(source) {
+                            return false;
+                        }
+                    }
+                    Op::Call { name, args, .. } | Op::CallUnit { name, args } => {
+                        if bridged_callees.contains(name.as_str()) {
+                            return false;
+                        }
+                        if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                            || print_builtin_kind(name).is_some()
+                            || classify_heap_intrinsic(name).is_some()
+                            || super::codecs::operation(name).is_some()
+                            || super::host_call::recognizes(name)
+                        {
+                            continue;
+                        }
+                        let Some(&callee) = functions.get(name.as_str()) else {
+                            return false;
+                        };
+                        if callee.parameters.len() > 64 {
+                            return false;
+                        }
+                        let mut c_pre = 0u64;
+                        let mut c_carries = 0u64;
+                        for (idx, a) in args.iter().enumerate() {
+                            if carries_pre.contains(a) {
+                                c_carries |= 1u64 << idx;
+                            }
+                            if pre_container.contains(a) {
+                                c_pre |= 1u64 << idx;
+                            }
+                        }
+                        if c_carries != 0 {
+                            worklist.push((callee, c_pre, c_carries));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
 fn shape_forbids_binary_rewind(shape: &ValueShape) -> bool {
     match shape {
         ValueShape::U64
         | ValueShape::I64
         | ValueShape::Bool
+        | ValueShape::Char
         | ValueShape::Float(_)
         | ValueShape::Narrow(_)
         | ValueShape::Atom
         | ValueShape::Text
         | ValueShape::HeapText
         | ValueShape::Wide(_) => false,
-        ValueShape::Option(e) => {
-            shape_forbids_binary_rewind(e)
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            shape_forbids_binary_rewind(elem)
         }
+        ValueShape::Option(e) => shape_forbids_binary_rewind(e),
         ValueShape::Result(ok, err) => {
             shape_forbids_binary_rewind(ok) || shape_forbids_binary_rewind(err)
         }
         ValueShape::Struct { name, fields } => {
             name.starts_with("__cel_owned_")
                 || name.starts_with("__cel_heap_")
+                || super::is_json_shape(shape)
                 || fields.iter().any(|(_, f)| shape_forbids_binary_rewind(f))
         }
         ValueShape::Enum { variants, .. } => {
@@ -6508,24 +7277,28 @@ fn shape_forbids_binary_rewind(shape: &ValueShape) -> bool {
     }
 }
 
-fn can_rewind_binaries(
-    func: &Function,
-    functions: &HashMap<&str, &Function>,
+fn can_rewind_binaries<'a>(
+    func: &'a Function,
+    functions: &HashMap<&'a str, &'a Function>,
     bridged_callees: &std::collections::HashSet<&str>,
     entry_slice_plan: &BinarySlicePlan,
-) -> bool {
-    if !func.captures.is_empty()
-        || func.signature.result.as_ref().is_some_and(shape_forbids_binary_rewind)
-        || func.parameters.iter().any(|r| shape_forbids_binary_rewind(&func.kinds[r.0]))
-    {
-        return false;
+) -> Option<RewindMode> {
+    if !func.captures.is_empty() {
+        return None;
     }
+    let mode = classify_return_rewind_mode(
+        func.signature.result.as_ref(),
+        shape_forbids_binary_rewind,
+    )?;
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![func];
     let mut allocates_binaries = false;
     while let Some(f) = stack.pop() {
         if !visited.insert(f.name.as_str()) {
             continue;
+        }
+        if !f.captures.is_empty() || f.blocks.iter().any(|b| b.fault_target.is_some()) {
+            return None;
         }
         let is_entry = std::ptr::eq(f, func);
         let mut callee_slice_plan: Option<BinarySlicePlan> = None;
@@ -6538,7 +7311,7 @@ fn can_rewind_binaries(
                     | Exit::Branch { .. }
                     | Exit::Trap,
                 ) => {}
-                _ => return false,
+                _ => return None,
             }
             for (op_idx, op) in block.operations.iter().enumerate() {
                 match op {
@@ -6546,11 +7319,20 @@ fn can_rewind_binaries(
                     | Op::BinaryPush { .. }
                     | Op::BinaryConcat { .. }
                     | Op::VecNew { .. }
+                    | Op::VecFrom { .. }
+                    | Op::VecClone { .. }
                     | Op::VecPush { .. }
+                    | Op::MapNew { .. }
                     | Op::MapPut { .. }
-                    | Op::MapRemove { .. }
-                    => {
+                    | Op::MapRemove { .. } => {
                         allocates_binaries = true;
+                    }
+                    Op::Array { dest, .. } => {
+                        if let ValueShape::Array(elem, len) = &f.kinds[dest.0] {
+                            if !super::is_inline_array(elem, *len) {
+                                allocates_binaries = true;
+                            }
+                        }
                     }
                     Op::Const { value: celc_mir::sum_layout::Value::Bytes(_), .. } => {
                         allocates_binaries = true;
@@ -6570,18 +7352,21 @@ fn can_rewind_binaries(
                         }
                     }
                     Op::Call { name, .. } | Op::CallUnit { name, .. } => {
-                        if bridged_callees.contains(name.as_str()) {
-                            return false;
+                        if bridged_callees.contains(name.as_str())
+                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                        {
+                            return None;
                         }
                         if super::host_call::recognizes(name) || super::codecs::operation(name).is_some() {
                             allocates_binaries = true;
-                        } else if print_builtin_kind(name).is_some()
+                        } else if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                            || print_builtin_kind(name).is_some()
                             || classify_heap_intrinsic(name).is_some()
                         {
                         } else if let Some(&callee) = functions.get(name.as_str()) {
                             stack.push(callee);
                         } else {
-                            return false;
+                            return None;
                         }
                     }
                     _ => {}
@@ -6589,7 +7374,10 @@ fn can_rewind_binaries(
             }
         }
     }
-    allocates_binaries
+    if !allocates_binaries || !params_never_mutated_in_place(func, functions, bridged_callees) {
+        return None;
+    }
+    Some(mode)
 }
 
 fn shape_forbids_text_rewind(shape: &ValueShape) -> bool {
@@ -6597,11 +7385,15 @@ fn shape_forbids_text_rewind(shape: &ValueShape) -> bool {
         ValueShape::U64
         | ValueShape::I64
         | ValueShape::Bool
+        | ValueShape::Char
         | ValueShape::Float(_)
         | ValueShape::Narrow(_)
         | ValueShape::Atom
         | ValueShape::Binary
         | ValueShape::Wide(_) => false,
+        ValueShape::Array(elem, len) if super::is_inline_array(elem, *len) => {
+            shape_forbids_text_rewind(elem)
+        }
         ValueShape::Option(e) => shape_forbids_text_rewind(e),
         ValueShape::Result(ok, err) => {
             shape_forbids_text_rewind(ok) || shape_forbids_text_rewind(err)
@@ -6609,6 +7401,7 @@ fn shape_forbids_text_rewind(shape: &ValueShape) -> bool {
         ValueShape::Struct { name, fields } => {
             name.starts_with("__cel_owned_")
                 || name.starts_with("__cel_heap_")
+                || super::is_json_shape(shape)
                 || fields.iter().any(|(_, f)| shape_forbids_text_rewind(f))
         }
         ValueShape::Enum { variants, .. } => variants
@@ -6618,23 +7411,52 @@ fn shape_forbids_text_rewind(shape: &ValueShape) -> bool {
     }
 }
 
-fn can_rewind_texts(
-    func: &Function,
-    functions: &HashMap<&str, &Function>,
-    bridged_callees: &std::collections::HashSet<&str>,
-) -> bool {
-    if !func.captures.is_empty()
-        || func.signature.result.as_ref().is_some_and(shape_forbids_text_rewind)
-        || func.parameters.iter().any(|r| shape_forbids_text_rewind(&func.kinds[r.0]))
-    {
-        return false;
+fn shape_mentions_text_or_carrier(shape: &ValueShape) -> bool {
+    match shape {
+        ValueShape::Text | ValueShape::HeapText => true,
+        ValueShape::Vector(e)
+        | ValueShape::Array(e, _)
+        | ValueShape::Slice(e)
+        | ValueShape::Option(e) => shape_mentions_text_or_carrier(e),
+        ValueShape::Map(_) => shape
+            .map_parts()
+            .is_ok_and(|(k, v)| shape_mentions_text_or_carrier(k) || shape_mentions_text_or_carrier(v)),
+        ValueShape::Result(ok, err) => {
+            shape_mentions_text_or_carrier(ok) || shape_mentions_text_or_carrier(err)
+        }
+        ValueShape::Struct { name, fields } => {
+            name.starts_with("__cel_owned_")
+                || name.starts_with("__cel_heap_")
+                || fields.iter().any(|(_, f)| shape_mentions_text_or_carrier(f))
+        }
+        ValueShape::Enum { variants, .. } => variants
+            .iter()
+            .any(|(_, v)| v.as_ref().is_some_and(shape_mentions_text_or_carrier)),
+        _ => false,
     }
+}
+
+fn can_rewind_texts<'a>(
+    func: &'a Function,
+    functions: &HashMap<&'a str, &'a Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
+) -> Option<RewindMode> {
+    if !func.captures.is_empty() {
+        return None;
+    }
+    let mode = classify_return_rewind_mode(
+        func.signature.result.as_ref(),
+        shape_forbids_text_rewind,
+    )?;
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![func];
     let mut allocates_texts = false;
     while let Some(f) = stack.pop() {
         if !visited.insert(f.name.as_str()) {
             continue;
+        }
+        if !f.captures.is_empty() || f.blocks.iter().any(|b| b.fault_target.is_some()) {
+            return None;
         }
         for block in &f.blocks {
             match &block.exit {
@@ -6645,13 +7467,17 @@ fn can_rewind_texts(
                     | Exit::Branch { .. }
                     | Exit::Trap,
                 ) => {}
-                _ => return false,
+                _ => return None,
             }
             for op in &block.operations {
                 match op {
                     Op::TextConcat { .. }
                     | Op::TextSplice { .. }
-                    | Op::TextTruncate { .. } => {
+                    | Op::TextTruncate { .. }
+                    | Op::TextClone { .. } => {
+                        allocates_texts = true;
+                    }
+                    Op::Clone { dest, .. } if shape_mentions_text_or_carrier(&f.kinds[dest.0]) => {
                         allocates_texts = true;
                     }
                     Op::Slice { source, .. }
@@ -6659,19 +7485,55 @@ fn can_rewind_texts(
                     {
                         allocates_texts = true;
                     }
-                    Op::Call { name, .. } | Op::CallUnit { name, .. } => {
-                        if bridged_callees.contains(name.as_str()) {
-                            return false;
+                    Op::Call { dest, name, .. } => {
+                        if bridged_callees.contains(name.as_str())
+                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                        {
+                            return None;
                         }
-                        if super::host_call::recognizes(name) || super::codecs::operation(name).is_some() {
+                        if super::host_call::recognizes(name)
+                            || super::codecs::operation(name).is_some()
+                            || name == celc_mir::nested::EXC_SAVED_TRACE_INTRINSIC
+                            || name == celc_mir::nested::EXC_TRACE_INTRINSIC
+                        {
                             allocates_texts = true;
-                        } else if print_builtin_kind(name).is_some()
+                        } else if matches!(
+                            classify_heap_intrinsic(name),
+                            Some(HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack)
+                        ) {
+                            if let ValueShape::Result(ok, _) = &f.kinds[dest.0] {
+                                if shape_mentions_text_or_carrier(ok) {
+                                    allocates_texts = true;
+                                }
+                            }
+                        } else if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                            || print_builtin_kind(name).is_some()
                             || classify_heap_intrinsic(name).is_some()
                         {
                         } else if let Some(&callee) = functions.get(name.as_str()) {
                             stack.push(callee);
                         } else {
-                            return false;
+                            return None;
+                        }
+                    }
+                    Op::CallUnit { name, .. } => {
+                        if bridged_callees.contains(name.as_str())
+                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                        {
+                            return None;
+                        }
+                        if super::host_call::recognizes(name)
+                            || super::codecs::operation(name).is_some()
+                        {
+                            allocates_texts = true;
+                        } else if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                            || print_builtin_kind(name).is_some()
+                            || classify_heap_intrinsic(name).is_some()
+                        {
+                        } else if let Some(&callee) = functions.get(name.as_str()) {
+                            stack.push(callee);
+                        } else {
+                            return None;
                         }
                     }
                     _ => {}
@@ -6679,7 +7541,200 @@ fn can_rewind_texts(
             }
         }
     }
-    allocates_texts
+    if !allocates_texts || !params_never_mutated_in_place(func, functions, bridged_callees) {
+        return None;
+    }
+    Some(mode)
+}
+
+/// Non-recursive whole-function 8-arena truncation check (`binaries, texts, vecs, maps,
+/// term_nodes, jsons, map_strings, heap_cells/host_cells`). Triggers when `func`'s active
+/// return arm is 100% pure scalar, `func` does not mutate any pre-entry parameter container
+/// in-place, and `func` (or transitive callees) allocates `host_cells`, `term_nodes`, `maps`,
+/// `jsons`, or multiple arena pools.
+fn can_rewind_func_arena8<'a>(
+    func: &'a Function,
+    functions: &HashMap<&'a str, &'a Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
+    has_host_heap_ops: bool,
+    host_escaping_carriers: Option<&std::collections::HashSet<String>>,
+) -> Option<RewindMode> {
+    if !func.captures.is_empty() {
+        return None;
+    }
+    let mode = classify_return_rewind_mode(
+        func.signature.result.as_ref(),
+        |s| !is_pure_scalar_shape_deep(s),
+    )?;
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![func];
+    let mut alloc_bin_vec = false;
+    let mut alloc_map = false;
+    let mut alloc_text = false;
+    let mut alloc_heap = false;
+    let mut alloc_host_term_json = false;
+
+    while let Some(f) = stack.pop() {
+        if !visited.insert(f.name.as_str()) {
+            continue;
+        }
+        if !f.captures.is_empty() {
+            return None;
+        }
+        let f_uses_host_carrier = has_host_heap_ops
+            && host_escaping_carriers
+                .is_none_or(|set| f.kinds.iter().any(|k| super::shape_mentions_any_carrier(k, set)));
+        for block in &f.blocks {
+            match &block.exit {
+                Some(
+                    Exit::Return(_)
+                    | Exit::ReturnUnit
+                    | Exit::Jump(_)
+                    | Exit::Branch { .. }
+                    | Exit::Trap,
+                ) => {}
+                _ => return None,
+            }
+            for op in &block.operations {
+                match op {
+                    Op::BinaryNew { .. }
+                    | Op::BinaryPush { .. }
+                    | Op::BinaryConcat { .. }
+                    | Op::VecNew { .. }
+                    | Op::VecFrom { .. }
+                    | Op::VecClone { .. }
+                    | Op::VecPush { .. }
+                    | Op::Const { value: celc_mir::sum_layout::Value::Bytes(_), .. } => {
+                        alloc_bin_vec = true;
+                    }
+                    Op::Array { dest, .. } => {
+                        if let ValueShape::Array(elem, len) = &f.kinds[dest.0] {
+                            if !super::is_inline_array(elem, *len) {
+                                alloc_bin_vec = true;
+                            }
+                        }
+                    }
+                    Op::MapNew { .. } | Op::MapPut { .. } | Op::MapRemove { .. } => {
+                        alloc_map = true;
+                    }
+                    Op::TextConcat { .. }
+                    | Op::TextSplice { .. }
+                    | Op::TextTruncate { .. }
+                    | Op::TextClone { .. } => {
+                        alloc_text = true;
+                    }
+                    Op::Slice { source, .. } => match &f.kinds[source.0] {
+                        ValueShape::Binary => alloc_bin_vec = true,
+                        ValueShape::Text | ValueShape::HeapText => alloc_text = true,
+                        _ => {}
+                    },
+                    Op::Clone { dest, .. } if !is_pure_scalar_shape_deep(&f.kinds[dest.0]) => {
+                        let dshape = &f.kinds[dest.0];
+                        if shape_mentions_text_or_carrier(dshape) {
+                            alloc_text = true;
+                        }
+                        if shape_forbids_binary_rewind(dshape) {
+                            alloc_bin_vec = true;
+                        }
+                    }
+                    Op::Call { dest, name, args } => {
+                        if name == &func.name
+                            || bridged_callees.contains(name.as_str())
+                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                        {
+                            return None;
+                        }
+                        match classify_heap_intrinsic(name) {
+                            Some(HeapIntrinsic::HeapPack) => {
+                                if f_uses_host_carrier {
+                                    alloc_host_term_json = true;
+                                } else {
+                                    alloc_heap = true;
+                                }
+                            }
+                            Some(HeapIntrinsic::OwnedPack) => {
+                                return None;
+                            }
+                            Some(HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack) => {
+                                if let ValueShape::Result(ok, _) = &f.kinds[dest.0] {
+                                    if shape_mentions_text_or_carrier(ok) {
+                                        alloc_text = true;
+                                    }
+                                    if shape_forbids_binary_rewind(ok) {
+                                        alloc_bin_vec = true;
+                                    }
+                                }
+                            }
+                            None => {
+                                if is_std_term_box_fn(name) {
+                                    alloc_host_term_json = true;
+                                } else if celc_mir::nested::exc_intrinsic_signature(name).is_some() {
+                                    if name == celc_mir::nested::EXC_SAVED_TRACE_INTRINSIC
+                                        || name == celc_mir::nested::EXC_TRACE_INTRINSIC
+                                    {
+                                        alloc_text = true;
+                                    }
+                                } else if print_builtin_kind(name).is_some() {
+                                } else if super::codecs::operation(name).is_some()
+                                    || super::host_call::recognizes(name)
+                                {
+                                    if args.iter().any(|a| shape_contains_owned_carrier(&f.kinds[a.0]))
+                                        || shape_contains_owned_carrier(&f.kinds[dest.0])
+                                    {
+                                        return None;
+                                    }
+                                    if super::is_json_shape(&f.kinds[dest.0])
+                                        || matches!(&f.kinds[dest.0], ValueShape::Result(ok, _) if super::is_json_shape(ok) || !is_pure_scalar_shape_deep(ok))
+                                    {
+                                        alloc_host_term_json = true;
+                                    }
+                                    alloc_bin_vec = true;
+                                    alloc_text = true;
+                                } else if let Some(&callee) = functions.get(name.as_str()) {
+                                    stack.push(callee);
+                                } else {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    Op::CallUnit { name, args } => {
+                        if name == &func.name
+                            || bridged_callees.contains(name.as_str())
+                            || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                        {
+                            return None;
+                        }
+                        if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                            || print_builtin_kind(name).is_some()
+                        {
+                        } else if super::codecs::operation(name).is_some()
+                            || super::host_call::recognizes(name)
+                        {
+                            if args.iter().any(|a| shape_contains_owned_carrier(&f.kinds[a.0])) {
+                                return None;
+                            }
+                            alloc_bin_vec = true;
+                        } else if let Some(&callee) = functions.get(name.as_str()) {
+                            stack.push(callee);
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let multi_pool = usize::from(alloc_bin_vec) + usize::from(alloc_text) + usize::from(alloc_heap) >= 2;
+    if !(alloc_host_term_json || alloc_map || multi_pool) {
+        return None;
+    }
+    if !params_never_mutated_in_place(func, functions, bridged_callees) {
+        return None;
+    }
+    Some(mode)
 }
 
 /// P0-5 (1): Detect in-block Take-Modify-Put chained lvalue updates `r0 = vec[idx]; ...; vec2 = WithIndex(moved, vec, idx, r_end)`
@@ -6994,6 +8049,7 @@ fn loop_qualifies_for_arena8_rewind(
                 // Barriers 3, 4, 5: Calls inside loop body
                 Op::Call { name, args, dest } => {
                     if super::codecs::operation(name).is_some()
+                        || celc_mir::nested::exc_intrinsic_signature(name).is_some()
                         || matches!(super::heap_cells::classify_heap_intrinsic(name), Some(super::heap_cells::HeapIntrinsic::HeapPack | super::heap_cells::HeapIntrinsic::HeapUnpack))
                         || super::host_call::direct_table_op(name).is_some()
                     {
@@ -7014,6 +8070,7 @@ fn loop_qualifies_for_arena8_rewind(
                             cb.operations.iter().all(|cop| match cop {
                                 Op::Call { name: cn, .. } | Op::CallUnit { name: cn, .. } => {
                                     super::codecs::operation(cn).is_some()
+                                        || celc_mir::nested::exc_intrinsic_signature(cn).is_some()
                                         || matches!(super::heap_cells::classify_heap_intrinsic(cn), Some(super::heap_cells::HeapIntrinsic::HeapPack | super::heap_cells::HeapIntrinsic::HeapUnpack))
                                         || super::host_call::direct_table_op(cn).is_some()
                                 }
@@ -7030,9 +8087,11 @@ fn loop_qualifies_for_arena8_rewind(
                 }
                 Op::CallUnit { name, .. } => {
                     if super::codecs::operation(name).is_some()
+                        || celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                        || print_builtin_kind(name).is_some()
                         || super::host_call::direct_table_op(name).is_some()
                     {
-                        // byte/print ops never hold arena indices
+                        // byte/print/exc ops never hold surviving arena indices across back-edge
                     } else {
                         return false;
                     }
@@ -7057,18 +8116,27 @@ fn is_pure_scalar_loop_shape(shape: &ValueShape) -> bool {
     )
 }
 
-fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) -> bool {
-    if !func.captures.is_empty()
-        || func.signature.result.as_ref().is_some_and(shape_contains_binary)
-    {
-        return false;
+fn can_rewind_heap_cells<'a>(
+    func: &'a Function,
+    functions: &HashMap<&'a str, &'a Function>,
+    bridged_callees: &std::collections::HashSet<&str>,
+) -> Option<RewindMode> {
+    if !func.captures.is_empty() {
+        return None;
     }
+    let mode = classify_return_rewind_mode(
+        func.signature.result.as_ref(),
+        shape_forbids_heap_rewind,
+    )?;
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![func];
     let mut uses_heap_pack = false;
     while let Some(f) = stack.pop() {
         if !visited.insert(f.name.as_str()) {
             continue;
+        }
+        if !f.captures.is_empty() || f.blocks.iter().any(|b| b.fault_target.is_some()) {
+            return None;
         }
         for block in &f.blocks {
             match &block.exit {
@@ -7079,27 +8147,39 @@ fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) 
                     | Exit::Branch { .. }
                     | Exit::Trap,
                 ) => {}
-                _ => return false,
+                _ => return None,
             }
             for op in &block.operations {
                 if let Op::Call { name, args, .. } | Op::CallUnit { name, args } = op {
+                    if bridged_callees.contains(name.as_str())
+                        || celc_async_mir::owned::inline_packet4_callee(name).is_some()
+                    {
+                        return None;
+                    }
                     match classify_heap_intrinsic(name) {
-                        Some(HeapIntrinsic::HeapPack | HeapIntrinsic::OwnedPack) => {
+                        Some(HeapIntrinsic::HeapPack) => {
                             uses_heap_pack = true;
+                        }
+                        Some(HeapIntrinsic::OwnedPack) => {
+                            return None;
                         }
                         Some(HeapIntrinsic::HeapUnpack | HeapIntrinsic::OwnedUnpack) => {}
                         None => {
-                            if print_builtin_kind(name).is_some()
-                                || super::codecs::operation(name).is_some()
+                            if is_std_term_box_fn(name) {
+                                uses_heap_pack = true;
+                            } else if celc_mir::nested::exc_intrinsic_signature(name).is_some()
+                                || print_builtin_kind(name).is_some()
+                            {
+                            } else if super::codecs::operation(name).is_some()
                                 || super::host_call::recognizes(name)
                             {
-                                if args.iter().any(|a| shape_contains_binary(&f.kinds[a.0])) {
-                                    return false;
+                                if args.iter().any(|a| shape_contains_owned_carrier(&f.kinds[a.0])) {
+                                    return None;
                                 }
                             } else if let Some(&callee) = functions.get(name.as_str()) {
                                 stack.push(callee);
                             } else {
-                                return false;
+                                return None;
                             }
                         }
                     }
@@ -7107,7 +8187,10 @@ fn can_rewind_heap_cells(func: &Function, functions: &HashMap<&str, &Function>) 
             }
         }
     }
-    uses_heap_pack
+    if !uses_heap_pack || !params_never_mutated_in_place(func, functions, bridged_callees) {
+        return None;
+    }
+    Some(mode)
 }
 
 /// Detects `PdictGet` / `TableGet` calls whose `Result<Option<Binary>, String>` flows
@@ -9281,6 +10364,7 @@ pub(super) fn compile_function(
     };
     let elided_clones = find_elided_clones(func, functions);
     let binary_slice_plan = analyze_binary_slices(func, &elided_clones);
+    let borrowed_bin_regs = compute_borrowed_binary_regs(func, &elided_clones);
     let mut walk_len_vars: Vec<Variable> = Vec::with_capacity(fused_walk.group_count);
     for _ in 0..fused_walk.group_count {
         let v = Variable::from_u32(next_inline_var);
@@ -9369,46 +10453,80 @@ pub(super) fn compile_function(
         let cells_ptr = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_PTR);
         (cur_len, cells_ptr)
     });
-    let heap_rewind_var = (!has_fault_targets && can_rewind_heap_cells(func, functions)).then(|| {
-        let v = Variable::from_u32(6);
-        let v_cons = Variable::from_u32(7);
-        builder.declare_var(v, types::I64);
-        builder.declare_var(v_cons, types::I64);
-        let saved = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
-        let saved_cons = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN);
-        builder.def_var(v, saved);
-        builder.def_var(v_cons, saved_cons);
-        (v, v_cons)
+    let func_arena8_slot = can_rewind_func_arena8(
+        func,
+        functions,
+        bridged_callees,
+        host_heap_ops.is_some(),
+        host_escaping_carriers,
+    )
+    .map(|mode| {
+        let ss = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            std::mem::size_of::<super::binary::LoopArenaMark8>() as u32,
+            3,
+        ));
+        let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
+        helpers.call_loop_arena_mark8(&mut builder, &[ctx_ptr, mark_addr]);
+        (ss, mode)
     });
-    let binary_rewind_var = (!has_fault_targets && can_rewind_binaries(func, functions, bridged_callees, &binary_slice_plan)).then(|| {
-        let v_bin = Variable::from_u32(next_inline_var);
-        next_inline_var += 1;
-        let v_vm = Variable::from_u32(next_inline_var);
-        next_inline_var += 1;
-        let v_heap = Variable::from_u32(next_inline_var);
-        next_inline_var += 1;
-        builder.declare_var(v_bin, types::I64);
-        builder.declare_var(v_vm, types::I64);
-        builder.declare_var(v_heap, types::I64);
-        let call_bin = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
-        let saved_bin = builder.inst_results(call_bin)[0];
-        builder.def_var(v_bin, saved_bin);
-        let call_vm = helpers.call_vec_map_mark(&mut builder, &[ctx_ptr]);
-        let saved_vm = builder.inst_results(call_vm)[0];
-        builder.def_var(v_vm, saved_vm);
-        let saved_heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
-        builder.def_var(v_heap, saved_heap);
-        (v_bin, v_vm, v_heap)
-    });
-    let text_rewind_var = (!has_fault_targets && can_rewind_texts(func, functions, bridged_callees)).then(|| {
-        let v_text = Variable::from_u32(next_inline_var);
-        next_inline_var += 1;
-        builder.declare_var(v_text, types::I64);
-        let call_text = helpers.call_text_mark(&mut builder, &[ctx_ptr]);
-        let saved_text = builder.inst_results(call_text)[0];
-        builder.def_var(v_text, saved_text);
-        v_text
-    });
+    let heap_rewind_var = if !has_fault_targets && func_arena8_slot.is_none() {
+        can_rewind_heap_cells(func, functions, bridged_callees).map(|mode| {
+            let v = Variable::from_u32(6);
+            let v_cons = Variable::from_u32(7);
+            let v_host = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            builder.declare_var(v, types::I64);
+            builder.declare_var(v_cons, types::I64);
+            builder.declare_var(v_host, types::I64);
+            let saved = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HEAP_CELLS_LEN);
+            let saved_cons = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_CONS_BYTES_LEN);
+            let saved_host = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_HOST_CELLS_LEN);
+            builder.def_var(v, saved);
+            builder.def_var(v_cons, saved_cons);
+            builder.def_var(v_host, saved_host);
+            (v, v_cons, v_host, mode)
+        })
+    } else {
+        None
+    };
+    let binary_rewind_var = if !has_fault_targets && func_arena8_slot.is_none() {
+        can_rewind_binaries(func, functions, bridged_callees, &binary_slice_plan).map(|mode| {
+            let v_bin = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            let v_vm = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            let v_heap = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            builder.declare_var(v_bin, types::I64);
+            builder.declare_var(v_vm, types::I64);
+            builder.declare_var(v_heap, types::I64);
+            let call_bin = helpers.call_binary_mark(&mut builder, &[ctx_ptr]);
+            let saved_bin = builder.inst_results(call_bin)[0];
+            builder.def_var(v_bin, saved_bin);
+            let call_vm = helpers.call_vec_map_mark(&mut builder, &[ctx_ptr]);
+            let saved_vm = builder.inst_results(call_vm)[0];
+            builder.def_var(v_vm, saved_vm);
+            let saved_heap = builder.ins().load(types::I64, MemFlags::trusted(), ctx_ptr, OFF_LIVE_BYTES);
+            builder.def_var(v_heap, saved_heap);
+            (v_bin, v_vm, v_heap, mode)
+        })
+    } else {
+        None
+    };
+    let text_rewind_var = if !has_fault_targets && func_arena8_slot.is_none() {
+        can_rewind_texts(func, functions, bridged_callees).map(|mode| {
+            let v_text = Variable::from_u32(next_inline_var);
+            next_inline_var += 1;
+            builder.declare_var(v_text, types::I64);
+            let call_text = helpers.call_text_mark(&mut builder, &[ctx_ptr]);
+            let saved_text = builder.inst_results(call_text)[0];
+            builder.def_var(v_text, saved_text);
+            (v_text, mode)
+        })
+    } else {
+        None
+    };
     let has_binary_param = func.parameters.iter().any(|r| func.kinds[r.0] == ValueShape::Binary);
     let readonly_binaries = has_binary_param && func.blocks.iter().enumerate().all(|(bi, b)| {
         b.operations.iter().enumerate().all(|(oi, op)| match op {
@@ -13908,6 +15026,7 @@ pub(super) fn compile_function(
                 }
                 Op::BinaryPush { dest, source, value }
                     if pending_bin.is_none()
+                        && !borrowed_bin_regs.contains(source)
                         && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
                         && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
                 {
@@ -16466,10 +17585,14 @@ pub(super) fn compile_function(
                             continue;
                         }
                     }
-                    let moved = vector_plan
-                        .as_ref()
-                        .is_some_and(|p| p.moves_update_source(b_idx, op_idx))
-                        || binary_slice_plan.moved.contains(&(b_idx, op_idx));
+                    let moved = op_moves_update_source(
+                        other,
+                        b_idx,
+                        op_idx,
+                        vector_plan.as_ref(),
+                        &binary_slice_plan,
+                        &borrowed_bin_regs,
+                    );
                     if let Op::TextConcat { dest, .. } = other {
                         if ephemeral_concat_map_keys.contains_key(dest) {
                             continue;
@@ -17047,8 +18170,10 @@ pub(super) fn compile_function(
                                 func.blocks[no.0].operations.as_slice(),
                             ) {
                                 let (phi_dest, phi_srcs) = &block_phis[j1.0][0];
-                                let moved1 = vector_plan.as_ref().is_some_and(|p| p.moves_update_source(yes.0, 1));
-                                let moved2 = vector_plan.as_ref().is_some_and(|p| p.moves_update_source(no.0, 1));
+                                let moved1 = !borrowed_bin_regs.contains(src1)
+                                    && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(yes.0, 1));
+                                let moved2 = !borrowed_bin_regs.contains(src2)
+                                    && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(no.0, 1));
                                 if moved1
                                     && moved2
                                     && src1 == src2
@@ -17542,11 +18667,6 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::Return(reg)) => {
-                if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
-                    let saved = builder.use_var(saved_var);
-                    let saved_cons = builder.use_var(saved_cons_var);
-                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
-                }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
@@ -17566,15 +18686,61 @@ pub(super) fn compile_function(
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
                 }
-                if let Some(saved_text_var) = text_rewind_var {
+                // Emit unconditional (`RewindMode::Always`) rewinds first.
+                if let Some((ss, RewindMode::Always)) = func_arena8_slot {
+                    let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
+                    helpers.call_func_arena_rewind8(&mut builder, &[ctx_ptr, mark_addr]);
+                }
+                if let Some((saved_var, saved_cons_var, saved_host_var, RewindMode::Always)) = heap_rewind_var {
+                    let saved = builder.use_var(saved_var);
+                    let saved_cons = builder.use_var(saved_cons_var);
+                    let saved_host = builder.use_var(saved_host_var);
+                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons, saved_host]);
+                }
+                if let Some((saved_text_var, RewindMode::Always)) = text_rewind_var {
                     let saved_text = builder.use_var(saved_text_var);
                     helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
                 }
-                if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
+                if let Some((saved_bin_var, saved_vm_var, saved_heap_var, RewindMode::Always)) = binary_rewind_var {
                     let saved_bin = builder.use_var(saved_bin_var);
                     let saved_vm = builder.use_var(saved_vm_var);
                     let saved_heap = builder.use_var(saved_heap_var);
                     helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
+                }
+                // Emit `Ok`-gated (`RewindMode::OnResultOk`) rewinds when returning `Result(ok, err)`
+                // where `ok` holds no handles from the rewound arena(s) while `err` (e.g. `Err(String)`) may.
+                let has_ok_gated = matches!(func_arena8_slot, Some((_, RewindMode::OnResultOk)))
+                    || matches!(heap_rewind_var, Some((_, _, _, RewindMode::OnResultOk)))
+                    || matches!(text_rewind_var, Some((_, RewindMode::OnResultOk)))
+                    || matches!(binary_rewind_var, Some((_, _, _, RewindMode::OnResultOk)));
+                if has_ok_gated {
+                    let is_ok = builder.ins().icmp_imm(IntCC::Equal, regs[reg.0][0], 0);
+                    let ok_rewind_blk = builder.create_block();
+                    let done_rewind_blk = builder.create_block();
+                    builder.ins().brif(is_ok, ok_rewind_blk, &[], done_rewind_blk, &[]);
+                    builder.switch_to_block(ok_rewind_blk);
+                    if let Some((ss, RewindMode::OnResultOk)) = func_arena8_slot {
+                        let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
+                        helpers.call_func_arena_rewind8(&mut builder, &[ctx_ptr, mark_addr]);
+                    }
+                    if let Some((saved_var, saved_cons_var, saved_host_var, RewindMode::OnResultOk)) = heap_rewind_var {
+                        let saved = builder.use_var(saved_var);
+                        let saved_cons = builder.use_var(saved_cons_var);
+                        let saved_host = builder.use_var(saved_host_var);
+                        helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons, saved_host]);
+                    }
+                    if let Some((saved_text_var, RewindMode::OnResultOk)) = text_rewind_var {
+                        let saved_text = builder.use_var(saved_text_var);
+                        helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
+                    }
+                    if let Some((saved_bin_var, saved_vm_var, saved_heap_var, RewindMode::OnResultOk)) = binary_rewind_var {
+                        let saved_bin = builder.use_var(saved_bin_var);
+                        let saved_vm = builder.use_var(saved_vm_var);
+                        let saved_heap = builder.use_var(saved_heap_var);
+                        helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
+                    }
+                    builder.ins().jump(done_rewind_blk, &[]);
+                    builder.switch_to_block(done_rewind_blk);
                 }
                 fuel.write_abi(&mut builder, ctx_ptr);
                 if keep_frame_live { release_frame(&mut builder, ctx_ptr, func); }
@@ -17592,11 +18758,6 @@ pub(super) fn compile_function(
                 }
             }
             Some(Exit::ReturnUnit) => {
-                if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
-                    let saved = builder.use_var(saved_var);
-                    let saved_cons = builder.use_var(saved_cons_var);
-                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
-                }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
@@ -17616,11 +18777,21 @@ pub(super) fn compile_function(
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
                 }
-                if let Some(saved_text_var) = text_rewind_var {
+                if let Some((ss, _)) = func_arena8_slot {
+                    let mark_addr = builder.ins().stack_addr(mod_ptr_ty, ss, 0);
+                    helpers.call_func_arena_rewind8(&mut builder, &[ctx_ptr, mark_addr]);
+                }
+                if let Some((saved_var, saved_cons_var, saved_host_var, _)) = heap_rewind_var {
+                    let saved = builder.use_var(saved_var);
+                    let saved_cons = builder.use_var(saved_cons_var);
+                    let saved_host = builder.use_var(saved_host_var);
+                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons, saved_host]);
+                }
+                if let Some((saved_text_var, _)) = text_rewind_var {
                     let saved_text = builder.use_var(saved_text_var);
                     helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
                 }
-                if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
+                if let Some((saved_bin_var, saved_vm_var, saved_heap_var, _)) = binary_rewind_var {
                     let saved_bin = builder.use_var(saved_bin_var);
                     let saved_vm = builder.use_var(saved_vm_var);
                     let saved_heap = builder.use_var(saved_heap_var);
@@ -17632,11 +18803,6 @@ pub(super) fn compile_function(
                 builder.ins().return_(&[ok]);
             }
             Some(Exit::ReturnCaptured { reply, values }) => {
-                if let Some((saved_var, saved_cons_var)) = heap_rewind_var {
-                    let saved = builder.use_var(saved_var);
-                    let saved_cons = builder.use_var(saved_cons_var);
-                    helpers.call_heap_rewind(&mut builder, &[ctx_ptr, saved, saved_cons]);
-                }
                 if let Some((_, _, elem_slots, _, scratch_slot, _, _, _, _)) = &local_scratch_vec {
                     let h = builder.ins().stack_load(types::I64, *scratch_slot, 0);
                     let s = builder.ins().iconst(types::I32, i64::from(*elem_slots));
@@ -17655,16 +18821,6 @@ pub(super) fn compile_function(
                     builder.ins().store(MemFlags::trusted(), s, ctx_ptr, OFF_SCRATCH_VEC_SLOTS2);
                     builder.ins().jump(cont_blk, &[]);
                     builder.switch_to_block(cont_blk);
-                }
-                if let Some(saved_text_var) = text_rewind_var {
-                    let saved_text = builder.use_var(saved_text_var);
-                    helpers.call_text_rewind(&mut builder, &[ctx_ptr, saved_text]);
-                }
-                if let Some((saved_bin_var, saved_vm_var, saved_heap_var)) = binary_rewind_var {
-                    let saved_bin = builder.use_var(saved_bin_var);
-                    let saved_vm = builder.use_var(saved_vm_var);
-                    let saved_heap = builder.use_var(saved_heap_var);
-                    helpers.call_binary_rewind(&mut builder, &[ctx_ptr, saved_bin, saved_vm, saved_heap]);
                 }
                 if !values.is_empty() {
                     let cap_ptr_ty = builder.func.dfg.value_type(ctx_ptr);
@@ -17769,6 +18925,117 @@ pub(super) fn compile_function(
 struct BinarySlicePlan {
     ephemeral: std::collections::HashSet<(usize, usize)>,
     moved: std::collections::HashSet<(usize, usize)>,
+}
+
+/// Identifies `ValueShape::Binary` registers that may share an uncloned `u64` handle
+/// with a container element (`Op::Index` / `Op::MapGet`, since `needs_deep_clone(&Binary)`
+/// is `false`), aggregate projection (`Op::Field` / `Op::Extract`), heap unpack, borrowed
+/// parameter, or elided `Op::Clone`. `BinaryConcat` / `BinaryPush` must not mutate these
+/// handles in-place (`moved = false`).
+fn compute_borrowed_binary_regs(
+    func: &Function,
+    elided_clones: &std::collections::HashSet<Reg>,
+) -> std::collections::HashSet<Reg> {
+    let mut borrowed = std::collections::HashSet::new();
+    for (idx, &p) in func.parameters.iter().enumerate() {
+        if matches!(func.kinds[p.0], ValueShape::Binary | ValueShape::HeapText)
+            && func.is_param_borrowed(idx)
+        {
+            borrowed.insert(p);
+        }
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            match op {
+                Op::Index { dest, .. } | Op::MapGet { dest, .. } => {
+                    if func.kinds[dest.0] == ValueShape::Binary
+                        || (func.kinds[dest.0] == ValueShape::HeapText
+                            && elided_clones.contains(dest))
+                    {
+                        borrowed.insert(*dest);
+                    }
+                }
+                Op::Field { dest, .. } | Op::Extract { dest, .. }
+                    if matches!(func.kinds[dest.0], ValueShape::Binary | ValueShape::HeapText) =>
+                {
+                    borrowed.insert(*dest);
+                }
+                Op::Clone { dest, source } | Op::TextClone { dest, source }
+                    if matches!(func.kinds[dest.0], ValueShape::Binary | ValueShape::HeapText)
+                        && elided_clones.contains(dest) =>
+                {
+                    borrowed.insert(*dest);
+                    borrowed.insert(*source);
+                }
+                Op::Call { dest, name, .. }
+                    if (func.kinds[dest.0] == ValueShape::Binary
+                        || (func.kinds[dest.0] == ValueShape::HeapText
+                            && elided_clones.contains(dest)))
+                        && (matches!(
+                            super::heap_cells::classify_heap_intrinsic(name),
+                            Some(super::heap_cells::HeapIntrinsic::HeapUnpack)
+                        ) || is_std_term_unbox_fn(name)) =>
+                {
+                    borrowed.insert(*dest);
+                }
+                _ => {}
+            }
+        }
+    }
+    if borrowed.is_empty() {
+        return borrowed;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for op in &block.operations {
+                match op {
+                    Op::Phi { dest, sources }
+                        if matches!(func.kinds[dest.0], ValueShape::Binary | ValueShape::HeapText)
+                            && sources.iter().any(|(_, s)| borrowed.contains(s))
+                            && borrowed.insert(*dest) =>
+                    {
+                        changed = true;
+                    }
+                    Op::Clone { dest, source } | Op::TextClone { dest, source }
+                        if matches!(func.kinds[dest.0], ValueShape::Binary | ValueShape::HeapText)
+                            && elided_clones.contains(dest)
+                            && borrowed.contains(source)
+                            && borrowed.insert(*dest) =>
+                    {
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    borrowed
+}
+
+#[inline]
+fn op_moves_update_source(
+    op: &Op,
+    b_idx: usize,
+    op_idx: usize,
+    vp: Option<&VectorPlan>,
+    bsp: &BinarySlicePlan,
+    borrowed_seqs: &std::collections::HashSet<Reg>,
+) -> bool {
+    match op {
+        Op::BinaryConcat { left: src, .. }
+        | Op::BinaryPush { source: src, .. }
+        | Op::TextConcat { left: src, .. }
+            if borrowed_seqs.contains(src) =>
+        {
+            false
+        }
+        _ => {
+            vp.is_some_and(|p| p.moves_update_source(b_idx, op_idx))
+                || bsp.moved.contains(&(b_idx, op_idx))
+        }
+    }
 }
 
 fn collect_exit_binary_reads(func: &Function, exit: &Option<Exit>, out: &mut Vec<Reg>) {

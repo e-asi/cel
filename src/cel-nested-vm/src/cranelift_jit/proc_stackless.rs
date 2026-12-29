@@ -10075,6 +10075,7 @@ impl ProcJitRunner {
             io_read_slots_dirty: false,
             vecs_len_dirty: false,
             bins_len_dirty: false,
+            has_pending_host_maps: false,
             const_text_arcs: std::ptr::null(),
             const_static_strs: std::ptr::null(),
             const_text_index: std::ptr::null(),
