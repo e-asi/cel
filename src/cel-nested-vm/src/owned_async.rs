@@ -619,6 +619,7 @@ pub(crate) enum UdpRecvInlineOutcome{
 }
 pub(crate) enum TcpReadInlineOutcome{
  Immediate(celc_mir::sum_layout::SharedBytes),
+ ImmediateInline{len:u8,buf:[u8;64]},
  Armed,
  Fallback,
 }
@@ -3738,6 +3739,13 @@ impl crate::resumable_jit::Host for FrameHost<'_>{
       let (next_ordinal,ticket)=self.budget(prep)?;
       match host.tcp_read_or_arm_inline(handle,limit,ticket,self.frame.options.deadline)?{
        TcpReadInlineOutcome::Immediate(bytes)=>{
+        let machine=self.machine();
+        machine.store_ok(dest,Value::Bytes(bytes))?;
+        machine.cursor.next_op+=1;
+        return Ok(true);
+       }
+       TcpReadInlineOutcome::ImmediateInline{len,buf}=>{
+        let bytes=celc_mir::sum_layout::SharedBytes::from_slice_pooled(&buf[..len as usize]);
         let machine=self.machine();
         machine.store_ok(dest,Value::Bytes(bytes))?;
         machine.cursor.next_op+=1;

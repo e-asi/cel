@@ -4,7 +4,7 @@ use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use serde_json::Value as Json;
 use std::io::{self,Write};
 use celc_parser::value_builtins::ValueBuiltin;
-mod crypto;
+pub mod crypto;
 mod re;
 pub(crate) mod term_wire;
 mod text_ops;

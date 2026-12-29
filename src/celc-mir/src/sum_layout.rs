@@ -130,7 +130,21 @@ struct SharedBatch {
 
 // Existing users can retain an Arc<Vec<u8>>. Build that representation only
 // when asked, and share it between every clone of the same frozen payload.
-struct OwnedBytes(Box<dyn AsRef<[u8]> + Send + Sync>);
+trait AnyBytesOwner: AsRef<[u8]> + Send + Sync {
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync>;
+}
+impl<T: AsRef<[u8]> + Send + Sync + 'static> AnyBytesOwner for T {
+    #[inline]
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+    #[inline]
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+struct OwnedBytes(Box<dyn AnyBytesOwner>);
 impl AsRef<[u8]> for OwnedBytes {
     #[inline]
     fn as_ref(&self) -> &[u8] {
@@ -181,6 +195,27 @@ impl SharedBytes {
             return Self(ByteStorage::Empty);
         }
         Self(ByteStorage::Owner(FrozenBytes::new(OwnedBytes(Box::new(owner)))))
+    }
+    /// Unwrap or shallow-clone an underlying concrete owner `T` (such as `bytes::Bytes`)
+    /// directly without double `Bytes::from_owner` boxing/vtable indirection.
+    #[inline]
+    pub fn try_unwrap_or_clone_owner<T: Clone + AsRef<[u8]> + Send + Sync + 'static>(
+        mut self,
+    ) -> std::result::Result<T, Self> {
+        let is_match = matches!(
+            &self.0,
+            ByteStorage::Owner(arc) if arc.data.0.as_any().is::<T>()
+        );
+        if !is_match {
+            return Err(self);
+        }
+        let ByteStorage::Owner(arc) = std::mem::replace(&mut self.0, ByteStorage::Empty) else {
+            unreachable!()
+        };
+        match Arc::try_unwrap(arc) {
+            Ok(frozen) => Ok(*frozen.data.0.into_any().downcast::<T>().unwrap()),
+            Err(arc) => Ok(arc.data.0.as_any().downcast_ref::<T>().unwrap().clone()),
+        }
     }
     /// Copy `slice` into a recycled thread-local `Arc<Vec<u8>>` when possible
     /// (zero heap allocations in steady state, bounded per-worker memory).

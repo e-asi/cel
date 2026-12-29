@@ -1603,7 +1603,7 @@ fn finish_result_opt_small_bytes(
         }
         Ok(Some(bytes)) => {
             let len = bytes.len();
-            if len > 23 && !super::map::check_mem(ctx, len) {
+            if len > super::binary::INLINE_BIN_CAP && !super::map::check_mem(ctx, len) {
                 return FAULT_MEMORY as u8;
             }
             let Some(handle) = super::binary::push_small_bytes(ctx, bytes) else {
@@ -1670,8 +1670,8 @@ fn finish_result_opt_pair(
                 }
                 return 0;
             }
-            let extra = (if ks.len() > 23 { ks.len() } else { 0 })
-                + (if vs.len() > 23 { vs.len() } else { 0 });
+            let extra = (if ks.len() > super::binary::INLINE_BIN_CAP { ks.len() } else { 0 })
+                + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 });
             if extra > 0 && !super::map::check_mem(ctx, extra) {
                 return FAULT_MEMORY as u8;
             }
@@ -1714,8 +1714,8 @@ fn push_pair_vec<K: AsRef<[u8]>>(
     for (k, v) in &pairs {
         let kl = k.as_ref().len();
         let vl = v.len();
-        if kl > 23 { total_bytes = total_bytes.saturating_add(kl); }
-        if vl > 23 { total_bytes = total_bytes.saturating_add(vl); }
+        if kl > super::binary::INLINE_BIN_CAP { total_bytes = total_bytes.saturating_add(kl); }
+        if vl > super::binary::INLINE_BIN_CAP { total_bytes = total_bytes.saturating_add(vl); }
     }
     if total_bytes > 0 && !super::map::check_mem(ctx, total_bytes) {
         return None;
@@ -1801,7 +1801,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                     }
                     Some(bytes) => {
                         let slice = bytes.as_slice();
-                        if slice.len() > 23 && !super::map::check_mem(ctx, slice.len()) {
+                        if slice.len() > super::binary::INLINE_BIN_CAP && !super::map::check_mem(ctx, slice.len()) {
                             return Some(FAULT_MEMORY as u8);
                         }
                         let Some(h) = super::binary::push_slice(ctx, slice) else {
@@ -1871,11 +1871,11 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             for (k, v) in d.general_iter() {
                                 let ks = k.as_slice();
                                 let vs = v.as_slice();
-                                if (ks.len() > 23 || vs.len() > 23)
+                                if (ks.len() > super::binary::INLINE_BIN_CAP || vs.len() > super::binary::INLINE_BIN_CAP)
                                     && !super::map::check_mem(
                                         ctx,
-                                        (if ks.len() > 23 { ks.len() } else { 0 })
-                                            + (if vs.len() > 23 { vs.len() } else { 0 }),
+                                        (if ks.len() > super::binary::INLINE_BIN_CAP { ks.len() } else { 0 })
+                                            + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 }),
                                     )
                                 {
                                     return Some(FAULT_MEMORY as u8);
@@ -2036,8 +2036,8 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                 super::binary::reserve_additional(ctx, cap_hint);
                             }
                             let need = 2 * size_of::<super::vec::VecHeader<u8>>()
-                                + (if ks.len() > 23 { ks.len() } else { 0 })
-                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                                + (if ks.len() > super::binary::INLINE_BIN_CAP { ks.len() } else { 0 })
+                                + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 });
                             if !super::map::check_mem(ctx, need) {
                                 mem_fault = true;
                                 return Err(FAULT_MEMORY as u8);
@@ -2210,8 +2210,8 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                 super::binary::reserve_additional(ctx, cap_hint);
                             }
                             let need = 2 * size_of::<super::vec::VecHeader<u8>>()
-                                + (if ks.len() > 23 { ks.len() } else { 0 })
-                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                                + (if ks.len() > super::binary::INLINE_BIN_CAP { ks.len() } else { 0 })
+                                + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 });
                             if !super::map::check_mem(ctx, need) {
                                 mem_fault = true;
                                 return Err(FAULT_MEMORY as u8);
@@ -2331,8 +2331,8 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                 super::binary::reserve_additional(ctx, cap_hint);
                             }
                             let need = 2 * size_of::<super::vec::VecHeader<u8>>()
-                                + (if ks.len() > 23 { ks.len() } else { 0 })
-                                + (if vs.len() > 23 { vs.len() } else { 0 });
+                                + (if ks.len() > super::binary::INLINE_BIN_CAP { ks.len() } else { 0 })
+                                + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 });
                             if !super::map::check_mem(ctx, need) {
                                 mem_fault = true;
                                 return Err(FAULT_MEMORY as u8);
@@ -2652,7 +2652,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                 }
                                 VarKind::Binary | VarKind::Encoded => {
                                     let slice = sb.as_slice();
-                                    let extra = (if slice.len() > 23 { slice.len() } else { 0 })
+                                    let extra = (if slice.len() > super::binary::INLINE_BIN_CAP { slice.len() } else { 0 })
                                         + size_of::<super::vec::VecHeader<u8>>();
                                     if !super::map::check_mem(ctx, extra) {
                                         return Some(FAULT_MEMORY as u8);
@@ -2797,7 +2797,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                                 }
                                 VarKind::Binary | VarKind::Encoded => {
                                     let slice = sb.as_slice();
-                                    let extra = (if slice.len() > 23 { slice.len() } else { 0 })
+                                    let extra = (if slice.len() > super::binary::INLINE_BIN_CAP { slice.len() } else { 0 })
                                         + size_of::<super::vec::VecHeader<u8>>();
                                     if !super::map::check_mem(ctx, extra) {
                                         return Some(FAULT_MEMORY as u8);
@@ -3108,7 +3108,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             return Err(FAULT_MEMORY as u8);
                         }
                         let need = size_of::<super::vec::VecHeader<u8>>()
-                            + (if vs.len() > 23 { vs.len() } else { 0 });
+                            + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 });
                         if !super::map::check_mem(ctx, need) {
                             mem_fault = true;
                             return Err(FAULT_MEMORY as u8);
@@ -3216,7 +3216,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             super::binary::reserve_additional(ctx, reserve_items);
                         }
                         let need = size_of::<super::vec::VecHeader<u8>>()
-                            + (if member.len() > 23 { member.len() } else { 0 });
+                            + (if member.len() > super::binary::INLINE_BIN_CAP { member.len() } else { 0 });
                         if !super::map::check_mem(ctx, need) {
                             mem_fault = true;
                             return Err(FAULT_MEMORY as u8);
@@ -3310,7 +3310,7 @@ fn try_fast_table_point(ctx: &mut JitContext, call: &Call, fast: FastTableOp) ->
                             super::binary::reserve_additional(ctx, reserve_items);
                         }
                         let need = size_of::<super::vec::VecHeader<u8>>()
-                            + (if member.len() > 23 { member.len() } else { 0 });
+                            + (if member.len() > super::binary::INLINE_BIN_CAP { member.len() } else { 0 });
                         if !super::map::check_mem(ctx, need) {
                             mem_fault = true;
                             return Err(FAULT_MEMORY as u8);
@@ -3596,6 +3596,47 @@ fn fast_direct_tcp_read(ctx: &mut JitContext<'_>, reuse_slot: Option<u8>) -> u8 
     match host.tcp_read_or_arm_inline(handle, limit, ticket, deadline) {
         Ok(crate::owned_async::TcpReadInlineOutcome::Immediate(bytes)) => {
             finish_result_shared_bytes(ctx, Ok(bytes), reuse_slot)
+        }
+        Ok(crate::owned_async::TcpReadInlineOutcome::ImmediateInline { len, buf }) => {
+            let slice = &buf[..len as usize];
+            if let Some(idx) = reuse_slot {
+                if let Some(slot) = ctx.io_read_bin_slots[idx as usize] {
+                    if let super::binary::CowBinary::Inline { len: ilen, buf: ibuf } = &mut ctx.binaries[slot] {
+                        ibuf.write_at(0, slice);
+                        *ilen = len;
+                        ctx.binary_headers[slot] = super::vec::VecHeader {
+                            ptr: ibuf.as_ptr(),
+                            len: len as u64,
+                        };
+                        ctx.binary_caps[slot] = 0;
+                    } else {
+                        let old_cap = match &ctx.binaries[slot] {
+                            super::binary::CowBinary::External { data, .. } => data.capacity(),
+                            super::binary::CowBinary::Inline { .. } => 0,
+                            other => other.len(),
+                        };
+                        ctx.heap_bytes = ctx.heap_bytes.saturating_sub(old_cap);
+                        super::binary::replace_view(ctx, slot, super::binary::CowBinary::from_slice(slice));
+                    }
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = slot as u64;
+                    return 0;
+                }
+                let Some(handle) = super::binary::push_slice(ctx, slice) else {
+                    return FAULT_MEMORY as u8;
+                };
+                ctx.io_read_bin_slots[idx as usize] = Some(handle as usize);
+                ctx.io_read_slots_dirty = true;
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = handle;
+                return 0;
+            }
+            let Some(handle) = super::binary::push_slice(ctx, slice) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = handle;
+            0
         }
         Ok(crate::owned_async::TcpReadInlineOutcome::Armed) => {
             match super::fiber::suspend_for_io(
@@ -5698,7 +5739,7 @@ fn write_result_opt_small_bytes_unmetered(
         }
         Ok(Some(bytes)) => {
             let len = bytes.len();
-            if len > 23 && !super::map::check_mem(ctx, len) {
+            if len > super::binary::INLINE_BIN_CAP && !super::map::check_mem(ctx, len) {
                 return FAULT_MEMORY as u8;
             }
             let Some(handle) = super::binary::push_small_bytes(ctx, bytes) else {
@@ -5727,8 +5768,8 @@ fn write_result_opt_pair_unmetered(
         Ok(Some((key, val))) => {
             let ks = key;
             let vs = val;
-            let extra = (if ks.len() > 23 { ks.len() } else { 0 })
-                + (if vs.len() > 23 { vs.len() } else { 0 });
+            let extra = (if ks.len() > super::binary::INLINE_BIN_CAP { ks.len() } else { 0 })
+                + (if vs.len() > super::binary::INLINE_BIN_CAP { vs.len() } else { 0 });
             if extra > 0 && !super::map::check_mem(ctx, extra) {
                 return FAULT_MEMORY as u8;
             }
@@ -6141,8 +6182,9 @@ fn write_result_opt_key_u64_unmetered(
                     if let Some(super::binary::CowBinary::Inline { len: ilen, buf }) =
                         ctx.binaries.get_mut(reuse_handle as usize)
                     {
-                        buf[..kslice.len()].copy_from_slice(kslice);
+                        buf.write_at(0, kslice);
                         *ilen = kslice.len() as u8;
+                        ctx.binary_headers[reuse_handle as usize].ptr = buf.as_ptr();
                         ctx.binary_headers[reuse_handle as usize].len = kslice.len() as u64;
                         ctx.ret_slots[0] = 0;
                         ctx.ret_slots[1] = 1;
@@ -7834,7 +7876,7 @@ fn encode_ets_col_to_term_words(
                 }
                 VarKind::Binary | VarKind::Encoded => {
                     let slice = sb.as_slice();
-                    let extra = (if slice.len() > 23 { slice.len() } else { 0 })
+                    let extra = (if slice.len() > super::binary::INLINE_BIN_CAP { slice.len() } else { 0 })
                         + size_of::<super::vec::VecHeader<u8>>();
                     if !super::map::check_mem(ctx, extra) {
                         return Some(Err(FAULT_MEMORY as u8));

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 const LEASE_CHUNK: usize = 512;
 const FIRE_BATCH: usize = 512;
+const COALESCE_WINDOW: Duration = Duration::from_micros(50);
 
 type Action = Box<dyn FnOnce() + Send + 'static>;
 type TicketHandler = Arc<dyn Fn(u64) + Send + Sync + 'static>;
@@ -48,6 +49,10 @@ enum WorkerSleep {
     Awake,
     ParkedInfinite,
     ParkedUntil(Instant),
+    /// Short post-burst micro-coalescing sleep (`50us`): absorbs rapid producer
+    /// bursts without per-item `futex_wake` / `sched_yield` thrashing, while
+    /// waking early whenever a full `FIRE_BATCH` accumulates or shard lease is empty.
+    Coalescing(Instant),
 }
 
 struct ShardState {
@@ -70,6 +75,7 @@ struct Shared {
     next_affinity: AtomicUsize,
     stopping: AtomicBool,
     on_ticket: Option<TicketHandler>,
+    spin_enabled: bool,
 }
 
 impl Shared {
@@ -168,6 +174,30 @@ impl Shared {
     }
 }
 
+#[inline]
+fn decide_wake(state: &mut ShardState, deadline: Instant) -> bool {
+    match state.sleep {
+        WorkerSleep::Awake => false,
+        WorkerSleep::ParkedInfinite => {
+            state.sleep = WorkerSleep::Awake;
+            true
+        }
+        WorkerSleep::ParkedUntil(armed) if deadline < armed => {
+            state.sleep = WorkerSleep::Awake;
+            true
+        }
+        WorkerSleep::ParkedUntil(_) => false,
+        WorkerSleep::Coalescing(_) => {
+            if state.wheel.len() >= FIRE_BATCH || state.leased_free == 0 {
+                state.sleep = WorkerSleep::Awake;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 thread_local! {
     static LOCAL_SHARD: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
@@ -198,6 +228,9 @@ impl ShardedTimerService {
         on_ticket: Option<TicketHandler>,
     ) -> Self {
         let count = worker_count.clamp(1, u16::MAX as usize);
+        let hw_threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         let shards: Vec<WorkerShard> = (0..count)
             .map(|_| WorkerShard {
                 state: Mutex::new(ShardState {
@@ -216,6 +249,7 @@ impl ShardedTimerService {
             next_affinity: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
             on_ticket,
+            spin_enabled: hw_threads > count,
         });
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
@@ -290,18 +324,7 @@ impl ShardedTimerService {
                 let handle = state.wheel.insert_with_now(now, deadline, TimerEntry::Ticket(ticket));
                 let seq = shard.insert_seq.load(Ordering::Relaxed);
                 shard.insert_seq.store(seq.wrapping_add(1), Ordering::Release);
-                let wake = match state.sleep {
-                    WorkerSleep::Awake => false,
-                    WorkerSleep::ParkedInfinite => {
-                        state.sleep = WorkerSleep::Awake;
-                        true
-                    }
-                    WorkerSleep::ParkedUntil(armed) if deadline < armed => {
-                        state.sleep = WorkerSleep::Awake;
-                        true
-                    }
-                    WorkerSleep::ParkedUntil(_) => false,
-                };
+                let wake = decide_wake(&mut state, deadline);
                 (
                     Ok(ShardedTimerId {
                         worker: shard_idx as u16,
@@ -346,18 +369,7 @@ impl ShardedTimerService {
                 );
                 let seq = shard.insert_seq.load(Ordering::Relaxed);
                 shard.insert_seq.store(seq.wrapping_add(1), Ordering::Release);
-                let wake = match state.sleep {
-                    WorkerSleep::Awake => false,
-                    WorkerSleep::ParkedInfinite => {
-                        state.sleep = WorkerSleep::Awake;
-                        true
-                    }
-                    WorkerSleep::ParkedUntil(armed) if deadline < armed => {
-                        state.sleep = WorkerSleep::Awake;
-                        true
-                    }
-                    WorkerSleep::ParkedUntil(_) => false,
-                };
+                let wake = decide_wake(&mut state, deadline);
                 (
                     Ok(ShardedTimerId {
                         worker: shard_idx as u16,
@@ -458,13 +470,20 @@ impl Drop for ShardedTimerService {
     }
 }
 
+enum HotWait {
+    None,
+    Spin(usize),
+    Coalesce(Instant),
+}
+
 fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
     let shard = &shared.shards[shard_idx];
     let mut fired = Vec::with_capacity(FIRE_BATCH);
     let mut hot = false;
+    let mut spun = false;
     loop {
         fired.clear();
-        let spin_obs = {
+        let wait_action = {
             let mut state = lock(&shard.state);
             state.sleep = WorkerSleep::Awake;
             if state.stopping {
@@ -477,42 +496,46 @@ fn shard_worker_loop(shared: Arc<Shared>, shard_idx: usize) {
                 if count > 0 {
                     shared.release_slot(&mut state, count);
                 }
-                None
+                spun = false;
+                HotWait::None
             } else if next.is_none() && hot {
-                Some(shard.insert_seq.load(Ordering::Acquire))
+                if shared.spin_enabled && !spun {
+                    spun = true;
+                    HotWait::Spin(shard.insert_seq.load(Ordering::Acquire))
+                } else {
+                    hot = false;
+                    spun = false;
+                    let until = now + COALESCE_WINDOW;
+                    state.sleep = WorkerSleep::Coalescing(until);
+                    HotWait::Coalesce(until)
+                }
             } else {
                 hot = false;
+                spun = false;
                 state.sleep = match next {
                     Some(at) => WorkerSleep::ParkedUntil(at),
                     None => WorkerSleep::ParkedInfinite,
                 };
                 drop(state);
                 shard.wake.wait_until(next);
-                None
+                HotWait::None
             }
         };
-        if let Some(obs) = spin_obs {
-            let mut arrived = false;
-            for _ in 0..32 {
-                if shard.insert_seq.load(Ordering::Acquire) != obs {
-                    arrived = true;
-                    break;
-                }
-                std::hint::spin_loop();
-            }
-            if !arrived {
-                for _ in 0..4 {
-                    thread::yield_now();
+        match wait_action {
+            HotWait::None => {}
+            HotWait::Spin(obs) => {
+                for _ in 0..64 {
                     if shard.insert_seq.load(Ordering::Acquire) != obs {
-                        arrived = true;
                         break;
                     }
+                    std::hint::spin_loop();
                 }
+                continue;
             }
-            if !arrived {
-                hot = false;
+            HotWait::Coalesce(until) => {
+                shard.wake.wait_until(Some(until));
+                continue;
             }
-            continue;
         }
         if !fired.is_empty() {
             hot = true;
@@ -675,6 +698,32 @@ mod tests {
         }
         assert_eq!(svc.pending(), 0);
         let mut service = Arc::try_unwrap(svc).ok().expect("unique service Arc");
+        service.shutdown();
+    }
+
+    #[test]
+    fn coalescing_drains_tail_and_transitions_back_to_idle() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let f_cb = Arc::clone(&fired);
+        let mut service = ShardedTimerService::start_with_ticket_handler(2, 2048, move |_| {
+            f_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        let now = Instant::now();
+        for i in 0..700u64 {
+            service.schedule_ticket_at((i as usize) & 1, now, i).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fired.load(Ordering::Acquire) < 700 {
+            assert!(Instant::now() < deadline, "coalesced tail burst did not drain");
+            thread::sleep(Duration::from_micros(200));
+        }
+        // Subsequent single timer after returning to ParkedInfinite must fire promptly.
+        let (tx, rx) = mpsc::channel();
+        thread::sleep(Duration::from_millis(2));
+        service.schedule_on(0, Duration::ZERO, move || {
+            let _ = tx.send(());
+        }).unwrap();
+        rx.recv_timeout(Duration::from_millis(200)).expect("idle single timer did not wake promptly");
         service.shutdown();
     }
 }

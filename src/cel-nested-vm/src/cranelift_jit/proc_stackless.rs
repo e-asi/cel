@@ -724,7 +724,7 @@ pub(crate) struct SlimActorHeap {
 pub(crate) type ActorJitHeap = SlimActorHeap;
 
 const _: () = assert!(std::mem::size_of::<SlimActorHeap>() == 120);
-const _: () = assert!(std::mem::size_of::<binary::CowBinary>() <= 48);
+const _: () = assert!(std::mem::size_of::<binary::CowBinary>() <= 72);
 
 unsafe impl Send for SlimActorHeap {}
 

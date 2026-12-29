@@ -95,7 +95,7 @@ pub(in crate::cranelift_jit) const CONST_MAP_KEY_BIT: u64 = 1u64 << 62;
 
 pub(super) enum ScalarIter<'a> {
     Flat(std::slice::Iter<'a, [u64; 2]>),
-    Table(std::iter::Flatten<std::slice::Iter<'a, Option<(u64, u64)>>>),
+    Table(OrderedIter<'a, u64, u64>),
 }
 
 impl<'a> Iterator for ScalarIter<'a> {
@@ -219,7 +219,7 @@ impl ScalarTable {
     #[inline]
     pub(super) fn iter(&self) -> ScalarIter<'_> {
         match &self.table {
-            Some(t) => ScalarIter::Table(t.entries.iter().flatten()),
+            Some(t) => ScalarIter::Table(t.iter()),
             None => ScalarIter::Flat(self.flat[..self.flat_len as usize].iter()),
         }
     }
@@ -228,7 +228,7 @@ impl ScalarTable {
     pub(super) fn for_each_val_mut(&mut self, mut f: impl FnMut(&mut u64) -> bool) -> bool {
         match &mut self.table {
             Some(t) => {
-                let ok = t.entries.iter_mut().flatten().all(|(_, v)| f(v));
+                let ok = t.iter_mut().all(|(_, v)| f(v));
                 self.sync_flat();
                 ok
             }
@@ -441,11 +441,9 @@ impl ScalarTable {
         let n = tbl.len();
         if n <= 8 {
             let mut i = 0usize;
-            for slot in &tbl.entries {
-                if let Some((k, v)) = *slot {
-                    self.flat[i] = [k, v];
-                    i += 1;
-                }
+            for &(k, v) in tbl.iter() {
+                self.flat[i] = [k, v];
+                i += 1;
             }
             self.flat_len = i as u64;
         } else {
@@ -461,6 +459,13 @@ pub(super) enum SmallSlots {
     Inline { len: u8, data: [u64; 4] },
     Pooled { off: u32, len: u32 },
     Heap(Box<[u64]>),
+}
+
+impl Default for SmallSlots {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline { len: 0, data: [0; 4] }
+    }
 }
 
 impl SmallSlots {
@@ -580,7 +585,7 @@ const _: () = assert!(
 
 pub(super) enum MultiIter<'a> {
     Flat(std::slice::Iter<'a, [u64; 3]>),
-    Table(std::slice::Iter<'a, Option<(SmallSlots, SmallSlots)>>, &'a [u64]),
+    Table(OrderedIter<'a, SmallSlots, SmallSlots>, &'a [u64]),
 }
 
 impl<'a> Iterator for MultiIter<'a> {
@@ -590,12 +595,7 @@ impl<'a> Iterator for MultiIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Flat(it) => it.next().map(|e| (&e[..1], &e[1..3])),
-            Self::Table(it, pool) => loop {
-                match it.next()? {
-                    Some((k, v)) => return Some((k.as_slice(), v.resolve(pool))),
-                    None => continue,
-                }
-            },
+            Self::Table(it, pool) => it.next().map(|(k, v)| (k.as_slice(), v.resolve(pool))),
         }
     }
 }
@@ -703,7 +703,7 @@ impl MultiTable {
         if self.flat1x2_len <= 8 {
             MultiIter::Flat(self.flat1x2[..self.flat1x2_len as usize].iter())
         } else {
-            MultiIter::Table(self.table.entries.iter(), &self.val_pool)
+            MultiIter::Table(self.table.iter(), &self.val_pool)
         }
     }
 
@@ -765,7 +765,7 @@ impl MultiTable {
             true
         } else {
             let pool = &mut self.val_pool;
-            for (_, v) in self.table.entries.iter_mut().flatten() {
+            for (_, v) in self.table.iter_mut() {
                 match v {
                     SmallSlots::Inline { len, data } => {
                         if !f(&mut data[..*len as usize]) {
@@ -842,7 +842,7 @@ impl MultiTable {
                 let live_words = self.table.live_len.saturating_mul(self.pooled_val_slots as usize);
                 if live_words.saturating_mul(2) < self.val_pool.len() {
                     let mut new_pool = super::arena::ArenaVec::with_capacity_in(live_words, super::arena::Arena);
-                    for (_, sv) in self.table.entries.iter_mut().flatten() {
+                    for (_, sv) in self.table.iter_mut() {
                         if let SmallSlots::Pooled { off, len } = sv {
                             let st = *off as usize;
                             let new_off = new_pool.len() as u32;
@@ -859,18 +859,176 @@ impl MultiTable {
     }
 }
 
+pub(super) struct OrderedIter<'a, K, V> {
+    entries: &'a [(K, V)],
+    deleted: &'a [u64],
+    pos: usize,
+}
+
+impl<'a, K, V> Iterator for OrderedIter<'a, K, V> {
+    type Item = &'a (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.deleted.is_empty() {
+            let item = self.entries.get(self.pos)?;
+            self.pos += 1;
+            return Some(item);
+        }
+        while self.pos < self.entries.len() {
+            let p = self.pos;
+            self.pos += 1;
+            let is_del = self
+                .deleted
+                .get(p >> 6)
+                .is_some_and(|&w| (w & (1u64 << (p & 63))) != 0);
+            if !is_del {
+                return Some(&self.entries[p]);
+            }
+        }
+        None
+    }
+}
+
+pub(super) struct OrderedIterMut<'a, K, V> {
+    iter: std::slice::IterMut<'a, (K, V)>,
+    deleted: &'a [u64],
+    pos: usize,
+}
+
+impl<'a, K, V> Iterator for OrderedIterMut<'a, K, V> {
+    type Item = &'a mut (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.deleted.is_empty() {
+            self.pos += 1;
+            return self.iter.next();
+        }
+        for item in self.iter.by_ref() {
+            let p = self.pos;
+            self.pos += 1;
+            let is_del = self
+                .deleted
+                .get(p >> 6)
+                .is_some_and(|&w| (w & (1u64 << (p & 63))) != 0);
+            if !is_del {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
 pub(super) struct OrderedTable<K, V> {
-    pub entries: Vec<Option<(K, V)>>,
+    pub entries: Vec<(K, V)>,
+    /// Lazy tombstone bitset (`1` = deleted slot). Empty (`0` alloc) whenever no deletions are pending.
+    pub deleted: Vec<u64>,
     pub index: HashMap<K, usize, FastBuildHasher>,
     live_len: usize,
     ordinal_cursor: AtomicU64,
     reserved: usize,
 }
 
-impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
+#[inline]
+fn bit_is_deleted(deleted: &[u64], pos: usize) -> bool {
+    !deleted.is_empty()
+        && deleted
+            .get(pos >> 6)
+            .is_some_and(|&w| (w & (1u64 << (pos & 63))) != 0)
+}
+
+impl<K, V> OrderedTable<K, V> {
+    #[inline]
+    pub(super) fn iter(&self) -> OrderedIter<'_, K, V> {
+        OrderedIter {
+            entries: &self.entries,
+            deleted: &self.deleted,
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn iter_mut(&mut self) -> OrderedIterMut<'_, K, V> {
+        OrderedIterMut {
+            iter: self.entries.iter_mut(),
+            deleted: &self.deleted,
+            pos: 0,
+        }
+    }
+
+    pub(super) fn retain_live(&mut self) {
+        if self.deleted.is_empty() {
+            return;
+        }
+        let deleted = std::mem::take(&mut self.deleted);
+        let mut pos = 0usize;
+        self.entries.retain(|_| {
+            let keep = !bit_is_deleted(&deleted, pos);
+            pos += 1;
+            keep
+        });
+    }
+
+    pub(super) fn take_option_vec(&mut self) -> Vec<Option<(K, V)>> {
+        let deleted = std::mem::take(&mut self.deleted);
+        std::mem::take(&mut self.entries)
+            .into_iter()
+            .enumerate()
+            .map(|(pos, pair)| {
+                if bit_is_deleted(&deleted, pos) {
+                    None
+                } else {
+                    Some(pair)
+                }
+            })
+            .collect()
+    }
+}
+
+impl<K: Default, V: Default> OrderedTable<K, V> {
+    #[allow(dead_code)]
+    pub(super) fn from_option_vec(
+        vec: Vec<Option<(K, V)>>,
+        index: HashMap<K, usize, FastBuildHasher>,
+        live_len: usize,
+        reserved: usize,
+    ) -> Self {
+        let has_tombstones = live_len < vec.len();
+        let mut deleted = if has_tombstones {
+            vec![0u64; vec.len().div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        let entries = vec
+            .into_iter()
+            .enumerate()
+            .map(|(pos, opt)| match opt {
+                Some(pair) => pair,
+                None => {
+                    if has_tombstones {
+                        deleted[pos >> 6] |= 1u64 << (pos & 63);
+                    }
+                    (K::default(), V::default())
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            deleted,
+            index,
+            live_len,
+            ordinal_cursor: AtomicU64::new(0),
+            reserved,
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
     pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
+            deleted: Vec::new(),
             index: HashMap::with_hasher(FastBuildHasher::default()),
             live_len: 0,
             ordinal_cursor: AtomicU64::new(0),
@@ -881,18 +1039,34 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     #[inline]
     pub(super) fn clear_keep_cap(&mut self) {
         self.entries.clear();
+        self.deleted.clear();
         self.index.clear();
         self.live_len = 0;
         self.ordinal_cursor.store(0, Ordering::Relaxed);
         self.reserved = 0;
     }
 
+    #[inline]
+    fn mark_deleted(&mut self, pos: usize) {
+        let word = pos >> 6;
+        if word >= self.deleted.len() {
+            self.deleted.resize(word + 1, 0);
+        }
+        self.deleted[word] |= 1u64 << (pos & 63);
+    }
+
     fn ensure_index(&mut self) {
         if self.index.is_empty() && self.live_len > 0 {
             self.index.reserve(self.live_len);
-            for (pos, slot) in self.entries.iter().enumerate() {
-                if let Some((k, _)) = slot {
+            if self.deleted.is_empty() {
+                for (pos, (k, _)) in self.entries.iter().enumerate() {
                     self.index.insert(k.clone(), pos);
+                }
+            } else {
+                for (pos, (k, _)) in self.entries.iter().enumerate() {
+                    if !bit_is_deleted(&self.deleted, pos) {
+                        self.index.insert(k.clone(), pos);
+                    }
                 }
             }
         }
@@ -901,7 +1075,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     // Charge both containers and the maximum owned key/value storage before growth.
     // A hash index may round up its bucket count or keep an empty control group.
     fn slot_bytes(owned_words: usize) -> Option<usize> {
-        let fixed = size_of::<Option<(K, V)>>() + 2 * (size_of::<(K, usize)>() + 1);
+        let fixed = size_of::<(K, V)>() + 2 * (size_of::<(K, usize)>() + 1);
         owned_words.checked_mul(size_of::<u64>())?.checked_add(fixed)
     }
 
@@ -948,7 +1122,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         if self.entries.len() <= 8 {
-            for (k, v) in self.entries.iter().flatten() {
+            for (k, v) in self.iter() {
                 if Borrow::<Q>::borrow(k) == key {
                     return Some(v);
                 }
@@ -956,7 +1130,10 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
             return None;
         }
         let &pos = self.index.get(key)?;
-        self.entries.get(pos)?.as_ref().map(|(_, v)| v)
+        if bit_is_deleted(&self.deleted, pos) {
+            return None;
+        }
+        self.entries.get(pos).map(|(_, v)| v)
     }
 
     #[inline]
@@ -966,7 +1143,7 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         if self.entries.len() <= 8 {
-            for (k, v) in self.entries.iter_mut().flatten() {
+            for (k, v) in self.iter_mut() {
                 if Borrow::<Q>::borrow(&*k) == key {
                     return Some(v);
                 }
@@ -974,14 +1151,17 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
             return None;
         }
         let &pos = self.index.get(key)?;
-        self.entries.get_mut(pos)?.as_mut().map(|(_, value)| value)
+        if bit_is_deleted(&self.deleted, pos) {
+            return None;
+        }
+        self.entries.get_mut(pos).map(|(_, value)| value)
     }
 
     /// Insert a key guaranteed not to exist in the table yet (skips duplicate scan).
     #[inline]
     pub(super) fn push_new_unchecked(&mut self, key: K, val: V) {
         if self.index.is_empty() && self.entries.len() < 8 {
-            self.entries.push(Some((key, val)));
+            self.entries.push((key, val));
             self.live_len += 1;
             return;
         }
@@ -990,19 +1170,19 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         }
         let pos = self.entries.len();
         self.index.insert(key.clone(), pos);
-        self.entries.push(Some((key, val)));
+        self.entries.push((key, val));
         self.live_len += 1;
     }
 
     pub(super) fn insert(&mut self, key: K, val: V) {
         if self.index.is_empty() && self.entries.len() < 8 {
-            for (k, v) in self.entries.iter_mut().flatten() {
+            for (k, v) in self.iter_mut() {
                 if *k == key {
                     *v = val;
                     return;
                 }
             }
-            self.entries.push(Some((key, val)));
+            self.entries.push((key, val));
             self.live_len += 1;
             return;
         }
@@ -1012,12 +1192,12 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         use std::collections::hash_map::Entry;
         match self.index.entry(key) {
             Entry::Occupied(entry) => {
-                self.entries[*entry.get()].as_mut().expect("live map index").1 = val;
+                self.entries[*entry.get()].1 = val;
             }
             Entry::Vacant(entry) => {
                 let key = entry.key().clone();
                 entry.insert(self.entries.len());
-                self.entries.push(Some((key, val)));
+                self.entries.push((key, val));
                 self.live_len += 1;
             }
         }
@@ -1029,20 +1209,28 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         if self.index.is_empty() {
-            for slot in &mut self.entries {
-                if slot.as_ref().is_some_and(|(k, _)| Borrow::<Q>::borrow(k) == key) {
-                    let (_, val) = slot.take()?;
-                    self.live_len -= 1;
-                    self.ordinal_cursor.store(0, Ordering::Relaxed);
-                    return Some((val, 0));
+            let mut found_pos = None;
+            for (pos, (k, _)) in self.entries.iter().enumerate() {
+                if !bit_is_deleted(&self.deleted, pos) && Borrow::<Q>::borrow(k) == key {
+                    found_pos = Some(pos);
+                    break;
                 }
             }
-            return None;
+            let pos = found_pos?;
+            let (_, val) = std::mem::take(&mut self.entries[pos]);
+            self.mark_deleted(pos);
+            self.live_len -= 1;
+            self.ordinal_cursor.store(0, Ordering::Relaxed);
+            return Some((val, 0));
         }
         let pos = self.index.remove(key)?;
+        if pos >= self.entries.len() || bit_is_deleted(&self.deleted, pos) {
+            return None;
+        }
         self.live_len -= 1;
         self.ordinal_cursor.store(0, Ordering::Relaxed);
-        let (_, val) = self.entries.get_mut(pos)?.take()?;
+        let (_, val) = std::mem::take(&mut self.entries[pos]);
+        self.mark_deleted(pos);
         let compact_work = if self.entries.len() > 64 && self.live_len < self.entries.len().div_ceil(2) {
             let scanned = self.entries.len();
             self.compact();
@@ -1054,8 +1242,8 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     }
 
     fn compact(&mut self) {
-        self.entries.retain(Option::is_some);
-        for (pos, (key, _)) in self.entries.iter().flatten().enumerate() {
+        self.retain_live();
+        for (pos, (key, _)) in self.entries.iter().enumerate() {
             *self.index.get_mut(key).expect("live map index") = pos;
         }
         self.ordinal_cursor.store(0, Ordering::Relaxed);
@@ -1064,20 +1252,22 @@ impl<K: Eq + Hash + Clone, V> OrderedTable<K, V> {
     // A forward traversal visits each physical slot once, including tombstones.
     fn at(&self, ordinal: usize) -> Option<(&(K, V), usize)> {
         if ordinal >= self.len() { return None; }
-        if self.len() == self.entries.len() {
-            return Some((self.entries[ordinal].as_ref()?, 1));
+        if self.deleted.is_empty() {
+            return Some((&self.entries[ordinal], 1));
         }
         let cursor = unpack_cursor(self.ordinal_cursor.load(Ordering::Relaxed));
         let (rank, start) = if ordinal >= cursor.0 { cursor } else { (0, 0) };
-        let (offset, entry) = self.entries[start..].iter().enumerate()
-            .filter_map(|(i, e)| Some((i, e.as_ref()?))).nth(ordinal - rank)?;
-        self.ordinal_cursor.store(pack_cursor(ordinal, start + offset), Ordering::Relaxed);
-        Some((entry, offset + 1))
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn iter(&self) -> impl Iterator<Item = &(K, V)> {
-        self.entries.iter().flatten()
+        let mut need = ordinal - rank;
+        for (offset, entry) in self.entries[start..].iter().enumerate() {
+            if !bit_is_deleted(&self.deleted, start + offset) {
+                if need == 0 {
+                    self.ordinal_cursor.store(pack_cursor(ordinal, start + offset), Ordering::Relaxed);
+                    return Some((entry, offset + 1));
+                }
+                need -= 1;
+            }
+        }
+        None
     }
 }
 
@@ -1085,14 +1275,20 @@ impl<K: Clone, V: Clone> Clone for OrderedTable<K, V> {
     fn clone(&self) -> Self {
         let mut entries = Vec::with_capacity(self.reserved);
         entries.extend(self.entries.iter().cloned());
-        Self { entries, index: self.index.clone(), live_len: self.live_len, ordinal_cursor: AtomicU64::new(self.ordinal_cursor.load(Ordering::Relaxed)), reserved: self.reserved }
+        Self {
+            entries,
+            deleted: self.deleted.clone(),
+            index: self.index.clone(),
+            live_len: self.live_len,
+            ordinal_cursor: AtomicU64::new(self.ordinal_cursor.load(Ordering::Relaxed)),
+            reserved: self.reserved,
+        }
     }
 }
 
 impl<K: PartialEq, V: PartialEq> PartialEq for OrderedTable<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.live_len == other.live_len
-            && self.entries.iter().flatten().eq(other.entries.iter().flatten())
+        self.live_len == other.live_len && self.iter().eq(other.iter())
     }
 }
 
@@ -1664,7 +1860,7 @@ impl PersistentScalarTable {
         match st.table {
             Some(mut tbl) => {
                 tbl.ensure_index();
-                let entries = EntryTree::from_vec(tbl.entries);
+                let entries = EntryTree::from_vec(tbl.take_option_vec());
                 Self {
                     entries,
                     index: PersistentIndex::from_hashmap(&tbl.index),
@@ -1700,13 +1896,7 @@ impl PersistentScalarTable {
         let index = self.index.to_hashmap();
         let live_len = index.len();
         ScalarTable {
-            table: Some(Box::new(OrderedTable {
-                entries,
-                index,
-                live_len,
-                ordinal_cursor: AtomicU64::new(0),
-                reserved: self.reserved,
-            })),
+            table: Some(Box::new(OrderedTable::from_option_vec(entries, index, live_len, self.reserved))),
             flat: self.flat,
             flat_len: self.flat_len,
             cow_detaches: 0,
@@ -1719,13 +1909,7 @@ impl PersistentScalarTable {
         let index = self.index.to_hashmap();
         let live_len = index.len();
         ScalarTable {
-            table: Some(Box::new(OrderedTable {
-                entries: self.entries.to_vec(),
-                index,
-                live_len,
-                ordinal_cursor: AtomicU64::new(0),
-                reserved: self.reserved,
-            })),
+            table: Some(Box::new(OrderedTable::from_option_vec(self.entries.to_vec(), index, live_len, self.reserved))),
             flat: self.flat,
             flat_len: self.flat_len,
             cow_detaches: 0,
@@ -1965,7 +2149,7 @@ impl JitMap {
                         }
                     }
                 } else {
-                    for (k_slots, _) in entries.table.entries.iter().flatten() {
+                    for (k_slots, _) in entries.table.iter() {
                         let ks = k_slots.as_slice();
                         for &off in text_offsets {
                             if let Some(&ord) = ks.get(off) {
@@ -2006,15 +2190,15 @@ impl JitMap {
                 let st = Arc::make_mut(entries);
                 match &mut st.table {
                     Some(tbl) => {
-                        tbl.entries.retain(Option::is_some);
-                        for (k, _) in tbl.entries.iter_mut().flatten() {
+                        tbl.retain_live();
+                        for (k, _) in tbl.iter_mut() {
                             *k = map_ord(*k);
                         }
                         tbl.ordinal_cursor.store(0, Ordering::Relaxed);
                         tbl.index.clear();
                         if shrink && tbl.live_len <= 8 {
                             let mut i = 0usize;
-                            for (k, v) in tbl.entries.iter().flatten() {
+                            for (k, v) in tbl.iter() {
                                 st.flat[i] = [*k, *v];
                                 i += 1;
                             }
@@ -2023,7 +2207,7 @@ impl JitMap {
                         } else {
                             if tbl.live_len > 8 {
                                 tbl.index.reserve(tbl.live_len);
-                                for (pos, (k, _)) in tbl.entries.iter().flatten().enumerate() {
+                                for (pos, (k, _)) in tbl.entries.iter().enumerate() {
                                     tbl.index.insert(*k, pos);
                                 }
                             } else if shrink {
@@ -2080,8 +2264,8 @@ impl JitMap {
                         }
                     }
                 } else {
-                    mt.table.entries.retain(Option::is_some);
-                    for (k_slots, _) in mt.table.entries.iter_mut().flatten() {
+                    mt.table.retain_live();
+                    for (k_slots, _) in mt.table.iter_mut() {
                         let mut ks: Vec<u64> = k_slots.as_slice().to_vec();
                         for &off in text_offsets {
                             if let Some(slot) = ks.get_mut(off) {
@@ -2094,7 +2278,7 @@ impl JitMap {
                     mt.table.index.clear();
                     if mt.table.live_len > 8 {
                         mt.table.index.reserve(mt.table.live_len);
-                        for (pos, (k, _)) in mt.table.entries.iter().flatten().enumerate() {
+                        for (pos, (k, _)) in mt.table.entries.iter().enumerate() {
                             mt.table.index.insert(k.clone(), pos);
                         }
                     } else if shrink {
@@ -2139,7 +2323,7 @@ impl JitMap {
                     return;
                 }
                 let has_const = match &entries.table {
-                    Some(tbl) => tbl.entries.iter().flatten().any(|(k, _)| (*k & CONST_MAP_KEY_BIT) != 0),
+                    Some(tbl) => tbl.iter().any(|(k, _)| (*k & CONST_MAP_KEY_BIT) != 0),
                     None => entries.flat[..entries.flat_len as usize]
                         .iter()
                         .any(|pair| (pair[0] & CONST_MAP_KEY_BIT) != 0),
@@ -2150,15 +2334,15 @@ impl JitMap {
                 let st = Arc::make_mut(entries);
                 match &mut st.table {
                     Some(tbl) => {
-                        tbl.entries.retain(Option::is_some);
-                        for (k, _) in tbl.entries.iter_mut().flatten() {
+                        tbl.retain_live();
+                        for (k, _) in tbl.iter_mut() {
                             *k = map_ord(*k);
                         }
                         tbl.ordinal_cursor.store(0, Ordering::Relaxed);
                         tbl.index.clear();
                         if tbl.live_len > 8 {
                             tbl.index.reserve(tbl.live_len);
-                            for (pos, (k, _)) in tbl.entries.iter().flatten().enumerate() {
+                            for (pos, (k, _)) in tbl.entries.iter().enumerate() {
                                 tbl.index.insert(*k, pos);
                             }
                         }
@@ -2207,7 +2391,7 @@ impl JitMap {
                             .iter()
                             .any(|row| (row[0] & CONST_MAP_KEY_BIT) != 0)
                 } else {
-                    entries.table.entries.iter().flatten().any(|(ks, _)| {
+                    entries.table.iter().any(|(ks, _)| {
                         let sl = ks.as_slice();
                         text_offsets
                             .iter()
@@ -2224,8 +2408,8 @@ impl JitMap {
                         row[0] = map_ord(row[0]);
                     }
                 } else {
-                    mt.table.entries.retain(Option::is_some);
-                    for (k_slots, _) in mt.table.entries.iter_mut().flatten() {
+                    mt.table.retain_live();
+                    for (k_slots, _) in mt.table.iter_mut() {
                         let mut ks: Vec<u64> = k_slots.as_slice().to_vec();
                         for &off in text_offsets {
                             if let Some(slot) = ks.get_mut(off) {
@@ -2238,7 +2422,7 @@ impl JitMap {
                     mt.table.index.clear();
                     if mt.table.live_len > 8 {
                         mt.table.index.reserve(mt.table.live_len);
-                        for (pos, (k, _)) in mt.table.entries.iter().flatten().enumerate() {
+                        for (pos, (k, _)) in mt.table.entries.iter().enumerate() {
                             mt.table.index.insert(k.clone(), pos);
                         }
                     }
@@ -2255,12 +2439,12 @@ impl JitMap {
                     return;
                 };
                 if let Some(tbl) = st.table.as_mut() {
-                    tbl.entries.retain(Option::is_some);
+                    tbl.retain_live();
                     tbl.ordinal_cursor.store(0, Ordering::Relaxed);
                     tbl.index.clear();
                     if tbl.live_len <= 8 {
                         let mut i = 0usize;
-                        for (k, v) in tbl.entries.iter().flatten() {
+                        for (k, v) in tbl.iter() {
                             st.flat[i] = [*k, *v];
                             i += 1;
                         }
@@ -2269,7 +2453,7 @@ impl JitMap {
                         st.table = None;
                     } else {
                         tbl.index.reserve(tbl.live_len);
-                        for (pos, (k, _)) in tbl.entries.iter().flatten().enumerate() {
+                        for (pos, (k, _)) in tbl.entries.iter().enumerate() {
                             tbl.index.insert(*k, pos);
                         }
                         tbl.index.shrink_to_fit();
@@ -2286,12 +2470,12 @@ impl JitMap {
                     return;
                 };
                 if !mt.is_flat1x2() {
-                    mt.table.entries.retain(Option::is_some);
+                    mt.table.retain_live();
                     mt.table.ordinal_cursor.store(0, Ordering::Relaxed);
                     mt.table.index.clear();
                     if mt.table.live_len > 8 {
                         mt.table.index.reserve(mt.table.live_len);
-                        for (pos, (k, _)) in mt.table.entries.iter().flatten().enumerate() {
+                        for (pos, (k, _)) in mt.table.entries.iter().enumerate() {
                             mt.table.index.insert(k.clone(), pos);
                         }
                     }
@@ -2301,7 +2485,7 @@ impl JitMap {
                     if !mt.val_pool.is_empty() {
                         let live_words = mt.table.live_len.saturating_mul(mt.pooled_val_slots as usize);
                         let mut new_pool = super::arena::ArenaVec::with_capacity_in(live_words, super::arena::Arena);
-                        for (_, sv) in mt.table.entries.iter_mut().flatten() {
+                        for (_, sv) in mt.table.iter_mut() {
                             if let SmallSlots::Pooled { off, len } = sv {
                                 let st = *off as usize;
                                 let new_off = new_pool.len() as u32;

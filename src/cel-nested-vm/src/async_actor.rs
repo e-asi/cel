@@ -1069,14 +1069,27 @@ impl Actor{
  }
  pub(crate) fn try_inline_scalar_reply(&mut self,handler:u32,args:&[Value],opts:&owned_async::Options)
   ->Option<(Value,crate::eval::Stats)>{
-  if !self.can_fast_direct()||self.hot_state.is_some(){return None;}
+  if !self.can_fast_direct(){return None;}
   let leaf=self.plan.leaf(handler)?;
   let _reservation=self.mailbox_quota.as_ref().map(|quota|quota.reserve_values(args)).transpose().ok()?;
+  if self.hot_state.is_some(){
+   if !self.plan.retain_scalar_state{return None;}
+   let hot=self.hot_state.as_mut().expect("checked hot_state");
+   let next_deferred=hot.deferred_revisions.checked_add(u64::from(hot.dirty))?.checked_add(1)?;
+   if hot.revision.checked_add(next_deferred).is_none_or(|r|r>=u64::MAX-1){
+    return None;
+   }
+   hot.sync_for_host_values();
+   let (reply,stats,modified)=leaf.eval_reply_checked(&self.image,&mut hot.values,args,opts)?;
+   hot.deferred_revisions=next_deferred;
+   hot.dirty=false;
+   hot.previous=None;
+   hot.state_modified|=modified;
+   self.last_stats=stats;
+   return Some((reply,stats));
+  }
   let out=self.store.try_inline_scalar(&self.plan.contract,&self.image,|state|{
-   let reply=leaf.eval_reply(&self.image,state,args,opts)?;
-   if opts.deadline.is_some_and(|at|std::time::Instant::now()>=at)
-    ||opts.cancel.as_ref().is_some_and(|cancel|cancel.load(Ordering::Acquire)){return None;}
-   Some(reply)
+   leaf.eval_reply(&self.image,state,args,opts)
   })?;
   self.last_stats=out.1;
   Some(out)

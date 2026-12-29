@@ -957,6 +957,33 @@ pub(super) fn select_diamond(
         return None;
     }
 
+    // H6a: Do not if-convert a single-sided floating-point comparison diamond
+    // (`if va >= 8.0 { va = va - 8.0 }`) that updates a `Float` Phi at `join`.
+    // Rare FP wrap/reset branches predict near-100% in hardware, whereas eager
+    // `fsub/fadd + select` injects +6 cycles onto every iteration's critical FP
+    // recurrence chain. Integer counter Phis (`if x > 2.0 { hits += 1 }`) remain
+    // eligible because integer `uextend + iadd` is off the FP recurrence chain.
+    if (yes == join || no == join)
+        && block_phis[join.0]
+            .iter()
+            .any(|(d, _)| matches!(f.kinds[d.0], ValueShape::Float(_)))
+    {
+        if let Some(Exit::Branch { condition, .. }) = f.blocks[root_idx].exit {
+            let is_float_cond = f.blocks[root_idx].operations.iter().any(|op| match op {
+                Op::Equal { dest, left, .. }
+                | Op::Binary { dest, left, .. }
+                    if *dest == condition =>
+                {
+                    matches!(f.kinds[left.0], ValueShape::Float(_))
+                }
+                _ => false,
+            });
+            if is_float_cond {
+                return None;
+            }
+        }
+    }
+
     enum RegionNode {
         Leaf { pred_block: MirBlock, cost: u64 },
         Jump { block: usize, next: Box<RegionNode> },
@@ -1309,7 +1336,13 @@ pub(super) fn select_diamond(
                             const_i64.insert(v, *x);
                             v
                         }
-                        Value::Bool(x) => { const_ints[dest.0] = Some(u64::from(*x)); builder.ins().iconst(types::I8, i64::from(*x)) }
+                        Value::Bool(x) => {
+                            let c = u64::from(*x);
+                            const_ints[dest.0] = Some(c);
+                            let v = builder.ins().iconst(types::I8, i64::from(*x));
+                            const_i64.insert(v, c);
+                            v
+                        }
                         Value::Float(celc_mir::sum_layout::FloatValue::F64(bits)) => {
                             builder.ins().f64const(f64::from_bits(*bits))
                         }
@@ -1429,8 +1462,48 @@ pub(super) fn select_diamond(
         if vy == vn {
             return vy;
         }
+        let ty = builder.func.dfg.value_type(vy);
         let cy = const_i64.get(&vy).copied();
         let cn = const_i64.get(&vn).copied();
+        if ty == types::I8 {
+            if cy == Some(1) && cn == Some(0) {
+                return cond;
+            }
+            if cy == Some(0) && cn == Some(1) {
+                return builder.ins().bxor_imm(cond, 1);
+            }
+            if cn == Some(0) {
+                return builder.ins().band(cond, vy);
+            }
+            if cy == Some(1) {
+                return builder.ins().bor(cond, vn);
+            }
+            if cy == Some(0) {
+                let inv = builder.ins().bxor_imm(cond, 1);
+                return builder.ins().band(inv, vn);
+            }
+            if cn == Some(1) {
+                let inv = builder.ins().bxor_imm(cond, 1);
+                return builder.ins().bor(inv, vy);
+            }
+            return builder.ins().select(cond, vy, vn);
+        }
+        if ty != types::I64 {
+            return builder.ins().select(cond, vy, vn);
+        }
+        if cn == Some(0) {
+            if let Some(k) = cy.filter(|&k| k > 1 && k.is_power_of_two()) {
+                let u = builder.ins().uextend(types::I64, cond);
+                return builder.ins().ishl_imm(u, i64::from(k.trailing_zeros()));
+            }
+        }
+        if cy == Some(0) {
+            if let Some(k) = cn.filter(|&k| k > 1 && k.is_power_of_two()) {
+                let inv = builder.ins().bxor_imm(cond, 1);
+                let u = builder.ins().uextend(types::I64, inv);
+                return builder.ins().ishl_imm(u, i64::from(k.trailing_zeros()));
+            }
+        }
         if cy == Some(1) && cn == Some(0) {
             let u = builder.ins().uextend(types::I64, cond);
             bool01.insert(u, cond);

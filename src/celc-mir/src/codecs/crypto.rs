@@ -1,65 +1,82 @@
 //! Bounded cryptographic hashing, HMAC, and constant-time comparison primitives
 //! aligned with Erlang `crypto`.
 use crate::sum_layout::Value;
-use hmac::{Hmac, Mac};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, NONCE_LEN};
-use ring::pbkdf2;
-use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use ring::{digest, hmac as ring_hmac, pbkdf2};
 use std::num::NonZeroU32;
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Zero-allocation stack digest computation into a 64-byte buffer.
+/// Uses `ring::digest` hardware-accelerated assembly (SHA-NI / AVX2 / NEON).
+#[inline]
+pub fn hash_into(algo: &str, data: &[u8], out: &mut [u8; 64]) -> Result<usize> {
+    let alg = match algo {
+        "sha256" => &digest::SHA256,
+        "sha384" => &digest::SHA384,
+        "sha512" => &digest::SHA512,
+        "sha1" => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+        _ => return Err(format!("unsupported crypto hash algorithm '{algo}'")),
+    };
+    let d = digest::digest(alg, data);
+    let bytes = d.as_ref();
+    let len = bytes.len();
+    out[..len].copy_from_slice(bytes);
+    Ok(len)
+}
+
 pub fn hash(algo: &str, data: &[u8]) -> Result<Vec<u8>> {
-    match algo {
-        "sha256" => Ok(Sha256::digest(data).to_vec()),
-        "sha384" => Ok(Sha384::digest(data).to_vec()),
-        "sha512" => Ok(Sha512::digest(data).to_vec()),
-        "sha1" => Ok(Sha1::digest(data).to_vec()),
-        _ => Err(format!("unsupported crypto hash algorithm '{algo}'")),
-    }
+    let mut buf = [0u8; 64];
+    let len = hash_into(algo, data, &mut buf)?;
+    Ok(buf[..len].to_vec())
+}
+
+/// Zero-allocation stack HMAC computation into a 64-byte buffer.
+/// Uses `ring::hmac` hardware-accelerated assembly.
+#[inline]
+pub fn mac_into(algo: &str, key: &[u8], data: &[u8], out: &mut [u8; 64]) -> Result<usize> {
+    let alg = match algo {
+        "sha256" | "hmac_sha256" => ring_hmac::HMAC_SHA256,
+        "sha384" | "hmac_sha384" => ring_hmac::HMAC_SHA384,
+        "sha512" | "hmac_sha512" => ring_hmac::HMAC_SHA512,
+        "sha1" | "hmac_sha1" => ring_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        _ => return Err(format!("unsupported crypto mac algorithm '{algo}'")),
+    };
+    let k = ring_hmac::Key::new(alg, key);
+    let tag = ring_hmac::sign(&k, data);
+    let bytes = tag.as_ref();
+    let len = bytes.len();
+    out[..len].copy_from_slice(bytes);
+    Ok(len)
 }
 
 pub fn mac(algo: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    match algo {
-        "sha256" | "hmac_sha256" => {
-            let mut m = Hmac::<Sha256>::new_from_slice(key)
-                .map_err(|_| "invalid HMAC key".to_string())?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha384" | "hmac_sha384" => {
-            let mut m = Hmac::<Sha384>::new_from_slice(key)
-                .map_err(|_| "invalid HMAC key".to_string())?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha512" | "hmac_sha512" => {
-            let mut m = Hmac::<Sha512>::new_from_slice(key)
-                .map_err(|_| "invalid HMAC key".to_string())?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha1" | "hmac_sha1" => {
-            let mut m = Hmac::<Sha1>::new_from_slice(key)
-                .map_err(|_| "invalid HMAC key".to_string())?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        _ => Err(format!("unsupported crypto mac algorithm '{algo}'")),
-    }
+    let mut buf = [0u8; 64];
+    let len = mac_into(algo, key, data, &mut buf)?;
+    Ok(buf[..len].to_vec())
 }
 
 /// Constant-time byte slice equality (aligns with Erlang `crypto:hash_equals/2`).
+#[inline]
 pub fn hash_equals(a: &[u8], b: &[u8]) -> Result<bool> {
     if a.len() != b.len() {
         return Ok(false);
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let len = a.len();
+    let mut diff64 = 0u64;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let wa = unsafe { (a.as_ptr().add(i) as *const u64).read_unaligned() };
+        let wb = unsafe { (b.as_ptr().add(i) as *const u64).read_unaligned() };
+        diff64 |= wa ^ wb;
+        i += 8;
     }
-    Ok(diff == 0)
+    let mut diff8 = 0u8;
+    while i < len {
+        diff8 |= a[i] ^ b[i];
+        i += 1;
+    }
+    Ok(diff64 == 0 && diff8 == 0)
 }
 
 fn aead_algorithm(cipher: &str) -> Result<&'static aead::Algorithm> {

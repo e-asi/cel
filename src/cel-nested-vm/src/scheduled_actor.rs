@@ -668,6 +668,66 @@ impl Service{
   if self.owner.closed_atomic.load(Ordering::Acquire){return Ok(None);}
   self.owner.env.local.get().map(|local|local.take_report_when_idle()).transpose()
  }
+ /// Single-lock, zero-allocation isolated scalar reply fast path for single-root
+ /// resident `Session` embeddings. Guarantees identical idle isolation semantics
+ /// to `take_local_report_when_idle()?` followed by `root.try_call_scalar_reply(...)`.
+ #[doc(hidden)]
+ pub fn try_isolated_root_scalar_reply(
+  &self,
+  root:&Arc<ScheduledActor>,
+  handler:u32,
+  arguments:&[Value],
+  options:&Options,
+ )->Result<Option<(Value,crate::eval::Stats)>,Fault>{
+  if self.owner.lifecycle_reports.load(Ordering::Acquire)!=0{
+   return Err(invalid("Actor group still has pending work"));
+  }
+  let single_root={
+   let actors_guard=self.owner.read_actors();
+   let life=self.owner.read_life();
+   if life.pending()!=0||self.owner.lifecycle_reports.load(Ordering::Acquire)!=0{
+    return Err(invalid("Actor group still has pending work"));
+   }
+   !actors_guard.closed&&self.owner.directory.matches_sole(root.id,root)
+  };
+  if !single_root{
+   self.take_local_report_when_idle()?;
+   return Ok(root.try_call_scalar_reply(handler,arguments,options));
+  }
+  if root.is_closed(){
+   return Err(invalid("Actor group still has pending work"));
+  }
+  let Some(_gate)=self.owner.gate.try_fast_ticket() else{
+   self.take_local_report_when_idle()?;
+   return Ok(None);
+  };
+  let completed={
+   let mut state=lock(&root.state);
+   if root.pending_locked(&state)!=0{
+    return Err(invalid("Actor group still has pending work"));
+   }
+   state.core.flush_unreported_stats();
+   if self.owner.closed_atomic.load(Ordering::Acquire){
+    return Ok(None);
+   }
+   if let Some(local)=self.owner.env.local.get(){
+    local.take_report_when_idle()?;
+   }
+   if state.closed||state.stopping||!state.ready||state.scheduled
+    ||root.env.process.requested()||state.wait.is_some()||state.direct_receive.is_some()||state.direct_tcp_read.is_some()
+    ||root.scheduled_atomic.load(Ordering::Acquire)
+    ||!unsafe{root.direct_inbox.is_empty_consumer()}{
+    None
+   }else{
+    state.core.try_inline_scalar_reply(handler,arguments,options)
+   }
+  };
+  if completed.is_some(){
+   root.env.trace.record(root.id,"admit",Some(handler));
+   root.env.trace.record(root.id,"complete",Some(handler));
+  }
+  Ok(completed)
+ }
  pub fn install_shell_catalog(&self,catalog:Arc<crate::local_actor::Catalog>,output_limit:usize,
   deadline:Instant,cancel:Option<Arc<AtomicBool>>)->Result<(),Fault>{
   let local=lock(&self.owner.local).as_ref().ok_or_else(||invalid("local Actor driver is not attached"))?.handle();
@@ -5280,11 +5340,21 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     armed_deadline=dl;
     dl
    },
-   celc_mir::sum_layout::SharedBytes::from_slice_pooled,
+   |slice|{
+    if slice.len()<=64{
+     let mut buf=[0u8;64];
+     buf[..slice.len()].copy_from_slice(slice);
+     crate::owned_async::TcpReadInlineOutcome::ImmediateInline{len:slice.len() as u8,buf}
+    }else{
+     crate::owned_async::TcpReadInlineOutcome::Immediate(
+      celc_mir::sum_layout::SharedBytes::from_slice_pooled(slice),
+     )
+    }
+   },
   ){
-   cel_net::sockets::DirectReadArmWith::Immediate(bytes)=>{
+   cel_net::sockets::DirectReadArmWith::Immediate(outcome)=>{
     if ticket_armed{self.actor.clear_direct_read_ticket();}
-    Ok(crate::owned_async::TcpReadInlineOutcome::Immediate(bytes))
+    Ok(outcome)
    }
    cel_net::sockets::DirectReadArmWith::Armed=>{
     *self.pending_direct_tcp_read.borrow_mut()=Some(DirectTcpReadWait{

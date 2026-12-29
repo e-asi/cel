@@ -155,7 +155,9 @@ impl ReplyPort {
         &self,timers:&Arc<TimerService>,request_id:u64,delay:Duration,
         expired:Arc<AtomicBool>
     )->Result<TimerId,TimerError>{
-        if self.controls.terminal.load(Ordering::Acquire){
+        if self.controls.terminal.load(Ordering::Acquire)
+            && self.controls.last_accepted_reply.load(Ordering::Acquire)!=request_id
+        {
             return Err(TimerError::Shutdown);
         }
         {

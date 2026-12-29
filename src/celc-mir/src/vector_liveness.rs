@@ -115,6 +115,22 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     }
     type Fact=((Reg,Reg),Reg);
     let mut facts:Vec<Option<Fact>>=vec![None;f.blocks.len()];
+    let mut extra_facts: Vec<Vec<Fact>> = vec![Vec::new(); f.blocks.len()];
+    let mut add_const_defs: HashMap<(Reg, u64), Vec<Reg>> = HashMap::new();
+    let mut reg_add_const: Vec<Option<(Reg, u64)>> = vec![None; f.kinds.len()];
+    for (r, def) in definitions.iter().enumerate() {
+        if let Some(Op::Binary { op: nested::Binary::Add, left, right, .. }) = def {
+            if f.kinds[r] == ValueShape::U64 && f.kinds[left.0] == ValueShape::U64 && f.kinds[right.0] == ValueShape::U64 {
+                if let Some(k) = const_u64[right.0].filter(|&k| k <= 16) {
+                    reg_add_const[r] = Some((*left, k));
+                    add_const_defs.entry((*left, k)).or_default().push(Reg(r));
+                } else if let Some(k) = const_u64[left.0].filter(|&k| k <= 16) {
+                    reg_add_const[r] = Some((*right, k));
+                    add_const_defs.entry((*right, k)).or_default().push(Reg(r));
+                }
+            }
+        }
+    }
     // Minimum proven sequence length on a single-predecessor branch edge: (vroot, min_len, len_reg)
     let mut min_len_facts: Vec<Option<(Reg, u64, Reg)>> = vec![None; f.blocks.len()];
     // Proven register equality to a constant u64 on a single-predecessor branch edge: (reg, k)
@@ -191,6 +207,35 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                     {
                         let vroot = resolve_root(&alias, *vector);
                         facts[block]=Some(((vroot,*left),*right));
+                        if let Some((base_r, k)) = reg_add_const[left.0] {
+                            extra_facts[block].push(((vroot, base_r), *right));
+                            for j in 1..=k {
+                                if let Some(r_list) = add_const_defs.get(&(base_r, j)) {
+                                    for &rj in r_list {
+                                        extra_facts[block].push(((vroot, rj), *right));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Op::Binary{op:nested::Binary::LessEqual,left,right,..}) => {
+                if let Some(Op::Len{source:vector,..}) = definitions[right.0] {
+                    if f.kinds[left.0]==ValueShape::U64
+                        && matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary)
+                    {
+                        if let Some((base_r, k)) = reg_add_const[left.0].filter(|&(_, k)| k >= 1) {
+                            let vroot = resolve_root(&alias, *vector);
+                            extra_facts[block].push(((vroot, base_r), *right));
+                            for j in 1..k {
+                                if let Some(r_list) = add_const_defs.get(&(base_r, j)) {
+                                    for &rj in r_list {
+                                        extra_facts[block].push(((vroot, rj), *right));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -285,6 +330,7 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     // Avoid a second graph walk for the common case with no eligible guards.
     if !has_rem_len
         && facts.iter().all(Option::is_none)
+        && extra_facts.iter().all(Vec::is_empty)
         && min_len_facts.iter().all(Option::is_none)
         && eq_const_facts.iter().all(Option::is_none)
     {
@@ -325,6 +371,9 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 let mut min_undos = Vec::new();
                 let mut eq_undos = Vec::new();
                 if let Some((key, length)) = facts[block] {
+                    undos.push((key, active.insert(key, length)));
+                }
+                for &(key, length) in &extra_facts[block] {
                     undos.push((key, active.insert(key, length)));
                 }
                 if let Some((vr, k, lr)) = min_len_facts[block] {

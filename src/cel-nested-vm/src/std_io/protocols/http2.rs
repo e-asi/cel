@@ -23,9 +23,77 @@ fn error(e: impl Display) -> String {
     e.to_string()
 }
 
-trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
-type Wire = Box<dyn Transport>;
+enum Wire {
+    Plain(TcpStream),
+    TlsServer(tokio_rustls::server::TlsStream<TcpStream>),
+    TlsClient(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for Wire {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::TlsServer(s) => Pin::new(s).poll_read(cx, buf),
+            Self::TlsClient(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Wire {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::TlsServer(s) => Pin::new(s).poll_write(cx, buf),
+            Self::TlsClient(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::TlsServer(s) => Pin::new(s).poll_flush(cx),
+            Self::TlsClient(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::TlsServer(s) => Pin::new(s).poll_shutdown(cx),
+            Self::TlsClient(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+#[inline]
+fn shared_to_h2_bytes(body: SharedBytes) -> Bytes {
+    if body.is_empty() {
+        Bytes::new()
+    } else {
+        match body.try_unwrap_or_clone_owner::<Bytes>() {
+            Ok(b) => b,
+            Err(sb) => Bytes::from_owner(sb),
+        }
+    }
+}
 
 struct Listener {
     tcp: TcpListener,
@@ -56,9 +124,9 @@ impl Listener {
         let transport: Wire = if let Some(tls) = &self.tls {
             let stream = tls.accept(tcp).await.map_err(error)?;
             require_h2(stream.get_ref().1.alpn_protocol())?;
-            Box::new(stream)
+            Wire::TlsServer(stream)
         } else {
-            Box::new(tcp)
+            Wire::Plain(tcp)
         };
         let mut connection = server::Builder::new()
             .initial_window_size(INITIAL_STREAM_WINDOW)
@@ -791,7 +859,7 @@ impl Client {
             .map_err(error)?;
         tcp.set_nodelay(true).map_err(error)?;
         let transport: Wire = if name.is_empty() {
-            Box::new(tcp)
+            Wire::Plain(tcp)
         } else {
             let mut cfg = if ca.is_empty() {
                 cel_tls::client_config_public()?
@@ -804,7 +872,7 @@ impl Client {
                 .await
                 .map_err(error)?;
             require_h2(stream.get_ref().1.alpn_protocol())?;
-            Box::new(stream)
+            Wire::TlsClient(stream)
         };
         let (sender, connection) = client::Builder::new()
             .initial_window_size(INITIAL_STREAM_WINDOW)
@@ -1506,11 +1574,7 @@ fn try_start_request_with_client(
         return StartRequestOutcome::Finished(Err(e));
     }
     let req_method = head.method().clone();
-    let mut payload = if body.is_empty() {
-        Bytes::new()
-    } else {
-        Bytes::from_owner(body)
-    };
+    let mut payload = shared_to_h2_bytes(body);
     let (reply, mut send) = match sender.send_request(head, payload.is_empty()) {
         Ok(pair) => pair,
         Err(e) => return StartRequestOutcome::Finished(Err(error(e))),
@@ -1583,11 +1647,7 @@ fn try_start_request_ref(
         return Err(Err(e));
     }
     let req_method = head.method().clone();
-    let mut payload = if body.is_empty() {
-        Bytes::new()
-    } else {
-        Bytes::from_owner(body.clone())
-    };
+    let mut payload = shared_to_h2_bytes(body.clone());
     let (reply, mut send) = match sender.send_request(head, payload.is_empty()) {
         Ok(pair) => pair,
         Err(e) => return Err(Err(error(e))),
@@ -1785,7 +1845,7 @@ pub(super) fn try_run_sync(
             if let Err(e) = http_fields::check_body(&headers, body.len(), Some((&incoming.method, status))) {
                 return Some(Err(e));
             }
-            let payload = if body.is_empty() { Bytes::new() } else { Bytes::from_owner(body.clone()) };
+            let payload = shared_to_h2_bytes(body.clone());
             let result = incoming.try_respond_sync(status, headers, payload)?;
             if let Err(e) = cx.close(*id) {
                 return Some(Err(e));
@@ -1835,7 +1895,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             };
             let client = cx.get::<Client>(id)?;
             let head = request_head(&method, &uri, http_fields::headers(headers)?)?;
-            let (head, body) = client.request(head, Bytes::from_owner(body), cx.limit()).await?;
+            let (head, body) = client.request(head, shared_to_h2_bytes(body), cx.limit()).await?;
             Ok(http_fields::response(head.status, &head.headers, body))
         }
         "accept_request" => {
@@ -1869,7 +1929,7 @@ pub(super) async fn run(cx: &mut Context, op: &str, args: Vec<Value>) -> Result<
             let headers = http_fields::headers(headers)?;
             let incoming = cx.get::<Incoming>(id)?;
             http_fields::check_body(&headers, body.len(), Some((&incoming.method, status)))?;
-            let result = incoming.respond(status, headers, Bytes::from_owner(body)).await;
+            let result = incoming.respond(status, headers, shared_to_h2_bytes(body)).await;
             cx.close(id)?;
             result?;
             Ok(Value::Bool(true))

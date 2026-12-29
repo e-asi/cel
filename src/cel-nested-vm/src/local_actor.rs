@@ -344,7 +344,7 @@ fn build_direct_lifecycle(catalog:&Catalog,epoch:u64,mailbox:usize)->DirectLifec
  DirectLifecycleRoutes{epoch,mailbox,spawns,stops,self_refs,controlling_processes}
 }
 struct Shared{sender:Mutex<Option<Sender<Command>>>,closed:AtomicBool,inflight:AtomicUsize,wake_pending:AtomicBool,
- business:AtomicUsize,failures:AtomicUsize,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,mailbox:usize,catalog_epoch:AtomicU64,direct_sends:ArcSwap<HashMap<String,(u128,u32)>>,direct_refs:ArcSwap<DirectRefRoutes>,direct_lifecycle:ArcSwap<DirectLifecycleRoutes>}
+ business:AtomicUsize,failures:AtomicUsize,report_dirty:AtomicBool,first_failure:Mutex<Option<Fault>>,report:Mutex<CallReport>,report_limit:AtomicUsize,catalog:Mutex<Arc<Catalog>>,mailbox:usize,catalog_epoch:AtomicU64,direct_sends:ArcSwap<HashMap<String,(u128,u32)>>,direct_refs:ArcSwap<DirectRefRoutes>,direct_lifecycle:ArcSwap<DirectLifecycleRoutes>}
 struct Lease{shared:Arc<Shared>,business:AtomicBool}
 impl Drop for Lease{fn drop(&mut self){if self.business.load(Ordering::Acquire){self.shared.business.fetch_sub(1,Ordering::AcqRel);}self.shared.inflight.fetch_sub(1,Ordering::AcqRel);}}
 #[derive(Clone)]
@@ -520,21 +520,31 @@ impl Handle{
   aggregate.output.extend_from_slice(&output[..end]);
  }
  pub(crate) fn collect_output(&self,output:&[u8]){
-  if !output.is_empty(){self.append_output(&mut crate::lock(&self.shared.report),output);}
+  if !output.is_empty(){
+   self.append_output(&mut crate::lock(&self.shared.report),output);
+   self.shared.report_dirty.store(true,Ordering::Release);
+  }
  }
  pub(crate) fn collect(&self,report:CallReport){
   let mut aggregate=crate::lock(&self.shared.report);
   self.append_output(&mut aggregate,&report.output);
   aggregate.stats.merge(&report.stats);
+  self.shared.report_dirty.store(true,Ordering::Release);
  }
- pub(crate) fn collect_stats(&self,stats:crate::eval::Stats){crate::lock(&self.shared.report).stats.merge(&stats);}
+ pub(crate) fn collect_stats(&self,stats:crate::eval::Stats){
+  crate::lock(&self.shared.report).stats.merge(&stats);
+  self.shared.report_dirty.store(true,Ordering::Release);
+ }
  pub(crate) fn report(&self)->CallReport{crate::lock(&self.shared.report).clone()}
  pub(crate) fn take_report_when_idle(&self)->Result<(CallReport,Stats),Fault>{
   if self.inflight()!=0{return Err(invalid("local Actor driver still has pending work"));}
+  if !self.shared.report_dirty.load(Ordering::Acquire)&&self.shared.failures.load(Ordering::Acquire)==0{
+   return Ok((CallReport::default(),Stats{inflight:0,failures:0,first_failure:None}));
+  }
   let report=std::mem::take(&mut *crate::lock(&self.shared.report));
   let mut first_failure=crate::lock(&self.shared.first_failure);
-  let failures=self.shared.failures.load(Ordering::Acquire);
-  self.shared.failures.store(0,Ordering::Release);
+  let failures=self.shared.failures.swap(0,Ordering::AcqRel);
+  self.shared.report_dirty.store(false,Ordering::Release);
   Ok((report,Stats{inflight:0,failures,first_failure:first_failure.take()}))
  }
  fn failure(&self,fault:Fault){
@@ -550,7 +560,7 @@ impl Driver{
   let direct_refs=ArcSwap::from_pointee(build_direct_refs(&catalog));
   let direct_lifecycle=ArcSwap::from_pointee(build_direct_lifecycle(&catalog,0,mailbox));
   let handle=Handle{shared:Arc::new(Shared{sender:Mutex::new(Some(sender)),closed:AtomicBool::new(false),inflight:AtomicUsize::new(0),wake_pending:AtomicBool::new(false),
-   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),mailbox,catalog_epoch:AtomicU64::new(0),direct_sends,direct_refs,direct_lifecycle})};
+   business:AtomicUsize::new(0),failures:AtomicUsize::new(0),report_dirty:AtomicBool::new(false),first_failure:Mutex::new(None),report:Mutex::new(CallReport::default()),report_limit:AtomicUsize::new(usize::MAX),catalog:Mutex::new(catalog),mailbox,catalog_epoch:AtomicU64::new(0),direct_sends,direct_refs,direct_lifecycle})};
   let worker=handle.clone();let thread=thread::Builder::new().name("cel-local-actors".into()).spawn(move||run(owner,mailbox,worker,receiver,node))?;
   Ok(Self{handle,thread:Some(thread)})
  }

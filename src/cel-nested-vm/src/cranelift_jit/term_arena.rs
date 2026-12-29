@@ -336,16 +336,7 @@ pub(in crate::cranelift_jit) fn try_encode_uct_arena(
             if !map::check_mem(ctx, total_len) {
                 return Some(Err(FAULT_MEMORY as u8));
             }
-            let view = if total_len <= binary::INLINE_BIN_CAP {
-                let mut buf = [0u8; binary::INLINE_BIN_CAP];
-                buf[..total_len].copy_from_slice(&out);
-                binary::CowBinary::Inline {
-                    len: total_len as u8,
-                    buf,
-                }
-            } else {
-                binary::CowBinary::from_vec(out)
-            };
+            let view = binary::CowBinary::from_vec(out);
             let Some(bin_h) = binary::push_view(ctx, view) else {
                 return Some(Err(FAULT_MEMORY as u8));
             };

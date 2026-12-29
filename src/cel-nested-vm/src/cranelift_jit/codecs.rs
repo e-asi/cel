@@ -1795,6 +1795,147 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
+        ValueBuiltin::CryptoHash => {
+            let (ah, dh) = (ctx.arg_slots[0], ctx.arg_slots[1]);
+            let Some((al, acap)) = text::resolve_len_and_cap(ctx, ah) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let Some(dl) = super::binary::binary_slice(ctx, dh as usize).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(
+                ctx,
+                Some(*op),
+                2 * size_of::<Value>() + acap + dl,
+                2 + (al + dl) as u64,
+            ) {
+                return status;
+            }
+            let max_bytes = celc_mir::codecs::max_codec_bytes();
+            if al > max_bytes {
+                ctx.codec_error = Some("text exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            if dl > max_bytes {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            let mut out = [0u8; 64];
+            let res = {
+                let Some(algo) = text::resolve_str(ctx, ah) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(data) = super::binary::binary_slice(ctx, dh as usize) else { return FAULT_INVALID_VALUE as u8; };
+                celc_mir::codecs::crypto::hash_into(algo, data, &mut out)
+            };
+            match res {
+                Ok(n) => {
+                    let Some(bh) = super::binary::push_slice(ctx, &out[..n]) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = bh;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    let tid = ctx.texts.len() as u64;
+                    ctx.texts.push(err);
+                    ctx.ret_slots[1] = tid;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::CryptoMac => {
+            let (ah, kh, dh) = (ctx.arg_slots[0], ctx.arg_slots[1], ctx.arg_slots[2]);
+            let Some((al, acap)) = text::resolve_len_and_cap(ctx, ah) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let Some(kl) = super::binary::binary_slice(ctx, kh as usize).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let Some(dl) = super::binary::binary_slice(ctx, dh as usize).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(
+                ctx,
+                Some(*op),
+                3 * size_of::<Value>() + acap + kl + dl,
+                3 + (al + kl + dl) as u64,
+            ) {
+                return status;
+            }
+            let max_bytes = celc_mir::codecs::max_codec_bytes();
+            if al > max_bytes {
+                ctx.codec_error = Some("text exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            if kl > max_bytes || dl > max_bytes {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            let mut out = [0u8; 64];
+            let res = {
+                let Some(algo) = text::resolve_str(ctx, ah) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(key) = super::binary::binary_slice(ctx, kh as usize) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(data) = super::binary::binary_slice(ctx, dh as usize) else { return FAULT_INVALID_VALUE as u8; };
+                celc_mir::codecs::crypto::mac_into(algo, key, data, &mut out)
+            };
+            match res {
+                Ok(n) => {
+                    let Some(bh) = super::binary::push_slice(ctx, &out[..n]) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = bh;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    let tid = ctx.texts.len() as u64;
+                    ctx.texts.push(err);
+                    ctx.ret_slots[1] = tid;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::CryptoHashEquals => {
+            let (ah, bh) = (ctx.arg_slots[0], ctx.arg_slots[1]);
+            let Some(al) = super::binary::binary_slice(ctx, ah as usize).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let Some(bl) = super::binary::binary_slice(ctx, bh as usize).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(
+                ctx,
+                Some(*op),
+                2 * size_of::<Value>() + al + bl,
+                2 + (al + bl) as u64,
+            ) {
+                return status;
+            }
+            let max_bytes = celc_mir::codecs::max_codec_bytes();
+            if al > max_bytes || bl > max_bytes {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            let eq = {
+                let Some(a) = super::binary::binary_slice(ctx, ah as usize) else { return FAULT_INVALID_VALUE as u8; };
+                let Some(b) = super::binary::binary_slice(ctx, bh as usize) else { return FAULT_INVALID_VALUE as u8; };
+                match celc_mir::codecs::crypto::hash_equals(a, b) {
+                    Ok(eq) => eq,
+                    Err(err) => {
+                        ctx.codec_error = Some(err);
+                        return FAULT_CODEC as u8;
+                    }
+                }
+            };
+            ctx.ret_slots[0] = u64::from(eq);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
         _ => {}
     }
 

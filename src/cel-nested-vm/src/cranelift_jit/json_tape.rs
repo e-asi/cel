@@ -311,15 +311,88 @@ fn validate_json_number(bytes: &[u8]) -> bool {
     i == bytes.len()
 }
 
+/// Returns the byte offset of the first byte in `bytes` that is `"` (`0x22`),
+/// `\` (`0x5C`), or a JSON control byte (`< 0x20`), or `bytes.len()` if none.
+/// Uses unsigned `SSE2` `_mm_max_epu8(chunk, 0x1F) == 0x1F` on `x86_64` so
+/// multibyte UTF-8 bytes (`>= 0x80`) are never misclassified as control bytes.
+#[inline]
+fn find_json_str_special(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        if bytes.len() >= 16 {
+            unsafe {
+                let q = _mm_set1_epi8(b'"' as i8);
+                let bs = _mm_set1_epi8(b'\\' as i8);
+                let c1f = _mm_set1_epi8(0x1F);
+                let ptr = bytes.as_ptr();
+                while i + 16 <= bytes.len() {
+                    let chunk = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let eq_q = _mm_cmpeq_epi8(chunk, q);
+                    let eq_bs = _mm_cmpeq_epi8(chunk, bs);
+                    let clamped = _mm_max_epu8(chunk, c1f);
+                    let lt_20 = _mm_cmpeq_epi8(clamped, c1f);
+                    let any = _mm_or_si128(_mm_or_si128(eq_q, eq_bs), lt_20);
+                    let mask = _mm_movemask_epi8(any) as u32;
+                    if mask != 0 {
+                        return i + mask.trailing_zeros() as usize;
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn skip_json_ws_tail(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        if bytes.len() >= 16 {
+            unsafe {
+                let sp = _mm_set1_epi8(b' ' as i8);
+                let nl = _mm_set1_epi8(b'\n' as i8);
+                let cr = _mm_set1_epi8(b'\r' as i8);
+                let tb = _mm_set1_epi8(b'\t' as i8);
+                let ptr = bytes.as_ptr();
+                while i + 16 <= bytes.len() {
+                    let chunk = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                    let m1 = _mm_or_si128(_mm_cmpeq_epi8(chunk, sp), _mm_cmpeq_epi8(chunk, nl));
+                    let m2 = _mm_or_si128(_mm_cmpeq_epi8(chunk, cr), _mm_cmpeq_epi8(chunk, tb));
+                    let ws = _mm_movemask_epi8(_mm_or_si128(m1, m2)) as u32;
+                    let non_ws = (!ws) & 0xFFFF;
+                    if non_ws != 0 {
+                        return i + non_ws.trailing_zeros() as usize;
+                    }
+                    i += 16;
+                }
+            }
+        }
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
 /// Appends JSON-escaped string literal (including quotes) to `out`; returns `(has_escape, ok)`.
 pub(in crate::cranelift_jit) fn write_escaped_json_str(
     s: &str,
     out: &mut String,
     max_bytes: usize,
 ) -> Result<bool, String> {
-    let needs_escape = s
-        .bytes()
-        .any(|b| b == b'"' || b == b'\\' || b < 0x20);
+    let needs_escape = find_json_str_special(s.as_bytes()) < s.len();
     if !needs_escape {
         let add = s.len() + 2;
         if out.len().saturating_add(add) > max_bytes {
@@ -354,10 +427,16 @@ struct TapeBuilder<'a> {
 impl<'a> TapeBuilder<'a> {
     #[inline]
     fn space(&mut self) {
-        while self.at < self.bytes.len()
+        if self.at >= self.bytes.len()
+            || !matches!(self.bytes[self.at], b' ' | b'\n' | b'\r' | b'\t')
+        {
+            return;
+        }
+        self.at += 1;
+        if self.at < self.bytes.len()
             && matches!(self.bytes[self.at], b' ' | b'\n' | b'\r' | b'\t')
         {
-            self.at += 1;
+            self.at += skip_json_ws_tail(&self.bytes[self.at..]);
         }
     }
 
@@ -378,6 +457,11 @@ impl<'a> TapeBuilder<'a> {
         self.at += 1;
         let mut has_escape = false;
         while self.at < self.bytes.len() {
+            let rel = find_json_str_special(&self.bytes[self.at..]);
+            self.at += rel;
+            if self.at >= self.bytes.len() {
+                break;
+            }
             let b = self.bytes[self.at];
             if b == b'"' {
                 self.at += 1;
@@ -389,10 +473,7 @@ impl<'a> TapeBuilder<'a> {
                 self.at += 2;
                 continue;
             }
-            if b < 0x20 {
-                return Err("control character in JSON string".into());
-            }
-            self.at += 1;
+            return Err("control character in JSON string".into());
         }
         Err("unterminated JSON string".into())
     }

@@ -81,14 +81,16 @@ fn simplify_function_inner(func: &mut Function) -> bool {
         return false;
     }
     if func.blocks.len() < 3 {
+        let fwd = forward_copy_aggregates_and_sums(func);
         let pruned = prune_dead_pure_ops(func);
         let cse_changed = cse_immutable_binary_const_index(func);
-        return pruned || cse_changed;
+        return fwd || pruned || cse_changed;
     }
 
     let mut ever_changed = false;
     for _ in 0..24 {
         let mut changed = false;
+        changed |= forward_copy_aggregates_and_sums(func);
         changed |= fold_branch_bool_equals(func);
         changed |= simplify_trivial_phis(func);
         changed |= fold_const_branches(func);
@@ -97,6 +99,7 @@ fn simplify_function_inner(func: &mut Function) -> bool {
             let _ = prune_dead_pure_ops(func);
         }
         changed |= thread_bool_phi_branches(func);
+        changed |= thread_make_phi_test_branches(func);
         changed |= collapse_empty_jumps(func);
         if changed {
             ever_changed = true;
@@ -939,6 +942,7 @@ fn prune_dead_pure_ops(func: &mut Function) -> bool {
                 | Op::WithField { dest, .. }
                 | Op::Make { dest, .. }
                 | Op::Test { dest, .. }
+                | Op::Clone { dest, .. }
                 | Op::Len { dest, .. }
                 | Op::Capacity { dest, .. }
 
@@ -982,6 +986,446 @@ fn prune_dead_pure_ops(func: &mut Function) -> bool {
         }
     }
     any_removed
+}
+
+/// Forwards pure copy-value `Record -> Field` and `Make -> Test / Extract` (plus
+/// copy `Clone -> use`) along single-predecessor dominator chains so intermediate
+/// copy records and `Option`/`Result` wrappers collapse without heap or branch overhead.
+fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
+    let has_candidate = func.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            op,
+            Op::Record { .. } | Op::Make { .. } | Op::Field { .. } | Op::Test { .. } | Op::Extract { .. }
+        )
+    });
+    if !has_candidate {
+        return false;
+    }
+    let n = func.blocks.len();
+    let preds = compute_preds(func);
+    let mut children = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for (b, p) in preds.iter().enumerate() {
+        if b == 0 || p.len() != 1 || func.blocks[b].fault_target.is_some() {
+            roots.push(b);
+        } else {
+            children[p[0]].push(b);
+        }
+    }
+
+    enum Visit {
+        Enter(usize),
+        Leave {
+            rec: Vec<(Reg, Option<Vec<Reg>>)>,
+            make: Vec<(Reg, Option<(crate::sum_layout::SumVariant, Option<Reg>)>)>,
+            copy_alias: Vec<(Reg, Option<Reg>)>,
+        },
+    }
+
+    let mut active_rec: HashMap<Reg, Vec<Reg>> = HashMap::new();
+    let mut active_make: HashMap<Reg, (crate::sum_layout::SumVariant, Option<Reg>)> = HashMap::new();
+    let mut active_alias: HashMap<Reg, Reg> = HashMap::new();
+    let mut changed = false;
+    let mut stack: Vec<Visit> = roots.into_iter().rev().map(Visit::Enter).collect();
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Visit::Enter(b) => {
+                let mut rec_undo = Vec::new();
+                let mut make_undo = Vec::new();
+                let mut alias_undo = Vec::new();
+
+                let ops_len = func.blocks[b].operations.len();
+                for oi in 0..ops_len {
+                    let resolve = |r: Reg, aliases: &HashMap<Reg, Reg>| -> Reg {
+                        let mut cur = r;
+                        for _ in 0..8 {
+                            if let Some(&next) = aliases.get(&cur) {
+                                if next != cur {
+                                    cur = next;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        cur
+                    };
+                    // Propagate copy aliases into non-Phi operands first.
+                    if !active_alias.is_empty() && !matches!(func.blocks[b].operations[oi], Op::Phi { .. }) {
+                        let op = &mut func.blocks[b].operations[oi];
+                        let mut to_replace = Vec::new();
+                        for r in operand_iter(op) {
+                            let target = resolve(r, &active_alias);
+                            if target != r {
+                                to_replace.push((r, target));
+                            }
+                        }
+                        for (old_r, new_r) in to_replace {
+                            replace_reg_in_op(op, old_r, new_r);
+                            changed = true;
+                        }
+                    }
+
+                    let mut rewrite: Option<Op> = None;
+                    match &func.blocks[b].operations[oi] {
+                        Op::Record { dest, fields } => {
+                            if !func.kinds[dest.0].contains_heap()
+                                && fields.iter().all(|f| !func.kinds[f.0].contains_heap())
+                            {
+                                rec_undo.push((*dest, active_rec.insert(*dest, fields.clone())));
+                            }
+                        }
+                        Op::WithField { dest, source, index, value } => {
+                            let src = resolve(*source, &active_alias);
+                            if !func.kinds[dest.0].contains_heap() && !func.kinds[value.0].contains_heap() {
+                                if let Some(prev_fields) = active_rec.get(&src) {
+                                    if *index < prev_fields.len() {
+                                        let mut next_fields = prev_fields.clone();
+                                        next_fields[*index] = *value;
+                                        rec_undo.push((*dest, active_rec.insert(*dest, next_fields)));
+                                    }
+                                }
+                            }
+                        }
+                        Op::Field { dest, source, index } => {
+                            let src = resolve(*source, &active_alias);
+                            if func.kinds[dest.0].is_copy_value() && !func.kinds[dest.0].contains_heap() {
+                                if let Some(fields) = active_rec.get(&src) {
+                                    if let Some(&f_reg) = fields.get(*index) {
+                                        let resolved_f = resolve(f_reg, &active_alias);
+                                        rewrite = Some(Op::Clone { dest: *dest, source: resolved_f });
+                                    }
+                                }
+                            }
+                        }
+                        Op::Make { dest, variant, payload } => {
+                            if func.kinds[dest.0].is_copy_value()
+                                && !func.kinds[dest.0].contains_heap()
+                                && payload.is_none_or(|p| !func.kinds[p.0].contains_heap())
+                            {
+                                let p_res = payload.map(|p| resolve(p, &active_alias));
+                                make_undo.push((*dest, active_make.insert(*dest, (*variant, p_res))));
+                            }
+                        }
+                        Op::Test { dest, source, variant } => {
+                            let src = resolve(*source, &active_alias);
+                            if let Some(&(mv, _)) = active_make.get(&src) {
+                                rewrite = Some(Op::Const {
+                                    dest: *dest,
+                                    value: Value::Bool(mv == *variant),
+                                });
+                            }
+                        }
+                        Op::Extract { dest, source, variant } => {
+                            let src = resolve(*source, &active_alias);
+                            if func.kinds[dest.0].is_copy_value() && !func.kinds[dest.0].contains_heap() {
+                                if let Some(&(mv, Some(p_reg))) = active_make.get(&src) {
+                                    if mv == *variant && func.kinds[p_reg.0] == func.kinds[dest.0] {
+                                        let resolved_p = resolve(p_reg, &active_alias);
+                                        rewrite = Some(Op::Clone { dest: *dest, source: resolved_p });
+                                    }
+                                }
+                            }
+                        }
+                        Op::Clone { dest, source } => {
+                            if func.kinds[dest.0].is_copy_value()
+                                && !func.kinds[dest.0].contains_heap()
+                                && func.kinds[dest.0] == func.kinds[source.0]
+                            {
+                                let resolved_s = resolve(*source, &active_alias);
+                                alias_undo.push((*dest, active_alias.insert(*dest, resolved_s)));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if let Some(new_op) = rewrite {
+                        if let Op::Clone { dest, source } = &new_op {
+                            alias_undo.push((*dest, active_alias.insert(*dest, *source)));
+                        }
+                        func.blocks[b].operations[oi] = new_op;
+                        changed = true;
+                    }
+                }
+
+                if !active_alias.is_empty() {
+                    match &mut func.blocks[b].exit {
+                        Some(Exit::Branch { condition, .. }) => {
+                            if let Some(& next_c) = active_alias.get(condition) {
+                                if next_c != *condition {
+                                    *condition = next_c;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Some(Exit::Return(ret)) => {
+                            if let Some(&next_r) = active_alias.get(ret) {
+                                if next_r != *ret {
+                                    *ret = next_r;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                stack.push(Visit::Leave {
+                    rec: rec_undo,
+                    make: make_undo,
+                    copy_alias: alias_undo,
+                });
+                for &child in children[b].iter().rev() {
+                    stack.push(Visit::Enter(child));
+                }
+            }
+            Visit::Leave { rec, make, copy_alias } => {
+                for (k, prev) in rec.into_iter().rev() {
+                    match prev {
+                        Some(v) => { active_rec.insert(k, v); }
+                        None => { active_rec.remove(&k); }
+                    }
+                }
+                for (k, prev) in make.into_iter().rev() {
+                    match prev {
+                        Some(v) => { active_make.insert(k, v); }
+                        None => { active_make.remove(&k); }
+                    }
+                }
+                for (k, prev) in copy_alias.into_iter().rev() {
+                    match prev {
+                        Some(v) => { active_alias.insert(k, v); }
+                        None => { active_alias.remove(&k); }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Jump-threads `Make(v_i, payload_i) -> Jump(b) -> Phi -> Test(phi, tv) -> Branch(yes, no)`
+/// when `b` is an acyclic join block:
+/// 1. Always threads any `Jump(b)` predecessor whose `Make` variant is known when neither
+///    `phi` nor `cond` is used outside `b` and the target block has no `Phi`s.
+/// 2. Also threads a 2-arm partition (`1` pred -> `yes`, `1` pred -> `no`) when `yes` and `no`
+///    have sole predecessor `b` (no `Phi`s) and `phi` is only used inside `b`, `yes`'s
+///    single-pred subtree, and `no`'s single-pred subtree — rewriting `phi` to each arm's
+///    exact `Make` register so `Extract` folds away completely!
+fn thread_make_phi_test_branches(func: &mut Function) -> bool {
+    let headers = find_loop_headers(func);
+    let preds = compute_preds(func);
+    let n = func.blocks.len();
+    let mut make_defs: HashMap<Reg, crate::sum_layout::SumVariant> = HashMap::new();
+    let mut def_counts = vec![0u32; func.kinds.len()];
+    for blk in &func.blocks {
+        for op in &blk.operations {
+            for r in defined_register_iter(op) {
+                def_counts[r.0] = def_counts[r.0].saturating_add(1);
+            }
+        }
+    }
+    for blk in &func.blocks {
+        for op in &blk.operations {
+            if let Op::Make { dest, variant, payload } = op {
+                if def_counts[dest.0] == 1
+                    && func.kinds[dest.0].is_copy_value()
+                    && !func.kinds[dest.0].contains_heap()
+                    && payload.is_none_or(|p| !func.kinds[p.0].contains_heap())
+                {
+                    make_defs.insert(*dest, *variant);
+                }
+            }
+        }
+    }
+    if make_defs.is_empty() {
+        return false;
+    }
+
+    let collect_single_pred_subtree = |f_ref: &Function, root: usize| -> HashSet<usize> {
+        let mut sub = HashSet::new();
+        if preds[root].len() != 1 || headers[root] {
+            return sub;
+        }
+        let mut q = vec![root];
+        while let Some(cur) = q.pop() {
+            if !sub.insert(cur) {
+                continue;
+            }
+            let check_child = |t: usize, sub: &HashSet<usize>, q: &mut Vec<usize>| {
+                if t != root && preds[t].len() == 1 && !headers[t] && !sub.contains(&t) {
+                    q.push(t);
+                }
+            };
+            match f_ref.blocks[cur].exit {
+                Some(Exit::Jump(t)) => check_child(t.0, &sub, &mut q),
+                Some(Exit::Branch { yes, no, .. }) => {
+                    check_child(yes.0, &sub, &mut q);
+                    check_child(no.0, &sub, &mut q);
+                }
+                _ => {}
+            }
+        }
+        sub
+    };
+
+    for b in 1..n {
+        if headers[b] || func.blocks[b].fault_target.is_some() || preds[b].len() < 2 {
+            continue;
+        }
+        let Some(Exit::Branch { condition, yes, no }) = func.blocks[b].exit else {
+            continue;
+        };
+        if yes.0 == b || no.0 == b || yes == no {
+            continue;
+        }
+        if func.blocks[yes.0].operations.iter().any(|op| matches!(op, Op::Phi { .. }))
+            || func.blocks[no.0].operations.iter().any(|op| matches!(op, Op::Phi { .. }))
+        {
+            continue;
+        }
+        let [Op::Phi { dest: phi_reg, sources }, Op::Test { dest: test_dest, source: test_src, variant: tv }] =
+            func.blocks[b].operations.as_slice()
+        else {
+            continue;
+        };
+        if *test_dest != condition || *test_src != *phi_reg {
+            continue;
+        }
+        let phi_reg = *phi_reg;
+        let tv = *tv;
+        let sources = sources.clone();
+
+        // Check where `phi_reg` and `condition` are used outside `b`.
+        let mut cond_used_outside = false;
+        let mut phi_use_blocks: HashSet<usize> = HashSet::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            if bi == b {
+                continue;
+            }
+            for op in &blk.operations {
+                for r in operand_iter(op) {
+                    if r == condition {
+                        cond_used_outside = true;
+                    }
+                    if r == phi_reg {
+                        phi_use_blocks.insert(bi);
+                    }
+                }
+            }
+            match &blk.exit {
+                Some(Exit::Branch { condition: c, .. }) => {
+                    if *c == condition { cond_used_outside = true; }
+                    if *c == phi_reg { phi_use_blocks.insert(bi); }
+                }
+                Some(Exit::Return(r)) => {
+                    if *r == condition { cond_used_outside = true; }
+                    if *r == phi_reg { phi_use_blocks.insert(bi); }
+                }
+                Some(Exit::ReturnCaptured { reply, values }) => {
+                    for r in reply.iter().chain(values.iter()) {
+                        if *r == condition { cond_used_outside = true; }
+                        if *r == phi_reg { phi_use_blocks.insert(bi); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cond_used_outside {
+            continue;
+        }
+
+        if phi_use_blocks.is_empty() {
+            // Case 1: `phi_reg` is only tested in `b` (e.g. `option:is_some` / `result:is_ok`).
+            let mut threaded_any = false;
+            let mut remaining = Vec::with_capacity(sources.len());
+            for (pred_blk, src_r) in sources {
+                if func.blocks[pred_blk.0].exit == Some(Exit::Jump(Block(b)))
+                    && func.blocks[pred_blk.0].fault_target.is_none()
+                {
+                    if let Some(&mv) = make_defs.get(&src_r) {
+                        let target = if mv == tv { yes } else { no };
+                        func.blocks[pred_blk.0].exit = Some(Exit::Jump(target));
+                        threaded_any = true;
+                        continue;
+                    }
+                }
+                remaining.push((pred_blk, src_r));
+            }
+            if threaded_any {
+                if let Some(Op::Phi { sources: s_mut, .. }) = func.blocks[b].operations.first_mut() {
+                    *s_mut = remaining;
+                }
+                return true;
+            }
+        } else if preds[b].len() == 2 && sources.len() == 2 {
+            // Case 2: exact 2-predecessor partition `(p_yes -> yes, p_no -> no)`.
+            let [(p0, r0), (p1, r1)] = [sources[0], sources[1]];
+            if func.blocks[p0.0].exit != Some(Exit::Jump(Block(b)))
+                || func.blocks[p1.0].exit != Some(Exit::Jump(Block(b)))
+                || func.blocks[p0.0].fault_target.is_some()
+                || func.blocks[p1.0].fault_target.is_some()
+            {
+                continue;
+            }
+            let (Some(&mv0), Some(&mv1)) = (make_defs.get(&r0), make_defs.get(&r1)) else {
+                continue;
+            };
+            let (b0_yes, b1_yes) = (mv0 == tv, mv1 == tv);
+            if b0_yes == b1_yes {
+                continue;
+            }
+            let ((p_yes, r_yes), (p_no, r_no)) = if b0_yes {
+                ((p0.0, r0), (p1.0, r1))
+            } else {
+                ((p1.0, r1), (p0.0, r0))
+            };
+            let yes_sub = collect_single_pred_subtree(func, yes.0);
+            let no_sub = collect_single_pred_subtree(func, no.0);
+            if yes_sub.is_empty() || no_sub.is_empty() || !yes_sub.is_disjoint(&no_sub) {
+                continue;
+            }
+            if !phi_use_blocks.iter().all(|ub| yes_sub.contains(ub) || no_sub.contains(ub)) {
+                continue;
+            }
+            let replace_in_block = |blk: &mut crate::nested::BasicBlock, old_r: Reg, new_r: Reg| {
+                for op in &mut blk.operations {
+                    if let Op::Phi { sources, .. } = op {
+                        for (_, s) in sources {
+                            if *s == old_r { *s = new_r; }
+                        }
+                    } else {
+                        replace_reg_in_op(op, old_r, new_r);
+                    }
+                }
+                match &mut blk.exit {
+                    Some(Exit::Branch { condition: c, .. }) if *c == old_r => *c = new_r,
+                    Some(Exit::Return(r)) if *r == old_r => *r = new_r,
+                    Some(Exit::ReturnCaptured { reply, values }) => {
+                        if let Some(r) = reply {
+                            if *r == old_r { *r = new_r; }
+                        }
+                        for v in values {
+                            if *v == old_r { *v = new_r; }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            for &ub in &yes_sub {
+                replace_in_block(&mut func.blocks[ub], phi_reg, r_yes);
+            }
+            for &ub in &no_sub {
+                replace_in_block(&mut func.blocks[ub], phi_reg, r_no);
+            }
+            // Update any join Phis on the frontier of `yes_sub` / `no_sub` that also referenced `phi_reg`?
+            // Already ruled out because `phi_use_blocks` only contains blocks in `yes_sub ∪ no_sub`!
+            func.blocks[p_yes].exit = Some(Exit::Jump(yes));
+            func.blocks[p_no].exit = Some(Exit::Jump(no));
+            return true;
+        }
+    }
+    false
 }
 
 /// Eliminates duplicate `Op::Index { source, index }` on immutable `Binary` values

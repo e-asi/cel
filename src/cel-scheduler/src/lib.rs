@@ -21,8 +21,8 @@ thread_local! {
  static EXTERNAL_SHARD: Cell<usize> = const { Cell::new(usize::MAX) };
  static HOST_REPLY: Cell<bool> = const { Cell::new(false) };
  static BATCH_DEFER_WAKE: Cell<bool> = const { Cell::new(false) };
- static RUNNEXT_SLOT: Cell<*mut Option<(Job, u8)>> = const { Cell::new(std::ptr::null_mut()) };
- static RUNNEXT_CUR_HOPS: Cell<u8> = const { Cell::new(0) };
+ static RUNNEXT_SLOT: Cell<*mut Option<(Job, u16)>> = const { Cell::new(std::ptr::null_mut()) };
+ static RUNNEXT_CUR_HOPS: Cell<u16> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -347,7 +347,7 @@ impl SchedulerHandle{
     let rn_ptr=RUNNEXT_SLOT.try_with(|c|c.get()).unwrap_or(std::ptr::null_mut());
     if !rn_ptr.is_null(){
      let cur_hops=RUNNEXT_CUR_HOPS.try_with(|c|c.get()).unwrap_or(0);
-     let hop_cap=if unsafe{(*ptr).is_empty()} && !self.shared.has_external_work(){64}else{7};
+     let hop_cap:u16=if unsafe{(*ptr).is_empty()} && !self.shared.has_external_work(){1024}else{7};
      if cur_hops<hop_cap{
       let rn=unsafe{&mut *rn_ptr};
       if let Some((displaced,_))=rn.replace((job,cur_hops+1)){
@@ -652,7 +652,7 @@ fn worker_loop(
  shared:Arc<Shared>,budget:usize
 ){
  let _clock_exit_guard=WorkerExitClockGuard(&shared);
- let mut runnext:Option<(Job,u8)>=None;
+ let mut runnext:Option<(Job,u16)>=None;
  let mut local_slices=0usize;
  let mut balance_slices=0usize;
  let mut ran_last=false;

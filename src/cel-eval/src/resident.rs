@@ -210,33 +210,43 @@ impl Session{
   if self.plan.config.runtime.process.requested(){return Err(error("runtime","E_SHUTTING_DOWN","resident service is draining; new requests are rejected"));}
   if self.is_stopped(){return Err(error("request","E_ACTOR_STOPPED","resident Actor is stopped"));}
   if !self.node_attached{return Err(error("request","E_NODE_CONTEXT","attach the external node before admitting requests"));}
-  if let Err(e)=self.service.take_local_report_when_idle(){
-   self.closed_reason=Some("not_idle");self.shutdown();return Err(error("request","E_NOT_IDLE",format!("resident service could not isolate the next request: {e:?}")));
-  }
-  let options=self.plan.config.options.clone();
-  if options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){
-   let mut outcome=crate::asynchronous::empty_outcome();outcome.error=Some(cel_nested_vm::eval::Error::Cancelled);
-   return Ok(Execution{outcome,result_type:request.result,checked_only:false});
-  }
+  let options=&self.plan.config.options;
+  let cancel_set=options.cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire));
   let now=Instant::now();let local_deadline=now+self.plan.config.request_timeout;
   let deadline=remote_deadline.map_or(local_deadline,|at|at.min(local_deadline));
-  if deadline<=now{return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
-  // Only the verified leaf may bypass the request ledger: it cannot
-  // print, await, or create descendants. Busy/observable paths stay queued.
-  if self.status.is_none()
+  let can_leaf_fast=!cancel_set&&deadline>now
+   &&self.status.is_none()
    &&self.plan.config.runtime.service.is_none()
    &&!self.exposed_root.load(Ordering::Relaxed)
-   &&self.plan.config.runtime.observer.is_none()&&self.plan.config.runtime.io.is_none(){
+   &&self.plan.config.runtime.observer.is_none()&&self.plan.config.runtime.io.is_none();
+  if can_leaf_fast{
    let leaf_options=owned_async::Options{
     deadline:Some(deadline),cancel:options.cancel.clone(),max_depth:options.max_depth,
     max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,..Default::default()
    };
-   if let Some((reply,stats))=self.root.try_call_scalar_reply(request.handler,&request.arguments,&leaf_options){
-    let mut outcome=crate::asynchronous::empty_outcome();
-    outcome.reply=Some(reply);outcome.stats=stats;
+   match self.service.try_isolated_root_scalar_reply(&self.root,request.handler,&request.arguments,&leaf_options){
+    Ok(Some((reply,stats)))=>{
+     let mut outcome=crate::asynchronous::empty_outcome();
+     outcome.reply=Some(reply);outcome.stats=stats;
+     return Ok(Execution{outcome,result_type:request.result,checked_only:false});
+    }
+    Ok(None)=>{}
+    Err(e)=>{
+     self.closed_reason=Some("not_idle");self.shutdown();
+     return Err(error("request","E_NOT_IDLE",format!("resident service could not isolate the next request: {e:?}")));
+    }
+   }
+  }else{
+   if let Err(e)=self.service.take_local_report_when_idle(){
+    self.closed_reason=Some("not_idle");self.shutdown();return Err(error("request","E_NOT_IDLE",format!("resident service could not isolate the next request: {e:?}")));
+   }
+   if cancel_set{
+    let mut outcome=crate::asynchronous::empty_outcome();outcome.error=Some(cel_nested_vm::eval::Error::Cancelled);
     return Ok(Execution{outcome,result_type:request.result,checked_only:false});
    }
+   if deadline<=now{return Err(error("request","E_REMOTE_TIMEOUT","remote request expired before admission"));}
   }
+  let options=self.plan.config.options.clone();
   let shared=Arc::new(owned_async::SharedBudget::new(options.max_output_bytes));
   let call_options=owned_async::Options{
    deadline:Some(deadline),cancel:None,max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,

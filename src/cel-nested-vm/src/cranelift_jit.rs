@@ -76,6 +76,8 @@ mod text;
 #[path = "cranelift_jit/vec.rs"]
 mod vec;
 mod sequence_views;
+mod fp_matmul;
+mod linear_recursion;
 mod reverse_scan;
 mod scalar_subtrees;
 #[cfg(test)]

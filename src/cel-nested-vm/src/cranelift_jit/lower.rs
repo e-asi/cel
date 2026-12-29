@@ -3709,6 +3709,48 @@ fn emit_inline_const_table(
     }
 }
 
+#[inline]
+pub(super) fn emit_fast_unchecked_mul(
+    builder: &mut FunctionBuilder,
+    a: ClifVal,
+    b: ClifVal,
+    a_const: Option<u64>,
+    b_const: Option<u64>,
+) -> ClifVal {
+    let try_const = |bldr: &mut FunctionBuilder, x: ClifVal, c: u64| -> Option<ClifVal> {
+        match c {
+            0 => Some(bldr.ins().iconst(types::I64, 0)),
+            1 => Some(x),
+            3 => {
+                let s = bldr.ins().ishl_imm(x, 1);
+                Some(bldr.ins().iadd(x, s))
+            }
+            5 => {
+                let s = bldr.ins().ishl_imm(x, 2);
+                Some(bldr.ins().iadd(x, s))
+            }
+            9 => {
+                let s = bldr.ins().ishl_imm(x, 3);
+                Some(bldr.ins().iadd(x, s))
+            }
+            _ if c.is_power_of_two() => Some(bldr.ins().ishl_imm(x, c.trailing_zeros() as i64)),
+            _ => None,
+        }
+    };
+    if let Some(c) = b_const {
+        if let Some(v) = try_const(builder, a, c) {
+            return v;
+        }
+    }
+    if let Some(c) = a_const {
+        if let Some(v) = try_const(builder, b, c) {
+            return v;
+        }
+    }
+    builder.ins().imul(a, b)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_emit_branchless_scalar_leaf(
     builder: &mut FunctionBuilder,
     leaf: &Function,
@@ -3725,16 +3767,47 @@ fn try_emit_branchless_scalar_leaf(
     use celc_mir::nested::{Binary, Unary};
     use celc_parser::bitwise::Bitwise;
 
-    if leaf.blocks.len() < 2 || leaf.blocks.len() > 16 {
+    if leaf.blocks.len() < 2 || leaf.blocks.len() > 16 || leaf.blocks.iter().any(|b| b.fault_target.is_some()) {
         return Ok(None);
     }
     let Some(res_shape) = leaf.signature.result.as_ref() else {
         return Ok(None);
     };
     let is_scalar = |s: &ValueShape| {
-        matches!(s, ValueShape::U64 | ValueShape::I64 | ValueShape::Bool | ValueShape::Float(_) | ValueShape::Narrow(_))
+        matches!(
+            s,
+            ValueShape::U64
+                | ValueShape::I64
+                | ValueShape::Bool
+                | ValueShape::Float(_)
+                | ValueShape::Narrow(_)
+        )
     };
-    if !is_scalar(res_shape) {
+    let is_copy_fast = |s: &ValueShape| -> bool {
+        if !s.is_copy_value() || super::needs_deep_clone(s) {
+            return false;
+        }
+        let Some(layout) = ShapeLayout::of(s) else {
+            return false;
+        };
+        if layout.slots.is_empty() || layout.slots.len() > 4 {
+            return false;
+        }
+        match s {
+            ValueShape::Option(inner) => !super::is_enum_shape_cold_payload(s, inner),
+            ValueShape::Result(ok, err) => {
+                !super::is_enum_shape_cold_payload(s, ok)
+                    && !super::is_enum_shape_cold_payload(s, err)
+            }
+            ValueShape::Enum { variants, .. } => variants.iter().all(|(_, payload)| {
+                payload
+                    .as_ref()
+                    .is_none_or(|p| !super::is_enum_shape_cold_payload(s, p))
+            }),
+            _ => true,
+        }
+    };
+    if !is_copy_fast(res_shape) {
         return Ok(None);
     }
     let mut preds = vec![0usize; leaf.blocks.len()];
@@ -3749,31 +3822,132 @@ fn try_emit_branchless_scalar_leaf(
             _ => return Ok(None),
         }
     }
-    if preds.iter().skip(1).any(|&p| p > 1) {
+    if preds[0] != 0 || preds.iter().skip(1).any(|&p| p > 1) {
         return Ok(None);
     }
+
     let mut local_consts: HashMap<Reg, u64> = HashMap::new();
     for (r, c) in constants.iter().enumerate() {
         if let Some(v) = *c {
             local_consts.insert(Reg(r), v);
         }
     }
-    for blk in &leaf.blocks {
+    let mut reg_aliases: HashMap<Reg, Reg> = HashMap::new();
+    let resolve_alias = |mut r: Reg, map: &HashMap<Reg, Reg>| -> Reg {
+        let mut g = 0usize;
+        while let Some(&n) = map.get(&r) {
+            if n == r || g > 16 {
+                break;
+            }
+            r = n;
+            g += 1;
+        }
+        r
+    };
+    let other_two_variant = |shape: &ValueShape, var: celc_mir::sum_layout::SumVariant| -> Option<celc_mir::sum_layout::SumVariant> {
+        use celc_mir::sum_layout::SumVariant;
+        match (shape, var) {
+            (ValueShape::Option(_), SumVariant::Some) => Some(SumVariant::None),
+            (ValueShape::Option(_), SumVariant::None) => Some(SumVariant::Some),
+            (ValueShape::Result(..), SumVariant::Ok) => Some(SumVariant::Err),
+            (ValueShape::Result(..), SumVariant::Err) => Some(SumVariant::Ok),
+            (ValueShape::Enum { variants, .. }, SumVariant::Named(idx)) if variants.len() == 2 && idx < 2 => {
+                Some(SumVariant::Named(1 - idx))
+            }
+            _ => None,
+        }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_tree(
+        leaf: &Function,
+        b_idx: usize,
+        depth: usize,
+        is_scalar: &dyn Fn(&ValueShape) -> bool,
+        is_copy_fast: &dyn Fn(&ValueShape) -> bool,
+        other_two_variant: &dyn Fn(&ValueShape, celc_mir::sum_layout::SumVariant) -> Option<celc_mir::sum_layout::SumVariant>,
+        resolve_alias: &dyn Fn(Reg, &HashMap<Reg, Reg>) -> Reg,
+        leaf_safe_ops: &std::collections::HashSet<Reg>,
+        local_consts: &mut HashMap<Reg, u64>,
+        reg_aliases: &mut HashMap<Reg, Reg>,
+        test_defs: &mut HashMap<Reg, (Reg, celc_mir::sum_layout::SumVariant)>,
+        proven_variants: &mut Vec<(Reg, celc_mir::sum_layout::SumVariant)>,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let blk = &leaf.blocks[b_idx];
         for op in &blk.operations {
-            let pure = match op {
+            let ok = match op {
                 Op::Const { dest, value } => {
                     if !is_scalar(&leaf.kinds[dest.0]) {
                         false
                     } else {
                         match value {
-                            celc_mir::sum_layout::Value::U64(v) => { local_consts.insert(*dest, *v); true }
-                            celc_mir::sum_layout::Value::I64(v) => { local_consts.insert(*dest, *v as u64); true }
-                            celc_mir::sum_layout::Value::Bool(v) => { local_consts.insert(*dest, u64::from(*v)); true }
-                                                        _ => false,
+                            celc_mir::sum_layout::Value::U64(v) => {
+                                local_consts.insert(*dest, *v);
+                                true
+                            }
+                            celc_mir::sum_layout::Value::I64(v) => {
+                                local_consts.insert(*dest, *v as u64);
+                                true
+                            }
+                            celc_mir::sum_layout::Value::Bool(v) => {
+                                local_consts.insert(*dest, u64::from(*v));
+                                true
+                            }
+                            celc_mir::sum_layout::Value::Float(_) => true,
+                            _ => false,
                         }
                     }
                 }
-                Op::Clone { source, .. } => is_scalar(&leaf.kinds[source.0]),
+                Op::Clone { dest, source } => {
+                    if is_copy_fast(&leaf.kinds[source.0]) {
+                        let root = resolve_alias(*source, reg_aliases);
+                        reg_aliases.insert(*dest, root);
+                        if let Some(&c) = local_consts.get(source) {
+                            local_consts.insert(*dest, c);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Op::Field { dest, source, index } => {
+                    matches!(&leaf.kinds[source.0], ValueShape::Struct { fields, .. } if *index < fields.len())
+                        && is_copy_fast(&leaf.kinds[source.0])
+                        && is_copy_fast(&leaf.kinds[dest.0])
+                }
+                Op::Record { dest, fields } => {
+                    is_copy_fast(&leaf.kinds[dest.0])
+                        && fields.iter().all(|r| is_copy_fast(&leaf.kinds[r.0]))
+                }
+                Op::WithField { dest, source, value, .. } => {
+                    is_copy_fast(&leaf.kinds[dest.0])
+                        && is_copy_fast(&leaf.kinds[source.0])
+                        && is_copy_fast(&leaf.kinds[value.0])
+                }
+                Op::Make { dest, payload, .. } => {
+                    is_copy_fast(&leaf.kinds[dest.0])
+                        && payload.is_none_or(|p| is_copy_fast(&leaf.kinds[p.0]))
+                }
+                Op::Test { dest, source, variant } => {
+                    if is_copy_fast(&leaf.kinds[source.0]) {
+                        let root = resolve_alias(*source, reg_aliases);
+                        test_defs.insert(*dest, (root, *variant));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Op::Extract { dest, source, variant } => {
+                    let root = resolve_alias(*source, reg_aliases);
+                    is_copy_fast(&leaf.kinds[source.0])
+                        && is_copy_fast(&leaf.kinds[dest.0])
+                        && ShapeLayout::variant_info(&leaf.kinds[source.0], *variant)
+                            .is_some_and(|(_, p)| p.is_some())
+                        && proven_variants.contains(&(root, *variant))
+                }
                 Op::Equal { left, .. } => is_scalar(&leaf.kinds[left.0]),
                 Op::Unary { op: u_op, value, .. } => match u_op {
                     Unary::Not => matches!(leaf.kinds[value.0], ValueShape::Bool),
@@ -3787,7 +3961,11 @@ fn try_emit_branchless_scalar_leaf(
                 },
                 Op::Binary { dest, op: b_op, left, right } => {
                     if leaf_safe_ops.contains(dest) {
-                        true
+                        if matches!(b_op, Binary::Divide | Binary::Remainder) && b_idx != 0 {
+                            local_consts.get(right).is_some_and(|&v| v > 0)
+                        } else {
+                            true
+                        }
                     } else if matches!(leaf.kinds[left.0], ValueShape::U64 | ValueShape::I64) {
                         match b_op {
                             Binary::Bits(Bitwise::And | Bitwise::Or | Bitwise::Xor)
@@ -3804,9 +3982,15 @@ fn try_emit_branchless_scalar_leaf(
                     } else if matches!(leaf.kinds[left.0], ValueShape::Float(_)) {
                         matches!(
                             b_op,
-                            Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide
-                                | Binary::NotEqual | Binary::Less | Binary::LessEqual
-                                | Binary::Greater | Binary::GreaterEqual
+                            Binary::Add
+                                | Binary::Subtract
+                                | Binary::Multiply
+                                | Binary::Divide
+                                | Binary::NotEqual
+                                | Binary::Less
+                                | Binary::LessEqual
+                                | Binary::Greater
+                                | Binary::GreaterEqual
                         )
                     } else {
                         false
@@ -3814,10 +3998,94 @@ fn try_emit_branchless_scalar_leaf(
                 }
                 _ => false,
             };
-            if !pure {
-                return Ok(None);
+            if !ok {
+                return false;
             }
         }
+        match blk.exit {
+            Some(Exit::Return(_)) => true,
+            Some(Exit::Jump(t)) => validate_tree(
+                leaf,
+                t.0,
+                depth + 1,
+                is_scalar,
+                is_copy_fast,
+                other_two_variant,
+                resolve_alias,
+                leaf_safe_ops,
+                local_consts,
+                reg_aliases,
+                test_defs,
+                proven_variants,
+            ),
+            Some(Exit::Branch { condition, yes, no }) => {
+                let cond_root = resolve_alias(condition, reg_aliases);
+                let tested = test_defs.get(&cond_root).cloned();
+                let saved_len = proven_variants.len();
+                if let Some((sr, vn)) = tested {
+                    proven_variants.push((sr, vn));
+                }
+                let y_ok = validate_tree(
+                    leaf,
+                    yes.0,
+                    depth + 1,
+                    is_scalar,
+                    is_copy_fast,
+                    other_two_variant,
+                    resolve_alias,
+                    leaf_safe_ops,
+                    local_consts,
+                    reg_aliases,
+                    test_defs,
+                    proven_variants,
+                );
+                proven_variants.truncate(saved_len);
+                if !y_ok {
+                    return false;
+                }
+                if let Some((sr, vn)) = tested {
+                    if let Some(other_v) = other_two_variant(&leaf.kinds[sr.0], vn) {
+                        proven_variants.push((sr, other_v));
+                    }
+                }
+                let n_ok = validate_tree(
+                    leaf,
+                    no.0,
+                    depth + 1,
+                    is_scalar,
+                    is_copy_fast,
+                    other_two_variant,
+                    resolve_alias,
+                    leaf_safe_ops,
+                    local_consts,
+                    reg_aliases,
+                    test_defs,
+                    proven_variants,
+                );
+                proven_variants.truncate(saved_len);
+                n_ok
+            }
+            _ => false,
+        }
+    }
+
+    let mut test_defs: HashMap<Reg, (Reg, celc_mir::sum_layout::SumVariant)> = HashMap::new();
+    let mut proven_variants: Vec<(Reg, celc_mir::sum_layout::SumVariant)> = Vec::new();
+    if !validate_tree(
+        leaf,
+        0,
+        0,
+        &is_scalar,
+        &is_copy_fast,
+        &other_two_variant,
+        &resolve_alias,
+        leaf_safe_ops,
+        &mut local_consts,
+        &mut reg_aliases,
+        &mut test_defs,
+        &mut proven_variants,
+    ) {
+        return Ok(None);
     }
 
     let schedule = crate::jit_fuel::Schedule::new(leaf, crate::jit_fuel::ordinary(leaf));
@@ -3837,9 +4105,33 @@ fn try_emit_branchless_scalar_leaf(
         texts: &mut Vec<String>,
         const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
         shapes: &mut Vec<ValueShape>,
-    ) -> Result<ClifVal, String> {
+    ) -> Result<Vec<ClifVal>, String> {
         let blk = &leaf.blocks[b_idx];
         for op in &blk.operations {
+            if let Op::Extract { dest, source, variant } = op {
+                let src_shape = &leaf.kinds[source.0];
+                let (_, payload_shape) = ShapeLayout::variant_info(src_shape, *variant)
+                    .ok_or("invalid sum variant")?;
+                let p_shape = payload_shape.ok_or("extract on unit variant")?;
+                let p_layout = ShapeLayout::of(p_shape).ok_or("unsupported payload shape")?;
+                let extracted = if let ValueShape::Option(inner) = src_shape {
+                    if super::has_u64_max_niche(inner) {
+                        vec![unpack_slot_from_i64(builder, values[source.0][0], p_layout.slots[0])]
+                    } else if super::is_niche_bool_option_inner(inner) {
+                        vec![values[source.0][0]]
+                    } else {
+                        (0..p_layout.slots.len())
+                            .map(|i| unpack_slot_from_i64(builder, values[source.0][1 + i], p_layout.slots[i]))
+                            .collect()
+                    }
+                } else {
+                    (0..p_layout.slots.len())
+                        .map(|i| unpack_slot_from_i64(builder, values[source.0][1 + i], p_layout.slots[i]))
+                        .collect()
+                };
+                values[dest.0] = extracted;
+                continue;
+            }
             if let Op::Binary { dest, op: bin_op, left, right } = op {
                 if leaf_safe_ops.contains(dest) {
                     let a = values[left.0][0];
@@ -3847,7 +4139,9 @@ fn try_emit_branchless_scalar_leaf(
                     let val = match bin_op {
                         celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
                         celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
-                        celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                        celc_mir::nested::Binary::Multiply => {
+                            emit_fast_unchecked_mul(builder, a, b, constants[left.0], constants[right.0])
+                        }
                         celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
                             super::ops::lower_unchecked_u64_div_rem(builder, *bin_op, a, b, constants[right.0])
                         }
@@ -3868,23 +4162,95 @@ fn try_emit_branchless_scalar_leaf(
             } else if let Op::Clone { dest, source } = op {
                 constants[dest.0] = constants[source.0];
             }
-            lower_op(builder, leaf, op, values, constants, ctx, fault, helpers, false, texts, const_bytes, shapes, Default::default())?;
+            lower_op(
+                builder,
+                leaf,
+                op,
+                values,
+                constants,
+                ctx,
+                fault,
+                helpers,
+                false,
+                texts,
+                const_bytes,
+                shapes,
+                Default::default(),
+            )?;
         }
         match blk.exit {
-            Some(Exit::Return(r)) => Ok(values[r.0][0]),
-            Some(Exit::Jump(t)) => eval_tree(builder, leaf, t.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes),
+            Some(Exit::Return(r)) => Ok(values[r.0].clone()),
+            Some(Exit::Jump(t)) => eval_tree(
+                builder,
+                leaf,
+                t.0,
+                values,
+                constants,
+                leaf_safe_ops,
+                ctx,
+                fault,
+                helpers,
+                texts,
+                const_bytes,
+                shapes,
+            ),
             Some(Exit::Branch { condition, yes, no }) => {
                 let cond = values[condition.0][0];
-                let yv = eval_tree(builder, leaf, yes.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes)?;
-                let nv = eval_tree(builder, leaf, no.0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes)?;
-                Ok(builder.ins().select(cond, yv, nv))
+                let yv = eval_tree(
+                    builder,
+                    leaf,
+                    yes.0,
+                    values,
+                    constants,
+                    leaf_safe_ops,
+                    ctx,
+                    fault,
+                    helpers,
+                    texts,
+                    const_bytes,
+                    shapes,
+                )?;
+                let nv = eval_tree(
+                    builder,
+                    leaf,
+                    no.0,
+                    values,
+                    constants,
+                    leaf_safe_ops,
+                    ctx,
+                    fault,
+                    helpers,
+                    texts,
+                    const_bytes,
+                    shapes,
+                )?;
+                debug_assert_eq!(yv.len(), nv.len());
+                let out = yv
+                    .into_iter()
+                    .zip(nv)
+                    .map(|(y, n)| if y == n { y } else { builder.ins().select(cond, y, n) })
+                    .collect();
+                Ok(out)
             }
             _ => Err("invalid branchless leaf exit".into()),
         }
     }
 
-    let res = eval_tree(builder, leaf, 0, values, constants, leaf_safe_ops, ctx, fault, helpers, texts, const_bytes, shapes)?;
-    Ok(Some(vec![res]))
+    let res = eval_tree(
+        builder,
+        leaf,
+        0,
+        values,
+        constants,
+        leaf_safe_ops,
+        ctx,
+        fault,
+        helpers,
+        texts,
+        const_bytes,
+        shapes,
+    )?;
+    Ok(Some(res))
 }
 
 
@@ -4156,7 +4522,7 @@ fn try_emit_branchless_packed_match_leaf(
                     let out = match bop {
                         celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
                         celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
-                        celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                        celc_mir::nested::Binary::Multiply => emit_fast_unchecked_mul(builder, a, b, const_map.get(left).copied(), const_map.get(right).copied()),
                         celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
                             debug_assert!(leaf_safe_ops.contains(dest));
                             super::ops::lower_unchecked_u64_div_rem(builder, *bop, a, b, const_map.get(right).copied())
@@ -4457,7 +4823,7 @@ fn try_emit_unrolled_packed_binary_loop(
                                 let v = match bop {
                                     celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
                                     celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
-                                    celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                                    celc_mir::nested::Binary::Multiply => emit_fast_unchecked_mul(builder, a, b, sub_consts[left.0], sub_consts[right.0]),
                                     celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
                                         super::ops::lower_unchecked_u64_div_rem(builder, *bop, a, b, sub_consts[right.0])
                                     }
@@ -12792,7 +13158,7 @@ pub(super) fn compile_function(
                     }
                     celc_mir::nested::Binary::Multiply => {
                         if proven_no_ovf.contains(dest) {
-                            builder.ins().imul(a, b)
+                            emit_fast_unchecked_mul(builder, a, b, consts.get(left).copied(), consts.get(right).copied())
                         } else {
                             let (res, ov) = builder.ins().umul_overflow(a, b);
                             record_ovf_flag(builder, taken_mask, batch_ovf, ov);
@@ -13411,7 +13777,11 @@ pub(super) fn compile_function(
         }
     }
     let mut saved_inv_regs: Option<(std::collections::HashSet<usize>, Vec<(Reg, Vec<ClifVal>, Vec<ClifVal>)>)> = None;
+    let mut active_loop_bin_hdrs: Option<(std::collections::HashSet<usize>, HashMap<Reg, (ClifVal, ClifVal)>)> = None;
     for b_idx in rpo {
+        if active_loop_bin_hdrs.as_ref().is_some_and(|(lset, _)| !lset.contains(&b_idx)) {
+            active_loop_bin_hdrs = None;
+        }
         if let Some((ref lset, ref saved)) = saved_inv_regs {
             if lset.contains(&b_idx) {
                 for (r, _, promoted) in saved {
@@ -13434,6 +13804,100 @@ pub(super) fn compile_function(
             let mut entry_params: Vec<ClifVal> = builder.block_params(cb).to_vec();
             for &inv in &info.invariants {
                 entry_params.extend_from_slice(&regs[inv.0]);
+            }
+            if active_loop_bin_hdrs.is_none() {
+                let loop_readonly_bins = info.loop_set.iter().all(|&lbi| {
+                    func.blocks[lbi].operations.iter().enumerate().all(|(loi, lop)| match lop {
+                        Op::BinaryNew { .. }
+                        | Op::BinaryPush { .. }
+                        | Op::BinaryConcat { .. }
+                        | Op::CallUnit { .. } => false,
+                        Op::Slice { source, .. } if func.kinds[source.0] == ValueShape::Binary => {
+                            binary_slice_plan.ephemeral.contains(&(lbi, loi))
+                        }
+                        Op::Clone { dest, source } if func.kinds[source.0] == ValueShape::Binary => {
+                            elided_clones.contains(dest)
+                        }
+                        Op::WithIndex { source, .. } if func.kinds[source.0] == ValueShape::Binary => false,
+                        Op::Call { dest, name, .. } => functions.get(name.as_str()).is_some_and(|callee| {
+                            inline_leaf_cost(callee, functions).is_some()
+                                && (leaf_is_alloc_free(callee, functions)
+                                    || ephemeral_packed_regs.contains(dest))
+                        }),
+                        _ => true,
+                    })
+                });
+                if loop_readonly_bins {
+                    let mut defined_in_loop: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+                    let mut used_bins: Vec<Reg> = Vec::new();
+                    for &lbi in &info.loop_set {
+                        for &(pd, _) in &block_phis[lbi] {
+                            defined_in_loop.insert(pd);
+                        }
+                        for lop in &func.blocks[lbi].operations {
+                            for d in celc_mir::nested::defined_register_iter(lop) {
+                                defined_in_loop.insert(d);
+                            }
+                            match lop {
+                                Op::Len { source, .. } | Op::Index { source, .. }
+                                    if func.kinds[source.0] == ValueShape::Binary
+                                        && !used_bins.contains(source) =>
+                                {
+                                    used_bins.push(*source);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !used_bins.is_empty() {
+                        let pty = builder.func.dfg.value_type(ctx_ptr);
+                        let mut lmap: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
+                        let mut phi_slot_cur = 0usize;
+                        for (dest, sources) in &block_phis[b_idx] {
+                            let slen = ShapeLayout::of(&func.kinds[dest.0]).unwrap().slots.len();
+                            let cur_slot = phi_slot_cur;
+                            phi_slot_cur += slen;
+                            if func.kinds[dest.0] == ValueShape::Binary
+                                && slen == 1
+                                && !ephemeral_packed_regs.contains(dest)
+                                && used_bins.contains(dest)
+                            {
+                                let mut non_self = sources.iter().filter(|(_, r)| r != dest);
+                                if let (Some((_, first)), None) = (non_self.next(), non_self.next()) {
+                                    if !ephemeral_packed_regs.contains(first) {
+                                        let pair = if let Some(&p) = entry_bin_hdrs.get(first).or_else(|| lmap.get(first)) {
+                                            p
+                                        } else {
+                                            let bh = entry_params[cur_slot];
+                                            let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, bh, super::OFF_BINARY_HEADERS_PTR);
+                                            let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                                            let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                                            lmap.insert(*first, (p, l));
+                                            (p, l)
+                                        };
+                                        lmap.insert(*dest, pair);
+                                    }
+                                }
+                            }
+                        }
+                        for br in used_bins {
+                            if !defined_in_loop.contains(&br)
+                                && regs[br.0].len() == 1
+                                && !ephemeral_packed_regs.contains(&br)
+                                && !entry_bin_hdrs.contains_key(&br)
+                                && !lmap.contains_key(&br)
+                            {
+                                let hdr = super::ops::sequence_header(&mut builder, ctx_ptr, regs[br.0][0], super::OFF_BINARY_HEADERS_PTR);
+                                let p = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                                let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
+                                lmap.insert(br, (p, l));
+                            }
+                        }
+                        if !lmap.is_empty() {
+                            active_loop_bin_hdrs = Some((info.loop_set.clone(), lmap));
+                        }
+                    }
+                }
             }
             if let (Some(uc), Some(plan)) = (info.unroll_check, info.unroll_plan.as_ref()) {
                 let mut preloaded_slice_views: HashMap<Reg, (ClifVal, ClifVal)> = HashMap::new();
@@ -13500,7 +13964,10 @@ pub(super) fn compile_function(
                                 let sl = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
                                 (dp, sl)
                             }
-                        } else if let Some(&pair) = entry_bin_hdrs.get(&src_reg) {
+                        } else if let Some(&pair) = entry_bin_hdrs
+                            .get(&src_reg)
+                            .or_else(|| active_loop_bin_hdrs.as_ref().and_then(|(_, m)| m.get(&src_reg)))
+                        {
                             pair
                         } else {
                             let hdrs = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_BINARY_HEADERS_PTR);
@@ -13630,6 +14097,91 @@ pub(super) fn compile_function(
                         precomp_affine.insert((k, rec.dest_reg), masked);
                     }
                 }
+                let iv_phi_reg_simd = block_phis[b_idx][plan.iv_phi_idx].0;
+                let iv_latch_src_simd = plan.latch_phi_sources[plan.iv_phi_idx];
+                let mut local_u64_consts_simd: HashMap<Reg, u64> = consts.clone();
+                let mut iv_is_unit_stride = false;
+                for step in &plan.steps {
+                    if let ScalarBodyStep::Op(bi, oi) = step {
+                        match &func.blocks[*bi].operations[*oi] {
+                            Op::Const { dest, value: celc_mir::sum_layout::Value::U64(n) } => {
+                                local_u64_consts_simd.insert(*dest, *n);
+                            }
+                            Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right }
+                                if *dest == iv_latch_src_simd =>
+                            {
+                                if (*left == iv_phi_reg_simd && local_u64_consts_simd.get(right) == Some(&1))
+                                    || (*right == iv_phi_reg_simd && local_u64_consts_simd.get(left) == Some(&1))
+                                {
+                                    iv_is_unit_stride = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut simd_vec_u64_loads: HashMap<Reg, (ClifVal, ClifVal, Option<[ClifVal; 4]>)> = HashMap::new();
+                let mut simd_tree_vecs: Vec<Option<(ClifVal, ClifVal)>> = vec![None; plan.tree_reductions.len()];
+                if iv_is_unit_stride {
+                    for step in &plan.steps {
+                        if let ScalarBodyStep::IndexRead { dest, source, kind: UnrollIndexKind::VecU64, index } = step {
+                            if *index == iv_phi_reg_simd && !simd_vec_u64_loads.contains_key(dest) {
+                                let dp = indexed_ptrs[source];
+                                let iv0 = vals[&iv_phi_reg_simd];
+                                let off0 = builder.ins().ishl_imm(iv0, 3);
+                                let base_addr = builder.ins().iadd(dp, off0);
+                                let v01 = builder.ins().load(types::I64X2, MemFlags::trusted(), base_addr, 0);
+                                let v23 = builder.ins().load(types::I64X2, MemFlags::trusted(), base_addr, 16);
+                                let mut other_uses = false;
+                                for s2 in &plan.steps {
+                                    match s2 {
+                                        ScalarBodyStep::IndexRead { dest: d2, index: idx2, .. } => {
+                                            if d2 != dest && idx2 == dest {
+                                                other_uses = true;
+                                            }
+                                        }
+                                        ScalarBodyStep::InlineScalarCall { args, .. } => {
+                                            if args.contains(dest) {
+                                                other_uses = true;
+                                            }
+                                        }
+                                        ScalarBodyStep::Op(bi, oi) => {
+                                            let op2 = &func.blocks[*bi].operations[*oi];
+                                            let is_tr = celc_mir::nested::defined_register_iter(op2)
+                                                .next()
+                                                .is_some_and(|d| plan.tree_reductions.iter().any(|tr| tr.add_dest == d && tr.term_reg == *dest));
+                                            if !is_tr && celc_mir::nested::operand_iter(op2).any(|r| r == *dest) {
+                                                other_uses = true;
+                                            }
+                                        }
+                                        ScalarBodyStep::Select2 { .. } => {
+                                            other_uses = true;
+                                        }
+                                    }
+                                }
+                                if plan.latch_phi_sources.contains(dest) {
+                                    other_uses = true;
+                                }
+                                for (tri, tr) in plan.tree_reductions.iter().enumerate() {
+                                    if tr.term_reg == *dest {
+                                        simd_tree_vecs[tri] = Some((v01, v23));
+                                    }
+                                }
+                                let lanes = if other_uses || simd_tree_vecs.iter().all(|x| x.is_none()) {
+                                    Some([
+                                        builder.ins().extractlane(v01, 0),
+                                        builder.ins().extractlane(v01, 1),
+                                        builder.ins().extractlane(v23, 0),
+                                        builder.ins().extractlane(v23, 1),
+                                    ])
+                                } else {
+                                    None
+                                };
+                                simd_vec_u64_loads.insert(*dest, (v01, v23, lanes));
+                            }
+                        }
+                    }
+                }
                 let mut tree_terms: Vec<[Option<ClifVal>; 4]> = vec![[None; 4]; plan.tree_reductions.len()];
                 #[allow(clippy::needless_range_loop)]
                 for iter_idx in 0..4usize {
@@ -13640,10 +14192,16 @@ pub(super) fn compile_function(
                                 let iv_v = vals[index];
                                 match *kind {
                                     UnrollIndexKind::VecU64 => {
-                                        let off = builder.ins().ishl_imm(iv_v, 3);
-                                        let addr = builder.ins().iadd(dp, off);
-                                        let v = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
-                                        vals.insert(*dest, v);
+                                        if let Some(&(_, _, opt_lanes)) = simd_vec_u64_loads.get(dest) {
+                                            if let Some(lanes) = opt_lanes {
+                                                vals.insert(*dest, lanes[iter_idx]);
+                                            }
+                                        } else {
+                                            let off = builder.ins().ishl_imm(iv_v, 3);
+                                            let addr = builder.ins().iadd(dp, off);
+                                            let v = builder.ins().load(types::I64, MemFlags::trusted(), addr, 0);
+                                            vals.insert(*dest, v);
+                                        }
                                     }
                                     UnrollIndexKind::VecF64 => {
                                         let off = builder.ins().ishl_imm(iv_v, 3);
@@ -13715,7 +14273,9 @@ pub(super) fn compile_function(
                                         continue;
                                     }
                                     if let Some(tri) = plan.tree_reductions.iter().position(|tr| tr.add_dest == d) {
-                                        tree_terms[tri][iter_idx] = Some(vals[&plan.tree_reductions[tri].term_reg]);
+                                        if simd_tree_vecs[tri].is_none() {
+                                            tree_terms[tri][iter_idx] = Some(vals[&plan.tree_reductions[tri].term_reg]);
+                                        }
                                         continue;
                                     }
                                 }
@@ -13835,28 +14395,51 @@ pub(super) fn compile_function(
                     }
                 }
                 for (tri, tr) in plan.tree_reductions.iter().enumerate() {
-                    let [Some(t0), Some(t1), Some(t2), Some(t3)] = tree_terms[tri] else {
-                        unreachable!()
-                    };
                     let acc0 = ub_params[tr.phi_idx];
-                    let acc4 = if tr.proven_safe {
-                        let s01 = builder.ins().iadd(t0, t1);
-                        let s23 = builder.ins().iadd(t2, t3);
-                        let s0123 = builder.ins().iadd(s01, s23);
-                        builder.ins().iadd(acc0, s0123)
-                    } else {
-                        let (s01, o01) = builder.ins().uadd_overflow(t0, t1);
-                        let (s23, o23) = builder.ins().uadd_overflow(t2, t3);
-                        let (s0123, o0123) = builder.ins().uadd_overflow(s01, s23);
-                        let (res, oacc) = builder.ins().uadd_overflow(acc0, s0123);
-                        let oa = builder.ins().bor(o01, o23);
-                        let ob = builder.ins().bor(o0123, oacc);
-                        let oall = builder.ins().bor(oa, ob);
-                        batch_ovf = Some(match batch_ovf {
-                            Some(prev) => builder.ins().bor(prev, oall),
-                            None => oall,
-                        });
+                    let acc4 = if let Some((v01, v23)) = simd_tree_vecs[tri] {
+                        let vsum = builder.ins().iadd(v01, v23);
+                        let lane0 = builder.ins().extractlane(vsum, 0);
+                        let lane1 = builder.ins().extractlane(vsum, 1);
+                        let s0123 = builder.ins().iadd(lane0, lane1);
+                        let res = builder.ins().iadd(acc0, s0123);
+                        if !tr.proven_safe {
+                            let vor = builder.ins().bor(v01, v23);
+                            let or0 = builder.ins().extractlane(vor, 0);
+                            let or1 = builder.ins().extractlane(vor, 1);
+                            let or_elems = builder.ins().bor(or0, or1);
+                            let hi_elems = builder.ins().ushr_imm(or_elems, 61);
+                            let hi_acc = builder.ins().ushr_imm(acc0, 63);
+                            let hi_any = builder.ins().bor(hi_elems, hi_acc);
+                            let oall = builder.ins().icmp_imm(IntCC::NotEqual, hi_any, 0);
+                            batch_ovf = Some(match batch_ovf {
+                                Some(prev) => builder.ins().bor(prev, oall),
+                                None => oall,
+                            });
+                        }
                         res
+                    } else {
+                        let [Some(t0), Some(t1), Some(t2), Some(t3)] = tree_terms[tri] else {
+                            unreachable!()
+                        };
+                        if tr.proven_safe {
+                            let s01 = builder.ins().iadd(t0, t1);
+                            let s23 = builder.ins().iadd(t2, t3);
+                            let s0123 = builder.ins().iadd(s01, s23);
+                            builder.ins().iadd(acc0, s0123)
+                        } else {
+                            let (s01, o01) = builder.ins().uadd_overflow(t0, t1);
+                            let (s23, o23) = builder.ins().uadd_overflow(t2, t3);
+                            let (s0123, o0123) = builder.ins().uadd_overflow(s01, s23);
+                            let (res, oacc) = builder.ins().uadd_overflow(acc0, s0123);
+                            let oa = builder.ins().bor(o01, o23);
+                            let ob = builder.ins().bor(o0123, oacc);
+                            let oall = builder.ins().bor(oa, ob);
+                            batch_ovf = Some(match batch_ovf {
+                                Some(prev) => builder.ins().bor(prev, oall),
+                                None => oall,
+                            });
+                            res
+                        }
                     };
                     vals.insert(tr.phi_reg, acc4);
                 }
@@ -14365,6 +14948,50 @@ pub(super) fn compile_function(
                 let tail_params: Vec<ClifVal> = builder.block_params(tail_entry).to_vec();
                 let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
                 builder.ins().jump(outer_header, &tail_params);
+            } else if let Some(tile) = (!has_fault_targets)
+                .then(|| super::fp_matmul::Tile::recognize(func, b_idx, &info.loop_set, &block_phis, &costs, &predecessors))
+                .flatten()
+                .filter(|t| {
+                    regs[t.n_reg.0].len() == 1
+                        && regs[t.r_reg.0].len() == 1
+                        && regs[t.a_reg.0].len() == 1
+                        && regs[t.b_reg.0].len() == 1
+                })
+            {
+                let pty = builder.func.dfg.value_type(ctx_ptr);
+                let mut resolve_vec_view = |vreg: Reg| -> (ClifVal, ClifVal) {
+                    if let Some(&pair) = entry_vec_hdrs.get(&vreg) {
+                        pair
+                    } else if let Some((_, _, _, _, _, sv_ptr, sv_len, _, _)) = local_scratch_vec
+                        .iter()
+                        .chain(extra_cached_vecs.iter())
+                        .find(|sv| sv.8.contains(&vreg))
+                    {
+                        (builder.use_var(*sv_ptr), builder.use_var(*sv_len))
+                    } else {
+                        let hdrs = builder.ins().load(pty, MemFlags::trusted(), ctx_ptr, super::OFF_VEC_HEADERS_PTR);
+                        let vh = regs[vreg.0][0];
+                        let hoff = builder.ins().ishl_imm(vh, 4);
+                        let hdr = builder.ins().iadd(hdrs, hoff);
+                        let dp = builder.ins().load(pty, MemFlags::trusted(), hdr, 0);
+                        let sl = builder.ins().uload32(MemFlags::trusted(), hdr, 8);
+                        (dp, sl)
+                    }
+                };
+                let a_view = resolve_vec_view(tile.a_reg);
+                let b_view = resolve_vec_view(tile.b_reg);
+                let n_val = regs[tile.n_reg.0][0];
+                let r_val = regs[tile.r_reg.0][0];
+                tile.emit(
+                    &mut builder,
+                    &entry_params,
+                    n_val,
+                    r_val,
+                    a_view,
+                    b_view,
+                    helpers.safepoint.counter,
+                    outer_header,
+                );
             } else {
                 let _ = helpers.safepoint.counter.subtract(&mut builder, costs[b_idx]);
                 builder.ins().jump(outer_header, &entry_params);
@@ -14433,6 +15060,12 @@ pub(super) fn compile_function(
                     if !entry_bin_hdrs.contains_key(dest) {
                         if let Some(&pair) = entry_bin_hdrs.get(first) {
                             entry_bin_hdrs.insert(*dest, pair);
+                        } else if let Some((ref lset, ref mut lmap)) = active_loop_bin_hdrs {
+                            if lset.contains(&b_idx) {
+                                if let Some(&pair) = lmap.get(first) {
+                                    lmap.insert(*dest, pair);
+                                }
+                            }
                         }
                     }
                     if ephemeral_packed_regs.contains(dest) {
@@ -14467,6 +15100,10 @@ pub(super) fn compile_function(
         if b_idx == 0 && predecessors[0] == 0 {
             if let Some(table) = &subtrees {
                 table.emit(&mut builder, ctx_ptr, regs[func.parameters[0].0][0], depth_rem, fuel);
+            } else if recursive_frames && !has_fault_targets && return_abi == ReturnAbi::Word {
+                if let Some(lin) = super::linear_recursion::LinearRecursion::recognize(func, &costs, &predecessors) {
+                    lin.emit(&mut builder, ctx_ptr, regs[func.parameters[0].0][0], next_rem, fuel);
+                }
             }
         }
         if !has_fault_targets && mod_ptr_ty == types::I64 {
@@ -14856,7 +15493,7 @@ pub(super) fn compile_function(
                     let value = match op {
                         celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
                         celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
-                        celc_mir::nested::Binary::Multiply => builder.ins().imul(a, b),
+                        celc_mir::nested::Binary::Multiply => emit_fast_unchecked_mul(&mut builder, a, b, const_ints[left.0], const_ints[right.0]),
                         celc_mir::nested::Binary::Divide | celc_mir::nested::Binary::Remainder => {
                             let fits_u32 = const_ints[right.0].is_none()
                                 && u64_ranges.regs.get(left.0).copied().flatten().is_some_and(|(_, hi)| hi <= u64::from(u32::MAX))
@@ -17566,7 +18203,10 @@ pub(super) fn compile_function(
                             continue;
                         }
                         if func.kinds[source.0] == ValueShape::Binary {
-                            let (p, l) = if let Some(&pair) = entry_bin_hdrs.get(source) {
+                            let (p, l) = if let Some(&pair) = entry_bin_hdrs
+                                .get(source)
+                                .or_else(|| active_loop_bin_hdrs.as_ref().filter(|(lset, _)| lset.contains(&b_idx)).and_then(|(_, m)| m.get(source)))
+                            {
                                 pair
                             } else if let Some(&pair) = block_bin_hdrs.get(source) {
                                 pair
@@ -17657,6 +18297,7 @@ pub(super) fn compile_function(
                                 .map(|sv| (builder.use_var(sv.5), builder.use_var(sv.6)));
                             let hoisted_view = ephemeral_bin_slices.get(source).copied()
                                 .or_else(|| entry_bin_hdrs.get(source).copied())
+                                .or_else(|| active_loop_bin_hdrs.as_ref().filter(|(lset, _)| lset.contains(&b_idx)).and_then(|(_, m)| m.get(source)).copied())
                                 .or_else(|| entry_vec_hdrs.get(source).copied())
                                 .or(sv_view)
                                 .or_else(|| views.get(dest).and_then(|len| view_data.get(len).map(|&data| (data, regs[len.0][0]))))
@@ -18266,17 +18907,111 @@ pub(super) fn compile_function(
                     // leaf function with 1-slot scalar or packed-binary arguments (`case sel of c0 -> f(a0); ...`),
                     // selecting the argument via `cmov` (`select`) and inlining `f` once instead of duplicating `f`.
                     enum CallSelectTree {
-                        Arm { blk: usize, arg_regs: Vec<Reg>, dest_reg: Reg },
+                        Arm { blk: usize, prefix_len: usize, arg_regs: Vec<Reg>, dest_reg: Reg },
                         Split { blk: usize, cond_reg: Reg, yes: Box<CallSelectTree>, no: Box<CallSelectTree> },
                     }
-                    if let Some((join, y_tree, n_tree, carrier_regs, param_packed_lens, leaf, l_cost, interior_blks, arm_cost_val)) =
-                        (|| -> Option<(MirBlock, CallSelectTree, CallSelectTree, Vec<Reg>, Vec<Option<usize>>, &Function, usize, Vec<usize>, u64)> {
+                    if let Some((join, y_tree, n_tree, carrier_regs, param_packed_lens, param_u64_ranges, leaf, l_cost, interior_blks, arm_cost_val)) =
+                        (|| -> Option<(MirBlock, CallSelectTree, CallSelectTree, Vec<Reg>, Vec<Option<usize>>, Vec<Option<(u64, u64)>>, &Function, usize, Vec<usize>, u64)> {
+                        let mut root_tests: HashMap<Reg, (Reg, celc_mir::sum_layout::SumVariant)> = HashMap::new();
+                        let mut sum_slot1_bounds: HashMap<Reg, (u64, u64)> = HashMap::new();
+                        for rop in &mir_block.operations {
+                            match rop {
+                                Op::Test { dest, source, variant } => {
+                                    root_tests.insert(*dest, (*source, *variant));
+                                }
+                                Op::Clone { dest, source } => {
+                                    if let Some(tv) = root_tests.get(source).cloned() {
+                                        root_tests.insert(*dest, tv);
+                                    }
+                                    if let Some(&b) = sum_slot1_bounds.get(source) {
+                                        sum_slot1_bounds.insert(*dest, b);
+                                    }
+                                }
+                                Op::Call { dest, name, args } => {
+                                    if let ValueShape::Result(ok_s, err_s) = &func.kinds[dest.0] {
+                                        if **ok_s == ValueShape::U64
+                                            && **err_s == ValueShape::U64
+                                            && !super::is_enum_shape_cold_payload(&func.kinds[dest.0], ok_s)
+                                            && !super::is_enum_shape_cold_payload(&func.kinds[dest.0], err_s)
+                                        {
+                                            if let Some(&prod_fn) = functions.get(name.as_str()) {
+                                                if is_pure_copy_leaf(prod_fn) {
+                                                    let p_arg_ranges: Vec<Option<(u64, u64)>> = args
+                                                        .iter()
+                                                        .map(|a| u64_ranges.regs.get(a.0).copied().flatten())
+                                                        .collect();
+                                                    let mut p_field_ranges: HashMap<(usize, usize), (u64, u64)> = HashMap::new();
+                                                    for (pi, a) in args.iter().enumerate() {
+                                                        if let ValueShape::Struct { fields, .. } = &prod_fn.kinds[prod_fn.parameters[pi].0] {
+                                                            for fi in 0..fields.len() {
+                                                                if let Some(&rng) = u64_ranges.record_fields.get(&(*a, fi)) {
+                                                                    p_field_ranges.insert((pi, fi), rng);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    let (_, p_ranges) = super::branches::checked_u64_range_ops_with_args(
+                                                        prod_fn,
+                                                        Some(&p_arg_ranges),
+                                                        (!p_field_ranges.is_empty()).then_some(&p_field_ranges),
+                                                        None,
+                                                    );
+                                                    let mut all_bounded = true;
+                                                    let mut saw_make = false;
+                                                    let mut min_lo = u64::MAX;
+                                                    let mut max_hi = 0u64;
+                                                    for pb in &prod_fn.blocks {
+                                                        for pop in &pb.operations {
+                                                            if let Op::Make { dest: md, payload, .. } = pop {
+                                                                if prod_fn.kinds[md.0] == func.kinds[dest.0] {
+                                                                    saw_make = true;
+                                                                    if let Some(pr) = payload {
+                                                                        if let Some((lo, hi)) = p_ranges.regs.get(pr.0).copied().flatten() {
+                                                                            min_lo = min_lo.min(lo);
+                                                                            max_hi = max_hi.max(hi);
+                                                                        } else {
+                                                                            all_bounded = false;
+                                                                        }
+                                                                    } else {
+                                                                        min_lo = 0;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if saw_make && all_bounded && min_lo <= max_hi {
+                                                        sum_slot1_bounds.insert(*dest, (min_lo, max_hi));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let root_tested = root_tests.get(condition).cloned();
+                        let other_sum_var = |s: &ValueShape, v: celc_mir::sum_layout::SumVariant| -> Option<celc_mir::sum_layout::SumVariant> {
+                            use celc_mir::sum_layout::SumVariant;
+                            match (s, v) {
+                                (ValueShape::Option(_), SumVariant::Some) => Some(SumVariant::None),
+                                (ValueShape::Option(_), SumVariant::None) => Some(SumVariant::Some),
+                                (ValueShape::Result(..), SumVariant::Ok) => Some(SumVariant::Err),
+                                (ValueShape::Result(..), SumVariant::Err) => Some(SumVariant::Ok),
+                                (ValueShape::Enum { variants, .. }, SumVariant::Named(idx)) if variants.len() == 2 && idx < 2 => {
+                                    Some(SumVariant::Named(1 - idx))
+                                }
+                                _ => None,
+                            }
+                        };
+
                         #[allow(clippy::too_many_arguments)]
                         fn parse_call_tree(
                             func: &Function,
                             parent: usize,
                             cur: usize,
                             depth: usize,
+                            proven_var: Option<(Reg, celc_mir::sum_layout::SumVariant)>,
                             predecessors: &[usize],
                             needs_safepoint: &[bool],
                             costs: &[u64],
@@ -18284,9 +19019,16 @@ pub(super) fn compile_function(
                             copies: &HashMap<(usize, usize), std::collections::HashSet<Reg>>,
                             threaded_targets: &[bool],
                             is_split_loop: &dyn Fn(usize) -> bool,
+                            regs: &[Vec<ClifVal>],
+                            const_ints: &[Option<u64>],
+                            u64_ranges: &super::branches::U64RangeInfo,
+                            safe_midpoint_ops: &std::collections::HashSet<Reg>,
+                            sum_slot1_bounds: &HashMap<Reg, (u64, u64)>,
+                            ephemeral_packed_bins: &HashMap<Reg, (ClifVal, usize)>,
                             interior: &mut Vec<usize>,
                             join_out: &mut Option<MirBlock>,
                             callee_out: &mut Option<(String, usize, u64)>,
+                            local_ranges_out: &mut HashMap<Reg, (u64, u64)>,
                         ) -> Option<CallSelectTree> {
                             if depth > 6
                                 || predecessors[cur] != 1
@@ -18309,14 +19051,220 @@ pub(super) fn compile_function(
                                     if blk.operations.is_empty() && costs[cur] == 0 {
                                         interior.push(cur);
                                         return parse_call_tree(
-                                            func, cur, j.0, depth + 1, predecessors, needs_safepoint, costs,
-                                            block_phis, copies, threaded_targets, is_split_loop, interior, join_out, callee_out,
+                                            func, cur, j.0, depth + 1, proven_var, predecessors, needs_safepoint, costs,
+                                            block_phis, copies, threaded_targets, is_split_loop, regs, const_ints,
+                                            u64_ranges, safe_midpoint_ops, sum_slot1_bounds, ephemeral_packed_bins,
+                                            interior, join_out, callee_out, local_ranges_out,
                                         );
                                     }
-                                    let [Op::Call { dest, name, args }] = blk.operations.as_slice() else {
+                                    if blk.operations.len() > 8 {
+                                        return None;
+                                    }
+                                    let (Op::Call { dest, name, args }, prefix) = blk.operations.split_last()? else {
                                         return None;
                                     };
                                     if args.is_empty() || args.len() > 4 {
+                                        return None;
+                                    }
+                                    let is_1slot_scalar = |s: &ValueShape| -> bool {
+                                        s.is_copy_value()
+                                            && !super::needs_deep_clone(s)
+                                            && ShapeLayout::of(s).is_some_and(|l| l.slots.len() == 1)
+                                    };
+                                    let mut local_defs: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+                                    let mut local_consts: HashMap<Reg, u64> = HashMap::new();
+                                    let reg_avail = |r: Reg, defs: &std::collections::HashSet<Reg>| -> bool {
+                                        defs.contains(&r) || !regs[r.0].is_empty() || ephemeral_packed_bins.contains_key(&r)
+                                    };
+                                    let get_rng = |r: Reg, lmap: &HashMap<Reg, (u64, u64)>, lconsts: &HashMap<Reg, u64>| -> Option<(u64, u64)> {
+                                        if let Some(&c) = lconsts.get(&r).or_else(|| const_ints.get(r.0).and_then(|x| x.as_ref())) {
+                                            Some((c, c))
+                                        } else if let Some(&rng) = lmap.get(&r) {
+                                            Some(rng)
+                                        } else {
+                                            u64_ranges.regs.get(r.0).copied().flatten()
+                                        }
+                                    };
+                                    for pop in prefix {
+                                        match pop {
+                                            Op::Const { dest: pd, value } => {
+                                                match (&func.kinds[pd.0], value) {
+                                                    (ValueShape::U64, celc_mir::sum_layout::Value::U64(v)) => {
+                                                        local_consts.insert(*pd, *v);
+                                                        local_ranges_out.insert(*pd, (*v, *v));
+                                                    }
+                                                    (ValueShape::I64, celc_mir::sum_layout::Value::I64(v)) => {
+                                                        local_consts.insert(*pd, *v as u64);
+                                                    }
+                                                    (ValueShape::Bool, celc_mir::sum_layout::Value::Bool(v)) => {
+                                                        local_consts.insert(*pd, u64::from(*v));
+                                                    }
+                                                    _ => return None,
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            Op::Clone { dest: pd, source } => {
+                                                if !reg_avail(*source, &local_defs) || !is_1slot_scalar(&func.kinds[source.0]) {
+                                                    return None;
+                                                }
+                                                if let Some(rng) = get_rng(*source, local_ranges_out, &local_consts) {
+                                                    local_ranges_out.insert(*pd, rng);
+                                                }
+                                                if let Some(&c) = local_consts.get(source).or_else(|| const_ints[source.0].as_ref()) {
+                                                    local_consts.insert(*pd, c);
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            Op::Field { dest: pd, source, index } => {
+                                                if local_defs.contains(source)
+                                                    || regs[source.0].is_empty()
+                                                    || !func.kinds[source.0].is_copy_value()
+                                                    || super::needs_deep_clone(&func.kinds[source.0])
+                                                    || !is_1slot_scalar(&func.kinds[pd.0])
+                                                {
+                                                    return None;
+                                                }
+                                                let ValueShape::Struct { fields, .. } = &func.kinds[source.0] else {
+                                                    return None;
+                                                };
+                                                if *index >= fields.len() {
+                                                    return None;
+                                                }
+                                                if let Some(&rng) = u64_ranges.record_fields.get(&(*source, *index)) {
+                                                    local_ranges_out.insert(*pd, rng);
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            Op::Extract { dest: pd, source, variant } => {
+                                                if local_defs.contains(source)
+                                                    || regs[source.0].is_empty()
+                                                    || !func.kinds[source.0].is_copy_value()
+                                                    || super::needs_deep_clone(&func.kinds[source.0])
+                                                    || !is_1slot_scalar(&func.kinds[pd.0])
+                                                {
+                                                    return None;
+                                                }
+                                                let Some((ps, pv)) = proven_var else {
+                                                    return None;
+                                                };
+                                                if ps != *source || pv != *variant {
+                                                    return None;
+                                                }
+                                                let (_, Some(p_shape)) = ShapeLayout::variant_info(&func.kinds[source.0], *variant)? else {
+                                                    return None;
+                                                };
+                                                if super::is_enum_shape_cold_payload(&func.kinds[source.0], p_shape) {
+                                                    return None;
+                                                }
+                                                if let Some(&rng) = sum_slot1_bounds.get(source) {
+                                                    local_ranges_out.insert(*pd, rng);
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            Op::Equal { dest: pd, left, right } => {
+                                                if !reg_avail(*left, &local_defs)
+                                                    || !reg_avail(*right, &local_defs)
+                                                    || !matches!(func.kinds[left.0], ValueShape::U64 | ValueShape::I64 | ValueShape::Bool)
+                                                {
+                                                    return None;
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            Op::Unary { dest: pd, op: uop, value } => {
+                                                if !reg_avail(*value, &local_defs) {
+                                                    return None;
+                                                }
+                                                match uop {
+                                                    celc_mir::nested::Unary::Not if func.kinds[value.0] == ValueShape::Bool => {}
+                                                    celc_mir::nested::Unary::BitNot if matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64) => {}
+                                                    celc_mir::nested::Unary::ToU64Bits if matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64 | ValueShape::Narrow(_)) => {}
+                                                    _ => return None,
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            Op::Binary { dest: pd, op: bop, left, right } => {
+                                                if !reg_avail(*left, &local_defs)
+                                                    || !reg_avail(*right, &local_defs)
+                                                    || !matches!(func.kinds[left.0], ValueShape::U64 | ValueShape::I64)
+                                                {
+                                                    return None;
+                                                }
+                                                let lr = get_rng(*left, local_ranges_out, &local_consts);
+                                                let rr = get_rng(*right, local_ranges_out, &local_consts);
+                                                match bop {
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::And | celc_parser::bitwise::Bitwise::Or | celc_parser::bitwise::Bitwise::Xor) => {
+                                                        if let (celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::And), Some((_, lh)), Some((_, rh))) = (bop, lr, rr) {
+                                                            local_ranges_out.insert(*pd, (0, lh.min(rh)));
+                                                        }
+                                                    }
+                                                    celc_mir::nested::Binary::NotEqual
+                                                    | celc_mir::nested::Binary::Less
+                                                    | celc_mir::nested::Binary::LessEqual
+                                                    | celc_mir::nested::Binary::Greater
+                                                    | celc_mir::nested::Binary::GreaterEqual => {}
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left | celc_parser::bitwise::Bitwise::Right) => {
+                                                        if !local_consts.get(right).or_else(|| const_ints[right.0].as_ref()).is_some_and(|&c| c < 64) {
+                                                            return None;
+                                                        }
+                                                        if matches!(bop, celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left))
+                                                            && !safe_midpoint_ops.contains(pd)
+                                                        {
+                                                            return None;
+                                                        }
+                                                    }
+                                                    celc_mir::nested::Binary::Add => {
+                                                        if func.kinds[pd.0] == ValueShape::U64 {
+                                                            if let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) = (lr, rr) {
+                                                                if let Some(hi) = l_hi.checked_add(r_hi) {
+                                                                    local_ranges_out.insert(*pd, (l_lo.saturating_add(r_lo), hi));
+                                                                } else if !safe_midpoint_ops.contains(pd) {
+                                                                    return None;
+                                                                }
+                                                            } else if !safe_midpoint_ops.contains(pd) {
+                                                                return None;
+                                                            }
+                                                        } else if !safe_midpoint_ops.contains(pd) {
+                                                            return None;
+                                                        }
+                                                    }
+                                                    celc_mir::nested::Binary::Subtract => {
+                                                        if func.kinds[pd.0] == ValueShape::U64 {
+                                                            if let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) = (lr, rr) {
+                                                                if l_lo >= r_hi {
+                                                                    local_ranges_out.insert(*pd, (l_lo - r_hi, l_hi - r_lo));
+                                                                } else if !safe_midpoint_ops.contains(pd) {
+                                                                    return None;
+                                                                }
+                                                            } else if !safe_midpoint_ops.contains(pd) {
+                                                                return None;
+                                                            }
+                                                        } else if !safe_midpoint_ops.contains(pd) {
+                                                            return None;
+                                                        }
+                                                    }
+                                                    celc_mir::nested::Binary::Multiply => {
+                                                        if func.kinds[pd.0] == ValueShape::U64 {
+                                                            if let (Some((l_lo, l_hi)), Some((r_lo, r_hi))) = (lr, rr) {
+                                                                if let Some(hi) = l_hi.checked_mul(r_hi) {
+                                                                    local_ranges_out.insert(*pd, (l_lo.saturating_mul(r_lo), hi));
+                                                                } else if !safe_midpoint_ops.contains(pd) {
+                                                                    return None;
+                                                                }
+                                                            } else if !safe_midpoint_ops.contains(pd) {
+                                                                return None;
+                                                            }
+                                                        } else if !safe_midpoint_ops.contains(pd) {
+                                                            return None;
+                                                        }
+                                                    }
+                                                    _ => return None,
+                                                }
+                                                local_defs.insert(*pd);
+                                            }
+                                            _ => return None,
+                                        }
+                                    }
+                                    if !args.iter().all(|a| reg_avail(*a, &local_defs)) {
                                         return None;
                                     }
                                     match *join_out {
@@ -18333,7 +19281,7 @@ pub(super) fn compile_function(
                                         }
                                     }
                                     interior.push(cur);
-                                    Some(CallSelectTree::Arm { blk: cur, arg_regs: args.clone(), dest_reg: *dest })
+                                    Some(CallSelectTree::Arm { blk: cur, prefix_len: prefix.len(), arg_regs: args.clone(), dest_reg: *dest })
                                 }
                                 Exit::Branch { condition, yes, no } => {
                                     if costs[cur] != 0 || blk.operations.len() > 4 {
@@ -18361,12 +19309,16 @@ pub(super) fn compile_function(
                                     }
                                     interior.push(cur);
                                     let y = parse_call_tree(
-                                        func, cur, yes.0, depth + 1, predecessors, needs_safepoint, costs,
-                                        block_phis, copies, threaded_targets, is_split_loop, interior, join_out, callee_out,
+                                        func, cur, yes.0, depth + 1, proven_var, predecessors, needs_safepoint, costs,
+                                        block_phis, copies, threaded_targets, is_split_loop, regs, const_ints,
+                                        u64_ranges, safe_midpoint_ops, sum_slot1_bounds, ephemeral_packed_bins,
+                                        interior, join_out, callee_out, local_ranges_out,
                                     )?;
                                     let n = parse_call_tree(
-                                        func, cur, no.0, depth + 1, predecessors, needs_safepoint, costs,
-                                        block_phis, copies, threaded_targets, is_split_loop, interior, join_out, callee_out,
+                                        func, cur, no.0, depth + 1, proven_var, predecessors, needs_safepoint, costs,
+                                        block_phis, copies, threaded_targets, is_split_loop, regs, const_ints,
+                                        u64_ranges, safe_midpoint_ops, sum_slot1_bounds, ephemeral_packed_bins,
+                                        interior, join_out, callee_out, local_ranges_out,
                                     )?;
                                     Some(CallSelectTree::Split { blk: cur, cond_reg: condition, yes: Box::new(y), no: Box::new(n) })
                                 }
@@ -18374,16 +19326,23 @@ pub(super) fn compile_function(
                             }
                         }
 
+                        let y_proven = root_tested;
+                        let n_proven = root_tested.and_then(|(sr, vn)| other_sum_var(&func.kinds[sr.0], vn).map(|ov| (sr, ov)));
                         let mut interior = Vec::new();
                         let mut join_opt = None;
                         let mut callee_opt = None;
+                        let mut tree_local_ranges: HashMap<Reg, (u64, u64)> = HashMap::new();
                         let y_tree = parse_call_tree(
-                            func, b_idx, yes.0, 0, &predecessors, &needs_safepoint, &costs,
-                            &block_phis, &copies, &threaded_targets, &is_split_loop, &mut interior, &mut join_opt, &mut callee_opt,
+                            func, b_idx, yes.0, 0, y_proven, &predecessors, &needs_safepoint, &costs,
+                            &block_phis, &copies, &threaded_targets, &is_split_loop, &regs, &const_ints,
+                            &u64_ranges, &safe_midpoint_ops, &sum_slot1_bounds, &ephemeral_packed_bins,
+                            &mut interior, &mut join_opt, &mut callee_opt, &mut tree_local_ranges,
                         )?;
                         let n_tree = parse_call_tree(
-                            func, b_idx, no.0, 0, &predecessors, &needs_safepoint, &costs,
-                            &block_phis, &copies, &threaded_targets, &is_split_loop, &mut interior, &mut join_opt, &mut callee_opt,
+                            func, b_idx, no.0, 0, n_proven, &predecessors, &needs_safepoint, &costs,
+                            &block_phis, &copies, &threaded_targets, &is_split_loop, &regs, &const_ints,
+                            &u64_ranges, &safe_midpoint_ops, &sum_slot1_bounds, &ephemeral_packed_bins,
+                            &mut interior, &mut join_opt, &mut callee_opt, &mut tree_local_ranges,
                         )?;
                         let join = join_opt?;
                         let (callee_name, arity, arm_cost) = callee_opt?;
@@ -18397,7 +19356,7 @@ pub(super) fn compile_function(
                         let mut arm_list: Vec<(usize, Vec<Reg>, Reg)> = Vec::new();
                         fn collect_arms(t: &CallSelectTree, out: &mut Vec<(usize, Vec<Reg>, Reg)>) {
                             match t {
-                                CallSelectTree::Arm { blk, arg_regs, dest_reg } => out.push((*blk, arg_regs.clone(), *dest_reg)),
+                                CallSelectTree::Arm { blk, arg_regs, dest_reg, .. } => out.push((*blk, arg_regs.clone(), *dest_reg)),
                                 CallSelectTree::Split { yes, no, .. } => { collect_arms(yes, out); collect_arms(no, out); }
                             }
                         }
@@ -18416,8 +19375,8 @@ pub(super) fn compile_function(
                         if !leaf_is_alloc_free(leaf, functions) {
                             return None;
                         }
-                        // Check each parameter across all arms is 1-slot scalar or uniform-len packed binary (or binary handle).
                         let mut param_packed_lens: Vec<Option<usize>> = Vec::with_capacity(arity);
+                        let mut param_u64_ranges: Vec<Option<(u64, u64)>> = Vec::with_capacity(arity);
                         for pi in 0..arity {
                             let p_shape = &leaf.kinds[leaf.parameters[pi].0];
                             if *p_shape == ValueShape::Binary {
@@ -18433,11 +19392,38 @@ pub(super) fn compile_function(
                                     }
                                     param_packed_lens.push(None);
                                 }
+                                param_u64_ranges.push(None);
                             } else if p_shape.is_copy_value() && ShapeLayout::of(p_shape).is_some_and(|l| l.slots.len() == 1) {
-                                if arm_list.iter().any(|(_, a, _)| regs[a[pi].0].len() != 1) {
+                                if arm_list.iter().any(|(_, a, _)| ShapeLayout::of(&func.kinds[a[pi].0]).is_none_or(|l| l.slots.len() != 1)) {
                                     return None;
                                 }
                                 param_packed_lens.push(None);
+                                if *p_shape == ValueShape::U64 {
+                                    let mut union_rng: Option<(u64, u64)> = None;
+                                    let mut all_have = true;
+                                    for (_, a, _) in &arm_list {
+                                        let ar = a[pi];
+                                        let ar_rng = if let Some(c) = const_ints[ar.0] {
+                                            Some((c, c))
+                                        } else if let Some(&lr) = tree_local_ranges.get(&ar) {
+                                            Some(lr)
+                                        } else {
+                                            u64_ranges.regs.get(ar.0).copied().flatten()
+                                        };
+                                        if let Some((lo, hi)) = ar_rng {
+                                            union_rng = Some(match union_rng {
+                                                None => (lo, hi),
+                                                Some((plo, phi)) => (plo.min(lo), phi.max(hi)),
+                                            });
+                                        } else {
+                                            all_have = false;
+                                            break;
+                                        }
+                                    }
+                                    param_u64_ranges.push(if all_have { union_rng } else { None });
+                                } else {
+                                    param_u64_ranges.push(None);
+                                }
                             } else {
                                 return None;
                             }
@@ -18450,7 +19436,7 @@ pub(super) fn compile_function(
                             }
                             carrier_regs.push(cand);
                         }
-                        Some((join, y_tree, n_tree, carrier_regs, param_packed_lens, leaf, l_cost, interior, arm_cost))
+                        Some((join, y_tree, n_tree, carrier_regs, param_packed_lens, param_u64_ranges, leaf, l_cost, interior, arm_cost))
                     })() {
                         fn eval_call_tree_args(
                             t: &CallSelectTree,
@@ -18461,7 +19447,122 @@ pub(super) fn compile_function(
                             const_ints: &mut [Option<u64>],
                         ) -> Vec<ClifVal> {
                             match t {
-                                CallSelectTree::Arm { arg_regs, .. } => {
+                                CallSelectTree::Arm { blk, prefix_len, arg_regs, .. } => {
+                                    for op in &func.blocks[*blk].operations[..*prefix_len] {
+                                        match op {
+                                            Op::Const { dest, value } => {
+                                                let v = match value {
+                                                    celc_mir::sum_layout::Value::U64(x) => {
+                                                        const_ints[dest.0] = Some(*x);
+                                                        builder.ins().iconst(types::I64, *x as i64)
+                                                    }
+                                                    celc_mir::sum_layout::Value::I64(x) => {
+                                                        const_ints[dest.0] = Some(*x as u64);
+                                                        builder.ins().iconst(types::I64, *x)
+                                                    }
+                                                    celc_mir::sum_layout::Value::Bool(x) => {
+                                                        const_ints[dest.0] = Some(u64::from(*x));
+                                                        builder.ins().iconst(types::I8, i64::from(*x))
+                                                    }
+                                                    _ => unreachable!(),
+                                                };
+                                                regs[dest.0] = vec![v];
+                                            }
+                                            Op::Clone { dest, source } => {
+                                                regs[dest.0] = regs[source.0].clone();
+                                                const_ints[dest.0] = const_ints[source.0];
+                                            }
+                                            Op::Field { dest, source, index } => {
+                                                let ValueShape::Struct { fields, .. } = &func.kinds[source.0] else {
+                                                    unreachable!()
+                                                };
+                                                let mut off = 0usize;
+                                                for (_, fs) in fields.iter().take(*index) {
+                                                    off += ShapeLayout::of(fs).unwrap().slots.len();
+                                                }
+                                                regs[dest.0] = vec![regs[source.0][off]];
+                                            }
+                                            Op::Extract { dest, source, variant } => {
+                                                let src_shape = &func.kinds[source.0];
+                                                let (_, Some(p_shape)) = ShapeLayout::variant_info(src_shape, *variant).unwrap() else {
+                                                    unreachable!()
+                                                };
+                                                let p_ty = ShapeLayout::of(p_shape).unwrap().slots[0];
+                                                let v = if let ValueShape::Option(inner) = src_shape {
+                                                    if super::has_u64_max_niche(inner) {
+                                                        unpack_slot_from_i64(builder, regs[source.0][0], p_ty)
+                                                    } else if super::is_niche_bool_option_inner(inner) {
+                                                        regs[source.0][0]
+                                                    } else {
+                                                        unpack_slot_from_i64(builder, regs[source.0][1], p_ty)
+                                                    }
+                                                } else {
+                                                    unpack_slot_from_i64(builder, regs[source.0][1], p_ty)
+                                                };
+                                                regs[dest.0] = vec![v];
+                                            }
+                                            Op::Equal { dest, left, right } => {
+                                                let eq = builder.ins().icmp(IntCC::Equal, regs[left.0][0], regs[right.0][0]);
+                                                regs[dest.0] = vec![eq];
+                                            }
+                                            Op::Unary { dest, op: uop, value } => {
+                                                let v0 = regs[value.0][0];
+                                                let out = match uop {
+                                                    celc_mir::nested::Unary::Not => builder.ins().bxor_imm(v0, 1),
+                                                    celc_mir::nested::Unary::BitNot => builder.ins().bnot(v0),
+                                                    celc_mir::nested::Unary::ToU64Bits => {
+                                                        let ty = builder.func.dfg.value_type(v0);
+                                                        if ty == types::I64 { v0 } else { builder.ins().uextend(types::I64, v0) }
+                                                    }
+                                                    _ => unreachable!(),
+                                                };
+                                                regs[dest.0] = vec![out];
+                                            }
+                                            Op::Binary { dest, op: bop, left, right } => {
+                                                let a = regs[left.0][0];
+                                                let b = regs[right.0][0];
+                                                let signed = func.kinds[left.0] == ValueShape::I64;
+                                                let out = match bop {
+                                                    celc_mir::nested::Binary::Add => builder.ins().iadd(a, b),
+                                                    celc_mir::nested::Binary::Subtract => builder.ins().isub(a, b),
+                                                    celc_mir::nested::Binary::Multiply => {
+                                                        emit_fast_unchecked_mul(builder, a, b, const_ints[left.0], const_ints[right.0])
+                                                    }
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::And) => builder.ins().band(a, b),
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Or) => builder.ins().bor(a, b),
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Xor) => builder.ins().bxor(a, b),
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Left) => builder.ins().ishl(a, b),
+                                                    celc_mir::nested::Binary::Bits(celc_parser::bitwise::Bitwise::Right) => {
+                                                        if signed { builder.ins().sshr(a, b) } else { builder.ins().ushr(a, b) }
+                                                    }
+                                                    celc_mir::nested::Binary::NotEqual => builder.ins().icmp(IntCC::NotEqual, a, b),
+                                                    celc_mir::nested::Binary::Less => builder.ins().icmp(
+                                                        if signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan },
+                                                        a,
+                                                        b,
+                                                    ),
+                                                    celc_mir::nested::Binary::LessEqual => builder.ins().icmp(
+                                                        if signed { IntCC::SignedLessThanOrEqual } else { IntCC::UnsignedLessThanOrEqual },
+                                                        a,
+                                                        b,
+                                                    ),
+                                                    celc_mir::nested::Binary::Greater => builder.ins().icmp(
+                                                        if signed { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan },
+                                                        a,
+                                                        b,
+                                                    ),
+                                                    celc_mir::nested::Binary::GreaterEqual => builder.ins().icmp(
+                                                        if signed { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual },
+                                                        a,
+                                                        b,
+                                                    ),
+                                                    _ => unreachable!(),
+                                                };
+                                                regs[dest.0] = vec![out];
+                                            }
+                                            _ => unreachable!(),
+                                        }
+                                    }
                                     (0..arity).map(|pi| regs[arg_regs[pi].0][0]).collect()
                                 }
                                 CallSelectTree::Split { blk, cond_reg, yes, no } => {
@@ -18514,9 +19615,9 @@ pub(super) fn compile_function(
                             saved_state.push((cr, sv_reg, sv_const, sv_packed, sv_hdr));
                         }
                         let mut sanitized_ranges = u64_ranges.clone();
-                        for &cr in &carrier_regs {
+                        for (pi, &cr) in carrier_regs.iter().enumerate() {
                             if cr.0 < sanitized_ranges.regs.len() {
-                                sanitized_ranges.regs[cr.0] = None;
+                                sanitized_ranges.regs[cr.0] = param_u64_ranges[pi];
                             }
                         }
                         let mut call_res_args = emit_inline_leaf(

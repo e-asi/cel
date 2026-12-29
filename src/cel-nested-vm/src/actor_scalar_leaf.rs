@@ -456,11 +456,98 @@ impl Leaf {
         args: &[Value],
         options: &owned_async::Options,
     ) -> Option<(Value, crate::eval::Stats)> {
-        if !self.has_reply {
+        let (reply, stats, _) = self.eval_reply_checked(image, state, args, options)?;
+        Some((reply, stats))
+    }
+
+    /// Evaluates a scalar reply leaf and checks `options.deadline` / `options.cancel`
+    /// BEFORE committing new scalar values into `state`, ensuring zero partial mutation
+    /// on timeout/cancellation/fault without heap allocation for small scalar state.
+    pub(super) fn eval_reply_checked(
+        &self,
+        image: &Arc<CodeImage>,
+        state: &mut [Value],
+        args: &[Value],
+        options: &owned_async::Options,
+    ) -> Option<(Value, crate::eval::Stats, bool)> {
+        if !self.has_reply || options.shared.is_some() {
             return None;
         }
-        let (reply, stats) = self.eval(image, state, args, INLINE_FUEL, options)?;
-        Some((reply?, stats))
+        match &self.code {
+            Code::UnsignedUpdate(_, _) => None,
+            Code::StraightLine(code) => {
+                if !fits_limits(&code.stats, INLINE_FUEL, options) {
+                    return None;
+                }
+                let regs = code.eval_slices(state, args)?;
+                if options.deadline.is_some_and(|at| std::time::Instant::now() >= at)
+                    || options
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return None;
+                }
+                let mut output = code
+                    .out
+                    .iter()
+                    .map(|register| register.kind.value(regs[register.index]));
+                let reply = output.next()?;
+                let mut modified = false;
+                for (slot, value) in state.iter_mut().zip(output) {
+                    if *slot != value {
+                        *slot = value;
+                        modified = true;
+                    }
+                }
+                Some((reply, code.stats, modified))
+            }
+            Code::ControlFlow(executable) => {
+                let parameters: Vec<_> = state.iter().chain(args).cloned().collect();
+                let mut frame = owned_async::Frame::with_executable(
+                    Arc::clone(image),
+                    Arc::clone(executable),
+                    &parameters,
+                    options.clone(),
+                )
+                .ok()?;
+                let owned_async::Poll::Complete(Some(Value::Record(mut output))) =
+                    frame.poll(INLINE_FUEL)
+                else {
+                    return None;
+                };
+                if options.deadline.is_some_and(|at| std::time::Instant::now() >= at)
+                    || options
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return None;
+                }
+                let fields = state.len() + 1;
+                if output.len() != fields.max(1) {
+                    return None;
+                }
+                output.truncate(fields);
+                let mut output = output.into_iter();
+                let reply = output.next()?;
+                let mut modified = false;
+                for (slot, value) in state.iter_mut().zip(output) {
+                    if *slot != value {
+                        *slot = value;
+                        modified = true;
+                    }
+                }
+                Some((
+                    reply,
+                    crate::eval::Stats {
+                        backend: "actor-scalar-leaf",
+                        ..frame.statistics()
+                    },
+                    modified,
+                ))
+            }
+        }
     }
 
     #[inline]

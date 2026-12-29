@@ -9,11 +9,8 @@ perf-telemetry = []
 
 [dependencies]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
-hmac = "0.12"
 memchr = "=2.8.3"
 ring = "0.17"
-sha1 = "0.10"
-sha2 = "0.10"
 celc-parser = { path = "../celc-parser" }
 celc-ownership = { path = "../celc-ownership" }
 serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
@@ -31,3 +28,6 @@ sha1-stream = { package = "sha1", version = "0.11" }
 [[example]]
 name = "cel_codec_bench"
 path = "../../tests/performance/cel-self/cel_codec_bench.rs"
+
+[dev-dependencies]
+sha2 = "0.10"

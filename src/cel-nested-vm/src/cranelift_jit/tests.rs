@@ -5779,3 +5779,226 @@ fn p0_func_exit_arena_rewind_with_exc_wide_heap_readonly_params_and_err_preserva
         Some(Value::Ok(Box::new(Value::U64(32 * 28))))
     );
 }
+
+#[test]
+fn wave_h_correctness_and_parity_regressions() {
+    let prog = build_program(
+        r#"
+        struct SampleH { value: u64, ok: bool }
+
+        mix_h(total: u64, value: u64): u64 ->
+            return (total * 33 + value) % 1000000007
+        .
+
+        validate_h(sample: SampleH): Result<u64, u64> ->
+            if sample.ok -> begin return Ok((sample.value * 3 + 1) % 1000003) end end,
+            return Err((sample.value * 3 + 2) % 1000003)
+        .
+
+        present_h(entry: Option<u64>): u64 ->
+            return case entry of Some(x) -> x; None -> 0 end
+        .
+
+        branchless_sum_and_map(n: u64, seed: u64): u64 ->
+            m: Map<u64, u64> = map_new(),
+            i: u64 = 0,
+            while i < n {
+                map_put(m, (i * 9 + seed) % 97, i * 5 + 1),
+                i += 1
+            },
+            i = 0,
+            while i < n {
+                map_remove(m, (i * 9 + seed) % 97),
+                i += 2
+            },
+            total: u64 = len(m),
+            i = 0,
+            while i < n {
+                got = present_h(map_get(m, (i * 9 + seed) % 97)),
+                s = SampleH { value: got % 257, ok: (i % 2) == 0 },
+                total = case validate_h(s) of
+                    Ok(v) -> mix_h(total, v);
+                    Err(e) -> mix_h(total, 1024 + e)
+                end,
+                i += 1
+            },
+            return total
+        .
+
+        depth_walk_h(n: u64): u64 ->
+            if n == 0 -> begin return 0 end end,
+            return (n * 7 + 3) % 1009 + depth_walk_h(n - 1)
+        .
+
+        vec_sum_h(xs: Vec<u64>): u64 ->
+            acc: u64 = 0,
+            i: u64 = 0,
+            n = len(xs),
+            while i < n {
+                acc += xs[i],
+                i += 1
+            },
+            return acc
+        .
+
+        fp_matmul_h(n: u64, seed: u64): u64 ->
+            size = n * n,
+            a: Vec<f64> = vec_with_capacity(size),
+            b: Vec<f64> = vec_with_capacity(size),
+            va: f64 = 0.25,
+            vb: f64 = 0.5,
+            i: u64 = 0,
+            while i < size {
+                if (i + seed) % 2 == 0 -> begin va = va + 0.125 end; _ -> begin va = va + 0.25 end end,
+                if va >= 8.0 -> begin va = va - 8.0 end end,
+                if (i + seed) % 3 == 0 -> begin vb = vb + 0.25 end; _ -> begin vb = vb + 0.125 end end,
+                if vb >= 8.0 -> begin vb = vb - 8.0 end end,
+                vec_push(a, va),
+                vec_push(b, vb),
+                i += 1
+            },
+            hits: u64 = 0,
+            r: u64 = 0,
+            while r < n {
+                c: u64 = 0,
+                while c < n {
+                    sum: f64 = 0.0,
+                    k: u64 = 0,
+                    while k < n {
+                        sum = sum + a[r * n + k] * b[k * n + c],
+                        k += 1
+                    },
+                    if sum > 15.0 -> begin hits += 1 end end,
+                    c += 1
+                },
+                r += 1
+            },
+            return hits
+        .
+
+        crypto_and_readonly_bin(n: u64): Result<u64, String> ->
+            buf: Binary = <<>>,
+            i: u64 = 0,
+            while i < n {
+                binary_push(buf, (i * 37 + 11) % 256),
+                i += 1
+            },
+            key = std::text::encode_utf8("secret_key_for_wave_h_inline_64b"),
+            d1 = std::crypto::hash("sha256", clone(buf))?,
+            d2 = std::crypto::hash("sha512", clone(buf))?,
+            m1 = std::crypto::mac("hmac_sha256", key, clone(buf))?,
+            eq1 = std::crypto::hash_equals(clone(d1), clone(d1)),
+            eq2 = std::crypto::hash_equals(clone(d1), clone(m1)),
+            acc: u64 = if eq1 andalso (eq2 == false) -> len(d1) + len(d2) + len(m1); _ -> 0 end,
+            j: u64 = 0,
+            while j + 2 <= len(buf) {
+                acc += buf[j] + buf[j + 1],
+                j += 2
+            },
+            return Ok(acc)
+        .
+
+        json_simd_scan_h(s: String): Result<Json, String> ->
+            return std::json::parse(s)
+        .
+        "#,
+    );
+
+    assert_matches_mir(&prog, "branchless_sum_and_map", &[Value::U64(128), Value::U64(7)]);
+    assert_matches_mir(&prog, "crypto_and_readonly_bin", &[Value::U64(48)]);
+    for json_case in [
+        "   {\n  \"service\": \"cel-gateway-long-ascii-string-over-32-bytes-0123456789\",\n  \"utf8\": \"中文🌍αβγδεζηθικλμνξοπρστυφχψω\",\n  \"escaped\": \"line1\\nline2\\\"quote\\\"\\\\slash\",\n  \"arr\": [1, 2, 3, true, false, null]\n}   \t\r\n",
+        "\"unterminated_with_high_bytes_中文🌍_and_control_\x07\"",
+    ] {
+        assert_matches_mir(&prog, "json_simd_scan_h", &[Value::Text(json_case.into())]);
+    }
+
+    // LinearRecursion exact fuel, depth, memory & fault parity (including multi-slice n=4200):
+    let base0 = prog.run_with_engine("depth_walk_h", &[Value::U64(0)], Options::default(), Engine::CraneliftJit);
+    let base1 = prog.run_with_engine("depth_walk_h", &[Value::U64(1)], Options::default(), Engine::CraneliftJit);
+    let step_cost = base1.stats.fuel_used - base0.stats.fuel_used;
+    assert_eq!(step_cost, 1);
+    let frame_b = base0.stats.peak_memory_bytes;
+    for n in [0u64, 1, 5, 95, 512, 4200] {
+        let opts = Options { max_depth: 5000, ..Options::default() };
+        let mir = prog.run_with_engine("depth_walk_h", &[Value::U64(n)], opts.clone(), Engine::Mir);
+        let jit = prog.run_with_engine("depth_walk_h", &[Value::U64(n)], opts, Engine::CraneliftJit);
+        assert_eq!(jit.error, None);
+        assert_eq!(jit.reply, mir.reply);
+        assert_eq!(jit.stats.fuel_used, base0.stats.fuel_used + n * step_cost);
+        assert_eq!(jit.stats.max_depth, (n as usize) + 1);
+        assert_eq!(jit.stats.peak_memory_bytes, frame_b * ((n as usize) + 1));
+    }
+    // Depth fault when max_depth == n (requires n + 1 frames):
+    let depth_fail = prog.run_with_engine(
+        "depth_walk_h",
+        &[Value::U64(32)],
+        Options { max_depth: 32, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(depth_fail.error, Some(Error::DepthExceeded));
+
+    // Memory fault when max_memory_bytes is 1 byte below peak_memory_bytes:
+    let ok32 = prog.run_with_engine("depth_walk_h", &[Value::U64(32)], Options::default(), Engine::CraneliftJit);
+    let mem_fail = prog.run_with_engine(
+        "depth_walk_h",
+        &[Value::U64(32)],
+        Options { max_memory_bytes: ok32.stats.peak_memory_bytes - 1, ..Options::default() },
+        Engine::CraneliftJit,
+    );
+    assert_eq!(mem_fail.error, Some(Error::MemoryExceeded));
+
+    // VecU64 I64X2 SIMD sum reduction: normal, large high-bit valid bailout, and exact overflow fault:
+    assert_matches_mir(
+        &prog,
+        "vec_sum_h",
+        &[Value::Vector { elements: (1..=35).map(Value::U64).collect::<Vec<_>>().into(), capacity: 35 }],
+    );
+    let big_valid = vec![
+        Value::U64(1u64 << 62),
+        Value::U64(1u64 << 62),
+        Value::U64(10),
+        Value::U64(20),
+        Value::U64(30),
+    ];
+    assert_matches_mir(
+        &prog,
+        "vec_sum_h",
+        &[Value::Vector { elements: big_valid.into(), capacity: 5 }],
+    );
+    let big_ovf = vec![
+        Value::U64(u64::MAX - 5),
+        Value::U64(2),
+        Value::U64(2),
+        Value::U64(2),
+        Value::U64(1),
+    ];
+    assert_matches_mir(
+        &prog,
+        "vec_sum_h",
+        &[Value::Vector { elements: big_ovf.into(), capacity: 5 }],
+    );
+
+    // fp_matmul_h 4-column F64X2 SIMD tile: exact IEEE-754 & exact cubic fuel parity vs untiled n=0..=3:
+    let f: Vec<i128> = (0u64..=3)
+        .map(|n| {
+            prog.run_with_engine("fp_matmul_h", &[Value::U64(n), Value::U64(7)], Options::default(), Engine::CraneliftJit)
+                .stats
+                .fuel_used as i128
+        })
+        .collect();
+    let d0 = f[0];
+    let d1 = f[1] - f[0];
+    let d2 = f[2] - 2 * f[1] + f[0];
+    let d3 = f[3] - 3 * f[2] + 3 * f[1] - f[0];
+    for n in [0u64, 1, 2, 3, 4, 7, 12, 17] {
+        assert_matches_mir(&prog, "fp_matmul_h", &[Value::U64(n), Value::U64(7)]);
+        let jit = prog.run_with_engine("fp_matmul_h", &[Value::U64(n), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+        let ni = n as i128;
+        let expected_fuel = (d0
+            + d1 * ni
+            + d2 * ni * (ni - 1) / 2
+            + d3 * ni * (ni - 1) * (ni - 2) / 6) as u64;
+        assert_eq!(jit.stats.fuel_used, expected_fuel, "fp_matmul_h exact fuel mismatch at n={n}");
+    }
+}

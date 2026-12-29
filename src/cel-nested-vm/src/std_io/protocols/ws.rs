@@ -312,8 +312,8 @@ fn negotiate(request: &Request, protocols: &[&str]) -> Result<Option<HeaderValue
 fn config(limit: usize) -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(limit.clamp(128, 1024 * 1024))
-        .write_buffer_size(0)
-        .max_write_buffer_size(limit.max(125).saturating_add(65536))
+        .write_buffer_size(128 * 1024)
+        .max_write_buffer_size(limit.max(128 * 1024).saturating_add(65536))
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit))
 }
@@ -693,13 +693,25 @@ impl Session {
     }
 }
 
+#[inline]
+fn shared_to_bytes(body: SharedBytes) -> Bytes {
+    if body.is_empty() {
+        Bytes::new()
+    } else {
+        match body.try_unwrap_or_clone_owner::<Bytes>() {
+            Ok(b) => b,
+            Err(sb) => Bytes::from_owner(sb),
+        }
+    }
+}
+
 fn outgoing(opcode: u64, body: SharedBytes, limit: usize) -> Result<Message, String> {
     if body.len() > limit || (matches!(opcode, 8..=10) && body.len() > 125) {
         return Err("WebSocket message exceeds the payload limit".into());
     }
     Ok(match opcode {
-        1 => Message::Text(Utf8Bytes::try_from(Bytes::from_owner(body)).map_err(error)?),
-        2 => Message::Binary(Bytes::from_owner(body)),
+        1 => Message::Text(Utf8Bytes::try_from(shared_to_bytes(body)).map_err(error)?),
+        2 => Message::Binary(shared_to_bytes(body)),
         8 if body.is_empty() => Message::Close(None),
         8 => {
             let [high, low, reason @ ..] = body.as_slice() else {
@@ -712,8 +724,8 @@ fn outgoing(opcode: u64, body: SharedBytes, limit: usize) -> Result<Message, Str
             let reason = std::str::from_utf8(reason).map_err(error)?.into();
             Message::Close(Some(CloseFrame { code, reason }))
         }
-        9 => Message::Ping(Bytes::from_owner(body)),
-        10 => Message::Pong(Bytes::from_owner(body)),
+        9 => Message::Ping(shared_to_bytes(body)),
+        10 => Message::Pong(shared_to_bytes(body)),
         _ => return Err("unknown WebSocket message opcode".into()),
     })
 }

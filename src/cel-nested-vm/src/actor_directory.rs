@@ -257,15 +257,33 @@ impl<T> Directory<T> {
     }
 
     pub(super) fn insert(&self, id: u64, actor: Arc<T>) {
+        self.count.fetch_add(1, Ordering::AcqRel);
         self.ensure_page(id);
         let old = self.with_page(id, |entry| {
             let (page, slot) = entry.expect("actor directory page missing after ensure_page");
             page.slots[slot].swap(Some(actor))
         });
-        if old.is_none() {
-            self.count.fetch_add(1, Ordering::AcqRel);
+        if old.is_some() {
+            self.count.fetch_sub(1, Ordering::AcqRel);
         }
         drop(old);
+    }
+
+    /// Lock-free O(1) check whether `expected` at `id` is the sole live entry
+    /// in the directory (zero Vec allocation, zero 1024-slot page scan).
+    #[inline]
+    pub(super) fn matches_sole(&self, id: u64, expected: &Arc<T>) -> bool {
+        if self.count.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        let matches = self.with_page(id, |entry| match entry {
+            Some((page, slot)) => {
+                let guard = page.slots[slot].load();
+                guard.as_ref().is_some_and(|arc| Arc::ptr_eq(arc, expected))
+            }
+            None => false,
+        });
+        matches && self.count.load(Ordering::Acquire) == 1
     }
 
     #[inline]
