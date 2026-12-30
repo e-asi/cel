@@ -310,11 +310,12 @@ pub(super) fn execute(ast:Program,mode:Mode,entry:&str,mut options:Options,mut r
    shared:None,
    shared_output,
   };
-  let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared(
+  let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared_with_io(
    &proc_prog,
    runtime.schedulers.max(1),
    runtime.max_actors.max(65_536),
    frame_opts,
+   runtime.io.clone(),
    control,
   );
   return Ok(Execution{
@@ -477,11 +478,12 @@ pub(crate) fn execute_compiled_managed(compiled:&CompiledManaged,mut options:Opt
     shared:None,
     shared_output,
    };
-   let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared(
+   let (reply,output,stats,err)=cel_nested_vm::proc_engine::execute_prepared_with_io(
     proc_prog,
     runtime.schedulers.max(1),
     runtime.max_actors.max(65_536),
     frame_opts,
+    runtime.io.clone(),
     control,
    );
    Ok(Execution{

@@ -495,6 +495,19 @@ impl DirectPoller{
   }
   None
  }
+ /// Blocking poll of `worker_index`'s home shard plus any orphan shards (`idx >= active_workers`),
+ /// never stealing another active worker's home epfd.
+ pub fn poll_home_or_orphan_blocking_events_uninit(&self,worker_index:usize,active_workers:usize,out:&mut [std::mem::MaybeUninit<DirectPollEvent>],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+  if out.is_empty(){return None;}
+  let home=worker_index&self.shard_mask;
+  if let Some(n)=self.shards[home].poll_blocking_events_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
+  if self.shards.len()>active_workers{
+   for idx in active_workers..self.shards.len(){
+    if let Some(n)=self.shards[idx].poll_blocking_events_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
+   }
+  }
+  None
+ }
  pub fn poll_nonblocking(&self,worker_index:usize,out:&mut [u64])->usize{
   let mut evs=[std::mem::MaybeUninit::<DirectPollEvent>::uninit();256];
   let cap=out.len().min(evs.len());
@@ -769,6 +782,19 @@ impl DirectPoller{
   }
   None
  }
+ /// Blocking poll of `worker_index`'s home shard plus any orphan shards (`idx >= active_workers`),
+ /// never stealing another active worker's home epfd.
+ pub fn poll_home_or_orphan_blocking_events_uninit(&self,worker_index:usize,active_workers:usize,out:&mut [std::mem::MaybeUninit<DirectPollEvent>],timeout_ms:i32,should_park:&dyn Fn()->bool)->Option<usize>{
+  if out.is_empty(){return None;}
+  let home=worker_index&self.shard_mask;
+  if let Some(n)=self.shards[home].poll_blocking_events_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
+  if self.shards.len()>active_workers{
+   for idx in active_workers..self.shards.len(){
+    if let Some(n)=self.shards[idx].poll_blocking_events_uninit(worker_index,out,timeout_ms,should_park){return Some(n);}
+   }
+  }
+  None
+ }
  pub fn poll_nonblocking(&self,worker_index:usize,out:&mut [u64])->usize{
   let mut evs=[std::mem::MaybeUninit::<DirectPollEvent>::uninit();256];
   let cap=out.len().min(evs.len());
@@ -909,6 +935,13 @@ enum DirectStream{
 impl DirectStream{
  #[inline]
  fn is_tls(&self)->bool{matches!(self,Self::Tls(_))}
+ #[inline]
+ fn alpn_protocol(&self)->Option<String>{
+  match self{
+   Self::Plain(_)=>None,
+   Self::Tls(t)=>t.alpn_protocol().map(|b|String::from_utf8_lossy(b).into_owned()),
+  }
+ }
  #[inline]
  fn is_handshaking(&self)->bool{match self{Self::Plain(_)=>false,Self::Tls(t)=>t.is_handshaking()}}
  #[inline]
@@ -1409,6 +1442,95 @@ impl DirectTcp{
   let state=lock_direct(&self.inner);
   let Some(stream)=state.stream.as_ref() else{return Err(closed());};
   stream.peer_addr()
+ }
+ pub fn alpn_protocol_direct(&self)->io::Result<String>{
+  let state=lock_direct(&self.inner);
+  let Some(stream)=state.stream.as_ref() else{return Err(closed());};
+  Ok(stream.alpn_protocol().unwrap_or_default())
+ }
+ /// Zero-copy non-blocking `writev` fast path for plain TCP streams on Linux.
+ /// Returns `Some(bytes_written)` (0 on immediate `EAGAIN`) or `None` if TLS/busy/closed/error.
+ pub fn try_writev_plain(&self,actor_id:u64,slices:&[io::IoSlice<'_>])->Option<usize>{
+  if actor_id==0||slices.is_empty(){return Some(0);}
+  if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+   ||!self.direct_enabled.load(Ordering::Acquire)
+   ||self.closed.load(Ordering::Acquire){return None;}
+  #[cfg(target_os="linux")]
+  {
+   const BLOCKED:u8=FLAG_REACTOR_WRITE_BUSY|FLAG_PARTIAL_WRITE_PENDING|FLAG_WRITE_POISONED|FLAG_IS_TLS;
+   if (self.flags.load(Ordering::Acquire)&BLOCKED)!=0
+    ||self.write_armed_state.load(Ordering::Acquire)==READ_ARMED{return None;}
+   let fd=self.acquire_io_ref()?;
+   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
+    ||!self.direct_enabled.load(Ordering::Acquire)
+    ||self.closed.load(Ordering::Acquire)
+    ||(self.flags.load(Ordering::Acquire)&BLOCKED)!=0
+    ||self.write_armed_state.load(Ordering::Acquire)==READ_ARMED
+   {
+    self.release_io_ref();
+    return None;
+   }
+   let iov_cnt=slices.len().min(256) as libc::c_int;
+   let res=loop{
+    let hdr=libc::msghdr{
+     msg_name:std::ptr::null_mut(),
+     msg_namelen:0,
+     msg_iov:slices.as_ptr() as *mut libc::iovec,
+     msg_iovlen:iov_cnt as _,
+     msg_control:std::ptr::null_mut(),
+     msg_controllen:0,
+     msg_flags:0,
+    };
+    let n=unsafe{libc::sendmsg(fd,&hdr,libc::MSG_DONTWAIT|libc::MSG_NOSIGNAL)};
+    if n>=0{break Some(n as usize);}
+    let err=io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+    if err==libc::EINTR{continue;}
+    if err==libc::EAGAIN||err==libc::EWOULDBLOCK{break Some(0);}
+    break None;
+   };
+   self.release_io_ref();
+   res
+  }
+  #[cfg(not(target_os="linux"))]
+  {
+   let _=slices;
+   None
+  }
+ }
+ /// Anti-RST linger close (matching `eWSrv`'s `wsNet:lingerClose`):
+ /// sends `FIN` (`Shutdown::Write`), non-blockingly drains unread kernel rx bytes so
+ /// closing after an early HTTP 413/400/close response does not emit TCP `RST`, and closes.
+ pub fn linger_close_now(&self)->bool{
+  if self.closed.swap(true,Ordering::AcqRel){return false;}
+  let handle=self.handle.load(Ordering::Acquire);
+  self.direct_enabled.store(false,Ordering::Release);
+  self.epollout_armed.store(false,Ordering::Release);
+  self.close_io_refs();
+  self.cancel_wheel_deadline(handle);
+  {
+   let mut state=lock_direct(&self.inner);
+   state.reactor_read_busy=false;
+   state.reactor_write_busy=false;
+   state.partial_write_pending=false;
+   self.sync_flags(&state);
+   if let Some(mut stream)=state.stream.take(){
+    if let Some(poller)=&self.poller{poller.deregister(stream.tcp(),handle);}
+    let _=stream.shutdown(std::net::Shutdown::Write);
+    let mut drain=[0u8;4096];
+    for _ in 0..16{
+     match stream.tcp().read(&mut drain){
+      Ok(0)|Err(_)=>break,
+      Ok(_)=>{}
+     }
+    }
+    let _=stream.shutdown(std::net::Shutdown::Both);
+    drop(stream);
+   }
+   state.slot_guard=None;
+  }
+  let _=self.wake_direct_reader(false,false);
+  let _=self.wake_direct_writer(false,false);
+  true
  }
  #[inline]
  pub fn is_closed(&self)->bool{self.closed.load(Ordering::Acquire)}
@@ -2339,7 +2461,7 @@ impl DirectTcp{
     }
    }
   }
-  let Ok(mut state)=self.inner.try_lock() else{return DirectReadActiveOutcome::Fallback;};
+  let mut state=lock_direct(&self.inner);
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
@@ -2847,6 +2969,237 @@ impl DirectTcp{
    Ok(Progress::Blocked|Progress::More)=>DirectConnectArm::Armed(direct),
   }
  }
+ /// Start a non-blocking TLS connect with ALPN, custom CA or `verify_none`, and symmetric shard placement.
+ #[allow(clippy::too_many_arguments)]
+ pub fn start_direct_connect_tls_sharded<F,A>(
+  addr:SocketAddr,
+  server_name:&str,
+  ca:Option<&str>,
+  verify_none:bool,
+  alpn_csv:&str,
+  owner_actor_id:u64,
+  slot:SocketSlot,
+  poller:Arc<DirectPoller>,
+  deadline:Option<Instant>,
+  ticket:DirectReadTicket,
+  make_hook:F,
+  alloc_handle:A,
+ )->DirectConnectArm
+ where F:FnOnce()->Arc<dyn DirectReadHook>, A:FnOnce(Option<usize>)->u64
+ {
+  let alpn=cel_tls::parse_alpn_csv(alpn_csv);
+  let ca_bytes=ca.filter(|s|!s.is_empty()).map(str::as_bytes);
+  let config=match cel_tls::client_config_opts(ca_bytes,verify_none,&alpn).map_err(io::Error::other){
+   Ok(c)=>c,
+   Err(e)=>return DirectConnectArm::Err(e),
+  };
+  let tcp=match TcpStream::connect(addr){Ok(s)=>s,Err(e)=>return DirectConnectArm::Err(e)};
+  let _=tcp.set_nodelay(true);
+  let hint=tcp.local_addr().ok().map(|l|Self::symmetric_port_hash(l.port(),addr.port()));
+  let handle=alloc_handle(hint);
+  let session=match cel_tls::connect(&config,server_name,tcp).map_err(io::Error::other){
+   Ok(s)=>s,
+   Err(e)=>return DirectConnectArm::Err(e),
+  };
+  let mut stream=DirectStream::Tls(Box::new(session));
+  match connect_progress_stream(&mut stream){
+   Ok(Progress::Complete(_))=>{
+    poller.register(stream.tcp(),handle);
+    let direct=Self::new_stream(stream,true,DirectClosedQueue::new(),Some(poller));
+    direct.handle.store(handle,Ordering::Release);
+    direct.owner_actor_id.store(owner_actor_id,Ordering::Release);
+    lock_direct(&direct.inner).slot_guard=Some(slot);
+    return DirectConnectArm::Connected(direct);
+   }
+   Err(e)=>return DirectConnectArm::Err(e),
+   Ok(Progress::Blocked|Progress::More)=>{}
+  }
+  let wants_read=stream.wants_read();
+  let direct=Self::new_stream(stream,false,DirectClosedQueue::new(),Some(Arc::clone(&poller)));
+  direct.handle.store(handle,Ordering::Release);
+  direct.owner_actor_id.store(owner_actor_id,Ordering::Release);
+  lock_direct(&direct.inner).slot_guard=Some(slot);
+  direct.ensure_hook(owner_actor_id,make_hook);
+  direct.write_invocation.store(ticket.invocation,Ordering::Relaxed);
+  direct.write_ordinal.store(ticket.ordinal,Ordering::Relaxed);
+  let dl_ns=deadline.map_or(0,instant_to_rel_ns);
+  direct.write_deadline_ns.store(dl_ns,Ordering::Relaxed);
+  if wants_read{direct.tls_write_wants_read.store(true,Ordering::Release);}
+  direct.epollout_armed.store(true,Ordering::Release);
+  direct.write_armed_state.store(READ_ARMED,Ordering::SeqCst);
+  poller.inc_armed(handle);
+  {
+   let mut state=lock_direct(&direct.inner);
+   if let Some(s)=state.stream.as_mut(){poller.register_with_write(s.tcp(),handle);}
+  }
+  if let Some(dl)=deadline{direct.ensure_wheel_deadline(handle,dl,dl_ns);}
+  std::sync::atomic::fence(Ordering::SeqCst);
+  let recheck={
+   let mut state=lock_direct(&direct.inner);
+   match state.stream.as_mut(){
+    Some(s)=>{
+     let res=connect_progress_stream(s);
+     if matches!(res,Ok(Progress::Blocked|Progress::More))&&s.wants_read(){
+      direct.tls_write_wants_read.store(true,Ordering::Release);
+     }
+     res
+    }
+    None=>Err(closed()),
+   }
+  };
+  match recheck{
+   Ok(Progress::Complete(_))=>{
+    direct.cancel_direct_writer();
+    direct.cancel_wheel_deadline(handle);
+    direct.direct_enabled.store(true,Ordering::Release);
+    DirectConnectArm::Connected(direct)
+   }
+   Err(e)=>{
+    direct.close_now();
+    DirectConnectArm::Err(e)
+   }
+   Ok(Progress::Blocked|Progress::More)=>DirectConnectArm::Armed(direct),
+  }
+ }
+ /// Upgrade an already-connected plain TCP `DirectTcp` stream to a client TLS session in-place
+ /// (used after HTTP `CONNECT` or SOCKS5 proxy tunnel setup).
+ pub fn start_tls_upgrade_client<F>(
+  &self,
+  owner_actor_id:u64,
+  server_name:&str,
+  ca:Option<&str>,
+  verify_none:bool,
+  alpn_csv:&str,
+  ticket:DirectReadTicket,
+  make_hook:F,
+ )->io::Result<Option<String>>
+ where F:FnOnce()->Arc<dyn DirectReadHook>
+ {
+  if self.closed.load(Ordering::Acquire){return Err(closed());}
+  if self.owner_actor_id.load(Ordering::Acquire)!=owner_actor_id{
+   return Err(invalid("not current socket controller"));
+  }
+  let alpn=cel_tls::parse_alpn_csv(alpn_csv);
+  let ca_bytes=ca.filter(|s|!s.is_empty()).map(str::as_bytes);
+  let config=cel_tls::client_config_opts(ca_bytes,verify_none,&alpn).map_err(io::Error::other)?;
+  self.cancel_direct_reader();
+  self.cancel_direct_writer();
+  self.direct_enabled.store(false,Ordering::Release);
+  {
+   let mut state=lock_direct(&self.inner);
+   let Some(prev)=state.stream.take() else{return Err(closed());};
+   let tcp=match prev{
+    DirectStream::Plain(t)=>t,
+    other=>{
+     state.stream=Some(other);
+     return Err(invalid("socket is already TLS"));
+    }
+   };
+   let mut session=cel_tls::connect(&config,server_name,tcp).map_err(io::Error::other)?;
+   if !state.buffer.is_empty(){
+    let mut slice=state.buffer.as_slice();
+    while !slice.is_empty(){
+     let c=match &mut session{
+      cel_tls::TlsStream::Client(inner)=>inner.conn.read_tls(&mut slice)?,
+      cel_tls::TlsStream::Server(inner)=>inner.conn.read_tls(&mut slice)?,
+     };
+     if c==0{break;}
+     match &mut session{
+      cel_tls::TlsStream::Client(inner)=>{inner.conn.process_new_packets().map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))?;}
+      cel_tls::TlsStream::Server(inner)=>{inner.conn.process_new_packets().map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))?;}
+     }
+    }
+    let rem_len=slice.len();
+    let consumed=state.buffer.len()-rem_len;
+    state.buffer.consume(consumed);
+   }
+   state.stream=Some(DirectStream::Tls(Box::new(session)));
+   self.sync_flags(&state);
+  }
+  self.poll_tls_handshake(owner_actor_id,ticket,make_hook)
+ }
+ /// Drive a server or upgraded-client TLS handshake non-blockingly on `DirectPoller`.
+ /// Returns `Ok(Some(alpn))` once the handshake completes, or `Ok(None)` when armed on `DirectPoller`.
+ pub fn poll_tls_handshake<F>(
+  &self,
+  owner_actor_id:u64,
+  ticket:DirectReadTicket,
+  make_hook:F,
+ )->io::Result<Option<String>>
+ where F:FnOnce()->Arc<dyn DirectReadHook>
+ {
+  let handle=self.handle.load(Ordering::Acquire);
+  if self.closed.load(Ordering::Acquire){return Err(closed());}
+  if self.owner_actor_id.load(Ordering::Acquire)!=owner_actor_id{
+   return Err(invalid("not current socket controller"));
+  }
+  if !self.is_tls(){
+   return Ok(Some(String::new()));
+  }
+  self.cancel_direct_writer();
+  self.ensure_hook(owner_actor_id,make_hook);
+  let (check,wants_read,wants_write,alpn)={
+   let mut state=lock_direct(&self.inner);
+   match state.stream.as_mut(){
+    Some(s)=>{
+     let res=connect_progress_stream(s);
+     let proto=if matches!(res,Ok(Progress::Complete(_))){s.alpn_protocol()}else{None};
+     (res,s.wants_read(),s.wants_write(),proto)
+    }
+    None=>(Err(closed()),false,false,None),
+   }
+  };
+  match check{
+   Ok(Progress::Complete(_))=>{
+    self.cancel_direct_writer();
+    self.disarm_epollout(handle);
+    self.direct_enabled.store(true,Ordering::Release);
+    Ok(Some(alpn.unwrap_or_default()))
+   }
+   Err(e)=>{
+    self.close_now();
+    Err(e)
+   }
+   Ok(Progress::Blocked|Progress::More)=>{
+    self.direct_enabled.store(false,Ordering::Release);
+    self.write_invocation.store(ticket.invocation,Ordering::Relaxed);
+    self.write_ordinal.store(ticket.ordinal,Ordering::Relaxed);
+    self.write_deadline_ns.store(0,Ordering::Relaxed);
+    if wants_read{self.tls_write_wants_read.store(true,Ordering::Release);}
+    if let Some(poller)=&self.poller{poller.inc_armed(handle);}
+    self.write_armed_state.store(READ_ARMED,Ordering::SeqCst);
+    if wants_write||!wants_read{self.arm_epollout(handle);}
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let (recheck,alpn2)={
+     let mut state=lock_direct(&self.inner);
+     match state.stream.as_mut(){
+      Some(s)=>{
+       let res=connect_progress_stream(s);
+       if matches!(res,Ok(Progress::Blocked|Progress::More))&&s.wants_read(){
+        self.tls_write_wants_read.store(true,Ordering::Release);
+       }
+       let proto=if matches!(res,Ok(Progress::Complete(_))){s.alpn_protocol()}else{None};
+       (res,proto)
+      }
+      None=>(Err(closed()),None),
+     }
+    };
+    match recheck{
+     Ok(Progress::Complete(_))=>{
+      self.cancel_direct_writer();
+      self.disarm_epollout(handle);
+      self.direct_enabled.store(true,Ordering::Release);
+      Ok(Some(alpn2.unwrap_or_default()))
+     }
+     Err(e)=>{
+      self.close_now();
+      Err(e)
+     }
+     Ok(Progress::Blocked|Progress::More)=>Ok(None),
+    }
+   }
+  }
+ }
  /// Start a non-blocking TLS connect directly on `DirectPoller`.
  pub fn start_direct_connect_tls<F>(
   addr:SocketAddr,
@@ -3125,6 +3478,140 @@ impl DirectListener{
   let out=Self::new(listener,true,slots,Some(poller));
   out.handle.store(handle,Ordering::Release);
   Ok(out)
+ }
+ pub fn bind_direct_tls(
+  addr:SocketAddr,
+  cert_pem:&str,
+  key_pem:&str,
+  alpn_csv:&str,
+  handle:u64,
+  slots:SocketSlots,
+  poller:Arc<DirectPoller>,
+ )->io::Result<Arc<Self>>{
+  let alpn=cel_tls::parse_alpn_csv(alpn_csv);
+  let tls_cfg=cel_tls::server_config_alpn(cert_pem.as_bytes(),key_pem.as_bytes(),&alpn).map_err(io::Error::other)?;
+  #[cfg(target_os="linux")]
+  let mut listener={
+   use std::os::fd::FromRawFd;
+   let domain=if addr.is_ipv4(){libc::AF_INET}else{libc::AF_INET6};
+   let fd=unsafe{libc::socket(domain,libc::SOCK_STREAM|libc::SOCK_NONBLOCK|libc::SOCK_CLOEXEC,0)};
+   if fd<0{return Err(io::Error::last_os_error());}
+   let one:libc::c_int=1;
+   let _=unsafe{libc::setsockopt(fd,libc::SOL_SOCKET,libc::SO_REUSEADDR,(&one as *const libc::c_int).cast(),std::mem::size_of::<libc::c_int>() as libc::socklen_t)};
+   let bind_res=match addr{
+    SocketAddr::V4(v4)=>{
+     let sin=libc::sockaddr_in{
+      sin_family:libc::AF_INET as libc::sa_family_t,
+      sin_port:v4.port().to_be(),
+      sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(v4.ip().octets())},
+      sin_zero:[0;8],
+     };
+     unsafe{libc::bind(fd,(&sin as *const libc::sockaddr_in).cast(),std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)}
+    }
+    SocketAddr::V6(v6)=>{
+     let sin6=libc::sockaddr_in6{
+      sin6_family:libc::AF_INET6 as libc::sa_family_t,
+      sin6_port:v6.port().to_be(),
+      sin6_flowinfo:v6.flowinfo(),
+      sin6_addr:libc::in6_addr{s6_addr:v6.ip().octets()},
+      sin6_scope_id:v6.scope_id(),
+     };
+     unsafe{libc::bind(fd,(&sin6 as *const libc::sockaddr_in6).cast(),std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)}
+    }
+   };
+   if bind_res<0{
+    let e=io::Error::last_os_error();
+    unsafe{libc::close(fd);}
+    return Err(e);
+   }
+   if unsafe{libc::listen(fd,4096)}<0{
+    let e=io::Error::last_os_error();
+    unsafe{libc::close(fd);}
+    return Err(e);
+   }
+   let std_listener=unsafe{std::net::TcpListener::from_raw_fd(fd)};
+   TcpListener::from_std(std_listener)
+  };
+  #[cfg(not(target_os="linux"))]
+  let mut listener=TcpListener::bind(addr)?;
+  poller.register_listener(&mut listener,handle);
+  let out=Self::new_tls(listener,Some(tls_cfg),true,slots,Some(poller));
+  out.handle.store(handle,Ordering::Release);
+  Ok(out)
+ }
+ /// Immediate non-blocking accept attempt safe for concurrent multi-acceptor callers.
+ pub fn try_accept_immediate(&self)->io::Result<Option<(DirectAcceptedStream,SocketSlot)>>{
+  if !self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire){
+   return Err(closed());
+  }
+  let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+  match self.try_accept_raw()?{
+   None=>Ok(None),
+   Some(stream)=>{
+    let slot=self.slots.acquire()?;
+    let accepted=match &self.tls{
+     Some(cfg)=>{
+      let session=cel_tls::accept(cfg,stream).map_err(io::Error::other)?;
+      DirectStream::Tls(Box::new(session))
+     }
+     None=>DirectStream::Plain(stream),
+    };
+    Ok(Some((DirectAcceptedStream(accepted),slot)))
+   }
+  }
+ }
+ /// Arm a shared multi-acceptor readiness hook on `DirectPoller` if not already armed.
+ /// Returns `Ok(Some(...))` if Dekker double-check caught a newly arrived connection.
+ pub fn arm_shared_acceptor<F>(&self,hook_id:u64,make_hook:F)->io::Result<Option<(DirectAcceptedStream,SocketSlot)>>
+ where F:FnOnce()->Arc<dyn DirectReadHook>
+ {
+  if !self.direct_enabled.load(Ordering::Acquire)||self.closed.load(Ordering::Acquire)||self.poller.is_none(){
+   return Err(closed());
+  }
+  self.ensure_hook(hook_id,make_hook);
+  let handle=self.handle.load(Ordering::Acquire);
+  loop{
+   match self.armed_state.load(Ordering::Acquire){
+    READ_ARMED=>return Ok(None),
+    READ_READY=>{
+     let _=self.armed_state.compare_exchange(READ_READY,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed);
+     if let Some(got)=self.try_accept_immediate()?{
+      return Ok(Some(got));
+     }
+    }
+    _=>{
+     self.armed_invocation.store(1,Ordering::Relaxed);
+     self.armed_ordinal.store(1,Ordering::Relaxed);
+     self.armed_deadline_ns.store(0,Ordering::Relaxed);
+     if let Some(poller)=&self.poller{poller.inc_armed(handle);}
+     match self.armed_state.compare_exchange(READ_IDLE,READ_ARMED,Ordering::SeqCst,Ordering::Acquire){
+      Ok(_)=>{
+       if !self.direct_enabled.load(Ordering::SeqCst)||self.closed.load(Ordering::SeqCst){
+        if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        }
+        return Err(closed());
+       }
+       if let Some(got)=self.try_accept_immediate()?{
+        if self.armed_state.compare_exchange(READ_ARMED,READ_IDLE,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+         if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+        }
+        return Ok(Some(got));
+       }
+       return Ok(None);
+      }
+      Err(READ_READY)=>{
+       if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+       continue;
+      }
+      Err(_)=>{
+       if let Some(poller)=&self.poller{poller.dec_armed(handle);}
+       return Ok(None);
+      }
+     }
+    }
+   }
+  }
  }
  pub fn close_now(&self)->bool{
   if self.closed.swap(true,Ordering::AcqRel){return false;}

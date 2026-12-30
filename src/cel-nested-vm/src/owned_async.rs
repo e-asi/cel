@@ -478,6 +478,14 @@ pub(crate) enum ProcFastOp{
  TcpSetNodelay,
  TcpSetActive,
  TcpControllingProcess,
+ TcpWriteVectored,
+ TcpLingerClose,
+ TlsListen,
+ TlsConnect,
+ TlsUpgradeClient,
+ TlsHandshake,
+ TlsAlpnProtocol,
+ DnsResolve,
  Other,
 }
 
@@ -565,6 +573,14 @@ impl ProcFastOp{
    ps::PROC_TCP_SET_NODELAY=>Self::TcpSetNodelay,
    ps::PROC_TCP_SET_ACTIVE=>Self::TcpSetActive,
    ps::PROC_TCP_CONTROLLING_PROCESS=>Self::TcpControllingProcess,
+   ps::PROC_TCP_WRITE_VECTORED=>Self::TcpWriteVectored,
+   ps::PROC_TCP_LINGER_CLOSE=>Self::TcpLingerClose,
+   ps::PROC_TLS_LISTEN=>Self::TlsListen,
+   ps::PROC_TLS_CONNECT=>Self::TlsConnect,
+   ps::PROC_TLS_UPGRADE_CLIENT=>Self::TlsUpgradeClient,
+   ps::PROC_TLS_HANDSHAKE=>Self::TlsHandshake,
+   ps::PROC_TLS_ALPN_PROTOCOL=>Self::TlsAlpnProtocol,
+   ps::PROC_DNS_RESOLVE=>Self::DnsResolve,
    _=>Self::Other,
   }
  }

@@ -203,7 +203,7 @@ fn expand(&mut self,body: &mut Vec<Statement>) -> Result<()> {
             }
             Statement::Block(body) => {let old=self.hints.locals.clone();self.expand(body)?;self.hints.locals=old;},
             Statement::Match { scrutinee,arms } => {
-                let old=self.hints.locals.clone();let ty=self.hints.ty(scrutinee,self.hints.result.as_ref());
+                let old=self.hints.locals.clone();let ty=self.hints.ty(scrutinee,None);
                 for arm in arms.iter_mut(){self.hints.locals=old.clone();if let Some(ty)=&ty{if let Some(p)=matching::binding(ty,&arm.pattern,&self.hints.program.types)?{self.hints.locals.insert(p.name,p.ty);}}self.expand(&mut arm.body)?;}
                 self.hints.locals=old;
                 if has_await(scrutinee)||arms.iter().flat_map(|arm|&arm.body).any(|stmt|statement_await(stmt)||escapes(stmt,0)){

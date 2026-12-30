@@ -843,6 +843,72 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
                         {
                             return Ok(mk_call(ps::PROC_TCP_CONTROLLING_PROCESS, args));
                         }
+                        if (name == "tcp::linger_close"
+                            || name.ends_with("_std_3_tcp__linger_close")
+                            || name == ps::PROC_TCP_LINGER_CLOSE)
+                            && args.len() == 1
+                        {
+                            return Ok(mk_call(ps::PROC_TCP_LINGER_CLOSE, args));
+                        }
+                        if (name == "tls::listen_alpn"
+                            || name.ends_with("_std_3_tls__listen_alpn")
+                            || name == ps::PROC_TLS_LISTEN)
+                            && args.len() == 4
+                        {
+                            return Ok(mk_call(ps::PROC_TLS_LISTEN, args));
+                        }
+                        if (name == "tls::connect_opts"
+                            || name.ends_with("_std_3_tls__connect_opts"))
+                            && args.len() == 5
+                        {
+                            let mut a = args;
+                            a.push(Expr::UnsignedInteger(u64::MAX));
+                            return Ok(mk_call(ps::PROC_TLS_CONNECT, a));
+                        }
+                        if (name == "tls::connect_opts_timeout"
+                            || name.ends_with("_std_3_tls__connect_opts_timeout")
+                            || name == ps::PROC_TLS_CONNECT)
+                            && args.len() == 6
+                        {
+                            return Ok(mk_call(ps::PROC_TLS_CONNECT, args));
+                        }
+                        if (name == "tls::upgrade_client"
+                            || name.ends_with("_std_3_tls__upgrade_client"))
+                            && args.len() == 5
+                        {
+                            let mut a = args;
+                            a.push(Expr::UnsignedInteger(u64::MAX));
+                            return Ok(mk_call(ps::PROC_TLS_UPGRADE_CLIENT, a));
+                        }
+                        if (name == "tls::upgrade_client_timeout"
+                            || name.ends_with("_std_3_tls__upgrade_client_timeout")
+                            || name == ps::PROC_TLS_UPGRADE_CLIENT)
+                            && args.len() == 6
+                        {
+                            return Ok(mk_call(ps::PROC_TLS_UPGRADE_CLIENT, args));
+                        }
+                        if (name == "tls::handshake"
+                            || name.ends_with("_std_3_tls__handshake"))
+                            && args.len() == 1
+                        {
+                            let mut a = args;
+                            a.push(Expr::UnsignedInteger(u64::MAX));
+                            return Ok(mk_call(ps::PROC_TLS_HANDSHAKE, a));
+                        }
+                        if (name == "tls::handshake_timeout"
+                            || name.ends_with("_std_3_tls__handshake_timeout")
+                            || name == ps::PROC_TLS_HANDSHAKE)
+                            && args.len() == 2
+                        {
+                            return Ok(mk_call(ps::PROC_TLS_HANDSHAKE, args));
+                        }
+                        if (name == "tls::alpn_protocol"
+                            || name.ends_with("_std_3_tls__alpn_protocol")
+                            || name == ps::PROC_TLS_ALPN_PROTOCOL)
+                            && args.len() == 1
+                        {
+                            return Ok(mk_call(ps::PROC_TLS_ALPN_PROTOCOL, args));
+                        }
                         // Auto-type `gen_server:bind_from(req, from)` from active `Call::Variant -> ReplyTy`
                         if (name == "bind_from" || name.ends_with("_10_gen_server__bind_from"))
                             && args.len() == 2
@@ -1366,6 +1432,82 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
             Some(Type {
                 name: "Result".into(),
                 arguments: vec![plain("bool"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_TCP_LINGER_CLOSE,
+            vec![Parameter {
+                name: "socket".into(),
+                ty: plain("u64"),
+            }],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("bool"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_TLS_LISTEN,
+            vec![
+                Parameter { name: "addr".into(), ty: plain("String") },
+                Parameter { name: "cert".into(), ty: plain("String") },
+                Parameter { name: "key".into(), ty: plain("String") },
+                Parameter { name: "alpn".into(), ty: plain("String") },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("u64"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_TLS_CONNECT,
+            vec![
+                Parameter { name: "addr".into(), ty: plain("String") },
+                Parameter { name: "server_name".into(), ty: plain("String") },
+                Parameter { name: "ca".into(), ty: plain("String") },
+                Parameter { name: "verify_none".into(), ty: plain("bool") },
+                Parameter { name: "alpn".into(), ty: plain("String") },
+                Parameter { name: "timeout_ms".into(), ty: plain("u64") },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("u64"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_TLS_UPGRADE_CLIENT,
+            vec![
+                Parameter { name: "socket".into(), ty: plain("u64") },
+                Parameter { name: "server_name".into(), ty: plain("String") },
+                Parameter { name: "ca".into(), ty: plain("String") },
+                Parameter { name: "verify_none".into(), ty: plain("bool") },
+                Parameter { name: "alpn".into(), ty: plain("String") },
+                Parameter { name: "timeout_ms".into(), ty: plain("u64") },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("Binary"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_TLS_HANDSHAKE,
+            vec![
+                Parameter { name: "socket".into(), ty: plain("u64") },
+                Parameter { name: "timeout_ms".into(), ty: plain("u64") },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("Binary"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_TLS_ALPN_PROTOCOL,
+            vec![Parameter {
+                name: "socket".into(),
+                ty: plain("u64"),
+            }],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("String"), plain("String")],
             }),
         ),
     ] {
@@ -3046,8 +3188,48 @@ fn post_specialize_stage(program: &mut Program, retain_meta: bool) -> Result<()>
         }
     }
 
+    let need_dns_helper = emitted_sigs.contains_key(ps::PROC_DNS_RESOLVE);
     for (_, sig) in emitted_sigs {
         program.items.push(Item::Function(sig));
+    }
+    if need_dns_helper && !existing_fns.contains("__cel_dns_resolve_vec") {
+        let helper_src = r#"
+            cel_dns_resolve_vec_tmp(host: String, port: u64, timeout_ms: u64): Result<Vec<String>, String> ->
+                raw_res: Result<Binary, String> = cel_proc_dns_resolve_tmp(host, port, timeout_ms),
+                raw = raw_res?,
+                out: Vec<String> = vec_new(),
+                n = len(raw),
+                start: u64 = 0,
+                i: u64 = 0,
+                while i < n {
+                    if raw[i] == 10 -> begin
+                        if i > start -> begin
+                            case std::text::decode_utf8(binary_slice(raw, start, i)) of
+                                Ok(s) -> vec_push(out, s);
+                                Err(_) -> begin end
+                            end
+                        end end,
+                        start = i + 1
+                    end end,
+                    i += 1
+                },
+                if n > start -> begin
+                    case std::text::decode_utf8(binary_slice(raw, start, n)) of
+                        Ok(s) -> vec_push(out, s);
+                        Err(_) -> begin end
+                    end
+                end end,
+                Ok(out).
+        "#;
+        let mut parsed = celc_parser::parse(helper_src)
+            .expect("valid __cel_dns_resolve_vec helper syntax");
+        if let Some(Item::Function(f)) = parsed.items.first_mut() {
+            f.name = "__cel_dns_resolve_vec".into();
+            if let Some(Statement::Let { value: Expr::Call { callee, .. }, .. }) = f.body.first_mut() {
+                **callee = Expr::Variable(ps::PROC_DNS_RESOLVE.into());
+            }
+        }
+        program.items.append(&mut parsed.items);
     }
 
     if !retain_meta {
@@ -5614,21 +5796,35 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | ps::PROC_TCP_ACCEPT
         | ps::PROC_TCP_WRITE
         | ps::PROC_TCP_WRITE_PACKET
+        | ps::PROC_TCP_WRITE_VECTORED
+        | ps::PROC_TLS_LISTEN
+        | ps::PROC_TLS_CONNECT
         | "std::net::tcp_listen"
+        | "std::net::tls_listen"
         | "std::net::tcp_connect"
+        | "std::net::tls_connect"
+        | "std::net::tls_connect_with_ca"
         | "std::net::tcp_accept"
         | "std::net::tcp_accept_or_shutdown"
         | "std::net::tcp_write"
+        | "std::net::tcp_write_vectored"
         | "std::net::tcp_write_frame"
         | "std::net::tcp_write_frame2"
         | "std::net::tcp_write_line" => Some(res_ty(plain("u64"))),
         ps::PROC_TCP_READ
         | ps::PROC_TCP_READ_EXACT
+        | ps::PROC_TLS_UPGRADE_CLIENT
+        | ps::PROC_TLS_HANDSHAKE
+        | ps::PROC_DNS_RESOLVE
         | "std::net::tcp_read"
         | "std::net::tcp_read_or_shutdown"
         | "std::net::tcp_read_exact"
         | "std::net::tcp_read_exact_or_shutdown"
         | "std::net::tcp_exchange" => Some(res_ty(plain("Binary"))),
+        "std::net::resolve" | "__cel_dns_resolve_vec" => Some(res_ty(Type {
+            name: "Vec".into(),
+            arguments: vec![plain("String")],
+        })),
         ps::PROC_TCP_READ_PACKET
         | "std::net::tcp_read_frame"
         | "std::net::tcp_read_frame_or_shutdown"
@@ -5639,6 +5835,7 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::net::tcp_read_until"
         | "std::net::tcp_read_until_or_shutdown" => Some(res_ty(opt_bin())),
         ps::PROC_TCP_CLOSE
+        | ps::PROC_TCP_LINGER_CLOSE
         | ps::PROC_TCP_NODELAY
         | ps::PROC_TCP_SET_NODELAY
         | ps::PROC_TCP_SET_ACTIVE
@@ -5649,6 +5846,7 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::net::tcp_set_active" => Some(res_ty(plain("bool"))),
         ps::PROC_TCP_LOCAL_ADDR
         | ps::PROC_TCP_PEER_ADDR
+        | ps::PROC_TLS_ALPN_PROTOCOL
         | "std::net::tcp_local_addr"
         | "std::net::tcp_peer_addr" => Some(res_ty(plain("String"))),
         _ => None,
@@ -5681,6 +5879,73 @@ fn try_specialize_proc_tcp_call(
             ps::PROC_TCP_CONTROLLING_PROCESS,
             vec![param("socket", "u64"), param("new_owner", ps::PROC_PID_TYPE)],
             res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_TCP_LINGER_CLOSE && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_TCP_LINGER_CLOSE,
+            vec![param("socket", "u64")],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_TLS_LISTEN && arguments.len() == 4 {
+        register_sig(
+            ps::PROC_TLS_LISTEN,
+            vec![
+                param("addr", "String"),
+                param("cert", "String"),
+                param("key", "String"),
+                param("alpn", "String"),
+            ],
+            res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_TLS_CONNECT && arguments.len() == 6 {
+        register_sig(
+            ps::PROC_TLS_CONNECT,
+            vec![
+                param("addr", "String"),
+                param("server_name", "String"),
+                param("ca", "String"),
+                param("verify_none", "bool"),
+                param("alpn", "String"),
+                param("timeout_ms", "u64"),
+            ],
+            res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_TLS_UPGRADE_CLIENT && arguments.len() == 6 {
+        register_sig(
+            ps::PROC_TLS_UPGRADE_CLIENT,
+            vec![
+                param("socket", "u64"),
+                param("server_name", "String"),
+                param("ca", "String"),
+                param("verify_none", "bool"),
+                param("alpn", "String"),
+                param("timeout_ms", "u64"),
+            ],
+            res_ty(plain("Binary")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_TLS_HANDSHAKE && arguments.len() == 2 {
+        register_sig(
+            ps::PROC_TLS_HANDSHAKE,
+            vec![param("socket", "u64"), param("timeout_ms", "u64")],
+            res_ty(plain("Binary")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_TLS_ALPN_PROTOCOL && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_TLS_ALPN_PROTOCOL,
+            vec![param("socket", "u64")],
+            res_ty(plain("String")),
         );
         return;
     }
@@ -5924,6 +6189,121 @@ fn try_specialize_proc_tcp_call(
                 res_ty(plain("bool")),
             );
             **callee = Expr::Variable(ps::PROC_TCP_SET_ACTIVE.into());
+        }
+        "std::net::tcp_write_vectored" if arguments.len() >= 2 => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_TCP_WRITE_VECTORED,
+                vec![
+                    Parameter {
+                        name: "socket".into(),
+                        ty: plain("u64"),
+                    },
+                    Parameter {
+                        name: "chunks".into(),
+                        ty: Type {
+                            name: "Vec".into(),
+                            arguments: vec![plain("Binary")],
+                        },
+                    },
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TCP_WRITE_VECTORED.into());
+        }
+        "std::net::tls_listen" if arguments.len() >= 3 => {
+            arguments.truncate(3);
+            arguments.push(Expr::String(String::new()));
+            register_sig(
+                ps::PROC_TLS_LISTEN,
+                vec![
+                    param("addr", "String"),
+                    param("cert", "String"),
+                    param("key", "String"),
+                    param("alpn", "String"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TLS_LISTEN.into());
+        }
+        "std::net::tls_connect" if arguments.len() >= 2 => {
+            let addr = arguments[0].clone();
+            let sni = arguments[1].clone();
+            let t_ms = if has_timeout && arguments.len() >= 3 {
+                arguments[2].clone()
+            } else {
+                Expr::UnsignedInteger(u64::MAX)
+            };
+            *arguments = vec![
+                addr,
+                sni,
+                Expr::String(String::new()),
+                Expr::Boolean(false),
+                Expr::String(String::new()),
+                t_ms,
+            ];
+            register_sig(
+                ps::PROC_TLS_CONNECT,
+                vec![
+                    param("addr", "String"),
+                    param("server_name", "String"),
+                    param("ca", "String"),
+                    param("verify_none", "bool"),
+                    param("alpn", "String"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TLS_CONNECT.into());
+        }
+        "std::net::tls_connect_with_ca" if arguments.len() >= 3 => {
+            let addr = arguments[0].clone();
+            let sni = arguments[1].clone();
+            let ca = arguments[2].clone();
+            let t_ms = if has_timeout && arguments.len() >= 4 {
+                arguments[3].clone()
+            } else {
+                Expr::UnsignedInteger(u64::MAX)
+            };
+            *arguments = vec![
+                addr,
+                sni,
+                ca,
+                Expr::Boolean(false),
+                Expr::String(String::new()),
+                t_ms,
+            ];
+            register_sig(
+                ps::PROC_TLS_CONNECT,
+                vec![
+                    param("addr", "String"),
+                    param("server_name", "String"),
+                    param("ca", "String"),
+                    param("verify_none", "bool"),
+                    param("alpn", "String"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_TLS_CONNECT.into());
+        }
+        "std::net::resolve" if arguments.len() >= 2 => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_DNS_RESOLVE,
+                vec![
+                    param("host", "String"),
+                    param("port", "u64"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("Binary")),
+            );
+            **callee = Expr::Variable("__cel_dns_resolve_vec".into());
         }
         _ => {}
     }

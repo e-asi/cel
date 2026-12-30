@@ -1349,14 +1349,23 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             }) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let handles: Vec<u64> = {
+            let mut stack_h = [0u64; 16];
+            let mut heap_h = Vec::new();
+            let handles: &[u64] = if vlen <= 16 {
                 let v = &ctx.vecs[vec_idx];
                 let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
-                slice.to_vec()
+                stack_h[..vlen].copy_from_slice(slice);
+                &stack_h[..vlen]
+            } else {
+                let v = &ctx.vecs[vec_idx];
+                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
+                heap_h.extend_from_slice(slice);
+                &heap_h
             };
             let max_b = celc_mir::codecs::max_codec_bytes();
             let mut total = 0usize;
-            for &h in &handles {
+            for &h in handles {
+                super::binary::sync_binary_len(ctx, h as usize);
                 let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
                     return FAULT_INVALID_VALUE as u8;
                 };
@@ -1370,11 +1379,28 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                 }
                 total = next;
             }
-            if let Err(status) = preflight(ctx, Some(*op), total, 1 + total as u64) {
+            if let Err(status) = preflight(ctx, Some(*op), total, 1 + (total as u64) / 8) {
                 return status;
             }
+            if total <= super::binary::INLINE_BIN_CAP {
+                let mut inline_buf = [0u8; super::binary::INLINE_BIN_CAP];
+                let mut pos = 0usize;
+                for &h in handles {
+                    let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    inline_buf[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+                let Some(handle) = super::binary::push_slice(ctx, &inline_buf[..total]) else {
+                    return FAULT_MEMORY as u8;
+                };
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = handle;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
             let mut out = Vec::with_capacity(total);
-            for &h in &handles {
+            for &h in handles {
                 let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
                     return FAULT_INVALID_VALUE as u8;
                 };
@@ -1624,6 +1650,431 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             }
             return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
         }
+        ValueBuiltin::BinaryCompilePatternId => {
+            let vec_idx = ctx.arg_slots[0] as usize;
+            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
+                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            }) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let handles: Vec<u64> = {
+                let v = &ctx.vecs[vec_idx];
+                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
+                slice.to_vec()
+            };
+            let mut total_bytes = 0usize;
+            for &h in &handles {
+                super::binary::sync_binary_len(ctx, h as usize);
+                let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                total_bytes = total_bytes.saturating_add(b.len());
+            }
+            if let Err(status) = preflight(ctx, Some(*op), total_bytes, 1 + total_bytes as u64) {
+                return status;
+            }
+            let res = {
+                let mut slices: Vec<&[u8]> = Vec::with_capacity(handles.len());
+                for &h in &handles {
+                    let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    slices.push(b);
+                }
+                celc_mir::codecs::bin_pattern::compile_id(&slices)
+            };
+            match res {
+                Ok(id) => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = id;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    let tid = ctx.texts.len() as u64;
+                    ctx.texts.push(err);
+                    ctx.ret_slots[1] = tid;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryMatchCp => {
+            let subj_h = ctx.arg_slots[0] as usize;
+            let cid = ctx.arg_slots[1];
+            let pats_vec_idx = ctx.arg_slots[2] as usize;
+            let spos = ctx.arg_slots[3];
+            let slen = ctx.arg_slots[4];
+            super::binary::sync_binary_len(ctx, subj_h);
+            let Some(subj_total_len) = super::binary::binary_slice(ctx, subj_h).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let (Ok(p), Ok(l)) = (usize::try_from(spos), usize::try_from(slen)) else {
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = 0;
+                ctx.ret_slots[2] = 0;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            };
+            if p > subj_total_len || l > subj_total_len - p {
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = 0;
+                ctx.ret_slots[2] = 0;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            if let Err(status) = preflight(ctx, Some(*op), l, 1 + (l as u64) / 8) {
+                return status;
+            }
+            let fast_hit = {
+                let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                celc_mir::codecs::bin_pattern::try_with_cached_id(cid, |cp| {
+                    cp.find_first(&subj[p..p + l])
+                })
+            };
+            let found = if let Some(hit) = fast_hit {
+                hit
+            } else {
+                let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
+                    ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                }) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let handles: Vec<u64> = {
+                    let v = &ctx.vecs[pats_vec_idx];
+                    unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
+                };
+                for &h in &handles {
+                    super::binary::sync_binary_len(ctx, h as usize);
+                }
+                let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let mut pats: Vec<&[u8]> = Vec::with_capacity(handles.len());
+                for &h in &handles {
+                    let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    pats.push(b);
+                }
+                match celc_mir::codecs::bin_pattern::with_compiled_or_fallback(cid, &pats, |cp| {
+                    Ok(cp.find_first(&subj[p..p + l]))
+                }) {
+                    Ok(hit) => hit,
+                    Err(msg) => {
+                        ctx.codec_error = Some(msg);
+                        return FAULT_CODEC as u8;
+                    }
+                }
+            };
+            match found {
+                Some((rel, mlen)) => {
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = (p + rel) as u64;
+                    ctx.ret_slots[2] = mlen as u64;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                    ctx.ret_slots[2] = 0;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryMatchesCp => {
+            let subj_h = ctx.arg_slots[0] as usize;
+            let cid = ctx.arg_slots[1];
+            let pats_vec_idx = ctx.arg_slots[2] as usize;
+            let spos = ctx.arg_slots[3];
+            let slen = ctx.arg_slots[4];
+            super::binary::sync_binary_len(ctx, subj_h);
+            let Some(subj_total_len) = super::binary::binary_slice(ctx, subj_h).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let max_items = celc_mir::sum_layout::max_container_items();
+            let (Ok(p), Ok(l)) = (usize::try_from(spos), usize::try_from(slen)) else {
+                let data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let vec_id = super::vec::push_vec(
+                    ctx,
+                    super::vec::JitVec {
+                        elem_slots: 2,
+                        elem_shape_id: u32::MAX,
+                        max_len: max_items,
+                        capacity: 0,
+                        data: super::vec::VecStorage::Owned(data),
+                    },
+                );
+                ctx.ret_slots[0] = vec_id;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            };
+            if p > subj_total_len || l > subj_total_len - p {
+                let data = super::arena::ArenaVec::new_in(super::arena::Arena);
+                let vec_id = super::vec::push_vec(
+                    ctx,
+                    super::vec::JitVec {
+                        elem_slots: 2,
+                        elem_shape_id: u32::MAX,
+                        max_len: max_items,
+                        capacity: 0,
+                        data: super::vec::VecStorage::Owned(data),
+                    },
+                );
+                ctx.ret_slots[0] = vec_id;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            if let Err(status) = preflight(ctx, Some(*op), l, 1 + l as u64) {
+                return status;
+            }
+            let fast_res = {
+                let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                celc_mir::codecs::bin_pattern::try_with_cached_id(cid, |cp| {
+                    cp.find_all_in_scope(subj, p, l, max_items)
+                })
+            };
+            let hits = match fast_res {
+                Some(Ok(v)) => v,
+                Some(Err(msg)) => {
+                    ctx.codec_error = Some(msg);
+                    return FAULT_CODEC as u8;
+                }
+                None => {
+                    let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
+                        ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                    }) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let handles: Vec<u64> = {
+                        let v = &ctx.vecs[pats_vec_idx];
+                        unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
+                    };
+                    for &h in &handles {
+                        super::binary::sync_binary_len(ctx, h as usize);
+                    }
+                    let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let mut pats: Vec<&[u8]> = Vec::with_capacity(handles.len());
+                    for &h in &handles {
+                        let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                            return FAULT_INVALID_VALUE as u8;
+                        };
+                        pats.push(b);
+                    }
+                    match celc_mir::codecs::bin_pattern::with_compiled_or_fallback(cid, &pats, |cp| {
+                        cp.find_all_in_scope(subj, p, l, max_items)
+                    }) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            ctx.codec_error = Some(msg);
+                            return FAULT_CODEC as u8;
+                        }
+                    }
+                }
+            };
+            let count = hits.len();
+            if !super::map::check_mem(ctx, count * 2 * size_of::<u64>()) {
+                return FAULT_MEMORY as u8;
+            }
+            let mut data = super::arena::ArenaVec::with_capacity_in(count * 2, super::arena::Arena);
+            for (a, m) in hits {
+                data.push(a);
+                data.push(m);
+            }
+            let vec_id = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 2,
+                    elem_shape_id: u32::MAX,
+                    max_len: max_items.max(count),
+                    capacity: count,
+                    data: super::vec::VecStorage::Owned(data),
+                },
+            );
+            ctx.ret_slots[0] = vec_id;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinarySplitCp => {
+            let subj_h = ctx.arg_slots[0];
+            let cid = ctx.arg_slots[1];
+            let pats_vec_idx = ctx.arg_slots[2] as usize;
+            let global = ctx.arg_slots[3] != 0;
+            super::binary::sync_binary_len(ctx, subj_h as usize);
+            let Some(sl) = super::binary::binary_slice(ctx, subj_h as usize).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl, 1 + sl as u64) {
+                return status;
+            }
+            let max_items = celc_mir::sum_layout::max_container_items();
+            let fast_res = {
+                let Some(subj) = super::binary::binary_slice(ctx, subj_h as usize) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                celc_mir::codecs::bin_pattern::try_with_cached_id(cid, |cp| {
+                    cp.split_ranges(subj, global, max_items)
+                })
+            };
+            let ranges = match fast_res {
+                Some(Ok(r)) => r,
+                Some(Err(msg)) => {
+                    ctx.codec_error = Some(msg);
+                    return FAULT_CODEC as u8;
+                }
+                None => {
+                    let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
+                        ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                    }) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let handles: Vec<u64> = {
+                        let v = &ctx.vecs[pats_vec_idx];
+                        unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
+                    };
+                    for &h in &handles {
+                        super::binary::sync_binary_len(ctx, h as usize);
+                    }
+                    let Some(subj) = super::binary::binary_slice(ctx, subj_h as usize) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let mut pats: Vec<&[u8]> = Vec::with_capacity(handles.len());
+                    for &h in &handles {
+                        let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                            return FAULT_INVALID_VALUE as u8;
+                        };
+                        pats.push(b);
+                    }
+                    match celc_mir::codecs::bin_pattern::with_compiled_or_fallback(cid, &pats, |cp| {
+                        cp.split_ranges(subj, global, max_items)
+                    }) {
+                        Ok(r) => r,
+                        Err(msg) => {
+                            ctx.codec_error = Some(msg);
+                            return FAULT_CODEC as u8;
+                        }
+                    }
+                }
+            };
+            let count = ranges.len();
+            if !super::map::check_mem(ctx, count * size_of::<u64>()) {
+                return FAULT_MEMORY as u8;
+            }
+            let mut data = super::arena::ArenaVec::with_capacity_in(count, super::arena::Arena);
+            for (start, end) in ranges {
+                let sub_h = super::binary::jit_binary_slice(
+                    ctx as *mut JitContext,
+                    subj_h,
+                    start as u64,
+                    0,
+                    end as u64,
+                    0,
+                    0,
+                );
+                if ctx.fault != super::FAULT_NONE {
+                    return ctx.fault as u8;
+                }
+                data.push(sub_h);
+            }
+            let vec_id = super::vec::push_vec(
+                ctx,
+                super::vec::JitVec {
+                    elem_slots: 1,
+                    elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
+                    max_len: max_items.max(count),
+                    capacity: count,
+                    data: super::vec::VecStorage::Owned(data),
+                },
+            );
+            ctx.ret_slots[0] = vec_id;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryReplaceCp => {
+            let subj_h = ctx.arg_slots[0] as usize;
+            let cid = ctx.arg_slots[1];
+            let pats_vec_idx = ctx.arg_slots[2] as usize;
+            let repl_h = ctx.arg_slots[3] as usize;
+            let global = ctx.arg_slots[4] != 0;
+            super::binary::sync_binary_len(ctx, subj_h);
+            super::binary::sync_binary_len(ctx, repl_h);
+            let (Some(sl), Some(rl)) = (
+                super::binary::binary_slice(ctx, subj_h).map(<[u8]>::len),
+                super::binary::binary_slice(ctx, repl_h).map(<[u8]>::len),
+            ) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            if let Err(status) = preflight(ctx, Some(*op), sl + rl, 1 + sl as u64) {
+                return status;
+            }
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let fast_res = {
+                let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(repl) = super::binary::binary_slice(ctx, repl_h) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                celc_mir::codecs::bin_pattern::try_with_cached_id(cid, |cp| {
+                    cp.replace_bytes(subj, repl, global, max_b)
+                })
+            };
+            let res = match fast_res {
+                Some(r) => r,
+                None => {
+                    let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
+                        ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                    }) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let handles: Vec<u64> = {
+                        let v = &ctx.vecs[pats_vec_idx];
+                        unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
+                    };
+                    for &h in &handles {
+                        super::binary::sync_binary_len(ctx, h as usize);
+                    }
+                    let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let Some(repl) = super::binary::binary_slice(ctx, repl_h) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let mut pats: Vec<&[u8]> = Vec::with_capacity(handles.len());
+                    for &h in &handles {
+                        let Some(b) = super::binary::binary_slice(ctx, h as usize) else {
+                            return FAULT_INVALID_VALUE as u8;
+                        };
+                        pats.push(b);
+                    }
+                    celc_mir::codecs::bin_pattern::with_compiled_or_fallback(cid, &pats, |cp| {
+                        cp.replace_bytes(subj, repl, global, max_b)
+                    })
+                }
+            };
+            match res {
+                Ok(out) => {
+                    if !super::map::check_mem(ctx, out.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    let Some(bh) = super::binary::push_buffer(ctx, out) else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = bh;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    let tid = ctx.texts.len() as u64;
+                    ctx.texts.push(err);
+                    ctx.ret_slots[1] = tid;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
         ValueBuiltin::ZipExtractFile => {
             let arch_h = ctx.arg_slots[0] as usize;
             let name_h = ctx.arg_slots[1];
@@ -1833,6 +2284,299 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                     };
                     ctx.ret_slots[0] = 0;
                     ctx.ret_slots[1] = bh;
+                }
+                Err(err) => {
+                    if !super::map::check_mem(ctx, err.capacity()) {
+                        return FAULT_MEMORY as u8;
+                    }
+                    ctx.ret_slots[0] = 1;
+                    let tid = ctx.texts.len() as u64;
+                    ctx.texts.push(err);
+                    ctx.ret_slots[1] = tid;
+                }
+            }
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith => {
+            let lh = ctx.arg_slots[0] as usize;
+            let rh = ctx.arg_slots[1] as usize;
+            super::binary::sync_binary_len(ctx, lh);
+            super::binary::sync_binary_len(ctx, rh);
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let (matched, work) = {
+                let Some(left) = super::binary::binary_slice(ctx, lh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(right) = super::binary::binary_slice(ctx, rh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                if left.len() > max_b || right.len() > max_b {
+                    ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                    return FAULT_CODEC as u8;
+                }
+                let ok = if *op == ValueBuiltin::BinaryStartsWith {
+                    left.starts_with(right)
+                } else {
+                    left.ends_with(right)
+                };
+                (ok, 1 + (right.len().min(left.len()) as u64) / 8)
+            };
+            ctx.ret_slots[0] = u64::from(matched);
+            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(work as i64);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryFind => {
+            let lh = ctx.arg_slots[0] as usize;
+            let rh = ctx.arg_slots[1] as usize;
+            super::binary::sync_binary_len(ctx, lh);
+            super::binary::sync_binary_len(ctx, rh);
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let (found, work) = {
+                let Some(left) = super::binary::binary_slice(ctx, lh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(right) = super::binary::binary_slice(ctx, rh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                if left.len() > max_b || right.len() > max_b {
+                    ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                    return FAULT_CODEC as u8;
+                }
+                let hit = celc_mir::codecs::bin_fast::find_from(left, right, 0);
+                let scanned = hit.map_or(left.len(), |p| (p as usize).saturating_add(right.len()));
+                (hit, 1 + (scanned as u64) / 8)
+            };
+            match found {
+                Some(pos) => {
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = pos;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                }
+            }
+            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(work as i64);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryFindFrom => {
+            let lh = ctx.arg_slots[0] as usize;
+            let rh = ctx.arg_slots[1] as usize;
+            let start_raw = ctx.arg_slots[2];
+            super::binary::sync_binary_len(ctx, lh);
+            super::binary::sync_binary_len(ctx, rh);
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let (found, work) = {
+                let Some(left) = super::binary::binary_slice(ctx, lh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(right) = super::binary::binary_slice(ctx, rh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                if left.len() > max_b || right.len() > max_b {
+                    ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                    return FAULT_CODEC as u8;
+                }
+                let hit = usize::try_from(start_raw)
+                    .ok()
+                    .and_then(|st| celc_mir::codecs::bin_fast::find_from(left, right, st));
+                let st_clamped = usize::try_from(start_raw).unwrap_or(left.len()).min(left.len());
+                let scanned = hit.map_or(
+                    left.len().saturating_sub(st_clamped),
+                    |p| (p as usize).saturating_sub(st_clamped).saturating_add(right.len()),
+                );
+                (hit, 1 + (scanned as u64) / 8)
+            };
+            match found {
+                Some(pos) => {
+                    ctx.ret_slots[0] = 1;
+                    ctx.ret_slots[1] = pos;
+                }
+                None => {
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = 0;
+                }
+            }
+            ctx.slice_fuel = ctx.slice_fuel.saturating_sub(work as i64);
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryConcat => {
+            let lh = ctx.arg_slots[0] as usize;
+            let rh = ctx.arg_slots[1] as usize;
+            super::binary::sync_binary_len(ctx, lh);
+            super::binary::sync_binary_len(ctx, rh);
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let (ll, rl) = {
+                let Some(left) = super::binary::binary_slice(ctx, lh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(right) = super::binary::binary_slice(ctx, rh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                if left.len() > max_b || right.len() > max_b {
+                    ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                    return FAULT_CODEC as u8;
+                }
+                (left.len(), right.len())
+            };
+            let Some(total) = ll.checked_add(rl) else {
+                ctx.codec_error = Some("concatenated binary overflows".into());
+                return FAULT_CODEC as u8;
+            };
+            if total > max_b {
+                ctx.codec_error = Some("concatenated binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), total, 1 + (total as u64) / 8) {
+                return status;
+            }
+            if total <= super::binary::INLINE_BIN_CAP {
+                let mut inline_buf = [0u8; super::binary::INLINE_BIN_CAP];
+                {
+                    let Some(left) = super::binary::binary_slice(ctx, lh) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    let Some(right) = super::binary::binary_slice(ctx, rh) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    inline_buf[..ll].copy_from_slice(left);
+                    inline_buf[ll..total].copy_from_slice(right);
+                }
+                let Some(handle) = super::binary::push_slice(ctx, &inline_buf[..total]) else {
+                    return FAULT_MEMORY as u8;
+                };
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = handle;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            let out = {
+                let Some(left) = super::binary::binary_slice(ctx, lh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let Some(right) = super::binary::binary_slice(ctx, rh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let mut v = Vec::with_capacity(total);
+                v.extend_from_slice(left);
+                v.extend_from_slice(right);
+                v
+            };
+            if !super::map::check_mem(ctx, out.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(handle) = super::binary::push_buffer(ctx, out) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryXorMask4 => {
+            let bh = ctx.arg_slots[0] as usize;
+            let mask_be32 = ctx.arg_slots[1];
+            super::binary::sync_binary_len(ctx, bh);
+            let Some(blen) = super::binary::binary_slice(ctx, bh).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            if blen > max_b {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
+            if let Err(status) = preflight(ctx, Some(*op), blen, 1 + (blen as u64) / 16) {
+                return status;
+            }
+            if blen == 0 || (mask_be32 & 0xFFFF_FFFF) == 0 {
+                // Zero-copy slice when mask is zero or payload is empty
+                let sub_h = super::binary::jit_binary_slice(
+                    ctx as *mut JitContext,
+                    bh as u64,
+                    0,
+                    0,
+                    blen as u64,
+                    0,
+                    0,
+                );
+                if ctx.fault != super::FAULT_NONE {
+                    return ctx.fault as u8;
+                }
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = sub_h;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            if blen <= super::binary::INLINE_BIN_CAP {
+                let mut inline_buf = [0u8; super::binary::INLINE_BIN_CAP];
+                {
+                    let Some(src) = super::binary::binary_slice(ctx, bh) else {
+                        return FAULT_INVALID_VALUE as u8;
+                    };
+                    celc_mir::codecs::bin_fast::xor_mask4_into(src, &mut inline_buf[..blen], mask_be32);
+                }
+                let Some(handle) = super::binary::push_slice(ctx, &inline_buf[..blen]) else {
+                    return FAULT_MEMORY as u8;
+                };
+                ctx.ret_slots[0] = 0;
+                ctx.ret_slots[1] = handle;
+                return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+            }
+            let out = {
+                let Some(src) = super::binary::binary_slice(ctx, bh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                let mut v = vec![0u8; blen];
+                celc_mir::codecs::bin_fast::xor_mask4_into(src, &mut v, mask_be32);
+                v
+            };
+            if !super::map::check_mem(ctx, out.capacity()) {
+                return FAULT_MEMORY as u8;
+            }
+            let Some(handle) = super::binary::push_buffer(ctx, out) else {
+                return FAULT_MEMORY as u8;
+            };
+            ctx.ret_slots[0] = 0;
+            ctx.ret_slots[1] = handle;
+            return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
+        }
+        ValueBuiltin::BinaryHpackHuffmanEncode | ValueBuiltin::BinaryHpackHuffmanDecode => {
+            let bh = ctx.arg_slots[0] as usize;
+            super::binary::sync_binary_len(ctx, bh);
+            let Some(blen) = super::binary::binary_slice(ctx, bh).map(<[u8]>::len) else {
+                return FAULT_INVALID_VALUE as u8;
+            };
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            let est_out = if *op == ValueBuiltin::BinaryHpackHuffmanDecode {
+                blen.saturating_mul(8) / 5
+            } else {
+                blen
+            };
+            if let Err(status) = preflight(ctx, Some(*op), est_out, 1 + (blen as u64) / 2) {
+                return status;
+            }
+            let res = {
+                let Some(src) = super::binary::binary_slice(ctx, bh) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                if *op == ValueBuiltin::BinaryHpackHuffmanEncode {
+                    celc_mir::codecs::bin_fast::hpack_huffman_encode(src, max_b)
+                } else {
+                    celc_mir::codecs::bin_fast::hpack_huffman_decode(src, max_b)
+                }
+            };
+            match res {
+                Ok(out) => {
+                    let handle = if out.len() <= super::binary::INLINE_BIN_CAP {
+                        super::binary::push_slice(ctx, &out)
+                    } else {
+                        if !super::map::check_mem(ctx, out.capacity()) {
+                            return FAULT_MEMORY as u8;
+                        }
+                        super::binary::push_buffer(ctx, out)
+                    };
+                    let Some(handle) = handle else {
+                        return FAULT_MEMORY as u8;
+                    };
+                    ctx.ret_slots[0] = 0;
+                    ctx.ret_slots[1] = handle;
                 }
                 Err(err) => {
                     if !super::map::check_mem(ctx, err.capacity()) {

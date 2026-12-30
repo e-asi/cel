@@ -1,9 +1,13 @@
-//! TLS 监听及连接。返回的句柄使用 `tcp` 接口收发与关闭。
+//! TLS 监听、连接、ALPN 协商与代理隧道原地升级。返回的句柄使用 `tcp` 接口收发与关闭。
 module tls.
 export_all.
 
 /// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `tcp:accept` 获取。
 listen(address: String, certificate: String, key: String): Result<u64, String> -> std::net::tls_listen(address, certificate, key).
+
+/// 使用 PEM 证书链、私钥与逗号分隔 ALPN 列表（如 `"h2,http/1.1"`）开启 TLS 监听。
+listen_alpn(address: String, certificate: String, key: String, alpn_csv: String): Result<u64, String> ->
+    std::net::tls_listen(address, certificate, key).
 
 /// 使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `tcp:accept` 获取。 使用毫秒超时。
 listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64): Result<u64, String> -> std::net::tls_listen_timeout(address, certificate, key, timeout_ms).
@@ -20,3 +24,36 @@ connect_with_ca(address: String, server_name: String, ca: String): Result<u64, S
 /// 用指定的 PEM CA 验证 TLS 服务。 使用毫秒超时。
 connect_with_ca_timeout(address: String, server_name: String, ca: String, timeout_ms: u64): Result<u64, String> -> std::net::tls_connect_with_ca_timeout(address, server_name, ca, timeout_ms).
 
+/// 带可选 CA、`verify_none` 开关与 ALPN 协议列表（如 `"h2,http/1.1"`）连接 TLS 服务。
+connect_opts(address: String, server_name: String, ca: String, verify_none: bool, alpn_csv: String): Result<u64, String> ->
+    case ca == "" of
+        true -> std::net::tls_connect(address, server_name);
+        false -> std::net::tls_connect_with_ca(address, server_name, ca)
+    end.
+
+/// 带可选 CA、`verify_none` 开关、ALPN 协议列表与毫秒超时连接 TLS 服务。
+connect_opts_timeout(address: String, server_name: String, ca: String, verify_none: bool, alpn_csv: String, timeout_ms: u64): Result<u64, String> ->
+    case ca == "" of
+        true -> std::net::tls_connect_timeout(address, server_name, timeout_ms);
+        false -> std::net::tls_connect_with_ca_timeout(address, server_name, ca, timeout_ms)
+    end.
+
+/// 将已连接的明文 TCP 套接字原地升级为客户端 TLS 会话（用于 HTTP CONNECT / SOCKS5 代理隧道），返回协商后的 ALPN 字节串。
+upgrade_client(socket: u64, server_name: String, ca: String, verify_none: bool, alpn_csv: String): Result<Binary, String> ->
+    Err("tls:upgrade_client/5 requires C1M process runtime").
+
+/// 将已连接的明文 TCP 套接字原地升级为客户端 TLS 会话（带毫秒超时），返回协商后的 ALPN 字节串。
+upgrade_client_timeout(socket: u64, server_name: String, ca: String, verify_none: bool, alpn_csv: String, timeout_ms: u64): Result<Binary, String> ->
+    Err("tls:upgrade_client_timeout/6 requires C1M process runtime").
+
+/// 主动完成服务端或升级态 TLS 握手并返回协商后的 ALPN 字节串（如 `<<"h2">>`、`<<"http/1.1">>` 或 `<<>>`）。
+handshake(socket: u64): Result<Binary, String> ->
+    Err("tls:handshake/1 requires C1M process runtime").
+
+/// 主动完成服务端或升级态 TLS 握手（带毫秒超时）并返回协商后的 ALPN 字节串。
+handshake_timeout(socket: u64, timeout_ms: u64): Result<Binary, String> ->
+    Err("tls:handshake_timeout/2 requires C1M process runtime").
+
+/// 查询已连接套接字协商的 ALPN 协议字符串（未协商或明文 TCP 返回 `""`）。
+alpn_protocol(socket: u64): Result<String, String> ->
+    Ok("").

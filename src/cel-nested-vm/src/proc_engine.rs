@@ -1958,6 +1958,7 @@ struct EngineShared {
     root_signal: Arc<RootSignal>,
     workers: usize,
     tcp_tags: TcpSchemaTags,
+    io_config: Option<crate::std_io::Config>,
     io_bridge: OnceLock<Result<Arc<ProcIoBridge>, String>>,
 }
 
@@ -2204,7 +2205,11 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     capacity: 0,
                 }));
             }
-            _ => {}
+            _ => {
+                if let Some(io_reply) = try_proc_sync_std_io(self.shared.io_config.as_ref(), name, args) {
+                    return Ok(Some(io_reply));
+                }
+            }
         }
         let Some((module, op, output)) = builtins::concurrent_operation(name) else {
             return Ok(None);
@@ -3656,11 +3661,53 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ProcFastOp::TcpNodelay
             | ProcFastOp::TcpSetNodelay
             | ProcFastOp::TcpSetActive
-            | ProcFastOp::TcpControllingProcess => {
+            | ProcFastOp::TcpControllingProcess
+            | ProcFastOp::TcpWriteVectored
+            | ProcFastOp::TcpLingerClose
+            | ProcFastOp::TlsListen
+            | ProcFastOp::TlsConnect
+            | ProcFastOp::TlsUpgradeClient
+            | ProcFastOp::TlsHandshake
+            | ProcFastOp::TlsAlpnProtocol
+            | ProcFastOp::DnsResolve => {
                 self.exec_tcp_words_inline(fast_op, arg_words, ret_words, codec, ticket_fn)
             }
             _ => {
-                let _ = callee;
+                let base = celc_parser::runtime_primitives::timeout_base(callee).unwrap_or(callee);
+                if base == builtins::STRONG_RAND_BYTES
+                    && (arg_words.len() == 1 || arg_words.len() == 2)
+                    && ret_words.len() == 2
+                {
+                    let max_bytes = self
+                        .shared
+                        .io_config
+                        .as_ref()
+                        .map(|c| c.max_bytes)
+                        .unwrap_or(64 * 1024 * 1024);
+                    ret_words.fill(0);
+                    match usize::try_from(arg_words[0]).ok().filter(|&n| n <= max_bytes) {
+                        Some(len) => {
+                            let mut bytes = vec![0u8; len];
+                            match getrandom::fill(&mut bytes) {
+                                Ok(()) => {
+                                    ret_words[0] = 0;
+                                    ret_words[1] = codec.alloc_binary(SharedBytes::from(bytes))?;
+                                }
+                                Err(e) => {
+                                    ret_words[0] = 1;
+                                    ret_words[1] = codec.alloc_text(e.to_string())?;
+                                }
+                            }
+                        }
+                        None => {
+                            ret_words[0] = 1;
+                            ret_words[1] = codec.alloc_text("random byte limit exceeded".into())?;
+                        }
+                    }
+                    return Ok(ProcWordsOutcome::Ready {
+                        force_safepoint: false,
+                    });
+                }
                 Ok(ProcWordsOutcome::UseValuePath)
             }
         }
@@ -4527,10 +4574,23 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ps::PROC_TCP_NODELAY
             | ps::PROC_TCP_SET_NODELAY
             | ps::PROC_TCP_SET_ACTIVE
-            | ps::PROC_TCP_CONTROLLING_PROCESS => {
+            | ps::PROC_TCP_CONTROLLING_PROCESS
+            | ps::PROC_TCP_WRITE_VECTORED
+            | ps::PROC_TCP_LINGER_CLOSE
+            | ps::PROC_TLS_LISTEN
+            | ps::PROC_TLS_CONNECT
+            | ps::PROC_TLS_UPGRADE_CLIENT
+            | ps::PROC_TLS_HANDSHAKE
+            | ps::PROC_TLS_ALPN_PROTOCOL
+            | ps::PROC_DNS_RESOLVE => {
                 self.exec_tcp_value_inline(fast_op, args, ticket_fn)
             }
             _ => {
+                if let Some(io_reply) =
+                    try_proc_sync_std_io(self.shared.io_config.as_ref(), callee, args)
+                {
+                    return Ok(ProcInlineOutcome::Ready(Some(io_reply)));
+                }
                 if let Some(reply) = self.table_point(callee, args, result_shape)? {
                     return Ok(ProcInlineOutcome::Ready(Some(reply)));
                 }
@@ -4560,7 +4620,7 @@ impl ProcDirectHost<'_, '_> {
         *turn.recv_deadline = if timeout_ms == TIMEOUT_INFINITY {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(timeout_ms))
+            Some(cel_proc::approx_now() + Duration::from_millis(timeout_ms))
         };
         *turn.pending = PendingWait::IoWait {
             ticket,
@@ -4766,6 +4826,13 @@ impl ProcDirectHost<'_, '_> {
                 );
                 self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
             }
+            ProcFastOp::TcpWriteVectored if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let chunks = codec.export_binary_vec(arg_words[1])?;
+                let timeout_ms = arg_words[2];
+                let out =
+                    bridge.write_vectored_start(self.self_pid, arg_words[0], &chunks, timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
             ProcFastOp::TcpClose if arg_words.len() == 1 && ret_words.len() == 2 => {
                 write_res_bool(bridge.close(self.self_pid, arg_words[0]), ret_words, codec)
             }
@@ -4809,6 +4876,74 @@ impl ProcDirectHost<'_, '_> {
                     ret_words,
                     codec,
                 )
+            }
+            ProcFastOp::TcpLingerClose if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.linger_close(self.self_pid, arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::TlsListen if arg_words.len() == 4 && ret_words.len() == 2 => {
+                let addr = codec.export_text(arg_words[0])?;
+                let cert = codec.export_text(arg_words[1])?;
+                let key = codec.export_text(arg_words[2])?;
+                let alpn = codec.export_text(arg_words[3])?;
+                let res = bridge.tls_listen(self.self_pid, &addr, &cert, &key, &alpn);
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                write_res_u64(res, ret_words, codec)
+            }
+            ProcFastOp::TlsConnect if arg_words.len() == 6 && ret_words.len() == 2 => {
+                let addr = codec.export_text(arg_words[0])?;
+                let sni = codec.export_text(arg_words[1])?;
+                let ca = codec.export_text(arg_words[2])?;
+                let verify_none = arg_words[3] != 0;
+                let alpn = codec.export_text(arg_words[4])?;
+                let timeout_ms = arg_words[5];
+                let out = bridge.tls_connect_start(
+                    self.self_pid,
+                    &addr,
+                    &sni,
+                    &ca,
+                    verify_none,
+                    &alpn,
+                    timeout_ms,
+                );
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TlsUpgradeClient if arg_words.len() == 6 && ret_words.len() == 2 => {
+                let sock = arg_words[0];
+                let sni = codec.export_text(arg_words[1])?;
+                let ca = codec.export_text(arg_words[2])?;
+                let verify_none = arg_words[3] != 0;
+                let alpn = codec.export_text(arg_words[4])?;
+                let timeout_ms = arg_words[5];
+                let out = bridge.tls_upgrade_client_start(
+                    self.self_pid,
+                    sock,
+                    &sni,
+                    &ca,
+                    verify_none,
+                    &alpn,
+                    timeout_ms,
+                );
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TlsHandshake if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[1];
+                let out = bridge.tls_handshake_start(self.self_pid, arg_words[0], timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::TlsAlpnProtocol if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_str(bridge.tls_alpn_protocol(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::DnsResolve if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let host = codec.export_text(arg_words[0])?;
+                let port = arg_words[1];
+                let timeout_ms = arg_words[2];
+                let out = bridge.dns_resolve_start(self.self_pid, &host, port, timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
             }
             _ => Ok(ProcWordsOutcome::UseValuePath),
         }
@@ -4996,6 +5131,96 @@ impl ProcDirectHost<'_, '_> {
                         Err(e) => mk_err(e),
                     },
                 )
+            }
+            ProcFastOp::TcpWriteVectored => {
+                let sock = u64_at(args, 0);
+                let t = u64_at(args, 2);
+                let mut chunks = Vec::new();
+                if let Some(Value::Vector { elements, .. }) = args.get(1) {
+                    chunks.reserve(elements.len());
+                    for el in elements.iter() {
+                        match el {
+                            Value::Bytes(b) => chunks.push(b.clone()),
+                            _ => return Ok(mk_err("vectored write chunks must be Binary".into())),
+                        }
+                    }
+                } else {
+                    return Ok(mk_err("vectored write expects Vec<Binary>".into()));
+                }
+                let out = bridge.write_vectored_start(self.self_pid, sock, &chunks, t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TcpLingerClose => {
+                Ok(match bridge.linger_close(self.self_pid, u64_at(args, 0)) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::TlsListen => {
+                let res = bridge.tls_listen(
+                    self.self_pid,
+                    &str_at(args, 0),
+                    &str_at(args, 1),
+                    &str_at(args, 2),
+                    &str_at(args, 3),
+                );
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                Ok(match res {
+                    Ok(h) => mk_ok(Value::U64(h)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::TlsConnect => {
+                let t = u64_at(args, 5);
+                let verify_none = matches!(args.get(3), Some(Value::Bool(true)));
+                let out = bridge.tls_connect_start(
+                    self.self_pid,
+                    &str_at(args, 0),
+                    &str_at(args, 1),
+                    &str_at(args, 2),
+                    verify_none,
+                    &str_at(args, 4),
+                    t,
+                );
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TlsUpgradeClient => {
+                let t = u64_at(args, 5);
+                let verify_none = matches!(args.get(3), Some(Value::Bool(true)));
+                let out = bridge.tls_upgrade_client_start(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    &str_at(args, 1),
+                    &str_at(args, 2),
+                    verify_none,
+                    &str_at(args, 4),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TlsHandshake => {
+                let t = u64_at(args, 1);
+                let out = bridge.tls_handshake_start(self.self_pid, u64_at(args, 0), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::TlsAlpnProtocol => Ok(match bridge.tls_alpn_protocol(u64_at(args, 0)) {
+                Ok(s) => mk_ok(Value::Text(s)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::DnsResolve => {
+                let t = u64_at(args, 2);
+                let out = bridge.dns_resolve_start(
+                    self.self_pid,
+                    &str_at(args, 0),
+                    u64_at(args, 1),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
             }
             _ => Err(Fault::InvalidValue("unexpected TCP op".into())),
         }
@@ -10467,6 +10692,22 @@ pub fn execute_prepared(
     workers: usize,
     max_processes: usize,
     frame_opts: FrameOptions,
+    control: impl FnMut() -> Option<crate::eval::Error>,
+) -> (
+    Option<Value>,
+    Vec<u8>,
+    crate::eval::Stats,
+    Option<crate::eval::Error>,
+) {
+    execute_prepared_with_io(prepared, workers, max_processes, frame_opts, None, control)
+}
+
+pub fn execute_prepared_with_io(
+    prepared: &PreparedProcProgram,
+    workers: usize,
+    max_processes: usize,
+    frame_opts: FrameOptions,
+    io_config: Option<crate::std_io::Config>,
     mut control: impl FnMut() -> Option<crate::eval::Error>,
 ) -> (
     Option<Value>,
@@ -10516,6 +10757,7 @@ pub fn execute_prepared(
         root_signal: Arc::new(RootSignal::new()),
         workers: workers.max(1),
         tcp_tags: prepared.tcp_tags,
+        io_config,
         io_bridge: OnceLock::new(),
     });
 
@@ -10649,5 +10891,230 @@ pub fn execute_prepared(
     match final_res {
         Ok(val) => (val, output, stats, None),
         Err(err) => (None, output, stats, Some(err)),
+    }
+}
+
+fn try_proc_sync_std_io(
+    io_config: Option<&crate::std_io::Config>,
+    raw_name: &str,
+    args: &[Value],
+) -> Option<Value> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let base = celc_parser::runtime_primitives::timeout_base(raw_name).unwrap_or(raw_name);
+    let mk_ok = |v: Value| Some(Value::Ok(Box::new(v)));
+    let mk_err = |e: String| Some(Value::Err(Box::new(Value::Text(e))));
+    let max_bytes = io_config.map(|c| c.max_bytes).unwrap_or(64 * 1024 * 1024);
+
+    match base {
+        builtins::STRONG_RAND_BYTES => {
+            let Some(Value::U64(n)) = args.first() else {
+                return mk_err("missing random byte count".into());
+            };
+            let Ok(len) = usize::try_from(*n) else {
+                return mk_err("random byte limit exceeded".into());
+            };
+            if len > max_bytes {
+                return mk_err("random byte limit exceeded".into());
+            }
+            let mut bytes = vec![0u8; len];
+            if let Err(e) = getrandom::fill(&mut bytes) {
+                return mk_err(e.to_string());
+            }
+            mk_ok(Value::bytes(bytes))
+        }
+        builtins::OS_GETENV => {
+            let Some(Value::Text(key)) = args.first() else {
+                return mk_err("expected environment key".into());
+            };
+            let val = io_config
+                .and_then(|c| c.environment.get(key))
+                .cloned();
+            mk_ok(match val {
+                Some(v) => Value::Some(Box::new(Value::Text(v))),
+                None => Value::None,
+            })
+        }
+        builtins::FS_SIZE
+        | builtins::FS_IS_REGULAR
+        | builtins::FS_IS_DIR
+        | builtins::FS_READ
+        | builtins::FS_READ_TEXT
+        | builtins::FS_READ_RANGE
+        | builtins::FS_WRITE
+        | builtins::FS_WRITE_TEXT
+        | builtins::FS_APPEND
+        | builtins::FS_APPEND_TEXT
+        | builtins::FS_DELETE
+        | builtins::FS_MAKE_DIR
+        | builtins::FS_ENSURE_DIR
+        | builtins::FS_READ_FILE_INFO => {
+            let Some(cfg) = io_config else {
+                return mk_err("standard file I/O is disabled".into());
+            };
+            let root = &cfg.root;
+            let Some(Value::Text(rel)) = args.first() else {
+                return mk_err("file path missing".into());
+            };
+            if rel.is_empty() || rel.contains('\0') {
+                return mk_err("invalid file path".into());
+            }
+            let root_canon = match root.canonicalize() {
+                Ok(r) => r,
+                Err(e) => return mk_err(e.to_string()),
+            };
+            let resolve_inside = |p: &str, must_exist: bool| -> Result<std::path::PathBuf, String> {
+                let joined = root_canon.join(p);
+                if must_exist {
+                    let actual = joined.canonicalize().map_err(|e| e.to_string())?;
+                    if !actual.starts_with(&root_canon) {
+                        return Err("path escapes standard I/O root".into());
+                    }
+                    Ok(actual)
+                } else {
+                    let parent = joined
+                        .parent()
+                        .ok_or_else(|| "invalid file parent".to_owned())?
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?;
+                    if !parent.starts_with(&root_canon) {
+                        return Err("path escapes standard I/O root".into());
+                    }
+                    let fname = joined
+                        .file_name()
+                        .ok_or_else(|| "missing file name".to_owned())?;
+                    let out = parent.join(fname);
+                    if let Ok(meta) = out.symlink_metadata() {
+                        if meta.file_type().is_symlink() {
+                            return Err("symlinks are not permitted".into());
+                        }
+                    }
+                    Ok(out)
+                }
+            };
+            match base {
+                builtins::FS_IS_REGULAR => match resolve_inside(rel, true) {
+                    Ok(p) => mk_ok(Value::Bool(p.is_file())),
+                    Err(_) => mk_ok(Value::Bool(false)),
+                },
+                builtins::FS_IS_DIR => match resolve_inside(rel, true) {
+                    Ok(p) => mk_ok(Value::Bool(p.is_dir())),
+                    Err(_) => mk_ok(Value::Bool(false)),
+                },
+                builtins::FS_SIZE => match resolve_inside(rel, true).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+                    Ok(m) if m.is_file() => mk_ok(Value::U64(m.len())),
+                    Ok(_) => mk_err("not a regular file".into()),
+                    Err(e) => mk_err(e),
+                },
+                builtins::FS_READ_FILE_INFO => match resolve_inside(rel, true).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+                    Ok(m) => {
+                        let kind = if m.is_file() { "regular" } else if m.is_dir() { "directory" } else { "other" };
+                        mk_ok(Value::Record(vec![Value::Text(kind.into()), Value::U64(m.len())]))
+                    }
+                    Err(e) => mk_err(e),
+                },
+                builtins::FS_READ | builtins::FS_READ_TEXT => {
+                    let Some(Value::U64(limit)) = args.get(1) else {
+                        return mk_err("missing read limit".into());
+                    };
+                    if *limit == 0 || *limit > max_bytes as u64 {
+                        return mk_err("read limit exceeds max_bytes".into());
+                    }
+                    let path = match resolve_inside(rel, true) {
+                        Ok(p) => p,
+                        Err(e) => return mk_err(e),
+                    };
+                    let data = match std::fs::read(&path) {
+                        Ok(b) => b,
+                        Err(e) => return mk_err(e.to_string()),
+                    };
+                    if data.len() as u64 > *limit {
+                        return mk_err("file exceeds max_bytes".into());
+                    }
+                    if base == builtins::FS_READ_TEXT {
+                        match String::from_utf8(data) {
+                            Ok(s) => mk_ok(Value::Text(s)),
+                            Err(e) => mk_err(e.to_string()),
+                        }
+                    } else {
+                        mk_ok(Value::bytes(data))
+                    }
+                }
+                builtins::FS_READ_RANGE => {
+                    let (Some(Value::U64(offset)), Some(Value::U64(limit))) = (args.get(1), args.get(2)) else {
+                        return mk_err("missing range offset or limit".into());
+                    };
+                    if *limit == 0 || *limit > max_bytes as u64 {
+                        return mk_err("range limit exceeds max_bytes".into());
+                    }
+                    let path = match resolve_inside(rel, true) {
+                        Ok(p) => p,
+                        Err(e) => return mk_err(e),
+                    };
+                    let mut file = match std::fs::File::open(&path) {
+                        Ok(f) => f,
+                        Err(e) => return mk_err(e.to_string()),
+                    };
+                    let file_len = match file.metadata() {
+                        Ok(m) if m.is_file() => m.len(),
+                        Ok(_) => return mk_err("not a regular file".into()),
+                        Err(e) => return mk_err(e.to_string()),
+                    };
+                    if *offset >= file_len {
+                        return mk_ok(Value::bytes(Vec::new()));
+                    }
+                    if let Err(e) = file.seek(SeekFrom::Start(*offset)) {
+                        return mk_err(e.to_string());
+                    }
+                    let cap = (file_len - *offset).min(*limit) as usize;
+                    let mut buf = Vec::with_capacity(cap);
+                    if let Err(e) = file.take(*limit).read_to_end(&mut buf) {
+                        return mk_err(e.to_string());
+                    }
+                    mk_ok(Value::bytes(buf))
+                }
+                builtins::FS_WRITE | builtins::FS_WRITE_TEXT | builtins::FS_APPEND | builtins::FS_APPEND_TEXT => {
+                    let data: &[u8] = match (base, args.get(1)) {
+                        (builtins::FS_WRITE | builtins::FS_APPEND, Some(Value::Bytes(b))) => b.as_slice(),
+                        (builtins::FS_WRITE_TEXT | builtins::FS_APPEND_TEXT, Some(Value::Text(s))) => s.as_bytes(),
+                        _ => return mk_err("missing file write payload".into()),
+                    };
+                    if data.len() > max_bytes {
+                        return mk_err("payload exceeds max_bytes".into());
+                    }
+                    let path = match resolve_inside(rel, false) {
+                        Ok(p) => p,
+                        Err(e) => return mk_err(e),
+                    };
+                    let is_append = matches!(base, builtins::FS_APPEND | builtins::FS_APPEND_TEXT);
+                    let res = if is_append {
+                        std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(data))
+                    } else {
+                        std::fs::write(&path, data)
+                    };
+                    match res {
+                        Ok(()) => mk_ok(Value::U64(data.len() as u64)),
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
+                builtins::FS_DELETE => match resolve_inside(rel, true).and_then(|p| std::fs::remove_file(p).map_err(|e| e.to_string())) {
+                    Ok(()) => mk_ok(Value::Bool(true)),
+                    Err(e) => mk_err(e),
+                },
+                builtins::FS_MAKE_DIR => match resolve_inside(rel, false).and_then(|p| std::fs::create_dir(p).map_err(|e| e.to_string())) {
+                    Ok(()) => mk_ok(Value::Bool(true)),
+                    Err(e) => mk_err(e),
+                },
+                builtins::FS_ENSURE_DIR => {
+                    let candidate = root_canon.join(rel);
+                    match std::fs::create_dir_all(&candidate).and_then(|()| candidate.canonicalize()) {
+                        Ok(actual) if actual.starts_with(&root_canon) => mk_ok(Value::Bool(true)),
+                        Ok(_) => mk_err("path escapes standard I/O root".into()),
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }

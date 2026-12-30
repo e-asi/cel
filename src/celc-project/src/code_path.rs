@@ -1,5 +1,6 @@
 //! Ordered module search directories for a VM or shell instance, including
-//! boot-time `<exe_dir>/lib/<feature>/cbin` relative discovery (`add_pathz`)
+//! boot-time `<exe_dir>/lib/<feature>/cbin` relative discovery (`add_pathz`),
+//! workspace `stdlib/<feature>/{cbin,src}` Tier-2 feature discovery,
 //! and `CELX1` standalone anti-hijacking seal mode.
 use super::{filename, Error, Result};
 use std::{
@@ -42,32 +43,83 @@ pub fn sdk_lib_root() -> Option<PathBuf> {
     actual.is_dir().then_some(actual)
 }
 
-/// Auto-discover `<exe_dir>/lib/<feature>/cbin` directories in deterministic
-/// ASCII lexicographical order (`code:add_pathz` boot semantics).
+/// Resolve workspace `stdlib/` root during source builds/tests when not sealed.
+pub fn workspace_stdlib_root() -> Option<PathBuf> {
+    if is_sealed_standalone_mode() {
+        return None;
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stdlib = manifest_dir.parent()?.parent()?.join("stdlib");
+    let actual = stdlib.canonicalize().ok()?;
+    actual.is_dir().then_some(actual)
+}
+
+/// Auto-discover `<exe_dir>/lib/<feature>/cbin` (and workspace `stdlib/<feature>/{cbin,src}`)
+/// directories in deterministic ASCII lexicographical order (`code:add_pathz` boot semantics).
 pub fn sdk_cbin_directories() -> Vec<PathBuf> {
-    let Some(lib_root) = sdk_lib_root() else {
+    if is_sealed_standalone_mode() {
         return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&lib_root) else {
-        return Vec::new();
-    };
-    let mut features: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name == "std" || name.starts_with('.') {
-            continue;
-        }
-        let cbin = entry.path().join("cbin");
-        if let Ok(actual) = cbin.canonicalize() {
-            if actual.is_dir() && actual.starts_with(&lib_root) {
-                features.push((name, actual));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(lib_root) = sdk_lib_root() {
+        if let Ok(entries) = fs::read_dir(&lib_root) {
+            let mut features: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name == "std" || name.starts_with('.') {
+                    continue;
+                }
+                let cbin = entry.path().join("cbin");
+                if let Ok(actual) = cbin.canonicalize() {
+                    if actual.is_dir() && actual.starts_with(&lib_root) {
+                        features.push((name, actual));
+                    }
+                }
+            }
+            features.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, path) in features {
+                if !out.contains(&path) {
+                    out.push(path);
+                }
             }
         }
     }
-    features.sort_by(|a, b| a.0.cmp(&b.0));
-    features.into_iter().map(|(_, path)| path).collect()
+    if let Some(stdlib_root) = workspace_stdlib_root() {
+        if let Ok(entries) = fs::read_dir(&stdlib_root) {
+            let mut features: Vec<(String, Vec<PathBuf>)> = Vec::new();
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name == "std" || name.starts_with('.') {
+                    continue;
+                }
+                let mut dirs_for_feature = Vec::new();
+                for sub in ["cbin", "src"] {
+                    let candidate = entry.path().join(sub);
+                    if let Ok(actual) = candidate.canonicalize() {
+                        if actual.is_dir() && actual.starts_with(&stdlib_root) {
+                            dirs_for_feature.push(actual);
+                        }
+                    }
+                }
+                if !dirs_for_feature.is_empty() {
+                    features.push((name, dirs_for_feature));
+                }
+            }
+            features.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, paths) in features {
+                for path in paths {
+                    if !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]

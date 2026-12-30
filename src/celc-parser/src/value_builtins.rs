@@ -166,6 +166,15 @@ value_builtins! {
  ReCompileId => "std::re::compile_id",
  ReCapturesId => "std::re::captures_id",
  ZipExtractFile => "std::zip::extract_file",
+ BinaryCompilePatternId => "std::binary::compile_pattern_id",
+ BinaryMatchCp => "std::binary::match_cp",
+ BinaryMatchesCp => "std::binary::matches_cp",
+ BinarySplitCp => "std::binary::split_cp",
+ BinaryReplaceCp => "std::binary::replace_cp",
+ BinaryFindFrom => "std::binary::find_from",
+ BinaryXorMask4 => "std::binary::xor_mask4",
+ BinaryHpackHuffmanEncode => "std::binary::hpack_huffman_encode",
+ BinaryHpackHuffmanDecode => "std::binary::hpack_huffman_decode",
 }
 pub fn ty(name:&str)->Type{Type{name:name.into(),arguments:vec![]}}
 fn container(name:&str,arguments:Vec<Type>)->Type{Type{name:name.into(),arguments}}
@@ -362,6 +371,38 @@ impl ValueBuiltin{
   Self::ZipExtractFile => (
    vec![ty("Binary"), ty("String")],
    result(option("Binary")),
+  ),
+  Self::BinaryCompilePatternId => (
+   vec![container("Vec", vec![ty("Binary")])],
+   result(ty("u64")),
+  ),
+  Self::BinaryMatchCp => (
+   vec![ty("Binary"), ty("u64"), container("Vec", vec![ty("Binary")]), ty("u64"), ty("u64")],
+   container("Option", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
+  ),
+  Self::BinaryMatchesCp => (
+   vec![ty("Binary"), ty("u64"), container("Vec", vec![ty("Binary")]), ty("u64"), ty("u64")],
+   container("Vec", vec![container(super::TUPLE_TYPE, vec![ty("u64"), ty("u64")])]),
+  ),
+  Self::BinarySplitCp => (
+   vec![ty("Binary"), ty("u64"), container("Vec", vec![ty("Binary")]), ty("bool")],
+   container("Vec", vec![ty("Binary")]),
+  ),
+  Self::BinaryReplaceCp => (
+   vec![ty("Binary"), ty("u64"), container("Vec", vec![ty("Binary")]), ty("Binary"), ty("bool")],
+   result(ty("Binary")),
+  ),
+  Self::BinaryFindFrom => (
+   vec![ty("Binary"), ty("Binary"), ty("u64")],
+   option("u64"),
+  ),
+  Self::BinaryXorMask4 => (
+   vec![ty("Binary"), ty("u64")],
+   result(ty("Binary")),
+  ),
+  Self::BinaryHpackHuffmanEncode | Self::BinaryHpackHuffmanDecode => (
+   vec![ty("Binary")],
+   result(ty("Binary")),
   ),
  };
  (input,output)

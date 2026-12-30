@@ -4,7 +4,74 @@ use celc_parser::{self as ast, Expr, Function, Item, Program, Statement};
 
 pub const PROC_INLINE_STUB_PREFIX: &str = "__cel_owned_async_p_";
 
+const STD_PROC_STUBS: &[(&str, &str)] = &[
+    ("std::time::unix_ms", "__cel_owned_async_p_std__time__unix_ms"),
+    ("std::process::args", "__cel_owned_async_p_std__process__args"),
+    ("std::process::shutdown_requested", "__cel_owned_async_p_std__process__shutdown_requested"),
+    ("std::process::request_shutdown", "__cel_owned_async_p_std__process__request_shutdown"),
+    ("std::pg::self_pid", "__cel_owned_async_p_std__pg__self_pid"),
+    ("std::pg::start", "__cel_owned_async_p_std__pg__start"),
+    ("std::pg::join", "__cel_owned_async_p_std__pg__join"),
+    ("std::pg::leave", "__cel_owned_async_p_std__pg__leave"),
+    ("std::pg::members", "__cel_owned_async_p_std__pg__members"),
+    ("std::pg::local_members", "__cel_owned_async_p_std__pg__local_members"),
+    ("std::pg::groups", "__cel_owned_async_p_std__pg__groups"),
+    ("std::pg::local_groups", "__cel_owned_async_p_std__pg__local_groups"),
+    ("std::crypto::strong_rand_bytes", "__cel_owned_async_p_std__crypto__strong_rand_bytes"),
+    ("std::crypto::strong_rand_bytes_timeout", "__cel_owned_async_p_std__crypto__strong_rand_bytes_timeout"),
+    ("std::os::getenv", "__cel_owned_async_p_std__os__getenv"),
+    ("std::os::getenv_timeout", "__cel_owned_async_p_std__os__getenv_timeout"),
+    ("std::fs::size", "__cel_owned_async_p_std__fs__size"),
+    ("std::fs::size_timeout", "__cel_owned_async_p_std__fs__size_timeout"),
+    ("std::fs::is_regular", "__cel_owned_async_p_std__fs__is_regular"),
+    ("std::fs::is_regular_timeout", "__cel_owned_async_p_std__fs__is_regular_timeout"),
+    ("std::fs::is_dir", "__cel_owned_async_p_std__fs__is_dir"),
+    ("std::fs::is_dir_timeout", "__cel_owned_async_p_std__fs__is_dir_timeout"),
+    ("std::fs::read", "__cel_owned_async_p_std__fs__read"),
+    ("std::fs::read_timeout", "__cel_owned_async_p_std__fs__read_timeout"),
+    ("std::fs::read_text", "__cel_owned_async_p_std__fs__read_text"),
+    ("std::fs::read_text_timeout", "__cel_owned_async_p_std__fs__read_text_timeout"),
+    ("std::fs::read_range", "__cel_owned_async_p_std__fs__read_range"),
+    ("std::fs::read_range_timeout", "__cel_owned_async_p_std__fs__read_range_timeout"),
+    ("std::fs::write", "__cel_owned_async_p_std__fs__write"),
+    ("std::fs::write_timeout", "__cel_owned_async_p_std__fs__write_timeout"),
+    ("std::fs::write_text", "__cel_owned_async_p_std__fs__write_text"),
+    ("std::fs::write_text_timeout", "__cel_owned_async_p_std__fs__write_text_timeout"),
+    ("std::fs::append", "__cel_owned_async_p_std__fs__append"),
+    ("std::fs::append_timeout", "__cel_owned_async_p_std__fs__append_timeout"),
+    ("std::fs::append_text", "__cel_owned_async_p_std__fs__append_text"),
+    ("std::fs::append_text_timeout", "__cel_owned_async_p_std__fs__append_text_timeout"),
+    ("std::fs::delete", "__cel_owned_async_p_std__fs__delete"),
+    ("std::fs::delete_timeout", "__cel_owned_async_p_std__fs__delete_timeout"),
+    ("std::fs::make_dir", "__cel_owned_async_p_std__fs__make_dir"),
+    ("std::fs::make_dir_timeout", "__cel_owned_async_p_std__fs__make_dir_timeout"),
+    ("std::fs::ensure_dir", "__cel_owned_async_p_std__fs__ensure_dir"),
+    ("std::fs::ensure_dir_timeout", "__cel_owned_async_p_std__fs__ensure_dir_timeout"),
+    ("std::fs::read_file_info", "__cel_owned_async_p_std__fs__read_file_info"),
+    ("std::fs::read_file_info_timeout", "__cel_owned_async_p_std__fs__read_file_info_timeout"),
+];
+
+fn proc_inline_stub_name(callee: &str) -> String {
+    static TO_STUB: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    if let Some(&stub) = TO_STUB
+        .get_or_init(|| STD_PROC_STUBS.iter().copied().collect())
+        .get(callee)
+    {
+        return stub.to_owned();
+    }
+    format!("{PROC_INLINE_STUB_PREFIX}{callee}")
+}
+
 pub fn inline_proc_callee(name: &str) -> Option<&str> {
+    static BY_STUB: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    if let Some(&callee) = BY_STUB
+        .get_or_init(|| STD_PROC_STUBS.iter().map(|&(c, st)| (st, c)).collect())
+        .get(name)
+    {
+        return Some(callee);
+    }
     name.strip_prefix(PROC_INLINE_STUB_PREFIX)
 }
 
@@ -24,6 +91,11 @@ pub fn is_suspending_proc_callee(callee: &str) -> bool {
             | ast::proc_syntax::PROC_TCP_READ_PACKET
             | ast::proc_syntax::PROC_TCP_WRITE
             | ast::proc_syntax::PROC_TCP_WRITE_PACKET
+            | ast::proc_syntax::PROC_TCP_WRITE_VECTORED
+            | ast::proc_syntax::PROC_TLS_CONNECT
+            | ast::proc_syntax::PROC_TLS_UPGRADE_CLIENT
+            | ast::proc_syntax::PROC_TLS_HANDSHAKE
+            | ast::proc_syntax::PROC_DNS_RESOLVE
     ) || callee.starts_with("__cel_proc_gs_call__")
         || callee.starts_with("__cel_proc_recv_wait_take__")
         || callee.starts_with("__cel_proc_recv_wait_take_opt__")
@@ -48,6 +120,13 @@ const POINTS: &[TablePoint] = &[
     TablePoint { name: "std::bag_table::whereis", stub: "__cel_owned_async_bag_whereis", module: "bag_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
     TablePoint { name: "std::duplicate_bag_table::whereis", stub: "__cel_owned_async_dbag_whereis", module: "duplicate_bag_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
     TablePoint { name: "std::zset_table::whereis", stub: "__cel_owned_async_zset_whereis", module: "zset_table", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::ets::whereis", stub: "__cel_owned_async_ets_whereis", module: "ets", operation: "whereis", arguments: 1, output: "Option<u64>" },
+    TablePoint { name: "std::ets::register_name", stub: "__cel_owned_async_ets_register_name", module: "ets", operation: "register_name", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::set_access", stub: "__cel_owned_async_ets_set_access", module: "ets", operation: "set_access", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::self_id", stub: "__cel_owned_async_ets_self_id", module: "ets", operation: "self_id", arguments: 0, output: "u64" },
+    TablePoint { name: "std::ets::owner_id", stub: "__cel_owned_async_ets_owner_id", module: "ets", operation: "owner_id", arguments: 1, output: "u64" },
+    TablePoint { name: "std::ets::set_heir", stub: "__cel_owned_async_ets_set_heir", module: "ets", operation: "set_heir", arguments: 2, output: "bool" },
+    TablePoint { name: "std::ets::give_away", stub: "__cel_owned_async_ets_give_away", module: "ets", operation: "give_away", arguments: 2, output: "bool" },
     TablePoint { name: "std::table::close", stub: "__cel_owned_async_table_close", module: "table", operation: "close", arguments: 1, output: "bool" },
     TablePoint { name: "std::table::scan", stub: "__cel_owned_async_table_scan", module: "table", operation: "scan", arguments: 3, output: "{u64, Vec<{Binary, Binary}>}" },
     TablePoint { name: "std::table::get", stub: "__cel_owned_async_table_get", module: "table", operation: "get", arguments: 2, output: "Option<Binary>" },
@@ -831,6 +910,25 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
                                 | crate::builtins::SHUTDOWN_REQUESTED
                                 | crate::builtins::REQUEST_SHUTDOWN
                         )
+                        || matches!(
+                            ast::runtime_primitives::timeout_base(&f.name).unwrap_or(f.name.as_str()),
+                            crate::builtins::STRONG_RAND_BYTES
+                                | crate::builtins::OS_GETENV
+                                | crate::builtins::FS_SIZE
+                                | crate::builtins::FS_IS_REGULAR
+                                | crate::builtins::FS_IS_DIR
+                                | crate::builtins::FS_READ
+                                | crate::builtins::FS_READ_TEXT
+                                | crate::builtins::FS_READ_RANGE
+                                | crate::builtins::FS_WRITE
+                                | crate::builtins::FS_WRITE_TEXT
+                                | crate::builtins::FS_APPEND
+                                | crate::builtins::FS_APPEND_TEXT
+                                | crate::builtins::FS_DELETE
+                                | crate::builtins::FS_MAKE_DIR
+                                | crate::builtins::FS_ENSURE_DIR
+                                | crate::builtins::FS_READ_FILE_INFO
+                        )
                         || crate::builtins::concurrent_operation(&f.name)
                             .is_some_and(|(m, _, _)| m == "pg"))
                 {
@@ -877,7 +975,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
                         || f.name.starts_with("__cel_lambda_")
                         || f.name.starts_with("__cel_proc_void_entry_")
                         || f.name.contains("__cel_arity_")
-                        || matches!(f.name.as_str(), "__cel_gs_entry" | "__cel_gs_loop")));
+                        || matches!(f.name.as_str(), "__cel_gs_entry" | "__cel_gs_loop" | "__cel_dns_resolve_vec")));
             if f.is_async
                 && f.type_params.is_empty()
                 && !f.body.is_empty()
@@ -1059,7 +1157,7 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
         program.items.push(Item::Function(signature));
     }
     for callee in used_proc {
-        let stub = format!("{PROC_INLINE_STUB_PREFIX}{callee}");
+        let stub = proc_inline_stub_name(&callee);
         let mut signature = program.items.iter().find_map(|item| match item {
             Item::Function(f) if f.name == callee => Some(f.clone()),
             _ => None,
@@ -1153,7 +1251,7 @@ fn expression(
     {
         used_proc.insert(proc_callee.to_owned());
         *value = Expr::Call {
-            callee: Box::new(Expr::Variable(format!("{PROC_INLINE_STUB_PREFIX}{proc_callee}"))),
+            callee: Box::new(Expr::Variable(proc_inline_stub_name(proc_callee))),
             arguments: std::mem::take(arguments),
         };
     } else if inline_helpers.contains(name) {

@@ -1,0 +1,316 @@
+//! RFC 6455 WebSocket 服务端原地升级、SHA-1 Accept 计算、64-bit/SIMD 掩码解帧、O(N) 精确大帧接收与 writev 零拷贝发送。
+module wsWebSocket.
+import binary.
+import crypto.
+import tcp.
+import vec.
+export_all.
+
+bin_eq(a: Binary, b: Binary): bool ->
+    len(a) == len(b) andalso std::binary::starts_with(a, b).
+
+/// 暴露给 `eWSrv` 回调的高层 WebSocket 消息帧。
+enum WsMsg {
+    Text(String),
+    Binary(Binary),
+    Ping(Binary),
+    Pong(Binary),
+    Close({u64, Binary})
+}
+
+/// 扁平化单帧解码步（status: 0 = NeedMore, 1 = Frame, 2 = Error），零异步包拆分开销。
+struct WsDecodeStep {
+    status: u64,
+    fin: bool,
+    opcode: u64,
+    payload: Binary,
+    consumed: u64,
+    exact_need: u64
+}
+
+ws_step_need_more(exact_need: u64): WsDecodeStep ->
+    WsDecodeStep { status: 0, fin: false, opcode: 0, payload: <<>>, consumed: 0, exact_need }.
+
+ws_step_err(): WsDecodeStep ->
+    WsDecodeStep { status: 2, fin: false, opcode: 0, payload: <<>>, consumed: 0, exact_need: 0 }.
+
+/// 计算 RFC 6455 `Sec-WebSocket-Accept = Base64(SHA-1(Key + GUID))`。
+compute_accept_key(sec_ws_key: Binary): Result<Binary, String> ->
+    guid = <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>,
+    joined = binary:concat(sec_ws_key, guid)?,
+    digest = crypto:hash("sha1", joined)?,
+    Ok(binary:from_utf8(binary:base64_encode(digest))).
+
+/// 生成 `101 Switching Protocols` 握手响应字节串。
+build_upgrade_response(sec_ws_key: Binary, subprotocol: Binary, extra_headers: Vec<{Binary, Binary}>): Result<Binary, String> ->
+    accept_val = compute_accept_key(sec_ws_key)?,
+    parts: Vec<Binary> = [
+        <<"HTTP/1.1 101 Switching Protocols\r\n">>,
+        <<"Upgrade: websocket\r\n">>,
+        <<"Connection: Upgrade\r\n">>,
+        <<"Sec-WebSocket-Accept: ">>,
+        accept_val,
+        <<"\r\n">>
+    ],
+    if len(subprotocol) > 0 -> begin
+        vec:push(parts, <<"Sec-WebSocket-Protocol: ">>),
+        vec:push(parts, subprotocol),
+        vec:push(parts, <<"\r\n">>)
+    end end,
+    n = len(extra_headers),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(extra_headers[i]),
+        vec:push(parts, k),
+        vec:push(parts, <<": ">>),
+        vec:push(parts, v),
+        vec:push(parts, <<"\r\n">>),
+        i += 1
+    },
+    vec:push(parts, <<"\r\n">>),
+    binary:concat_parts(parts).
+
+/// 按 4 字节掩码对整个负载执行 64-bit / SIMD 批量异或解掩码（单次连续内存分配，零 4B 碎片 Vec）。
+unmask_payload(masked: Binary, m0: u64, m1: u64, m2: u64, m3: u64): Result<Binary, String> ->
+    mask32 = ((m0 band 255) bsl 24) bor ((m1 band 255) bsl 16) bor ((m2 band 255) bsl 8) bor (m3 band 255),
+    binary:xor_mask4(masked, mask32).
+
+/// 解析客户端发来的 RFC 6455 帧（服务端要求客户端帧 `MASK == 1`；帧头完整但负载未收齐时返回精确 `exact_need` 供单次 `recv_exact` 直读）。
+decode_client_frame(buf: Binary, max_frame_bytes: u64): WsDecodeStep ->
+    blen = len(buf),
+    if blen < 2 -> return ws_step_need_more(0) end,
+    b0 = buf[0],
+    b1 = buf[1],
+    fin = (b0 band 128) != 0,
+    rsv = (b0 band 112),
+    if rsv != 0 -> return ws_step_err() end,
+    opcode = (b0 band 15),
+    masked = (b1 band 128) != 0,
+    if not masked -> return ws_step_err() end,
+    len7 = (b1 band 127),
+    if opcode >= 8 andalso (not fin orelse len7 > 125) ->
+        return ws_step_err()
+    end,
+    hdr_off: u64 = 2,
+    plen: u64 = 0,
+    if len7 <= 125 -> begin
+        plen = len7
+    end; len7 == 126 -> begin
+        if blen < 4 -> return ws_step_need_more(0) end,
+        plen = buf[2] * 256 + buf[3],
+        hdr_off = 4
+    end; _ -> begin
+        if blen < 10 -> return ws_step_need_more(0) end,
+        hi = buf[2] * 16777216 + buf[3] * 65536 + buf[4] * 256 + buf[5],
+        lo = buf[6] * 16777216 + buf[7] * 65536 + buf[8] * 256 + buf[9],
+        if hi > 1048575 -> return ws_step_err() end,
+        plen = hi * 4294967296 + lo,
+        hdr_off = 10
+    end end,
+    if plen > max_frame_bytes ->
+        return ws_step_err()
+    end,
+    total_need = hdr_off + 4 + plen,
+    if blen < total_need -> return ws_step_need_more(total_need) end,
+    m0 = buf[hdr_off],
+    m1 = buf[hdr_off + 1],
+    m2 = buf[hdr_off + 2],
+    m3 = buf[hdr_off + 3],
+    raw_payload = binary_slice(buf, hdr_off + 4, total_need),
+    case unmask_payload(raw_payload, m0, m1, m2, m3) of
+        Ok(unmasked) -> WsDecodeStep {
+            status: 1,
+            fin,
+            opcode,
+            payload: unmasked,
+            consumed: total_need,
+            exact_need: 0
+        };
+        Err(_) -> ws_step_err()
+    end.
+
+/// 构造服务端无掩码帧头。
+server_frame_header(opcode: u64, plen: u64): Binary ->
+    b0 = 128 + (opcode band 15),
+    if plen <= 125 -> <<b0:8, plen:8>>;
+       plen <= 65535 -> <<b0:8, 126:8, plen:16>>;
+       _ -> <<b0:8, 127:8, plen:64>>
+    end.
+
+/// 编码服务端发出的无掩码 RFC 6455 帧。
+encode_server_frame(opcode: u64, payload: Binary): Result<Binary, String> ->
+    hdr = server_frame_header(opcode, len(payload)),
+    binary:concat(hdr, payload).
+
+/// 发送服务端帧（小帧 <= 4 KiB 单段直写，大帧 > 4 KiB 使用 `[hdr, payload]` 零拷贝 `writev`）。
+write_server_frame(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    plen = len(payload),
+    if plen <= 4096 -> begin
+        frame = encode_server_frame(opcode, payload)?,
+        _ = tcp:write_timeout(sock, frame, write_timeout_ms)?,
+        return Ok(true)
+    end end,
+    hdr = server_frame_header(opcode, plen),
+    segs: Vec<Binary> = [hdr, payload],
+    _ = tcp:write_vectored_timeout(sock, segs, write_timeout_ms)?,
+    Ok(true).
+
+/// 在已升级连接上发送文本帧。
+send_text(sock: u64, text: String, write_timeout_ms: u64): Result<bool, String> ->
+    write_server_frame(sock, 1, binary:from_utf8(text), write_timeout_ms).
+
+/// 在已升级连接上发送二进制帧。
+send_binary(sock: u64, data: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    write_server_frame(sock, 2, data, write_timeout_ms).
+
+/// 在已升级连接上发送 Pong 帧。
+send_pong(sock: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    write_server_frame(sock, 10, payload, write_timeout_ms).
+
+/// 在已升级连接上发送 Close 帧（如 `1000` 正常关闭）。
+send_close(sock: u64, code: u64, reason: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    payload = binary:concat(<<code:16>>, reason)?,
+    write_server_frame(sock, 8, payload, write_timeout_ms).
+
+/// 同步校验并分派一条文本或二进制消息（将 UTF-8 解码与 async send_close 解耦，保持 SSA 零包拆分）。
+dispatch_data_msg(is_text: bool, data: Binary, sock: u64, on_msg: Fn<u64, WsMsg, bool>): {bool, bool} ->
+    if is_text -> begin
+        case binary:to_utf8(data) of
+            Ok(txt) -> {true, on_msg(sock, WsMsg::Text(txt))};
+            Err(_) -> {false, false}
+        end
+    end; _ -> begin
+        {true, on_msg(sock, WsMsg::Binary(data))}
+    end end.
+
+/// 运行服务端 WebSocket 会话主循环（带空缓冲直读、大帧单次 `recv_exact` 消除 O(K^2) 重拷、分片重组与 Ping/Close 自动握手）。
+serve_ws_loop(
+    sock: u64,
+    initial_rest: Binary,
+    idle_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_frame_bytes: u64,
+    on_msg: Fn<u64, WsMsg, bool>
+): void ->
+    buf = initial_rest,
+    frag_opcode: u64 = 0,
+    frag_parts: Vec<Binary> = vec:new(),
+    frag_bytes: u64 = 0,
+    running = true,
+    while running {
+        if len(buf) == 0 -> begin
+            r0: Result<Binary, String> = tcp:recv_timeout(sock, 65536, idle_timeout_ms),
+            case r0 of
+                Ok(chunk) -> begin
+                    if len(chunk) == 0 -> running = false;
+                       _ -> buf = chunk
+                    end
+                end;
+                Err(_) -> running = false
+            end
+        end end,
+        if running -> begin
+            step = decode_client_frame(clone(buf), max_frame_bytes),
+            if step.status == 0 -> begin
+                cur_len = len(buf),
+                if step.exact_need > cur_len -> begin
+                    missing = step.exact_need - cur_len,
+                    ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, missing, idle_timeout_ms),
+                    case ex_res of
+                        Ok(tail) -> begin
+                            case binary:concat(buf, tail) of
+                                Ok(joined) -> buf = joined;
+                                Err(_) -> running = false
+                            end
+                        end;
+                        Err(_) -> running = false
+                    end
+                end; _ -> begin
+                    recv_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536, idle_timeout_ms),
+                    case recv_res of
+                        Ok(chunk) -> begin
+                            if len(chunk) == 0 -> begin
+                                running = false
+                            end; _ -> begin
+                                case binary:concat(buf, chunk) of
+                                    Ok(joined) -> buf = joined;
+                                    Err(_) -> running = false
+                                end
+                            end end
+                        end;
+                        Err(_) -> running = false
+                    end
+                end end
+            end; step.status == 2 -> begin
+                _ = send_close(sock, 1002, <<"protocol error">>, write_timeout_ms),
+                running = false
+            end; _ -> begin
+                blen_now = len(buf),
+                buf = if step.consumed >= blen_now -> <<>>; _ -> binary_slice(buf, step.consumed, blen_now) end,
+                opcode = step.opcode,
+                fin = step.fin,
+                payload = step.payload,
+                if opcode == 9 -> begin
+                    _ = send_pong(sock, clone(payload), write_timeout_ms),
+                    running = on_msg(sock, WsMsg::Ping(payload))
+                end; opcode == 10 -> begin
+                    running = on_msg(sock, WsMsg::Pong(payload))
+                end; opcode == 8 -> begin
+                    code: u64 = if len(payload) >= 2 -> payload[0] * 256 + payload[1]; _ -> 1000 end,
+                    reason = if len(payload) > 2 -> binary_slice(payload, 2, len(payload)); _ -> <<>> end,
+                    _ = on_msg(sock, WsMsg::Close({code, clone(reason)})),
+                    _ = send_close(sock, code, reason, write_timeout_ms),
+                    running = false
+                end; opcode == 0 -> begin
+                    if frag_opcode == 0 -> begin
+                        _ = send_close(sock, 1002, <<"unexpected continuation">>, write_timeout_ms),
+                        running = false
+                    end; _ -> begin
+                        frag_bytes += len(payload),
+                        if frag_bytes > max_frame_bytes -> begin
+                            _ = send_close(sock, 1009, <<"message too big">>, write_timeout_ms),
+                            running = false
+                        end; _ -> begin
+                            vec:push(frag_parts, payload),
+                            if fin -> begin
+                                full_op = frag_opcode,
+                                frag_opcode = 0,
+                                frag_bytes = 0,
+                                parts_res: Result<Binary, String> = binary:concat_parts(frag_parts),
+                                assembled = case parts_res of Ok(b) -> b; Err(_) -> <<>> end,
+                                frag_parts = vec:new(),
+                                {utf8_ok, keep} = dispatch_data_msg(full_op == 1, assembled, sock, clone(on_msg)),
+                                if not utf8_ok -> begin
+                                    _ = send_close(sock, 1007, <<"invalid utf8">>, write_timeout_ms),
+                                    running = false
+                                end; _ -> begin
+                                    running = keep
+                                end end
+                            end end
+                        end end
+                    end end
+                end; opcode == 1 orelse opcode == 2 -> begin
+                    if frag_opcode != 0 -> begin
+                        _ = send_close(sock, 1002, <<"interleaved data frame">>, write_timeout_ms),
+                        running = false
+                    end; fin -> begin
+                        {utf8_ok, keep} = dispatch_data_msg(opcode == 1, payload, sock, clone(on_msg)),
+                        if not utf8_ok -> begin
+                            _ = send_close(sock, 1007, <<"invalid utf8">>, write_timeout_ms),
+                            running = false
+                        end; _ -> begin
+                            running = keep
+                        end end
+                    end; _ -> begin
+                        frag_opcode = opcode,
+                        frag_bytes = len(payload),
+                        frag_parts = [payload]
+                    end end
+                end; _ -> begin
+                    _ = send_close(sock, 1003, <<"unsupported opcode">>, write_timeout_ms),
+                    running = false
+                end end
+            end end
+        end end
+    },
+    _ = tcp:close(sock).

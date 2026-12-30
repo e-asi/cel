@@ -4,6 +4,8 @@ use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use serde_json::Value as Json;
 use std::io::{self,Write};
 use celc_parser::value_builtins::ValueBuiltin;
+pub mod bin_fast;
+pub mod bin_pattern;
 pub mod crypto;
 mod re;
 pub(crate) mod term_wire;
@@ -1218,6 +1220,96 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
   (ValueBuiltin::ReCompileId,[p])=>Ok(success(re::compile_id(text(p)?).map(Value::U64))),
   (ValueBuiltin::ReCapturesId,[s,Value::U64(cid),p,Value::U64(off)])=>Ok(success(re::captures_with_id(text(s)?,*cid,text(p)?,*off))),
   (ValueBuiltin::ZipExtractFile,[arch,name])=>Ok(success(zip::extract_file_bytes(bytes(arch)?,text(name)?).map(|opt|some(opt.map(Value::bytes))))),
+  (ValueBuiltin::BinaryCompilePatternId,[Value::Vector{elements,..}])=>{
+   let mut slices:Vec<&[u8]>=Vec::with_capacity(elements.len());
+   for e in elements.iter(){slices.push(bytes(e)?);}
+   Ok(success(bin_pattern::compile_id(&slices).map(Value::U64)))
+  }
+  (ValueBuiltin::BinaryMatchCp,[subj,Value::U64(cid),Value::Vector{elements,..},Value::U64(spos),Value::U64(slen)])=>{
+   let sb=bytes(subj)?;
+   if sb.len()>max_codec_bytes(){return Err("binary exceeds codec byte limit".into());}
+   let (Ok(p),Ok(l))=(usize::try_from(*spos),usize::try_from(*slen)) else {return Ok(Value::None);};
+   if p>sb.len()||l>sb.len()-p{return Ok(Value::None);}
+   let slice=&sb[p..p+l];
+   let found=if let Some(hit)=bin_pattern::try_with_cached_id(*cid,|cp|cp.find_first(slice)){
+    hit
+   }else{
+    let mut pats:Vec<&[u8]>=Vec::with_capacity(elements.len());
+    for e in elements.iter(){pats.push(bytes(e)?);}
+    bin_pattern::with_compiled_or_fallback(*cid,&pats,|cp|Ok(cp.find_first(slice)))?
+   };
+   Ok(some(found.map(|(rel,mlen)|Value::Record(vec![Value::U64((p+rel) as u64),Value::U64(mlen as u64)]))))
+  }
+  (ValueBuiltin::BinaryMatchesCp,[subj,Value::U64(cid),Value::Vector{elements,..},Value::U64(spos),Value::U64(slen)])=>{
+   let sb=bytes(subj)?;
+   if sb.len()>max_codec_bytes(){return Err("binary exceeds codec byte limit".into());}
+   let (Ok(p),Ok(l))=(usize::try_from(*spos),usize::try_from(*slen)) else {
+    return Ok(Value::Vector{elements:Default::default(),capacity:0});
+   };
+   if p>sb.len()||l>sb.len()-p{
+    return Ok(Value::Vector{elements:Default::default(),capacity:0});
+   }
+   let max_items=crate::sum_layout::max_container_items();
+   let hits=if let Some(res)=bin_pattern::try_with_cached_id(*cid,|cp|cp.find_all_in_scope(sb,p,l,max_items)){
+    res?
+   }else{
+    let mut pats:Vec<&[u8]>=Vec::with_capacity(elements.len());
+    for e in elements.iter(){pats.push(bytes(e)?);}
+    bin_pattern::with_compiled_or_fallback(*cid,&pats,|cp|cp.find_all_in_scope(sb,p,l,max_items))?
+   };
+   let cap=hits.len();
+   let elems:Vec<Value>=hits.into_iter().map(|(a,m)|Value::Record(vec![Value::U64(a),Value::U64(m)])).collect();
+   Ok(Value::Vector{capacity:cap,elements:elems.into()})
+  }
+  (ValueBuiltin::BinarySplitCp,[subj,Value::U64(cid),Value::Vector{elements,..},Value::Bool(global)])=>{
+   let sb=bytes(subj)?;
+   if sb.len()>max_codec_bytes(){return Err("binary exceeds codec byte limit".into());}
+   let max_items=crate::sum_layout::max_container_items();
+   let ranges=if let Some(res)=bin_pattern::try_with_cached_id(*cid,|cp|cp.split_ranges(sb,*global,max_items)){
+    res?
+   }else{
+    let mut pats:Vec<&[u8]>=Vec::with_capacity(elements.len());
+    for e in elements.iter(){pats.push(bytes(e)?);}
+    bin_pattern::with_compiled_or_fallback(*cid,&pats,|cp|cp.split_ranges(sb,*global,max_items))?
+   };
+   let cap=ranges.len();
+   let elems:Vec<Value>=ranges.into_iter().map(|(s,e)|Value::bytes(sb[s..e].to_vec())).collect();
+   Ok(Value::Vector{capacity:cap,elements:elems.into()})
+  }
+  (ValueBuiltin::BinaryReplaceCp,[subj,Value::U64(cid),Value::Vector{elements,..},repl,Value::Bool(global)])=>{
+   let sb=bytes(subj)?;
+   let rb=bytes(repl)?;
+   let max_b=max_codec_bytes();
+   if sb.len()>max_b||rb.len()>max_b{return Err("binary exceeds codec byte limit".into());}
+   let res=if let Some(r)=bin_pattern::try_with_cached_id(*cid,|cp|cp.replace_bytes(sb,rb,*global,max_b)){
+    r
+   }else{
+    let mut pats:Vec<&[u8]>=Vec::with_capacity(elements.len());
+    for e in elements.iter(){pats.push(bytes(e)?);}
+    bin_pattern::with_compiled_or_fallback(*cid,&pats,|cp|cp.replace_bytes(sb,rb,*global,max_b))
+   };
+   Ok(success(res.map(Value::bytes)))
+  }
+  (ValueBuiltin::BinaryFindFrom,[subj,pat,Value::U64(start)])=>{
+   let sb=bytes(subj)?;
+   let pb=bytes(pat)?;
+   let max_b=max_codec_bytes();
+   if sb.len()>max_b||pb.len()>max_b{return Err("binary exceeds codec byte limit".into());}
+   let found=usize::try_from(*start).ok().and_then(|st|bin_fast::find_from(sb,pb,st));
+   Ok(some(found.map(Value::U64)))
+  }
+  (ValueBuiltin::BinaryXorMask4,[subj,Value::U64(mask32)])=>{
+   let sb=bytes(subj)?;
+   Ok(success(bin_fast::xor_mask4(sb,*mask32,max_codec_bytes()).map(Value::bytes)))
+  }
+  (ValueBuiltin::BinaryHpackHuffmanEncode,[raw])=>{
+   let rb=bytes(raw)?;
+   Ok(success(bin_fast::hpack_huffman_encode(rb,max_codec_bytes()).map(Value::bytes)))
+  }
+  (ValueBuiltin::BinaryHpackHuffmanDecode,[wire])=>{
+   let wb=bytes(wire)?;
+   Ok(success(bin_fast::hpack_huffman_decode(wb,max_codec_bytes()).map(Value::bytes)))
+  }
   _=>Err("unknown value intrinsic or incompatible arguments".into()),
  }
 }

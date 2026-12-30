@@ -1,0 +1,3069 @@
+//! 客户端协议引擎：HTTP/1.1 Keep-Alive + 零切片游标流式解码、跨 Actor 共享全双工 HTTP/2 多路复用池与原生 SIMD 掩码 WebSocket。
+module wcConn.
+import binary.
+import crypto.
+import ets.
+import option.
+import persistent_term.
+import process.
+import string.
+import tcp.
+import time.
+import vec.
+import wcAltSvc.
+import wcHpack.
+import wcSock.
+import wcUrl.
+import zlib.
+export_all.
+
+/// 统一 HTTP 响应结果。
+struct RawResp {
+    status: u64,
+    version: u64,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    keep_alive: bool
+}
+
+/// HTTP/1.1 响应首部解析元数据。
+struct H1RespHead {
+    status: u64,
+    version: u64,
+    headers: Vec<{Binary, Binary}>,
+    content_length: u64,
+    has_cl: bool,
+    is_chunked: bool,
+    is_gzip: bool,
+    keep_alive: bool,
+    alt_svc: Binary,
+    head_end: u64
+}
+
+/// 持久化 HTTP/2 客户端多路复用连接状态。
+struct H2Client {
+    sock: u64,
+    scheme: Binary,
+    authority: Binary,
+    buf: Binary,
+    enc_ctx: wcHpack::HpackCtx,
+    dec_ctx: wcHpack::HpackCtx,
+    next_sid: u64,
+    peer_max_frame_size: u64,
+    conn_recv_consumed: u64,
+    healthy: bool
+}
+
+/// HTTP/2 批量并发请求项。
+struct H2BatchReq {
+    method: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary
+}
+
+/// HTTP/2 单条待收响应流状态。
+struct H2PendingStream {
+    stream_id: u64,
+    method: Binary,
+    status: u64,
+    header_frags: Vec<Binary>,
+    headers_done: bool,
+    headers: Vec<{Binary, Binary}>,
+    is_gzip: bool,
+    data_chunks: Vec<Binary>,
+    done: bool
+}
+
+/// 客户端 WebSocket 会话状态。
+struct WsClientConn {
+    sock: u64,
+    buf: Binary,
+    closed: bool
+}
+
+/// 客户端 WebSocket 消息帧（kind: 1 = Text, 2 = Binary, 8 = Close, 9 = Ping, 10 = Pong）。
+struct WsFrameMsg {
+    kind: u64,
+    text_data: String,
+    bin_data: Binary,
+    close_code: u64
+}
+
+/// 跨 Actor 共享 HTTP/2 多路复用池单次请求结果。
+enum H2SharedOutcome {
+    Resp(RawResp),
+    FallbackH1,
+    Failed(String)
+}
+
+/// 提交给后台常驻 `H2MuxActor` 的并发流请求消息。
+struct H2SharedSubmit {
+    caller: Pid,
+    req_id: u64,
+    method: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool
+}
+
+/// `H2MuxActor` 完成单条流后发回给调用方 Actor 的响应消息。
+struct H2SharedReply {
+    req_id: u64,
+    ok: bool,
+    retryable: bool,
+    resp: RawResp,
+    err: String
+}
+
+/// 后台 `H2MuxActor` 内部跟踪的活跃流状态。
+struct H2MuxStream {
+    stream_id: u64,
+    caller: Pid,
+    req_id: u64,
+    auto_decompress: bool,
+    status: u64,
+    header_frags: Vec<Binary>,
+    headers_done: bool,
+    headers: Vec<{Binary, Binary}>,
+    is_gzip: bool,
+    data_chunks: Vec<Binary>,
+    end_stream_seen: bool
+}
+
+/// `H2MuxActor` 全双工邮箱统一事件（`tcp:active_n` 网络帧 + 多 Actor 并发请求提交）。
+enum H2ClientMuxEv {
+    NetChunk(Binary),
+    NetPassive,
+    NetClosed,
+    Submit(H2SharedSubmit),
+    IdleTimeout
+}
+
+/// 16 分片 H2 冷启动协调器在途拨号记录（防并发 TLS 握手惊群）。
+struct H2DirInflight {
+    mux_key: u64,
+    waiters: Vec<Pid>
+}
+
+/// H2 冷启动协调器命令。
+enum H2DirCmd {
+    Acquire({Pid, u64, Binary, u64, bool, bool, bool, Binary, u64, u64}),
+    DialResult({u64, u64, u64, String})
+}
+
+/// H2 冷启动协调器回复。
+enum H2DirReply {
+    Ready(Pid),
+    FallbackH1,
+    DialErr(String)
+}
+
+empty_raw_resp(): RawResp ->
+    RawResp {
+        status: 0,
+        version: 20,
+        headers: vec:new(),
+        body: <<>>,
+        keep_alive: false
+    }.
+
+bin_eq(a: Binary, b: Binary): bool ->
+    len(a) == len(b) andalso std::binary::starts_with(a, b).
+
+ci_eq(a: Binary, b_lower: Binary): bool ->
+    n = len(a),
+    if n != len(b_lower) -> return false end,
+    i: u64 = 0,
+    while i < n {
+        c = a[i],
+        cl: u64 = if c >= 65 andalso c <= 90 -> c + 32; _ -> c end,
+        if cl != b_lower[i] -> return false end,
+        i += 1
+    },
+    true.
+
+ci_eq_range(buf: Binary, start: u64, stop: u64, b_lower: Binary): bool ->
+    n = stop - start,
+    if n != len(b_lower) -> return false end,
+    i: u64 = 0,
+    while i < n {
+        c = buf[start + i],
+        cl: u64 = if c >= 65 andalso c <= 90 -> c + 32; _ -> c end,
+        if cl != b_lower[i] -> return false end,
+        i += 1
+    },
+    true.
+
+ascii_lower(b: Binary): Binary ->
+    n = len(b),
+    if n == 4 -> begin
+        if ci_eq(clone(b), <<"host">>) -> return <<"host">> end,
+        if ci_eq(clone(b), <<"date">>) -> return <<"date">> end,
+        if ci_eq(clone(b), <<"vary">>) -> return <<"vary">> end,
+        if ci_eq(clone(b), <<"etag">>) -> return <<"etag">> end
+    end; n == 5 -> begin
+        if ci_eq(clone(b), <<"close">>) -> return <<"close">> end
+    end; n == 6 -> begin
+        if ci_eq(clone(b), <<"accept">>) -> return <<"accept">> end,
+        if ci_eq(clone(b), <<"server">>) -> return <<"server">> end
+    end; n == 7 -> begin
+        if ci_eq(clone(b), <<"alt-svc">>) -> return <<"alt-svc">> end,
+        if ci_eq(clone(b), <<"upgrade">>) -> return <<"upgrade">> end
+    end; n == 8 -> begin
+        if ci_eq(clone(b), <<"location">>) -> return <<"location">> end
+    end; n == 10 -> begin
+        if ci_eq(clone(b), <<"connection">>) -> return <<"connection">> end,
+        if ci_eq(clone(b), <<"user-agent">>) -> return <<"user-agent">> end,
+        if ci_eq(clone(b), <<"keep-alive">>) -> return <<"keep-alive">> end,
+        if ci_eq(clone(b), <<"set-cookie">>) -> return <<"set-cookie">> end
+    end; n == 12 -> begin
+        if ci_eq(clone(b), <<"content-type">>) -> return <<"content-type">> end
+    end; n == 13 -> begin
+        if ci_eq(clone(b), <<"cache-control">>) -> return <<"cache-control">> end,
+        if ci_eq(clone(b), <<"authorization">>) -> return <<"authorization">> end,
+        if ci_eq(clone(b), <<"accept-ranges">>) -> return <<"accept-ranges">> end,
+        if ci_eq(clone(b), <<"content-range">>) -> return <<"content-range">> end
+    end; n == 14 -> begin
+        if ci_eq(clone(b), <<"content-length">>) -> return <<"content-length">> end
+    end; n == 15 -> begin
+        if ci_eq(clone(b), <<"accept-encoding">>) -> return <<"accept-encoding">> end
+    end; n == 16 -> begin
+        if ci_eq(clone(b), <<"content-encoding">>) -> return <<"content-encoding">> end
+    end; n == 17 -> begin
+        if ci_eq(clone(b), <<"transfer-encoding">>) -> return <<"transfer-encoding">> end
+    end; n == 20 -> begin
+        if ci_eq(clone(b), <<"sec-websocket-accept">>) -> return <<"sec-websocket-accept">> end
+    end end,
+    i: u64 = 0,
+    has_up = false,
+    while i < n {
+        c = b[i],
+        if c >= 65 andalso c <= 90 -> begin
+            has_up = true,
+            break
+        end end,
+        i += 1
+    },
+    if not has_up -> return b end,
+    case binary:to_utf8(clone(b)) of
+        Ok(s) -> binary:from_utf8(string:lower_ascii(s));
+        Err(_) -> b
+    end.
+
+canonical_resp_key_range(buf: Binary, start: u64, stop: u64): Binary ->
+    n = stop - start,
+    if n == 4 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"date">>) -> return <<"date">> end,
+        if ci_eq_range(clone(buf), start, stop, <<"vary">>) -> return <<"vary">> end,
+        if ci_eq_range(clone(buf), start, stop, <<"etag">>) -> return <<"etag">> end
+    end; n == 6 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"server">>) -> return <<"server">> end
+    end; n == 7 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"alt-svc">>) -> return <<"alt-svc">> end,
+        if ci_eq_range(clone(buf), start, stop, <<"upgrade">>) -> return <<"upgrade">> end
+    end; n == 8 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"location">>) -> return <<"location">> end
+    end; n == 10 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"connection">>) -> return <<"connection">> end,
+        if ci_eq_range(clone(buf), start, stop, <<"set-cookie">>) -> return <<"set-cookie">> end
+    end; n == 11 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"retry-after">>) -> return <<"retry-after">> end
+    end; n == 12 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"content-type">>) -> return <<"content-type">> end
+    end; n == 13 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"cache-control">>) -> return <<"cache-control">> end,
+        if ci_eq_range(clone(buf), start, stop, <<"accept-ranges">>) -> return <<"accept-ranges">> end,
+        if ci_eq_range(clone(buf), start, stop, <<"content-range">>) -> return <<"content-range">> end
+    end; n == 14 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"content-length">>) -> return <<"content-length">> end
+    end; n == 16 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"content-encoding">>) -> return <<"content-encoding">> end
+    end; n == 17 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"transfer-encoding">>) -> return <<"transfer-encoding">> end
+    end; n == 20 -> begin
+        if ci_eq_range(clone(buf), start, stop, <<"sec-websocket-accept">>) -> return <<"sec-websocket-accept">> end
+    end end,
+    ascii_lower(binary_slice(buf, start, stop)).
+
+trim_ows(b: Binary): Binary ->
+    n = len(b),
+    s: u64 = 0,
+    while s < n andalso (b[s] == 32 orelse b[s] == 9) {
+        s += 1
+    },
+    e = n,
+    while e > s andalso (b[e - 1] == 32 orelse b[e - 1] == 9) {
+        e -= 1
+    },
+    if s == 0 andalso e == n -> b; _ -> binary_slice(b, s, e) end.
+
+ci_contains(hay: Binary, needle_low: Binary): bool ->
+    hn = len(hay),
+    nn = len(needle_low),
+    if nn == 0 -> return true end,
+    if hn < nn -> return false end,
+    limit = hn - nn,
+    first_n = needle_low[0],
+    i: u64 = 0,
+    while i <= limit {
+        c0 = hay[i],
+        cl0: u64 = if c0 >= 65 andalso c0 <= 90 -> c0 + 32; _ -> c0 end,
+        if cl0 == first_n -> begin
+            j: u64 = 1,
+            matched = true,
+            while j < nn {
+                cj = hay[i + j],
+                clj: u64 = if cj >= 65 andalso cj <= 90 -> cj + 32; _ -> cj end,
+                if clj != needle_low[j] -> begin
+                    matched = false,
+                    break
+                end end,
+                j += 1
+            },
+            if matched -> return true end
+        end end,
+        i += 1
+    },
+    false.
+
+/// 无符号整数转十进制 ASCII Binary（0..9,999,999 栈字节内联打包，零 String 堆分配）。
+u64_to_bin(val: u64): Binary ->
+    if val < 10 -> begin
+        d0 = 48 + val,
+        return <<d0:8>>
+    end end,
+    if val < 100 -> begin
+        d1 = 48 + (val / 10),
+        d0 = 48 + (val % 10),
+        return <<d1:8, d0:8>>
+    end end,
+    if val < 1000 -> begin
+        d2 = 48 + (val / 100),
+        r1 = val % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d2:8, d1:8, d0:8>>
+    end end,
+    if val < 10000 -> begin
+        d3 = 48 + (val / 1000),
+        r2 = val % 1000,
+        d2 = 48 + (r2 / 100),
+        r1 = r2 % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d3:8, d2:8, d1:8, d0:8>>
+    end end,
+    if val < 100000 -> begin
+        d4 = 48 + (val / 10000),
+        r3 = val % 10000,
+        d3 = 48 + (r3 / 1000),
+        r2 = r3 % 1000,
+        d2 = 48 + (r2 / 100),
+        r1 = r2 % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d4:8, d3:8, d2:8, d1:8, d0:8>>
+    end end,
+    if val < 1000000 -> begin
+        d5 = 48 + (val / 100000),
+        r4 = val % 100000,
+        d4 = 48 + (r4 / 10000),
+        r3 = r4 % 10000,
+        d3 = 48 + (r3 / 1000),
+        r2 = r3 % 1000,
+        d2 = 48 + (r2 / 100),
+        r1 = r2 % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d5:8, d4:8, d3:8, d2:8, d1:8, d0:8>>
+    end end,
+    if val < 10000000 -> begin
+        d6 = 48 + (val / 1000000),
+        r5 = val % 1000000,
+        d5 = 48 + (r5 / 100000),
+        r4 = r5 % 100000,
+        d4 = 48 + (r4 / 10000),
+        r3 = r4 % 10000,
+        d3 = 48 + (r3 / 1000),
+        r2 = r3 % 1000,
+        d2 = 48 + (r2 / 100),
+        r1 = r2 % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d6:8, d5:8, d4:8, d3:8, d2:8, d1:8, d0:8>>
+    end end,
+    binary:from_utf8(to_string(val)).
+
+/// 在 `buf[start..stop]` 上零切片解析 Chunked 十六进制块长（支持忽略 `;ext` 扩展与 OWS）。
+parse_hex_chunk_size_range(buf: Binary, start: u64, stop: u64): Option<u64> ->
+    end_pos = stop,
+    si = start,
+    while si < stop {
+        if buf[si] == 59 -> begin
+            end_pos = si,
+            break
+        end end,
+        si += 1
+    },
+    s = start,
+    while s < end_pos andalso (buf[s] == 32 orelse buf[s] == 9) {
+        s += 1
+    },
+    e = end_pos,
+    while e > s andalso (buf[e - 1] == 32 orelse buf[e - 1] == 9) {
+        e -= 1
+    },
+    n = e - s,
+    if n == 0 orelse n > 16 -> return None end,
+    acc: u64 = 0,
+    i = s,
+    while i < e {
+        c = buf[i],
+        d: u64 = if c >= 48 andalso c <= 57 -> c - 48;
+                    c >= 97 andalso c <= 102 -> c - 97 + 10;
+                    c >= 65 andalso c <= 70 -> c - 65 + 10;
+                    _ -> 99
+                 end,
+        if d > 15 -> return None end,
+        acc = acc * 16 + d,
+        i += 1
+    },
+    Some(acc).
+
+parse_hex_chunk_size(line: Binary): Option<u64> ->
+    llen = len(line),
+    parse_hex_chunk_size_range(line, 0, llen).
+
+/// 构造并发送 HTTP/1.1 请求（0 头 / 1 头通用快路径；小包单段发送，大包 > 8 KiB 零拷贝 writev）。
+send_h1_request(
+    sock: u64,
+    method: Binary,
+    raw_path: Binary,
+    authority: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    write_timeout_ms: u64
+): Result<bool, String> ->
+    nh = len(headers),
+    blen = len(body),
+    if nh == 0 andalso blen == 0 andalso bin_eq(clone(method), <<"GET">>) -> begin
+        ae_tail = if auto_decompress -> <<"\r\nUser-Agent: eWCli/1.0\r\nAccept-Encoding: gzip\r\n\r\n">>;
+                     _ -> <<"\r\nUser-Agent: eWCli/1.0\r\n\r\n">>
+                  end,
+        fast_parts: Vec<Binary> = [<<"GET ">>, raw_path, <<" HTTP/1.1\r\nHost: ">>, authority, ae_tail],
+        head_fast = binary:concat_parts(fast_parts)?,
+        _ = tcp:write_timeout(sock, head_fast, write_timeout_ms)?,
+        return Ok(true)
+    end end,
+
+    if nh == 1 -> begin
+        {hk, hv} = clone(headers[0]),
+        if not ci_eq(clone(hk), <<"host">>) andalso not ci_eq(clone(hk), <<"content-length">>)
+            andalso not ci_eq(clone(hk), <<"user-agent">>) andalso not ci_eq(clone(hk), <<"accept-encoding">>) -> begin
+            ua_ae = if auto_decompress -> <<"\r\nUser-Agent: eWCli/1.0\r\nAccept-Encoding: gzip\r\n">>;
+                       _ -> <<"\r\nUser-Agent: eWCli/1.0\r\n">>
+                    end,
+            need_cl = blen > 0 orelse bin_eq(clone(method), <<"POST">>) orelse bin_eq(clone(method), <<"PUT">>),
+            if not need_cl -> begin
+                fp0: Vec<Binary> = [
+                    method, <<" ">>, raw_path, <<" HTTP/1.1\r\nHost: ">>, authority,
+                    ua_ae, hk, <<": ">>, hv, <<"\r\n\r\n">>
+                ],
+                h0 = binary:concat_parts(fp0)?,
+                _ = tcp:write_timeout(sock, h0, write_timeout_ms)?,
+                return Ok(true)
+            end end,
+            cl_bin = u64_to_bin(blen),
+            if blen == 0 -> begin
+                fp_e: Vec<Binary> = [
+                    method, <<" ">>, raw_path, <<" HTTP/1.1\r\nHost: ">>, authority,
+                    ua_ae, hk, <<": ">>, hv, <<"\r\nContent-Length: 0\r\n\r\n">>
+                ],
+                he = binary:concat_parts(fp_e)?,
+                _ = tcp:write_timeout(sock, he, write_timeout_ms)?,
+                return Ok(true)
+            end end,
+            if blen <= 8192 -> begin
+                fp1: Vec<Binary> = [
+                    method, <<" ">>, raw_path, <<" HTTP/1.1\r\nHost: ">>, authority,
+                    ua_ae, hk, <<": ">>, hv, <<"\r\nContent-Length: ">>, cl_bin, <<"\r\n\r\n">>, body
+                ],
+                m1 = binary:concat_parts(fp1)?,
+                _ = tcp:write_timeout(sock, m1, write_timeout_ms)?,
+                return Ok(true)
+            end end,
+            fp2: Vec<Binary> = [
+                method, <<" ">>, raw_path, <<" HTTP/1.1\r\nHost: ">>, authority,
+                ua_ae, hk, <<": ">>, hv, <<"\r\nContent-Length: ">>, cl_bin, <<"\r\n\r\n">>
+            ],
+            h2 = binary:concat_parts(fp2)?,
+            segs_fast: Vec<Binary> = [h2, body],
+            _ = tcp:write_vectored_timeout(sock, segs_fast, write_timeout_ms)?,
+            return Ok(true)
+        end end
+    end end,
+
+    parts: Vec<Binary> = [
+        clone(method), <<" ">>, raw_path, <<" HTTP/1.1\r\n">>
+    ],
+    has_host = false,
+    has_cl = false,
+    has_ae = false,
+    has_ua = false,
+    i: u64 = 0,
+    while i < nh {
+        {k, v} = clone(headers[i]),
+        kl = ascii_lower(clone(k)),
+        if bin_eq(clone(kl), <<"host">>) -> has_host = true end,
+        if bin_eq(clone(kl), <<"content-length">>) -> has_cl = true end,
+        if bin_eq(clone(kl), <<"accept-encoding">>) -> has_ae = true end,
+        if bin_eq(kl, <<"user-agent">>) -> has_ua = true end,
+        vec:push(parts, k),
+        vec:push(parts, <<": ">>),
+        vec:push(parts, v),
+        vec:push(parts, <<"\r\n">>),
+        i += 1
+    },
+    if not has_host -> begin
+        vec:push(parts, <<"Host: ">>),
+        vec:push(parts, authority),
+        vec:push(parts, <<"\r\n">>)
+    end end,
+    if not has_ua ->
+        vec:push(parts, <<"User-Agent: eWCli/1.0\r\n">>)
+    end,
+    if auto_decompress andalso not has_ae ->
+        vec:push(parts, <<"Accept-Encoding: gzip\r\n">>)
+    end,
+    if not has_cl andalso (blen > 0 orelse bin_eq(clone(method), <<"POST">>) orelse bin_eq(method, <<"PUT">>)) -> begin
+        vec:push(parts, <<"Content-Length: ">>),
+        vec:push(parts, u64_to_bin(blen)),
+        vec:push(parts, <<"\r\n">>)
+    end end,
+    vec:push(parts, <<"\r\n">>),
+    if blen == 0 -> begin
+        head = binary:concat_parts(parts)?,
+        _ = tcp:write_timeout(sock, head, write_timeout_ms)?,
+        return Ok(true)
+    end end,
+    if blen <= 8192 -> begin
+        vec:push(parts, body),
+        merged = binary:concat_parts(parts)?,
+        _ = tcp:write_timeout(sock, merged, write_timeout_ms)?,
+        return Ok(true)
+    end end,
+    head = binary:concat_parts(parts)?,
+    segs: Vec<Binary> = [head, body],
+    _ = tcp:write_vectored_timeout(sock, segs, write_timeout_ms)?,
+    Ok(true).
+
+/// 解析 HTTP/1.x 响应头块（小头块走寄存器级单趟扫描，`>= 512 B` 大头块自适应切换 `binary:find_from` 零切片 SIMD 行跳越）。
+parse_h1_resp_head_block(buf: Binary, hdr_end: u64): Result<H1RespHead, String> ->
+    first_crlf = hdr_end,
+    ri: u64 = 0,
+    while ri + 1 < hdr_end {
+        if buf[ri] == 13 andalso buf[ri + 1] == 10 -> begin
+            first_crlf = ri,
+            break
+        end end,
+        ri += 1
+    },
+    if first_crlf < 12 orelse buf[0] != 72 orelse buf[1] != 84 orelse buf[2] != 84
+        orelse buf[3] != 80 orelse buf[4] != 47 orelse buf[5] != 49 orelse buf[6] != 46 ->
+        return Err("malformed HTTP/1.x status line")
+    end,
+    ver: u64 = if buf[7] == 48 -> 10; _ -> 11 end,
+    sp1 = first_crlf,
+    si: u64 = 8,
+    while si < first_crlf {
+        if buf[si] == 32 -> begin
+            sp1 = si,
+            break
+        end end,
+        si += 1
+    },
+    if sp1 == first_crlf ->
+        return Err("missing status code space")
+    end,
+    sc_pos = sp1 + 1,
+    while sc_pos < first_crlf andalso (buf[sc_pos] == 32 orelse buf[sc_pos] == 9) {
+        sc_pos += 1
+    },
+    if sc_pos + 3 > first_crlf ->
+        return Err("truncated status code")
+    end,
+    d0 = buf[sc_pos],
+    d1 = buf[sc_pos + 1],
+    d2 = buf[sc_pos + 2],
+    if d0 < 48 orelse d0 > 57 orelse d1 < 48 orelse d1 > 57 orelse d2 < 48 orelse d2 > 57 ->
+        return Err("invalid HTTP status code")
+    end,
+    status = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48),
+
+    headers: Vec<{Binary, Binary}> = vec:new(),
+    cl: u64 = 0,
+    has_cl = false,
+    is_chunked = false,
+    is_gzip = false,
+    conn_close = false,
+    conn_ka = false,
+    alt_svc = <<>>,
+
+    use_simd_lines = hdr_end >= 512,
+    pos = first_crlf + 2,
+    while pos < hdr_end {
+        line_end = hdr_end,
+        colon_pos = hdr_end,
+        if use_simd_lines -> begin
+            case binary:find_from(clone(buf), <<13, 10>>, pos) of
+                Some(le) -> if le < hdr_end -> line_end = le end;
+                None -> begin end
+            end,
+            case binary:find_from(clone(buf), <<58>>, pos) of
+                Some(cp) -> if cp < line_end -> colon_pos = cp end;
+                None -> begin end
+            end
+        end; _ -> begin
+            li = pos,
+            while li < hdr_end {
+                bch = buf[li],
+                if bch == 58 andalso colon_pos == hdr_end ->
+                    colon_pos = li
+                end,
+                if bch == 13 andalso li + 1 < hdr_end andalso buf[li + 1] == 10 -> begin
+                    line_end = li,
+                    break
+                end end,
+                li += 1
+            }
+        end end,
+        if line_end > pos andalso colon_pos < line_end -> begin
+            ks = pos,
+            while ks < colon_pos andalso (buf[ks] == 32 orelse buf[ks] == 9) {
+                ks += 1
+            },
+            ke = colon_pos,
+            while ke > ks andalso (buf[ke - 1] == 32 orelse buf[ke - 1] == 9) {
+                ke -= 1
+            },
+            k = canonical_resp_key_range(clone(buf), ks, ke),
+            vs = colon_pos + 1,
+            while vs < line_end andalso (buf[vs] == 32 orelse buf[vs] == 9) {
+                vs += 1
+            },
+            ve = line_end,
+            while ve > vs andalso (buf[ve - 1] == 32 orelse buf[ve - 1] == 9) {
+                ve -= 1
+            },
+            v = binary_slice(buf, vs, ve),
+            klen = len(k),
+            if klen == 14 andalso bin_eq(clone(k), <<"content-length">>) -> begin
+                case wcUrl:parse_u64_dec(clone(v)) of
+                    Some(n) -> begin
+                        cl = n,
+                        has_cl = true
+                    end;
+                    None -> return Err("invalid response Content-Length")
+                end
+            end; klen == 10 andalso bin_eq(clone(k), <<"connection">>) -> begin
+                if ci_eq(clone(v), <<"keep-alive">>) -> conn_ka = true;
+                   ci_eq(clone(v), <<"close">>) -> conn_close = true;
+                   _ -> begin
+                       if ci_contains(clone(v), <<"close">>) -> conn_close = true end,
+                       if ci_contains(clone(v), <<"keep-alive">>) -> conn_ka = true end
+                   end
+                end
+            end; klen == 17 andalso bin_eq(clone(k), <<"transfer-encoding">>) -> begin
+                if ci_contains(clone(v), <<"chunked">>) -> is_chunked = true end
+            end; klen == 16 andalso bin_eq(clone(k), <<"content-encoding">>) -> begin
+                if ci_contains(clone(v), <<"gzip">>) -> is_gzip = true end
+            end; klen == 7 andalso bin_eq(clone(k), <<"alt-svc">>) -> begin
+                alt_svc = clone(v)
+            end end,
+            vec:push(headers, {k, v})
+        end end,
+        pos = line_end + 2
+    },
+    ka = if conn_close -> false; ver == 11 -> true; _ -> conn_ka end,
+    Ok(H1RespHead {
+        status,
+        version: ver,
+        headers,
+        content_length: cl,
+        has_cl,
+        is_chunked,
+        is_gzip,
+        keep_alive: ka,
+        alt_svc,
+        head_end: hdr_end + 4
+    }).
+
+/// 读取 HTTP/1.x 最终响应首部（增量 `scan_pos` `find_from` 消除分段响应头重复扫描，自动跳过 `100 Continue`）。
+read_h1_response_head(sock: u64, timeout_ms: u64): Result<{H1RespHead, Binary}, String> ->
+    buf = <<>>,
+    scan_pos: u64 = 0,
+    while true {
+        case binary:find_from(clone(buf), <<13, 10, 13, 10>>, scan_pos) of
+            Some(hend) -> begin
+                rh = parse_h1_resp_head_block(clone(buf), hend)?,
+                blen = len(buf),
+                buf = if rh.head_end >= blen -> <<>>; _ -> binary_slice(buf, rh.head_end, blen) end,
+                scan_pos = 0,
+                if rh.status < 100 orelse rh.status >= 200 orelse rh.status == 101 ->
+                    return Ok({rh, buf})
+                end
+            end;
+            None -> begin
+                cur_len = len(buf),
+                if cur_len > 65536 ->
+                    return Err("HTTP response headers exceed 64 KiB")
+                end,
+                scan_pos = if cur_len > 3 -> cur_len - 3; _ -> 0 end,
+                chunk = tcp:recv_timeout(sock, 131072, timeout_ms)?,
+                if len(chunk) == 0 ->
+                    return Err("peer closed connection before HTTP response headers")
+                end,
+                buf = if cur_len == 0 -> chunk; _ -> binary:concat(buf, chunk)? end
+            end
+        end
+    },
+    Err("unreachable").
+
+/// 线级零 String 分配 HTTP/1.1 请求/响应交互（`origin_bin` 仅在收到 `Alt-Svc` 响应头时惰性解码）。
+h1_exchange_wire(
+    sock: u64,
+    origin_bin: Binary,
+    method: Binary,
+    raw_path: Binary,
+    authority: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_body_bytes: u64
+): Result<RawResp, String> ->
+    _ = send_h1_request(
+        sock, clone(method), raw_path, authority, headers, body, auto_decompress, write_timeout_ms
+    )?,
+    {rh, rest_in} = read_h1_response_head(sock, read_timeout_ms)?,
+    if len(clone(rh.alt_svc)) > 0 -> begin
+        case binary:to_utf8(origin_bin) of
+            Ok(okey) -> wcAltSvc:record_alt_svc(okey, clone(rh.alt_svc), time:monotonic_ms());
+            Err(_) -> begin end
+        end
+    end end,
+    buf = rest_in,
+    no_body = bin_eq(method, <<"HEAD">>) orelse rh.status == 204 orelse rh.status == 304,
+    resp_body = <<>>,
+    ka = rh.keep_alive,
+
+    if not no_body -> begin
+        if rh.is_chunked -> begin
+            parts: Vec<Binary> = vec:new(),
+            total: u64 = 0,
+            pos: u64 = 0,
+            done = false,
+            while not done {
+                case binary:find_from(clone(buf), <<13, 10>>, pos) of
+                    None -> begin
+                        if pos > 0 -> begin
+                            blen0 = len(buf),
+                            buf = if pos >= blen0 -> <<>>; _ -> binary_slice(buf, pos, blen0) end,
+                            pos = 0
+                        end end,
+                        cur_b = len(buf),
+                        c = tcp:recv_timeout(sock, 131072, read_timeout_ms)?,
+                        if len(c) == 0 -> return Err("unexpected EOF inside chunked response") end,
+                        buf = if cur_b == 0 -> c; _ -> binary:concat(buf, c)? end
+                    end;
+                    Some(crlf) -> begin
+                        csz = case parse_hex_chunk_size_range(clone(buf), pos, crlf) of
+                            Some(n) -> n;
+                            None -> return Err("invalid chunked hex length")
+                        end,
+                        if csz == 0 -> begin
+                            if pos > 0 -> begin
+                                blen_z = len(buf),
+                                buf = binary_slice(buf, pos, blen_z),
+                                crlf = crlf - pos,
+                                pos = 0
+                            end end,
+                            while len(buf) < crlf + 4 {
+                                c = tcp:recv_timeout(sock, 4096, read_timeout_ms)?,
+                                if len(c) == 0 -> break end,
+                                buf = binary:concat(buf, c)?
+                            },
+                            done = true
+                        end; _ -> begin
+                            if total + csz > max_body_bytes ->
+                                return Err("HTTP response exceeds max_body_bytes")
+                            end,
+                            data_start = crlf + 2,
+                            need = data_start + csz + 2,
+                            blen_cur = len(buf),
+                            if blen_cur >= need -> begin
+                                vec:push(parts, binary_slice(buf, data_start, data_start + csz)),
+                                total += csz,
+                                if need >= blen_cur -> begin
+                                    buf = <<>>,
+                                    pos = 0
+                                end; _ -> begin
+                                    pos = need
+                                end end
+                            end; _ -> begin
+                                rem_in_buf = blen_cur - data_start,
+                                head_piece = if rem_in_buf > 0 -> binary_slice(buf, data_start, blen_cur); _ -> <<>> end,
+                                buf = <<>>,
+                                pos = 0,
+                                missing_wire = (csz + 2) - rem_in_buf,
+                                c_tail = tcp:recv_exact_timeout(sock, missing_wire, read_timeout_ms)?,
+                                if rem_in_buf > 0 ->
+                                    vec:push(parts, head_piece)
+                                end,
+                                tail_data_len = csz - rem_in_buf,
+                                if tail_data_len > 0 ->
+                                    vec:push(parts, binary_slice(c_tail, 0, tail_data_len))
+                                end,
+                                total += csz
+                            end end
+                        end end
+                    end
+                end
+            },
+            resp_body = binary:concat_parts(parts)?
+        end; rh.has_cl -> begin
+            if rh.content_length > max_body_bytes ->
+                return Err("HTTP Content-Length exceeds max_body_bytes")
+            end,
+            need = rh.content_length,
+            cur_blen = len(buf),
+            if need == 0 -> begin
+                resp_body = <<>>
+            end; cur_blen == need -> begin
+                resp_body = buf
+            end; cur_blen > need -> begin
+                resp_body = binary_slice(buf, 0, need)
+            end; _ -> begin
+                missing = need - cur_blen,
+                tail = tcp:recv_exact_timeout(sock, missing, read_timeout_ms)?,
+                resp_body = if cur_blen == 0 -> tail; _ -> binary:concat(buf, tail)? end
+            end end
+        end; _ -> begin
+            ka = false,
+            total = len(buf),
+            parts: Vec<Binary> = [buf],
+            eof = false,
+            while not eof {
+                c = tcp:recv_timeout(sock, 131072, read_timeout_ms)?,
+                clen = len(c),
+                if clen == 0 -> eof = true;
+                   _ -> begin
+                       total += clen,
+                       if total > max_body_bytes ->
+                           return Err("EOF-delimited body exceeds max_body_bytes")
+                       end,
+                       vec:push(parts, c)
+                   end
+                end
+            },
+            resp_body = binary:concat_parts(parts)?
+        end end
+    end end,
+
+    if auto_decompress andalso rh.is_gzip andalso len(resp_body) > 0 -> begin
+        resp_body = zlib:gunzip(resp_body)?
+    end end,
+
+    Ok(RawResp {
+        status: rh.status,
+        version: rh.version,
+        headers: rh.headers,
+        body: resp_body,
+        keep_alive: ka
+    }).
+
+/// 执行一次整包 HTTP/1.1 请求/响应交互（兼容 `origin_key: String` 签名）。
+h1_exchange(
+    sock: u64,
+    origin_key: String,
+    method: Binary,
+    raw_path: Binary,
+    authority: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_body_bytes: u64
+): Result<RawResp, String> ->
+    h1_exchange_wire(
+        sock, binary:from_utf8(origin_key), method, raw_path, authority,
+        headers, body, auto_decompress, read_timeout_ms, write_timeout_ms, max_body_bytes
+    ).
+
+/// 执行 HTTP/1.1 流式请求（游标式零重复切片 Chunked 解码，独立控制 `first_byte_timeout_ms` 与 `chunk_idle_timeout_ms`）。
+h1_stream_exchange(
+    sock: u64,
+    method: Binary,
+    raw_path: Binary,
+    authority: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    first_byte_timeout_ms: u64,
+    chunk_idle_timeout_ms: u64,
+    write_timeout_ms: u64,
+    on_chunk: Fn<Binary, bool>
+): {u64, Vec<{Binary, Binary}>, bool, bool, String} ->
+    case send_h1_request(sock, clone(method), raw_path, authority, headers, body, false, write_timeout_ms) of
+        Ok(_) -> begin end;
+        Err(e) -> return {0, vec:new(), false, false, e}
+    end,
+    rh_res = read_h1_response_head(sock, first_byte_timeout_ms),
+    case rh_res of
+        Ok({h, rest}) -> begin
+            buf = rest,
+            stream_started = false,
+            if h.status >= 400 -> begin
+                return {h.status, clone(h.headers), false, false, ""}
+            end end,
+            if h.is_chunked -> begin
+                pos: u64 = 0,
+                done = false,
+                while not done {
+                    case binary:find_from(clone(buf), <<13, 10>>, pos) of
+                        None -> begin
+                            if pos > 0 -> begin
+                                bl0 = len(buf),
+                                buf = if pos >= bl0 -> <<>>; _ -> binary_slice(buf, pos, bl0) end,
+                                pos = 0
+                            end end,
+                            cur_bl = len(buf),
+                            t_ms: u64 = if stream_started -> chunk_idle_timeout_ms; _ -> first_byte_timeout_ms end,
+                            r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536, t_ms),
+                            case r_res of
+                                Ok(c) -> begin
+                                    if len(c) == 0 -> return {h.status, clone(h.headers), false, stream_started, "unexpected EOF in stream"} end,
+                                    if cur_bl == 0 -> begin
+                                        buf = c
+                                    end; _ -> begin
+                                        case binary:concat(buf, c) of
+                                            Ok(nb) -> buf = nb;
+                                            Err(e) -> return {h.status, clone(h.headers), false, stream_started, e}
+                                        end
+                                    end end
+                                end;
+                                Err(e) -> return {h.status, clone(h.headers), false, stream_started, e}
+                            end
+                        end;
+                        Some(crlf) -> begin
+                            csz = case parse_hex_chunk_size_range(clone(buf), pos, crlf) of
+                                Some(n) -> n;
+                                None -> return {h.status, clone(h.headers), false, stream_started, "invalid chunk size"}
+                            end,
+                            if csz == 0 -> begin
+                                if pos > 0 -> begin
+                                    blz = len(buf),
+                                    buf = binary_slice(buf, pos, blz),
+                                    crlf = crlf - pos,
+                                    pos = 0
+                                end end,
+                                while len(buf) < crlf + 4 {
+                                    r_end: Result<Binary, String> = tcp:recv_timeout(sock, 1024, chunk_idle_timeout_ms),
+                                    case r_end of
+                                        Ok(c) -> begin
+                                            if len(c) == 0 -> break end,
+                                            case binary:concat(buf, c) of
+                                                Ok(nb) -> buf = nb;
+                                                Err(_) -> break
+                                            end
+                                        end;
+                                        Err(_) -> break
+                                    end
+                                },
+                                done = true
+                            end; _ -> begin
+                                data_start = crlf + 2,
+                                need = data_start + csz + 2,
+                                bl_now = len(buf),
+                                piece = <<>>,
+                                if bl_now >= need -> begin
+                                    piece = binary_slice(buf, data_start, data_start + csz),
+                                    if need >= bl_now -> begin
+                                        buf = <<>>,
+                                        pos = 0
+                                    end; _ -> begin
+                                        pos = need
+                                    end end
+                                end; _ -> begin
+                                    rem_b = bl_now - data_start,
+                                    head_b = if rem_b > 0 -> binary_slice(buf, data_start, bl_now); _ -> <<>> end,
+                                    buf = <<>>,
+                                    pos = 0,
+                                    t_ms: u64 = if stream_started -> chunk_idle_timeout_ms; _ -> first_byte_timeout_ms end,
+                                    r_c: Result<Binary, String> = tcp:recv_exact_timeout(sock, (csz + 2) - rem_b, t_ms),
+                                    case r_c of
+                                        Ok(c_tail) -> begin
+                                            tail_d = binary_slice(c_tail, 0, csz - rem_b),
+                                            if rem_b == 0 -> begin
+                                                piece = tail_d
+                                            end; _ -> begin
+                                                case binary:concat(head_b, tail_d) of
+                                                    Ok(nb) -> piece = nb;
+                                                    Err(e) -> return {h.status, clone(h.headers), false, stream_started, e}
+                                                end
+                                            end end
+                                        end;
+                                        Err(e) -> return {h.status, clone(h.headers), false, stream_started, e}
+                                    end
+                                end end,
+                                stream_started = true,
+                                if not on_chunk(piece) ->
+                                    return {h.status, clone(h.headers), false, true, ""}
+                                end
+                            end end
+                        end
+                    end
+                },
+                return {h.status, clone(h.headers), h.keep_alive, stream_started, ""}
+            end end,
+            if h.has_cl -> begin
+                rem = h.content_length,
+                if len(buf) > 0 andalso rem > 0 -> begin
+                    take: u64 = if len(buf) > rem -> rem; _ -> len(buf) end,
+                    piece = binary_slice(buf, 0, take),
+                    rem -= take,
+                    stream_started = true,
+                    if not on_chunk(piece) ->
+                        return {h.status, clone(h.headers), false, true, ""}
+                    end
+                end end,
+                while rem > 0 {
+                    t_ms: u64 = if stream_started -> chunk_idle_timeout_ms; _ -> first_byte_timeout_ms end,
+                    r_c: Result<Binary, String> = tcp:recv_timeout(sock, 65536, t_ms),
+                    case r_c of
+                        Ok(c) -> begin
+                            clen = len(c),
+                            if clen == 0 -> return {h.status, clone(h.headers), false, stream_started, "EOF in stream"} end,
+                            take: u64 = if clen > rem -> rem; _ -> clen end,
+                            piece = binary_slice(c, 0, take),
+                            rem -= take,
+                            stream_started = true,
+                            if not on_chunk(piece) ->
+                                return {h.status, clone(h.headers), false, true, ""}
+                            end
+                        end;
+                        Err(e) -> return {h.status, clone(h.headers), false, stream_started, e}
+                    end
+                },
+                return {h.status, clone(h.headers), h.keep_alive, stream_started, ""}
+            end end,
+            if len(buf) > 0 -> begin
+                stream_started = true,
+                if not on_chunk(buf) ->
+                    return {h.status, clone(h.headers), false, true, ""}
+                end
+            end end,
+            while true {
+                t_ms: u64 = if stream_started -> chunk_idle_timeout_ms; _ -> first_byte_timeout_ms end,
+                r_c: Result<Binary, String> = tcp:recv_timeout(sock, 65536, t_ms),
+                case r_c of
+                    Ok(c) -> begin
+                        if len(c) == 0 -> break end,
+                        stream_started = true,
+                        if not on_chunk(c) ->
+                            return {h.status, clone(h.headers), false, true, ""}
+                        end
+                    end;
+                    Err(e) -> return {h.status, clone(h.headers), false, stream_started, e}
+                end
+            },
+            return {h.status, clone(h.headers), false, stream_started, ""}
+        end;
+        Err(e) -> return {0, vec:new(), false, false, e}
+    end,
+    {0, vec:new(), false, false, "unreachable"}.
+
+/// 编码 9 字节 HTTP/2 帧。
+h2_encode_frame(ftype: u64, flags: u64, sid: u64, payload: Binary): Result<Binary, String> ->
+    plen = len(payload),
+    b0 = (plen bsr 16) band 255,
+    b1 = (plen bsr 8) band 255,
+    b2 = plen band 255,
+    s = sid band 2147483647,
+    s0 = (s bsr 24) band 127,
+    s1 = (s bsr 16) band 255,
+    s2 = (s bsr 8) band 255,
+    s3 = s band 255,
+    hdr = <<b0:8, b1:8, b2:8, ftype:8, flags:8, s0:8, s1:8, s2:8, s3:8>>,
+    if plen == 0 -> return Ok(hdr) end,
+    binary:concat(hdr, payload).
+
+/// 在已拨号套接字上发送 HTTP/2 客户端前言 + 64 MiB 初始 SETTINGS + 连接级 WINDOW_UPDATE。
+h2_init(sock: u64, is_tls: bool, authority: Binary, write_timeout_ms: u64): Result<H2Client, String> ->
+    preface = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>,
+    init_win: u64 = 67108864,
+    max_frm: u64 = 1048576,
+    settings_payload = <<
+        2:16, 0:32,
+        4:16, init_win:32,
+        5:16, max_frm:32
+    >>,
+    sf = h2_encode_frame(4, 0, 0, settings_payload)?,
+    conn_inc: u64 = 67043329,
+    wf = h2_encode_frame(8, 0, 0, <<conn_inc:32>>)?,
+    init_segs: Vec<Binary> = [preface, sf, wf],
+    _ = tcp:write_vectored_timeout(sock, init_segs, write_timeout_ms)?,
+    Ok(H2Client {
+        sock,
+        scheme: if is_tls -> <<"https">>; _ -> <<"http">> end,
+        authority,
+        buf: <<>>,
+        enc_ctx: wcHpack:new_ctx(4096),
+        dec_ctx: wcHpack:new_ctx(4096),
+        next_sid: 1,
+        peer_max_frame_size: 16384,
+        conn_recv_consumed: 0,
+        healthy: true
+    }).
+
+set_pending_at(xs: Vec<H2PendingStream>, idx: u64, val: H2PendingStream): Vec<H2PendingStream> ->
+    v = xs,
+    last = len(v),
+    vec:push(v, val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+fast_pending_idx(base_sid: u64, nreq: u64, sid: u64): Option<u64> ->
+    if sid < base_sid -> return None end,
+    diff = sid - base_sid,
+    if (diff band 1) != 0 -> return None end,
+    idx = diff bsr 1,
+    if idx >= nreq -> return None end,
+    Some(idx).
+
+find_pending_idx(pending: Vec<H2PendingStream>, sid: u64): Option<u64> ->
+    n = len(pending),
+    i: u64 = 0,
+    while i < n {
+        st = clone(pending[i]),
+        if st.stream_id == sid -> return Some(i) end,
+        i += 1
+    },
+    None.
+
+strip_h2_pad_prio(payload: Binary, flags: u64, is_headers: bool): Result<Binary, String> ->
+    plen = len(payload),
+    pos: u64 = 0,
+    pad: u64 = 0,
+    if (flags band 8) != 0 -> begin
+        if plen < 1 -> return Err("H2 padded frame empty") end,
+        pad = payload[0],
+        pos += 1
+    end end,
+    if is_headers andalso (flags band 32) != 0 -> begin
+        if pos + 5 > plen -> return Err("H2 priority truncated") end,
+        pos += 5
+    end end,
+    if pos + pad > plen -> return Err("H2 padding exceeds payload") end,
+    Ok(binary_slice(payload, pos, plen - pad)).
+
+decode_h2_resp_headers(decoded: Vec<{Binary, Binary}>): Result<{u64, Vec<{Binary, Binary}>, bool}, String> ->
+    status: u64 = 0,
+    has_status = false,
+    is_gzip = false,
+    reg: Vec<{Binary, Binary}> = vec:new(),
+    n = len(decoded),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(decoded[i]),
+        if bin_eq(clone(k), <<":status">>) -> begin
+            case wcUrl:parse_u64_dec(v) of
+                Some(sc) -> begin
+                    status = sc,
+                    has_status = true
+                end;
+                None -> return Err("invalid H2 :status")
+            end
+        end; len(k) > 0 andalso k[0] != 58 -> begin
+            kl = ascii_lower(k),
+            if bin_eq(clone(kl), <<"content-encoding">>) andalso ci_contains(clone(v), <<"gzip">>) ->
+                is_gzip = true
+            end,
+            vec:push(reg, {kl, v})
+        end end,
+        i += 1
+    },
+    if not has_status -> return Err("H2 response missing :status") end,
+    Ok({status, reg, is_gzip}).
+
+/// 为单条 HTTP/2 请求编码 `HEADERS` + `DATA` 帧并追加到 `out_frames`。
+encode_h2_req_frames(
+    out_in: Vec<Binary>,
+    enc_in: wcHpack::HpackCtx,
+    sid: u64,
+    scheme: Binary,
+    authority: Binary,
+    method: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    max_chunk: u64
+): Result<{Vec<Binary>, wcHpack::HpackCtx}, String> ->
+    out_frames = out_in,
+    hlist: Vec<{Binary, Binary}> = [
+        {<<":method">>, method},
+        {<<":path">>, raw_path},
+        {<<":scheme">>, scheme},
+        {<<":authority">>, authority}
+    ],
+    has_ae = false,
+    hn = len(headers),
+    hi: u64 = 0,
+    while hi < hn {
+        {hk, hv} = clone(headers[hi]),
+        kl = ascii_lower(hk),
+        if not bin_eq(clone(kl), <<"host">>) andalso not bin_eq(clone(kl), <<"connection">>) andalso not bin_eq(clone(kl), <<"transfer-encoding">>) -> begin
+            if bin_eq(clone(kl), <<"accept-encoding">>) -> has_ae = true end,
+            vec:push(hlist, {kl, hv})
+        end end,
+        hi += 1
+    },
+    if auto_decompress andalso not has_ae ->
+        vec:push(hlist, {<<"accept-encoding">>, <<"gzip">>})
+    end,
+    blen = len(body),
+    if blen > 0 ->
+        vec:push(hlist, {<<"content-length">>, u64_to_bin(blen)})
+    end,
+    {hblock, nenc} = wcHpack:encode_headers(enc_in, hlist, false)?,
+    hflags: u64 = if blen == 0 -> 5; _ -> 4 end,
+    vec:push(out_frames, h2_encode_frame(1, hflags, sid, hblock)?),
+    if blen > 0 -> begin
+        off: u64 = 0,
+        while off < blen {
+            rem = blen - off,
+            take: u64 = if rem > max_chunk -> max_chunk; _ -> rem end,
+            dflags: u64 = if off + take >= blen -> 1; _ -> 0 end,
+            if take <= 16384 -> begin
+                vec:push(out_frames, h2_encode_frame(0, dflags, sid, binary_slice(body, off, off + take))?)
+            end; _ -> begin
+                b0 = (take bsr 16) band 255,
+                b1 = (take bsr 8) band 255,
+                b2 = take band 255,
+                s = sid band 2147483647,
+                s0 = (s bsr 24) band 127,
+                s1 = (s bsr 16) band 255,
+                s2 = (s bsr 8) band 255,
+                s3 = s band 255,
+                vec:push(out_frames, <<b0:8, b1:8, b2:8, 0:8, dflags:8, s0:8, s1:8, s2:8, s3:8>>),
+                vec:push(out_frames, binary_slice(body, off, off + take))
+            end end,
+            off += take
+        }
+    end end,
+    Ok({out_frames, nenc}).
+
+/// 在单条 HTTP/2 连接上批量并发发送 `N` 条请求流并多路复用回收全部响应（含大帧单次 `recv_exact` 消除 O(K^2) 重拷）。
+h2_exchange_batch(
+    client_in: H2Client,
+    reqs: Vec<H2BatchReq>,
+    auto_decompress: bool,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64
+): Result<{Vec<RawResp>, H2Client}, String> ->
+    client = client_in,
+    nreq = len(reqs),
+    if nreq == 0 ->
+        return Ok({vec:new(), client})
+    end,
+    if not client.healthy ->
+        return Err("H2 connection unhealthy")
+    end,
+
+    base_sid = client.next_sid,
+    out_frames: Vec<Binary> = vec:new(),
+    pending: Vec<H2PendingStream> = vec:with_capacity(nreq),
+    max_chunk: u64 = if client.peer_max_frame_size < 16384 -> 16384; _ -> client.peer_max_frame_size end,
+    ri: u64 = 0,
+    while ri < nreq {
+        r = clone(reqs[ri]),
+        sid = client.next_sid,
+        client.next_sid = sid + 2,
+        r_method = clone(r.method),
+        {nof, nenc} = encode_h2_req_frames(
+            out_frames,
+            client.enc_ctx,
+            sid,
+            clone(client.scheme),
+            clone(client.authority),
+            clone(r_method),
+            r.raw_path,
+            r.headers,
+            r.body,
+            auto_decompress,
+            max_chunk
+        )?,
+        out_frames = nof,
+        client.enc_ctx = nenc,
+        vec:push(pending, H2PendingStream {
+            stream_id: sid,
+            method: r_method,
+            status: 0,
+            header_frags: vec:new(),
+            headers_done: false,
+            headers: vec:new(),
+            is_gzip: false,
+            data_chunks: vec:new(),
+            done: false
+        }),
+        ri += 1
+    },
+
+    _ = tcp:write_vectored_timeout(client.sock, out_frames, write_timeout_ms)?,
+
+    completed: u64 = 0,
+    while completed < nreq {
+        ctl_out: Vec<Binary> = vec:new(),
+        need_recv = false,
+        exact_missing: u64 = 0,
+        while completed < nreq andalso not need_recv {
+            blen = len(client.buf),
+            if blen < 9 -> begin
+                need_recv = true
+            end; _ -> begin
+                flen = client.buf[0] * 65536 + client.buf[1] * 256 + client.buf[2],
+                if blen < 9 + flen -> begin
+                    exact_missing = (9 + flen) - blen,
+                    need_recv = true
+                end; _ -> begin
+                    ftype = client.buf[3],
+                    flags = client.buf[4],
+                    sid = ((client.buf[5] band 127) * 16777216) + client.buf[6] * 65536 + client.buf[7] * 256 + client.buf[8],
+                    fpayload = binary_slice(client.buf, 9, 9 + flen),
+                    client.buf = if 9 + flen >= blen -> <<>>; _ -> binary_slice(client.buf, 9 + flen, blen) end,
+
+                    if ftype == 4 -> begin
+                        if (flags band 1) == 0 -> begin
+                            soff: u64 = 0,
+                            while soff + 6 <= flen {
+                                id = fpayload[soff] * 256 + fpayload[soff + 1],
+                                sval = fpayload[soff + 2] * 16777216 + fpayload[soff + 3] * 65536 + fpayload[soff + 4] * 256 + fpayload[soff + 5],
+                                if id == 5 andalso sval >= 16384 andalso sval <= 16777215 ->
+                                    client.peer_max_frame_size = sval
+                                end,
+                                soff += 6
+                            },
+                            vec:push(ctl_out, h2_encode_frame(4, 1, 0, <<>>)?)
+                        end end
+                    end; ftype == 6 -> begin
+                        if (flags band 1) == 0 andalso flen == 8 ->
+                            vec:push(ctl_out, h2_encode_frame(6, 1, 0, fpayload)?)
+                        end
+                    end; ftype == 7 -> begin
+                        client.healthy = false,
+                        return Err("H2 server sent GOAWAY")
+                    end; ftype == 3 -> begin
+                        client.healthy = false,
+                        return Err("H2 stream reset by server (RST_STREAM)")
+                    end; ftype == 1 -> begin
+                        hfrag = strip_h2_pad_prio(fpayload, flags, true)?,
+                        end_hdrs = (flags band 4) != 0,
+                        end_strm = (flags band 1) != 0,
+                        case fast_pending_idx(base_sid, nreq, sid) of
+                            None -> begin end;
+                            Some(pidx) -> begin
+                                pst = clone(pending[pidx]),
+                                if not end_hdrs -> begin
+                                    frags = clone(pst.header_frags),
+                                    vec:push(frags, hfrag),
+                                    pending = set_pending_at(pending, pidx, H2PendingStream {
+                                        stream_id: pst.stream_id,
+                                        method: clone(pst.method),
+                                        status: pst.status,
+                                        header_frags: frags,
+                                        headers_done: false,
+                                        headers: clone(pst.headers),
+                                        is_gzip: pst.is_gzip,
+                                        data_chunks: clone(pst.data_chunks),
+                                        done: end_strm
+                                    })
+                                end; _ -> begin
+                                    {dec_list, ndec} = wcHpack:decode_headers(client.dec_ctx, hfrag, 128)?,
+                                    client.dec_ctx = ndec,
+                                    {sc, reg_h, gz} = decode_h2_resp_headers(dec_list)?,
+                                    if sc >= 200 -> begin
+                                        now_done = end_strm,
+                                        if now_done andalso not pst.done -> completed += 1 end,
+                                        pending = set_pending_at(pending, pidx, H2PendingStream {
+                                            stream_id: pst.stream_id,
+                                            method: clone(pst.method),
+                                            status: sc,
+                                            header_frags: vec:new(),
+                                            headers_done: true,
+                                            headers: reg_h,
+                                            is_gzip: gz,
+                                            data_chunks: clone(pst.data_chunks),
+                                            done: now_done
+                                        })
+                                    end end
+                                end end
+                            end
+                        end
+                    end; ftype == 9 -> begin
+                        end_hdrs = (flags band 4) != 0,
+                        case fast_pending_idx(base_sid, nreq, sid) of
+                            None -> begin end;
+                            Some(pidx) -> begin
+                                pst = clone(pending[pidx]),
+                                frags = clone(pst.header_frags),
+                                vec:push(frags, fpayload),
+                                if not end_hdrs -> begin
+                                    pending = set_pending_at(pending, pidx, H2PendingStream {
+                                        stream_id: pst.stream_id,
+                                        method: clone(pst.method),
+                                        status: pst.status,
+                                        header_frags: frags,
+                                        headers_done: false,
+                                        headers: clone(pst.headers),
+                                        is_gzip: pst.is_gzip,
+                                        data_chunks: clone(pst.data_chunks),
+                                        done: pst.done
+                                    })
+                                end; _ -> begin
+                                    full_hb = binary:concat_parts(frags)?,
+                                    {dec_list, ndec} = wcHpack:decode_headers(client.dec_ctx, full_hb, 128)?,
+                                    client.dec_ctx = ndec,
+                                    {sc, reg_h, gz} = decode_h2_resp_headers(dec_list)?,
+                                    if pst.done -> completed += 1 end,
+                                    pending = set_pending_at(pending, pidx, H2PendingStream {
+                                        stream_id: pst.stream_id,
+                                        method: clone(pst.method),
+                                        status: sc,
+                                        header_frags: vec:new(),
+                                        headers_done: true,
+                                        headers: reg_h,
+                                        is_gzip: gz,
+                                        data_chunks: clone(pst.data_chunks),
+                                        done: pst.done
+                                    })
+                                end end
+                            end
+                        end
+                    end; ftype == 0 -> begin
+                        if flen > 0 -> begin
+                            client.conn_recv_consumed = client.conn_recv_consumed + flen,
+                            if client.conn_recv_consumed >= 1048576 -> begin
+                                inc = client.conn_recv_consumed band 2147483647,
+                                vec:push(ctl_out, h2_encode_frame(8, 0, 0, <<inc:32>>)?),
+                                client.conn_recv_consumed = 0
+                            end end
+                        end end,
+                        dchunk = strip_h2_pad_prio(fpayload, flags, false)?,
+                        dclen = len(dchunk),
+                        end_strm = (flags band 1) != 0,
+                        case fast_pending_idx(base_sid, nreq, sid) of
+                            None -> begin end;
+                            Some(pidx) -> begin
+                                pst = clone(pending[pidx]),
+                                if dclen >= 65536 andalso not end_strm -> begin
+                                    sinc = dclen band 2147483647,
+                                    vec:push(ctl_out, h2_encode_frame(8, 0, sid, <<sinc:32>>)?)
+                                end end,
+                                dchunks = clone(pst.data_chunks),
+                                if dclen > 0 -> vec:push(dchunks, dchunk) end,
+                                if end_strm andalso not pst.done -> completed += 1 end,
+                                pending = set_pending_at(pending, pidx, H2PendingStream {
+                                    stream_id: pst.stream_id,
+                                    method: clone(pst.method),
+                                    status: pst.status,
+                                    header_frags: clone(pst.header_frags),
+                                    headers_done: pst.headers_done,
+                                    headers: clone(pst.headers),
+                                    is_gzip: pst.is_gzip,
+                                    data_chunks: dchunks,
+                                    done: pst.done orelse end_strm
+                                })
+                            end
+                        end
+                    end end
+                end end
+            end end
+        },
+        if len(ctl_out) > 0 ->
+            _ = tcp:write_vectored_timeout(client.sock, ctl_out, write_timeout_ms)?
+        end,
+        if completed < nreq andalso need_recv -> begin
+            if exact_missing > 16384 -> begin
+                tail = tcp:recv_exact_timeout(client.sock, exact_missing, read_timeout_ms)?,
+                client.buf = binary:concat(client.buf, tail)?
+            end; _ -> begin
+                prev_blen = len(client.buf),
+                chunk = tcp:recv_timeout(client.sock, 131072, read_timeout_ms)?,
+                if len(chunk) == 0 -> begin
+                    client.healthy = false,
+                    return Err("H2 peer closed connection before completing streams")
+                end end,
+                client.buf = if prev_blen == 0 -> chunk; _ -> binary:concat(client.buf, chunk)? end
+            end end
+        end end
+    },
+
+    results: Vec<RawResp> = vec:new(),
+    oi: u64 = 0,
+    while oi < nreq {
+        pst = clone(pending[oi]),
+        raw_b = binary:concat_parts(clone(pst.data_chunks))?,
+        final_b = if auto_decompress andalso pst.is_gzip andalso len(raw_b) > 0 ->
+                      zlib:gunzip(raw_b)?;
+                     _ -> raw_b
+                  end,
+        vec:push(results, RawResp {
+            status: pst.status,
+            version: 20,
+            headers: clone(pst.headers),
+            body: final_b,
+            keep_alive: true
+        }),
+        oi += 1
+    },
+    Ok({results, client}).
+
+/// 单条 HTTP/2 请求便捷封装。
+h2_exchange_single(
+    client_in: H2Client,
+    method: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64
+): Result<{RawResp, H2Client}, String> ->
+    batch: Vec<H2BatchReq> = [H2BatchReq { method, raw_path, headers, body }],
+    {resps, nclient} = h2_exchange_batch(client_in, batch, auto_decompress, read_timeout_ms, write_timeout_ms)?,
+    Ok({clone(resps[0]), nclient}).
+
+// ============================================================================
+// 跨 Actor 共享 HTTP/2 全双工多路复用连接池（双通道多核并行 + 16 分片防惊群冷启动）
+// ============================================================================
+
+pack_u64_be_mux(v: u64): Binary ->
+    b0 = (v bsr 56) band 255,
+    b1 = (v bsr 48) band 255,
+    b2 = (v bsr 40) band 255,
+    b3 = (v bsr 32) band 255,
+    b4 = (v bsr 24) band 255,
+    b5 = (v bsr 16) band 255,
+    b6 = (v bsr 8) band 255,
+    b7 = v band 255,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+unpack_u64_be_mux(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1] bsl 48)
+        bor (b[off + 2] bsl 40)
+        bor (b[off + 3] bsl 32)
+        bor (b[off + 4] bsl 24)
+        bor (b[off + 5] bsl 16)
+        bor (b[off + 6] bsl 8)
+        bor b[off + 7].
+
+compute_h2_mux_key(origin_hash: u64, verify_none: bool, h2c_prior: bool, lane: u64): u64 ->
+    mask48: u64 = 281474976710655,
+    mode_salt: u64 = (if verify_none -> 1315423911; _ -> 0 end)
+        bxor (if h2c_prior -> 2654435761; _ -> 0 end)
+        bxor (if lane != 0 -> 11400714819323198485; _ -> 0 end),
+    k = (origin_hash bxor mode_salt) band mask48,
+    if k == 0 -> 1; _ -> k end.
+
+ensure_h2_mux_table(): u64 ->
+    tname = "ewcli_h2_mux_v1",
+    case ets:whereis(clone(tname)) of
+        Ok(Some(tid)) -> return tid;
+        _ -> begin end
+    end,
+    case ets:new_set("u64,u64,u64,u64", 0) of
+        Ok(tid) -> begin
+            _ = ets:set_access(tid, "public"),
+            case ets:register_name(tid, clone(tname)) of
+                Ok(true) -> return tid;
+                _ -> begin
+                    _ = ets:close(tid),
+                    case ets:whereis(tname) of
+                        Ok(Some(etid)) -> return etid;
+                        _ -> return 0
+                    end
+                end
+            end
+        end;
+        Err(_) -> 0
+    end.
+
+find_mux_stream_idx(streams: Vec<H2MuxStream>, sid: u64): Option<u64> ->
+    n = len(streams),
+    i = n,
+    while i > 0 {
+        i -= 1,
+        st = clone(streams[i]),
+        if st.stream_id == sid -> return Some(i) end
+    },
+    None.
+
+set_mux_stream_at(xs: Vec<H2MuxStream>, idx: u64, val: H2MuxStream): Vec<H2MuxStream> ->
+    v = xs,
+    last = len(v),
+    vec:push(v, val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+remove_mux_stream_at(xs: Vec<H2MuxStream>, idx: u64): Vec<H2MuxStream> ->
+    v = xs,
+    last = len(v) - 1,
+    if idx != last ->
+        vec:swap(v, idx, last)
+    end,
+    _ = vec:pop(v),
+    v.
+
+finish_mux_stream_reply(st: H2MuxStream): void ->
+    case binary:concat_parts(st.data_chunks) of
+        Err(e) -> process:send(st.caller, H2SharedReply {
+            req_id: st.req_id,
+            ok: false,
+            retryable: false,
+            resp: empty_raw_resp(),
+            err: e
+        });
+        Ok(raw_b) -> begin
+            if st.auto_decompress andalso st.is_gzip andalso len(raw_b) > 0 -> begin
+                case zlib:gunzip(raw_b) of
+                    Ok(dec_b) -> process:send(st.caller, H2SharedReply {
+                        req_id: st.req_id,
+                        ok: true,
+                        retryable: false,
+                        resp: RawResp {
+                            status: st.status,
+                            version: 20,
+                            headers: st.headers,
+                            body: dec_b,
+                            keep_alive: true
+                        },
+                        err: ""
+                    });
+                    Err(ge) -> process:send(st.caller, H2SharedReply {
+                        req_id: st.req_id,
+                        ok: false,
+                        retryable: false,
+                        resp: empty_raw_resp(),
+                        err: ge
+                    })
+                end
+            end; _ -> begin
+                process:send(st.caller, H2SharedReply {
+                    req_id: st.req_id,
+                    ok: true,
+                    retryable: false,
+                    resp: RawResp {
+                        status: st.status,
+                        version: 20,
+                        headers: st.headers,
+                        body: raw_b,
+                        keep_alive: true
+                    },
+                    err: ""
+                })
+            end end
+        end
+    end.
+
+fail_all_mux_streams(active: Vec<H2MuxStream>, msg: String, retryable: bool): void ->
+    n = len(active),
+    i: u64 = 0,
+    while i < n {
+        st = clone(active[i]),
+        process:send(st.caller, H2SharedReply {
+            req_id: st.req_id,
+            ok: false,
+            retryable,
+            resp: empty_raw_resp(),
+            err: clone(msg)
+        }),
+        i += 1
+    },
+    draining = true,
+    while draining {
+        late: Option<H2SharedSubmit> = receive
+            H2SharedSubmit {
+                caller: c,
+                req_id: rid,
+                method: m,
+                raw_path: rp,
+                headers: h,
+                body: b,
+                auto_decompress: ad
+            } -> Some(H2SharedSubmit {
+                caller: c,
+                req_id: rid,
+                method: m,
+                raw_path: rp,
+                headers: h,
+                body: b,
+                auto_decompress: ad
+            })
+        after 0 ->
+            None
+        end,
+        case late of
+            None -> draining = false;
+            Some(sub) -> process:send(sub.caller, H2SharedReply {
+                req_id: sub.req_id,
+                ok: false,
+                retryable: true,
+                resp: empty_raw_resp(),
+                err: clone(msg)
+            })
+        end
+    }.
+
+unregister_h2_mux_if_self(tid: u64, mux_key: u64, me_u64: u64): void ->
+    if tid == 0 -> return end,
+    cur_pid = case ets:lookup_element_u64(tid, mux_key, 2) of
+        Ok(Some(p)) -> p;
+        _ -> 0
+    end,
+    if cur_pid == me_u64 ->
+        _ = ets:delete_u64(tid, mux_key)
+    end.
+
+/// 后台常驻全双工 HTTP/2 多路复用连接主循环：
+/// 合并多 Actor 并发请求单次 `writev` 下刷，`tcp:active_n` 异步收包乱序唤醒对应调用方 Actor。
+h2_shared_mux_loop(tid: u64, mux_key: u64, client_in: H2Client, write_timeout_ms: u64): void ->
+    sock = client_in.sock,
+    scheme = client_in.scheme,
+    authority = client_in.authority,
+    buf = client_in.buf,
+    enc_ctx = client_in.enc_ctx,
+    dec_ctx = client_in.dec_ctx,
+    next_sid = client_in.next_sid,
+    peer_max_frame_size = client_in.peer_max_frame_size,
+    conn_recv_consumed = client_in.conn_recv_consumed,
+    me_u64 = process:pid_to_u64(process:self()),
+    case tcp:active_n(sock, 256, tcp::ActivePacket::Raw, 65536) of
+        Ok(true) -> begin end;
+        _ -> begin
+            unregister_h2_mux_if_self(tid, mux_key, me_u64),
+            _ = tcp:close(sock),
+            return
+        end
+    end,
+
+    active: Vec<H2MuxStream> = vec:new(),
+    rx_chunks: Vec<Binary> = vec:new(),
+    rx_extra_bytes: u64 = 0,
+    draining_goaway = false,
+    close_err = "H2 shared connection closed",
+    running = true,
+
+    while running {
+        out_frames: Vec<Binary> = vec:new(),
+
+        // 1. 批量吸纳邮箱中所有已排队的并发 Actor 请求，单次 HPACK + writev 合并发送！
+        if not draining_goaway andalso next_sid < 2147483500 -> begin
+            batch_cnt: u64 = 0,
+            draining_subs = true,
+            while draining_subs andalso batch_cnt < 64 {
+                sub_opt: Option<H2SharedSubmit> = receive
+                    H2SharedSubmit {
+                        caller: c,
+                        req_id: rid,
+                        method: m,
+                        raw_path: rp,
+                        headers: h,
+                        body: b,
+                        auto_decompress: ad
+                    } -> Some(H2SharedSubmit {
+                        caller: c,
+                        req_id: rid,
+                        method: m,
+                        raw_path: rp,
+                        headers: h,
+                        body: b,
+                        auto_decompress: ad
+                    })
+                after 0 ->
+                    None
+                end,
+                case sub_opt of
+                    None -> draining_subs = false;
+                    Some(sub) -> begin
+                        sid = next_sid,
+                        next_sid = sid + 2,
+                        max_chunk: u64 = if peer_max_frame_size < 16384 -> 16384; _ -> peer_max_frame_size end,
+                        cur_out0 = out_frames,
+                        out_frames = vec:new(),
+                        case encode_h2_req_frames(
+                            cur_out0,
+                            clone(enc_ctx),
+                            sid,
+                            clone(scheme),
+                            clone(authority),
+                            sub.method,
+                            sub.raw_path,
+                            sub.headers,
+                            sub.body,
+                            sub.auto_decompress,
+                            max_chunk
+                        ) of
+                            Ok({nof, nenc}) -> begin
+                                out_frames = nof,
+                                enc_ctx = nenc,
+                                vec:push(active, H2MuxStream {
+                                    stream_id: sid,
+                                    caller: sub.caller,
+                                    req_id: sub.req_id,
+                                    auto_decompress: sub.auto_decompress,
+                                    status: 0,
+                                    header_frags: vec:new(),
+                                    headers_done: false,
+                                    headers: vec:new(),
+                                    is_gzip: false,
+                                    data_chunks: vec:new(),
+                                    end_stream_seen: false
+                                }),
+                                batch_cnt += 1
+                            end;
+                            Err(ee) -> begin
+                                process:send(sub.caller, H2SharedReply {
+                                    req_id: sub.req_id,
+                                    ok: false,
+                                    retryable: false,
+                                    resp: empty_raw_resp(),
+                                    err: clone(ee)
+                                }),
+                                close_err = ee,
+                                running = false,
+                                draining_subs = false
+                            end
+                        end
+                    end
+                end
+            },
+            if next_sid >= 2147483500 -> begin
+                draining_goaway = true,
+                unregister_h2_mux_if_self(tid, mux_key, me_u64)
+            end end
+        end end,
+
+        // 2. 零二次拷贝延迟拼接大 HTTP/2 接收帧并解析所有已收齐帧
+        if running andalso rx_extra_bytes > 0 -> begin
+            if len(buf) < 9 -> begin
+                mp: Vec<Binary> = vec:with_capacity(len(rx_chunks) + 1),
+                if len(buf) > 0 -> vec:push(mp, buf) end,
+                mi: u64 = 0,
+                while mi < len(rx_chunks) {
+                    vec:push(mp, clone(rx_chunks[mi])),
+                    mi += 1
+                },
+                rx_chunks = vec:new(),
+                rx_extra_bytes = 0,
+                buf = case binary:concat_parts(mp) of Ok(nb) -> nb; Err(_) -> <<>> end
+            end; _ -> begin
+                need_fl = buf[0] * 65536 + buf[1] * 256 + buf[2],
+                if len(buf) + rx_extra_bytes >= 9 + need_fl -> begin
+                    mp2: Vec<Binary> = vec:with_capacity(len(rx_chunks) + 1),
+                    vec:push(mp2, buf),
+                    mi2: u64 = 0,
+                    while mi2 < len(rx_chunks) {
+                        vec:push(mp2, clone(rx_chunks[mi2])),
+                        mi2 += 1
+                    },
+                    rx_chunks = vec:new(),
+                    rx_extra_bytes = 0,
+                    buf = case binary:concat_parts(mp2) of Ok(nb) -> nb; Err(_) -> <<>> end
+                end end
+            end end
+        end end,
+
+        parsing = running andalso rx_extra_bytes == 0,
+        while running andalso parsing {
+            blen = len(buf),
+            if blen < 9 -> begin
+                parsing = false
+            end; _ -> begin
+                flen = buf[0] * 65536 + buf[1] * 256 + buf[2],
+                if blen < 9 + flen -> begin
+                    parsing = false
+                end; _ -> begin
+                    ftype = buf[3],
+                    flags = buf[4],
+                    sid = ((buf[5] band 127) * 16777216) + buf[6] * 65536 + buf[7] * 256 + buf[8],
+                    fpayload = binary_slice(buf, 9, 9 + flen),
+                    buf = if 9 + flen >= blen -> <<>>; _ -> binary_slice(buf, 9 + flen, blen) end,
+
+                    if ftype == 4 -> begin
+                        if (flags band 1) == 0 -> begin
+                            soff: u64 = 0,
+                            while soff + 6 <= flen {
+                                id = fpayload[soff] * 256 + fpayload[soff + 1],
+                                sval = fpayload[soff + 2] * 16777216 + fpayload[soff + 3] * 65536 + fpayload[soff + 4] * 256 + fpayload[soff + 5],
+                                if id == 5 andalso sval >= 16384 andalso sval <= 16777215 ->
+                                    peer_max_frame_size = sval
+                                end,
+                                soff += 6
+                            },
+                            case h2_encode_frame(4, 1, 0, <<>>) of
+                                Ok(ackf) -> vec:push(out_frames, ackf);
+                                Err(_) -> running = false
+                            end
+                        end end
+                    end; ftype == 6 -> begin
+                        if (flags band 1) == 0 andalso flen == 8 -> begin
+                            case h2_encode_frame(6, 1, 0, fpayload) of
+                                Ok(pf) -> vec:push(out_frames, pf);
+                                Err(_) -> running = false
+                            end
+                        end end
+                    end; ftype == 7 -> begin
+                        draining_goaway = true,
+                        unregister_h2_mux_if_self(tid, mux_key, me_u64),
+                        if len(active) == 0 -> running = false end
+                    end; ftype == 3 -> begin
+                        case find_mux_stream_idx(clone(active), sid) of
+                            None -> begin end;
+                            Some(sidx) -> begin
+                                rst_st = clone(active[sidx]),
+                                active = remove_mux_stream_at(active, sidx),
+                                process:send(rst_st.caller, H2SharedReply {
+                                    req_id: rst_st.req_id,
+                                    ok: false,
+                                    retryable: false,
+                                    resp: empty_raw_resp(),
+                                    err: "H2 stream reset by server (RST_STREAM)"
+                                })
+                            end
+                        end
+                    end; ftype == 1 -> begin
+                        case strip_h2_pad_prio(fpayload, flags, true) of
+                            Err(pe) -> begin
+                                close_err = pe,
+                                running = false
+                            end;
+                            Ok(hfrag) -> begin
+                                end_hdrs = (flags band 4) != 0,
+                                end_strm = (flags band 1) != 0,
+                                if not end_hdrs -> begin
+                                    case find_mux_stream_idx(clone(active), sid) of
+                                        None -> begin end;
+                                        Some(sidx) -> begin
+                                            st = clone(active[sidx]),
+                                            frags = clone(st.header_frags),
+                                            vec:push(frags, hfrag),
+                                            active = set_mux_stream_at(active, sidx, H2MuxStream {
+                                                stream_id: st.stream_id,
+                                                caller: st.caller,
+                                                req_id: st.req_id,
+                                                auto_decompress: st.auto_decompress,
+                                                status: st.status,
+                                                header_frags: frags,
+                                                headers_done: false,
+                                                headers: clone(st.headers),
+                                                is_gzip: st.is_gzip,
+                                                data_chunks: clone(st.data_chunks),
+                                                end_stream_seen: st.end_stream_seen orelse end_strm
+                                            })
+                                        end
+                                    end
+                                end; _ -> begin
+                                    case wcHpack:decode_headers(clone(dec_ctx), hfrag, 128) of
+                                        Err(he) -> begin
+                                            close_err = he,
+                                            running = false
+                                        end;
+                                        Ok({dec_list, ndec}) -> begin
+                                            dec_ctx = ndec,
+                                            case decode_h2_resp_headers(dec_list) of
+                                                Err(re) -> begin
+                                                    close_err = re,
+                                                    running = false
+                                                end;
+                                                Ok({sc, reg_h, gz}) -> begin
+                                                    if sc >= 200 -> begin
+                                                        case find_mux_stream_idx(clone(active), sid) of
+                                                            None -> begin end;
+                                                            Some(sidx) -> begin
+                                                                st = clone(active[sidx]),
+                                                                done_now = st.end_stream_seen orelse end_strm,
+                                                                updated = H2MuxStream {
+                                                                    stream_id: st.stream_id,
+                                                                    caller: st.caller,
+                                                                    req_id: st.req_id,
+                                                                    auto_decompress: st.auto_decompress,
+                                                                    status: sc,
+                                                                    header_frags: vec:new(),
+                                                                    headers_done: true,
+                                                                    headers: reg_h,
+                                                                    is_gzip: gz,
+                                                                    data_chunks: clone(st.data_chunks),
+                                                                    end_stream_seen: done_now
+                                                                },
+                                                                if done_now -> begin
+                                                                    active = remove_mux_stream_at(active, sidx),
+                                                                    finish_mux_stream_reply(updated)
+                                                                end; _ -> begin
+                                                                    active = set_mux_stream_at(active, sidx, updated)
+                                                                end end
+                                                            end
+                                                        end
+                                                    end end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end end
+                            end
+                        end
+                    end; ftype == 9 -> begin
+                        end_hdrs = (flags band 4) != 0,
+                        case find_mux_stream_idx(clone(active), sid) of
+                            None -> begin
+                                close_err = "H2 CONTINUATION for unknown stream",
+                                running = false
+                            end;
+                            Some(sidx) -> begin
+                                st = clone(active[sidx]),
+                                frags = clone(st.header_frags),
+                                vec:push(frags, fpayload),
+                                if not end_hdrs -> begin
+                                    active = set_mux_stream_at(active, sidx, H2MuxStream {
+                                        stream_id: st.stream_id,
+                                        caller: st.caller,
+                                        req_id: st.req_id,
+                                        auto_decompress: st.auto_decompress,
+                                        status: st.status,
+                                        header_frags: frags,
+                                        headers_done: false,
+                                        headers: clone(st.headers),
+                                        is_gzip: st.is_gzip,
+                                        data_chunks: clone(st.data_chunks),
+                                        end_stream_seen: st.end_stream_seen
+                                    })
+                                end; _ -> begin
+                                    case binary:concat_parts(frags) of
+                                        Err(ce) -> begin
+                                            close_err = ce,
+                                            running = false
+                                        end;
+                                        Ok(full_hb) -> begin
+                                            case wcHpack:decode_headers(clone(dec_ctx), full_hb, 128) of
+                                                Err(he) -> begin
+                                                    close_err = he,
+                                                    running = false
+                                                end;
+                                                Ok({dec_list, ndec}) -> begin
+                                                    dec_ctx = ndec,
+                                                    case decode_h2_resp_headers(dec_list) of
+                                                        Err(re) -> begin
+                                                            close_err = re,
+                                                            running = false
+                                                        end;
+                                                        Ok({sc, reg_h, gz}) -> begin
+                                                            updated = H2MuxStream {
+                                                                stream_id: st.stream_id,
+                                                                caller: st.caller,
+                                                                req_id: st.req_id,
+                                                                auto_decompress: st.auto_decompress,
+                                                                status: sc,
+                                                                header_frags: vec:new(),
+                                                                headers_done: true,
+                                                                headers: reg_h,
+                                                                is_gzip: gz,
+                                                                data_chunks: clone(st.data_chunks),
+                                                                end_stream_seen: st.end_stream_seen
+                                                            },
+                                                            if st.end_stream_seen -> begin
+                                                                active = remove_mux_stream_at(active, sidx),
+                                                                finish_mux_stream_reply(updated)
+                                                            end; _ -> begin
+                                                                active = set_mux_stream_at(active, sidx, updated)
+                                                            end end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end end
+                            end
+                        end
+                    end; ftype == 0 -> begin
+                        if flen > 0 -> begin
+                            conn_recv_consumed = conn_recv_consumed + flen,
+                            if conn_recv_consumed >= 1048576 -> begin
+                                inc = conn_recv_consumed band 2147483647,
+                                case h2_encode_frame(8, 0, 0, <<inc:32>>) of
+                                    Ok(wf) -> vec:push(out_frames, wf);
+                                    Err(_) -> running = false
+                                end,
+                                conn_recv_consumed = 0
+                            end end
+                        end end,
+                        case strip_h2_pad_prio(fpayload, flags, false) of
+                            Err(pe) -> begin
+                                close_err = pe,
+                                running = false
+                            end;
+                            Ok(dchunk) -> begin
+                                dclen = len(dchunk),
+                                end_strm = (flags band 1) != 0,
+                                case find_mux_stream_idx(clone(active), sid) of
+                                    None -> begin end;
+                                    Some(sidx) -> begin
+                                        st = clone(active[sidx]),
+                                        if dclen >= 65536 andalso not end_strm -> begin
+                                            sinc = dclen band 2147483647,
+                                            case h2_encode_frame(8, 0, sid, <<sinc:32>>) of
+                                                Ok(swf) -> vec:push(out_frames, swf);
+                                                Err(_) -> running = false
+                                            end
+                                        end end,
+                                        dchunks = clone(st.data_chunks),
+                                        if dclen > 0 -> vec:push(dchunks, dchunk) end,
+                                        done_now = st.headers_done andalso (st.end_stream_seen orelse end_strm),
+                                        updated = H2MuxStream {
+                                            stream_id: st.stream_id,
+                                            caller: st.caller,
+                                            req_id: st.req_id,
+                                            auto_decompress: st.auto_decompress,
+                                            status: st.status,
+                                            header_frags: clone(st.header_frags),
+                                            headers_done: st.headers_done,
+                                            headers: clone(st.headers),
+                                            is_gzip: st.is_gzip,
+                                            data_chunks: dchunks,
+                                            end_stream_seen: st.end_stream_seen orelse end_strm
+                                        },
+                                        if done_now -> begin
+                                            active = remove_mux_stream_at(active, sidx),
+                                            finish_mux_stream_reply(updated)
+                                        end; _ -> begin
+                                            active = set_mux_stream_at(active, sidx, updated)
+                                        end end
+                                    end
+                                end
+                            end
+                        end
+                    end end
+                end end
+            end end
+        },
+
+        if running andalso len(out_frames) > 0 -> begin
+            case tcp:write_vectored_timeout(sock, out_frames, write_timeout_ms) of
+                Ok(_) -> begin end;
+                Err(we) -> begin
+                    close_err = we,
+                    running = false
+                end
+            end
+        end end,
+
+        if draining_goaway andalso len(active) == 0 ->
+            running = false
+        end,
+
+        if running -> begin
+            ev: H2ClientMuxEv = receive
+                {'tcp', s, chunk} ->
+                    if s == sock -> H2ClientMuxEv::NetChunk(chunk); _ -> H2ClientMuxEv::NetPassive end;
+                {'tcp_passive', s} ->
+                    if s == sock -> H2ClientMuxEv::NetPassive; _ -> H2ClientMuxEv::NetPassive end;
+                {'tcp_closed', s} ->
+                    if s == sock -> H2ClientMuxEv::NetClosed; _ -> H2ClientMuxEv::NetPassive end;
+                {'tcp_error', s, _err} ->
+                    if s == sock -> H2ClientMuxEv::NetClosed; _ -> H2ClientMuxEv::NetPassive end;
+                H2SharedSubmit {
+                    caller: c,
+                    req_id: rid,
+                    method: m,
+                    raw_path: rp,
+                    headers: h,
+                    body: b,
+                    auto_decompress: ad
+                } -> H2ClientMuxEv::Submit(H2SharedSubmit {
+                    caller: c,
+                    req_id: rid,
+                    method: m,
+                    raw_path: rp,
+                    headers: h,
+                    body: b,
+                    auto_decompress: ad
+                })
+            after 60000 ->
+                H2ClientMuxEv::IdleTimeout
+            end,
+
+            case ev of
+                H2ClientMuxEv::NetChunk(chunk) -> begin
+                    if len(chunk) == 0 -> begin
+                        close_err = "H2 peer closed connection",
+                        running = false
+                    end; len(buf) == 0 andalso rx_extra_bytes == 0 -> begin
+                        buf = chunk
+                    end; _ -> begin
+                        rx_extra_bytes += len(chunk),
+                        vec:push(rx_chunks, chunk)
+                    end end
+                end;
+                H2ClientMuxEv::NetPassive -> begin
+                    case tcp:active_n(sock, 256, tcp::ActivePacket::Raw, 65536) of
+                        Ok(true) -> begin end;
+                        _ -> begin
+                            close_err = "H2 failed to re-arm active_n",
+                            running = false
+                        end
+                    end
+                end;
+                H2ClientMuxEv::NetClosed -> begin
+                    close_err = "H2 peer closed connection",
+                    running = false
+                end;
+                H2ClientMuxEv::IdleTimeout -> begin
+                    if len(active) == 0 ->
+                        running = false
+                    end
+                end;
+                H2ClientMuxEv::Submit(sub) -> begin
+                    if draining_goaway orelse next_sid >= 2147483500 -> begin
+                        process:send(sub.caller, H2SharedReply {
+                            req_id: sub.req_id,
+                            ok: false,
+                            retryable: true,
+                            resp: empty_raw_resp(),
+                            err: "H2 mux rotating stream IDs"
+                        })
+                    end; _ -> begin
+                        sid = next_sid,
+                        next_sid = sid + 2,
+                        max_chunk: u64 = if peer_max_frame_size < 16384 -> 16384; _ -> peer_max_frame_size end,
+                        sub_frames: Vec<Binary> = vec:new(),
+                        case encode_h2_req_frames(
+                            sub_frames,
+                            clone(enc_ctx),
+                            sid,
+                            clone(scheme),
+                            clone(authority),
+                            sub.method,
+                            sub.raw_path,
+                            sub.headers,
+                            sub.body,
+                            sub.auto_decompress,
+                            max_chunk
+                        ) of
+                            Ok({nof, nenc}) -> begin
+                                enc_ctx = nenc,
+                                vec:push(active, H2MuxStream {
+                                    stream_id: sid,
+                                    caller: sub.caller,
+                                    req_id: sub.req_id,
+                                    auto_decompress: sub.auto_decompress,
+                                    status: 0,
+                                    header_frags: vec:new(),
+                                    headers_done: false,
+                                    headers: vec:new(),
+                                    is_gzip: false,
+                                    data_chunks: vec:new(),
+                                    end_stream_seen: false
+                                }),
+                                // 继续尝试合并同一微秒内到达的紧邻请求后再统一 writev！
+                                more_cnt: u64 = 0,
+                                more_loop = next_sid < 2147483500,
+                                cur_out = nof,
+                                while more_loop andalso more_cnt < 63 {
+                                    m_opt: Option<H2SharedSubmit> = receive
+                                        H2SharedSubmit {
+                                            caller: mc,
+                                            req_id: mrid,
+                                            method: mm,
+                                            raw_path: mrp,
+                                            headers: mh,
+                                            body: mb,
+                                            auto_decompress: mad
+                                        } -> Some(H2SharedSubmit {
+                                            caller: mc,
+                                            req_id: mrid,
+                                            method: mm,
+                                            raw_path: mrp,
+                                            headers: mh,
+                                            body: mb,
+                                            auto_decompress: mad
+                                        })
+                                    after 0 ->
+                                        None
+                                    end,
+                                    case m_opt of
+                                        None -> more_loop = false;
+                                        Some(msub) -> begin
+                                            msid = next_sid,
+                                            next_sid = msid + 2,
+                                            tmp_out = cur_out,
+                                            cur_out = vec:new(),
+                                            case encode_h2_req_frames(
+                                                tmp_out,
+                                                clone(enc_ctx),
+                                                msid,
+                                                clone(scheme),
+                                                clone(authority),
+                                                msub.method,
+                                                msub.raw_path,
+                                                msub.headers,
+                                                msub.body,
+                                                msub.auto_decompress,
+                                                max_chunk
+                                            ) of
+                                                Ok({mnof, mnenc}) -> begin
+                                                    cur_out = mnof,
+                                                    enc_ctx = mnenc,
+                                                    vec:push(active, H2MuxStream {
+                                                        stream_id: msid,
+                                                        caller: msub.caller,
+                                                        req_id: msub.req_id,
+                                                        auto_decompress: msub.auto_decompress,
+                                                        status: 0,
+                                                        header_frags: vec:new(),
+                                                        headers_done: false,
+                                                        headers: vec:new(),
+                                                        is_gzip: false,
+                                                        data_chunks: vec:new(),
+                                                        end_stream_seen: false
+                                                    }),
+                                                    more_cnt += 1,
+                                                    if next_sid >= 2147483500 -> more_loop = false end
+                                                end;
+                                                Err(mee) -> begin
+                                                    process:send(msub.caller, H2SharedReply {
+                                                        req_id: msub.req_id,
+                                                        ok: false,
+                                                        retryable: false,
+                                                        resp: empty_raw_resp(),
+                                                        err: clone(mee)
+                                                    }),
+                                                    close_err = mee,
+                                                    running = false,
+                                                    more_loop = false
+                                                end
+                                            end
+                                        end
+                                    end
+                                },
+                                if running andalso len(cur_out) > 0 -> begin
+                                    case tcp:write_vectored_timeout(sock, cur_out, write_timeout_ms) of
+                                        Ok(_) -> begin end;
+                                        Err(we2) -> begin
+                                            close_err = we2,
+                                            running = false
+                                        end
+                                    end
+                                end end
+                            end;
+                            Err(ee) -> begin
+                                process:send(sub.caller, H2SharedReply {
+                                    req_id: sub.req_id,
+                                    ok: false,
+                                    retryable: false,
+                                    resp: empty_raw_resp(),
+                                    err: clone(ee)
+                                }),
+                                close_err = ee,
+                                running = false
+                            end
+                        end
+                    end end
+                end
+            end
+        end end
+    },
+
+    unregister_h2_mux_if_self(tid, mux_key, me_u64),
+    fail_all_mux_streams(active, close_err, true),
+    _ = tcp:close(sock).
+
+/// 独立 C1M 协程异步拨号并初始化共享 `H2MuxActor`（绝不阻塞协调器分片）。
+h2_shared_mux_boot(
+    dir_pid: Pid,
+    tid: u64,
+    mux_key: u64,
+    host_bin: Binary,
+    port_num: u64,
+    is_tls: bool,
+    verify_none: bool,
+    h2c_prior: bool,
+    authority: Binary,
+    connect_timeout_ms: u64,
+    write_timeout_ms: u64
+): void ->
+    host_str = case binary:to_utf8(host_bin) of
+        Ok(s) -> s;
+        Err(e) -> begin
+            process:send(dir_pid, H2DirCmd::DialResult({mux_key, 3, 0, e})),
+            return
+        end
+    end,
+    dopts = wcSock::DialOpts {
+        connect_timeout_ms,
+        read_timeout_ms: 30000,
+        write_timeout_ms,
+        verify_none,
+        ca_pem: "",
+        alpn_csv: if is_tls -> "h2,http/1.1"; _ -> "" end,
+        nodelay: true,
+        proxy: wcSock:no_proxy()
+    },
+    dc = case wcSock:dial(host_str, port_num, is_tls, dopts) of
+        Ok(c) -> c;
+        Err(de) -> begin
+            process:send(dir_pid, H2DirCmd::DialResult({mux_key, 3, 0, de})),
+            return
+        end
+    end,
+    if is_tls andalso not dc.is_h2 andalso not h2c_prior -> begin
+        _ = tcp:close(dc.sock),
+        if tid > 0 ->
+            _ = ets:insert_u64_4(tid, mux_key, 2, 0, time:monotonic_ms() + 60000)
+        end,
+        process:send(dir_pid, H2DirCmd::DialResult({mux_key, 2, 0, ""})),
+        return
+    end end,
+    case h2_init(dc.sock, is_tls, authority, write_timeout_ms) of
+        Err(ie) -> begin
+            _ = tcp:close(dc.sock),
+            process:send(dir_pid, H2DirCmd::DialResult({mux_key, 3, 0, ie}))
+        end;
+        Ok(h2c) -> begin
+            me_u64 = process:pid_to_u64(process:self()),
+            if tid > 0 ->
+                _ = ets:insert_u64_4(tid, mux_key, 1, me_u64, 0)
+            end,
+            process:send(dir_pid, H2DirCmd::DialResult({mux_key, 1, me_u64, ""})),
+            h2_shared_mux_loop(tid, mux_key, h2c, write_timeout_ms)
+        end
+    end.
+
+find_dir_inflight_idx(inflight: Vec<H2DirInflight>, mux_key: u64): Option<u64> ->
+    n = len(inflight),
+    i: u64 = 0,
+    while i < n {
+        it = clone(inflight[i]),
+        if it.mux_key == mux_key -> return Some(i) end,
+        i += 1
+    },
+    None.
+
+set_dir_inflight_at(xs: Vec<H2DirInflight>, idx: u64, val: H2DirInflight): Vec<H2DirInflight> ->
+    v = xs,
+    last = len(v),
+    vec:push(v, val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+remove_dir_inflight_at(xs: Vec<H2DirInflight>, idx: u64): Vec<H2DirInflight> ->
+    v = xs,
+    last = len(v) - 1,
+    if idx != last ->
+        vec:swap(v, idx, last)
+    end,
+    _ = vec:pop(v),
+    v.
+
+/// H2 冷启动协调器分片主循环（纯内存登记表合并并发拨号请求，零阻塞网络 I/O）。
+h2_director_shard_loop(): void ->
+    me = process:self(),
+    tid = ensure_h2_mux_table(),
+    inflight: Vec<H2DirInflight> = vec:new(),
+    while true {
+        cmd: H2DirCmd = receive
+            H2DirCmd::Acquire(a) -> H2DirCmd::Acquire(a);
+            H2DirCmd::DialResult(r) -> H2DirCmd::DialResult(r)
+        end,
+        case cmd of
+            H2DirCmd::Acquire({caller, mk_in, host_bin, port_num, is_tls, verify_none, h2c_prior, authority, conn_ms, wr_ms}) -> begin
+                mk1: u64 = mk_in + 0,
+                mk2: u64 = mk1 + 0,
+                handled = false,
+                if tid > 0 -> begin
+                    st = case ets:lookup_element_u64(tid, mk1, 1) of
+                        Ok(Some(v)) -> v;
+                        _ -> 0
+                    end,
+                    if st == 1 -> begin
+                        raw_p = case ets:lookup_element_u64(tid, mk1, 2) of
+                            Ok(Some(rp)) -> rp;
+                            _ -> 0
+                        end,
+                        if raw_p > 0 -> begin
+                            mpid = process:u64_to_pid(raw_p),
+                            if process:is_alive(clone(mpid)) -> begin
+                                process:send(clone(caller), H2DirReply::Ready(mpid)),
+                                handled = true
+                            end end
+                        end end
+                    end; st == 2 -> begin
+                        exp = case ets:lookup_element_u64(tid, mk1, 3) of
+                            Ok(Some(ts)) -> ts;
+                            _ -> 0
+                        end,
+                        if exp > time:monotonic_ms() -> begin
+                            process:send(clone(caller), H2DirReply::FallbackH1),
+                            handled = true
+                        end end
+                    end end
+                end end,
+
+                if not handled -> begin
+                    case find_dir_inflight_idx(clone(inflight), mk1) of
+                        Some(idx) -> begin
+                            entry = clone(inflight[idx]),
+                            ws = entry.waiters,
+                            vec:push(ws, caller),
+                            inflight = set_dir_inflight_at(inflight, idx, H2DirInflight { mux_key: mk1, waiters: ws })
+                        end;
+                        None -> begin
+                            ws0: Vec<Pid> = [caller],
+                            vec:push(inflight, H2DirInflight { mux_key: mk1, waiters: ws0 }),
+                            dir_me = clone(me),
+                            _ = process:spawn(fn[dir_me: Pid, tid: u64, mk2: u64, host_bin: Binary, port_num: u64, is_tls: bool, verify_none: bool, h2c_prior: bool, authority: Binary, conn_ms: u64, wr_ms: u64]() ->
+                                h2_shared_mux_boot(
+                                    dir_me, tid, mk2, host_bin, port_num,
+                                    is_tls, verify_none, h2c_prior, authority, conn_ms, wr_ms
+                                )
+                            end)
+                        end
+                    end
+                end end
+            end;
+            H2DirCmd::DialResult({mk_res, state_in, rp_in, err_msg}) -> begin
+                mk_r: u64 = mk_res + 0,
+                st_r: u64 = state_in + 0,
+                rp_r: u64 = rp_in + 0,
+                case find_dir_inflight_idx(clone(inflight), mk_r) of
+                    None -> begin end;
+                    Some(idx) -> begin
+                        entry = clone(inflight[idx]),
+                        inflight = remove_dir_inflight_at(inflight, idx),
+                        ready_p: Pid = if st_r == 1 -> process:u64_to_pid(rp_r); _ -> clone(me) end,
+                        wn = len(entry.waiters),
+                        wi: u64 = 0,
+                        while wi < wn {
+                            w = clone(entry.waiters[wi]),
+                            if st_r == 1 ->
+                                process:send(w, H2DirReply::Ready(clone(ready_p)));
+                               st_r == 2 ->
+                                process:send(w, H2DirReply::FallbackH1);
+                               _ ->
+                                process:send(w, H2DirReply::DialErr(clone(err_msg)))
+                            end,
+                            wi += 1
+                        }
+                    end
+                end
+            end
+        end
+    }.
+
+encode_dir_shards_128(shards: Vec<Pid>): Binary ->
+    parts: Vec<Binary> = vec:with_capacity(16),
+    i: u64 = 0,
+    while i < 16 {
+        vec:push(parts, pack_u64_be_mux(process:pid_to_u64(clone(shards[i])))),
+        i += 1
+    },
+    case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end.
+
+ensure_h2_director_bin(): Binary ->
+    case persistent_term:get(<<"__ewcli_h2dir_bin_v1">>) of
+        Ok(Some(bin)) -> begin
+            if len(bin) == 128 -> begin
+                p0 = process:u64_to_pid(unpack_u64_be_mux(clone(bin), 0)),
+                if process:is_alive(p0) -> return bin end
+            end end
+        end;
+        _ -> begin end
+    end,
+    tname = "ewcli_h2_dir_v1",
+    case ets:whereis(clone(tname)) of
+        Ok(Some(tid)) -> begin
+            shards: Vec<Pid> = vec:new(),
+            i: u64 = 0,
+            ok_all = true,
+            while i < 16 {
+                case ets:lookup_element_u64(tid, i + 1, 1) of
+                    Ok(Some(rp)) -> begin
+                        p = process:u64_to_pid(rp),
+                        if process:is_alive(clone(p)) -> vec:push(shards, p); _ -> ok_all = false end
+                    end;
+                    _ -> ok_all = false
+                end,
+                i += 1
+            },
+            if ok_all andalso len(shards) == 16 -> begin
+                packed = encode_dir_shards_128(shards),
+                if len(packed) == 128 ->
+                    _ = persistent_term:put(<<"__ewcli_h2dir_bin_v1">>, clone(packed))
+                end,
+                return packed
+            end end
+        end;
+        _ -> begin end
+    end,
+    fresh: Vec<Pid> = vec:new(),
+    fi: u64 = 0,
+    while fi < 16 {
+        vec:push(fresh, process:spawn(fn() -> h2_director_shard_loop() end)),
+        fi += 1
+    },
+    case ets:new_set("u64,u64,u64,u64", 0) of
+        Ok(tid) -> begin
+            _ = ets:set_access(tid, "public"),
+            si: u64 = 0,
+            while si < 16 {
+                _ = ets:insert_u64_4(tid, si + 1, process:pid_to_u64(clone(fresh[si])), 0, 0),
+                si += 1
+            },
+            case ets:register_name(tid, clone(tname)) of
+                Ok(true) -> begin
+                    packed = encode_dir_shards_128(fresh),
+                    if len(packed) == 128 ->
+                        _ = persistent_term:put(<<"__ewcli_h2dir_bin_v1">>, clone(packed))
+                    end,
+                    return packed
+                end;
+                _ -> begin
+                    _ = ets:close(tid),
+                    case ets:whereis(tname) of
+                        Ok(Some(etid)) -> begin
+                            esh: Vec<Pid> = vec:new(),
+                            ei: u64 = 0,
+                            while ei < 16 {
+                                case ets:lookup_element_u64(etid, ei + 1, 1) of
+                                    Ok(Some(rp2)) -> vec:push(esh, process:u64_to_pid(rp2));
+                                    _ -> begin end
+                                end,
+                                ei += 1
+                            },
+                            if len(esh) == 16 -> begin
+                                packed2 = encode_dir_shards_128(esh),
+                                if len(packed2) == 128 ->
+                                    _ = persistent_term:put(<<"__ewcli_h2dir_bin_v1">>, clone(packed2))
+                                end,
+                                return packed2
+                            end end
+                        end;
+                        _ -> begin end
+                    end
+                end
+            end
+        end;
+        Err(_) -> begin end
+    end,
+    encode_dir_shards_128(fresh).
+
+acquire_shared_h2_mux(
+    tid: u64,
+    mux_key: u64,
+    host_bin: Binary,
+    port_num: u64,
+    is_tls: bool,
+    verify_none: bool,
+    h2c_prior: bool,
+    authority: Binary,
+    connect_timeout_ms: u64,
+    write_timeout_ms: u64
+): H2DirReply ->
+    if tid > 0 -> begin
+        st = case ets:lookup_element_u64(tid, mux_key, 1) of
+            Ok(Some(v)) -> v;
+            _ -> 0
+        end,
+        if st == 1 -> begin
+            raw_p = case ets:lookup_element_u64(tid, mux_key, 2) of
+                Ok(Some(rp)) -> rp;
+                _ -> 0
+            end,
+            if raw_p > 0 -> begin
+                mpid = process:u64_to_pid(raw_p),
+                if process:is_alive(clone(mpid)) ->
+                    return H2DirReply::Ready(mpid)
+                end
+            end end
+        end; st == 2 -> begin
+            exp = case ets:lookup_element_u64(tid, mux_key, 3) of
+                Ok(Some(ts)) -> ts;
+                _ -> 0
+            end,
+            if exp > time:monotonic_ms() ->
+                return H2DirReply::FallbackH1
+            end
+        end end
+    end end,
+
+    dbin = ensure_h2_director_bin(),
+    if len(dbin) < 128 ->
+        return H2DirReply::DialErr("H2 director unavailable")
+    end,
+    sidx = mux_key band 15,
+    dir_pid = process:u64_to_pid(unpack_u64_be_mux(dbin, sidx * 8)),
+    me = process:self(),
+    eff_conn: u64 = if connect_timeout_ms == 0 -> 5000; _ -> connect_timeout_ms end,
+    process:send(dir_pid, H2DirCmd::Acquire({
+        me, mux_key, host_bin, port_num, is_tls, verify_none, h2c_prior, authority, eff_conn, write_timeout_ms
+    })),
+    rep: H2DirReply = receive
+        H2DirReply::Ready(p) -> H2DirReply::Ready(p);
+        H2DirReply::FallbackH1 -> H2DirReply::FallbackH1;
+        H2DirReply::DialErr(e) -> H2DirReply::DialErr(e)
+    after eff_conn + 500 ->
+        H2DirReply::DialErr("H2 shared connection dial timed out")
+    end,
+    rep.
+
+submit_to_h2_mux_once(
+    mux_pid: Pid,
+    caller: Pid,
+    req_id: u64,
+    method: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    read_timeout_ms: u64
+): H2SharedReply ->
+    process:send(mux_pid, H2SharedSubmit {
+        caller,
+        req_id,
+        method,
+        raw_path,
+        headers,
+        body,
+        auto_decompress
+    }),
+    eff_read: u64 = if read_timeout_ms == 0 -> 30000; _ -> read_timeout_ms end,
+    deadline_ms = time:monotonic_ms() + eff_read,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms ->
+            return H2SharedReply {
+                req_id,
+                ok: false,
+                retryable: false,
+                resp: empty_raw_resp(),
+                err: "H2 shared stream read timed out"
+            }
+        end,
+        wait_ms = deadline_ms - now_ms,
+        got_opt: Option<H2SharedReply> = receive
+            H2SharedReply {
+                req_id: rid,
+                ok: rok,
+                retryable: rret,
+                resp: rresp,
+                err: rerr
+            } -> Some(H2SharedReply {
+                req_id: rid,
+                ok: rok,
+                retryable: rret,
+                resp: rresp,
+                err: rerr
+            })
+        after wait_ms ->
+            None
+        end,
+        case got_opt of
+            None -> return H2SharedReply {
+                req_id,
+                ok: false,
+                retryable: false,
+                resp: empty_raw_resp(),
+                err: "H2 shared stream read timed out"
+            };
+            Some(rep) -> begin
+                if rep.req_id == req_id ->
+                    return rep
+                end
+            end
+        end
+    },
+    H2SharedReply {
+        req_id,
+        ok: false,
+        retryable: false,
+        resp: empty_raw_resp(),
+        err: "unreachable"
+    }.
+
+/// 跨 Actor 共享 HTTP/2 多路复用请求入口：
+/// 热路径 ETS 寄存器 30ns 直取 `H2MuxActor` `Pid`，32..10,000 并发 Actor 自动收敛至每域名双通道长连接。
+h2_shared_exchange(
+    origin_hash: u64,
+    host_bin: Binary,
+    port_num: u64,
+    is_tls: bool,
+    verify_none: bool,
+    h2c_prior: bool,
+    authority: Binary,
+    method: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    is_idempotent: bool,
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64
+): H2SharedOutcome ->
+    tid = ensure_h2_mux_table(),
+    me = process:self(),
+    me_u64 = process:pid_to_u64(clone(me)),
+    lane = (me_u64 bxor (me_u64 bsr 7)) band 1,
+    mux_key = compute_h2_mux_key(origin_hash, verify_none, h2c_prior, lane),
+
+    acq1 = acquire_shared_h2_mux(
+        tid, mux_key, clone(host_bin), port_num, is_tls, verify_none, h2c_prior,
+        clone(authority), connect_timeout_ms, write_timeout_ms
+    ),
+    mux_pid1 = case acq1 of
+        H2DirReply::Ready(p) -> p;
+        H2DirReply::FallbackH1 -> return H2SharedOutcome::FallbackH1;
+        H2DirReply::DialErr(e) -> return H2SharedOutcome::Failed(e)
+    end,
+
+    rid1 = (time:monotonic_ns() bxor (me_u64 bsl 20)) bor 1,
+    rep1 = submit_to_h2_mux_once(
+        mux_pid1, clone(me), rid1, clone(method), clone(raw_path),
+        clone(headers), clone(body), auto_decompress, read_timeout_ms
+    ),
+    if rep1.ok ->
+        return H2SharedOutcome::Resp(rep1.resp)
+    end,
+    if not rep1.retryable orelse not is_idempotent ->
+        return H2SharedOutcome::Failed(rep1.err)
+    end,
+
+    // 热连接刚好在 GOAWAY / 空闲超时旋转：对幂等请求透明重连一次
+    acq2 = acquire_shared_h2_mux(
+        tid, mux_key, host_bin, port_num, is_tls, verify_none, h2c_prior,
+        authority, connect_timeout_ms, write_timeout_ms
+    ),
+    mux_pid2 = case acq2 of
+        H2DirReply::Ready(p2) -> p2;
+        H2DirReply::FallbackH1 -> return H2SharedOutcome::FallbackH1;
+        H2DirReply::DialErr(e2) -> return H2SharedOutcome::Failed(e2)
+    end,
+    rid2 = (time:monotonic_ns() bxor (me_u64 bsl 20) bxor 7919) bor 1,
+    rep2 = submit_to_h2_mux_once(
+        mux_pid2, me, rid2, method, raw_path,
+        headers, body, auto_decompress, read_timeout_ms
+    ),
+    if rep2.ok -> H2SharedOutcome::Resp(rep2.resp);
+       _ -> H2SharedOutcome::Failed(rep2.err)
+    end.
+
+// ============================================================================
+// RFC 6455 客户端 WebSocket（原生 32 字节展开 SIMD XOR 掩码 + 大帧 O(N) 组装与 writev）
+// ============================================================================
+
+/// RFC 6455 客户端 WebSocket 握手（带 CSPRNG 16 字节 `Sec-WebSocket-Key` 与 `Sec-WebSocket-Accept` 强校验）。
+ws_client_handshake(
+    sock: u64,
+    raw_path: Binary,
+    authority: Binary,
+    extra_headers: Vec<{Binary, Binary}>,
+    timeout_ms: u64
+): Result<WsClientConn, String> ->
+    rnd = crypto:strong_rand_bytes(16)?,
+    ws_key = binary:from_utf8(binary:base64_encode(rnd)),
+    guid = <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>,
+    expected_accept = binary:from_utf8(
+        binary:base64_encode(crypto:hash("sha1", binary:concat(clone(ws_key), guid)?)?)
+    ),
+    parts: Vec<Binary> = [
+        <<"GET ">>, raw_path, <<" HTTP/1.1\r\n">>,
+        <<"Host: ">>, authority, <<"\r\n">>,
+        <<"Upgrade: websocket\r\n">>,
+        <<"Connection: Upgrade\r\n">>,
+        <<"Sec-WebSocket-Version: 13\r\n">>,
+        <<"Sec-WebSocket-Key: ">>, ws_key, <<"\r\n">>
+    ],
+    n = len(extra_headers),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(extra_headers[i]),
+        vec:push(parts, k),
+        vec:push(parts, <<": ">>),
+        vec:push(parts, v),
+        vec:push(parts, <<"\r\n">>),
+        i += 1
+    },
+    vec:push(parts, <<"\r\n">>),
+    req_bin = binary:concat_parts(parts)?,
+    _ = tcp:write_timeout(sock, req_bin, timeout_ms)?,
+    {rh, rest} = read_h1_response_head(sock, timeout_ms)?,
+    if rh.status != 101 ->
+        return Err("WebSocket upgrade rejected (status != 101)")
+    end,
+    got_accept = <<>>,
+    hi: u64 = 0,
+    hn = len(clone(rh.headers)),
+    while hi < hn {
+        {hk, hv} = clone(clone(rh.headers)[hi]),
+        if bin_eq(hk, <<"sec-websocket-accept">>) -> got_accept = hv end,
+        hi += 1
+    },
+    if not bin_eq(got_accept, expected_accept) ->
+        return Err("WebSocket Sec-WebSocket-Accept mismatch")
+    end,
+    Ok(WsClientConn { sock, buf: rest, closed: false }).
+
+/// 编码并发送客户端带 CSPRNG 4 字节掩码的 RFC 6455 帧（`binary:xor_mask4` 原生 SIMD + 大帧零拷贝 `writev`）。
+ws_client_send_frame(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    mask = crypto:strong_rand_bytes(4)?,
+    m0 = mask[0],
+    m1 = mask[1],
+    m2 = mask[2],
+    m3 = mask[3],
+    mask_be32 = (m0 bsl 24) bor (m1 bsl 16) bor (m2 bsl 8) bor m3,
+    b0 = 128 + (opcode band 15),
+    plen = len(payload),
+    hdr = if plen <= 125 -> begin
+              b1 = 128 + plen,
+              <<b0:8, b1:8, m0:8, m1:8, m2:8, m3:8>>
+          end; plen <= 65535 -> begin
+              <<b0:8, 254:8, plen:16, m0:8, m1:8, m2:8, m3:8>>
+          end; _ -> begin
+              <<b0:8, 255:8, plen:64, m0:8, m1:8, m2:8, m3:8>>
+          end end,
+    if plen == 0 -> begin
+        _ = tcp:write_timeout(sock, hdr, write_timeout_ms)?,
+        return Ok(true)
+    end end,
+    masked = binary:xor_mask4(payload, mask_be32)?,
+    if plen <= 4096 -> begin
+        frame = binary:concat(hdr, masked)?,
+        _ = tcp:write_timeout(sock, frame, write_timeout_ms)?
+    end; _ -> begin
+        segs: Vec<Binary> = [hdr, masked],
+        _ = tcp:write_vectored_timeout(sock, segs, write_timeout_ms)?
+    end end,
+    Ok(true).
+
+/// 接收下一条服务端 WebSocket 消息（大帧单次 `recv_exact` O(N) 组装，自动处理分片重组与 Ping -> Pong 回复）。
+ws_client_recv(ws_in: WsClientConn, timeout_ms: u64): Result<{WsFrameMsg, WsClientConn}, String> ->
+    ws = ws_in,
+    frag_op: u64 = 0,
+    frags: Vec<Binary> = vec:new(),
+    while true {
+        blen = len(ws.buf),
+        need_more = false,
+        exact_need: u64 = 0,
+        if blen < 2 -> begin
+            need_more = true
+        end; _ -> begin
+            b0 = ws.buf[0],
+            b1 = ws.buf[1],
+            fin = (b0 band 128) != 0,
+            opcode = b0 band 15,
+            masked = (b1 band 128) != 0,
+            len7 = b1 band 127,
+            hoff: u64 = 2,
+            plen: u64 = 0,
+            if len7 <= 125 -> begin
+                plen = len7
+            end; len7 == 126 -> begin
+                if blen < 4 -> need_more = true;
+                   _ -> begin
+                       plen = ws.buf[2] * 256 + ws.buf[3],
+                       hoff = 4
+                   end
+                end
+            end; _ -> begin
+                if blen < 10 -> need_more = true;
+                   _ -> begin
+                       hi = ws.buf[2] * 16777216 + ws.buf[3] * 65536 + ws.buf[4] * 256 + ws.buf[5],
+                       lo = ws.buf[6] * 16777216 + ws.buf[7] * 65536 + ws.buf[8] * 256 + ws.buf[9],
+                       plen = hi * 4294967296 + lo,
+                       hoff = 10
+                   end
+                end
+            end end,
+            if not need_more -> begin
+                mask_sz: u64 = if masked -> 4; _ -> 0 end,
+                total = hoff + mask_sz + plen,
+                if blen < total -> begin
+                    exact_need = total - blen,
+                    need_more = true
+                end; _ -> begin
+                    raw_payload = binary_slice(ws.buf, hoff + mask_sz, total),
+                    payload = if masked andalso plen > 0 -> begin
+                                  mk = (ws.buf[hoff] bsl 24) bor (ws.buf[hoff + 1] bsl 16) bor (ws.buf[hoff + 2] bsl 8) bor ws.buf[hoff + 3],
+                                  binary:xor_mask4(raw_payload, mk)?
+                              end; _ -> raw_payload end,
+                    ws.buf = if total >= blen -> <<>>; _ -> binary_slice(ws.buf, total, blen) end,
+                    if opcode == 9 -> begin
+                        _ = ws_client_send_frame(ws.sock, 10, clone(payload), 5000)
+                    end; opcode == 10 -> begin
+                        return Ok({WsFrameMsg { kind: 10, text_data: "", bin_data: payload, close_code: 0 }, ws})
+                    end; opcode == 8 -> begin
+                        p_len = len(payload),
+                        code: u64 = if p_len >= 2 -> payload[0] * 256 + payload[1]; _ -> 1000 end,
+                        reason = if p_len > 2 -> binary_slice(payload, 2, p_len); _ -> <<>> end,
+                        ws.closed = true,
+                        _ = ws_client_send_frame(ws.sock, 8, payload, 2000),
+                        return Ok({WsFrameMsg { kind: 8, text_data: "", bin_data: reason, close_code: code }, ws})
+                    end; opcode == 0 -> begin
+                        vec:push(frags, payload),
+                        if fin -> begin
+                            full = binary:concat_parts(frags)?,
+                            if frag_op == 1 -> begin
+                                txt = binary:to_utf8(clone(full))?,
+                                return Ok({WsFrameMsg { kind: 1, text_data: txt, bin_data: full, close_code: 0 }, ws})
+                            end end,
+                            return Ok({WsFrameMsg { kind: 2, text_data: "", bin_data: full, close_code: 0 }, ws})
+                        end end
+                    end; _ -> begin
+                        if not fin -> begin
+                            frag_op = opcode,
+                            frags = [payload]
+                        end; opcode == 1 -> begin
+                            txt = binary:to_utf8(clone(payload))?,
+                            return Ok({WsFrameMsg { kind: 1, text_data: txt, bin_data: payload, close_code: 0 }, ws})
+                        end; _ -> begin
+                            return Ok({WsFrameMsg { kind: 2, text_data: "", bin_data: payload, close_code: 0 }, ws})
+                        end end
+                    end end
+                end end
+            end end
+        end end,
+
+        if need_more -> begin
+            if exact_need > 0 -> begin
+                tail = tcp:recv_exact_timeout(ws.sock, exact_need, timeout_ms)?,
+                ws.buf = if blen == 0 -> tail; _ -> binary:concat(ws.buf, tail)? end
+            end; _ -> begin
+                chunk = tcp:recv_timeout(ws.sock, 65536, timeout_ms)?,
+                if len(chunk) == 0 ->
+                    return Err("WebSocket peer closed connection without Close frame")
+                end,
+                ws.buf = if blen == 0 -> chunk; _ -> binary:concat(ws.buf, chunk)? end
+            end end
+        end end
+    },
+    Err("unreachable").

@@ -4633,6 +4633,7 @@ pub(crate) trait ProcJitWordCodec {
     fn alloc_text(&mut self, text: String) -> Result<u64, Fault>;
     fn export_text(&mut self, handle: u64) -> Result<String, Fault>;
     fn export_binary(&mut self, handle: u64) -> Result<VmSharedBytes, Fault>;
+    fn export_binary_vec(&mut self, vec_handle: u64) -> Result<Vec<VmSharedBytes>, Fault>;
     fn alloc_binary(&mut self, bytes: VmSharedBytes) -> Result<u64, Fault>;
     fn export_child_heap(
         &mut self,
@@ -5162,6 +5163,27 @@ impl ProcJitWordCodec for JitContext<'_> {
             return Err(Fault::InvalidValue("binary handle out of bounds".into()));
         }
         Ok(binary::export_shared_bytes(self, idx))
+    }
+
+    fn export_binary_vec(&mut self, vec_handle: u64) -> Result<Vec<VmSharedBytes>, Fault> {
+        let idx = usize::try_from(vec_handle)
+            .map_err(|_| Fault::InvalidValue("invalid vector handle".into()))?;
+        vec::sync_vec_len(self, idx);
+        let v = self
+            .vecs
+            .get(idx)
+            .ok_or_else(|| Fault::InvalidValue("vector handle out of bounds".into()))?;
+        if v.elem_slots != 1 || v.data.is_packed() {
+            return Err(Fault::InvalidValue(
+                "vectored write expects Vec<Binary>".into(),
+            ));
+        }
+        let handles: Vec<u64> = v.data.as_slice().to_vec();
+        let mut out = Vec::with_capacity(handles.len());
+        for bh in handles {
+            out.push(self.export_binary(bh)?);
+        }
+        Ok(out)
     }
 
     fn alloc_binary(&mut self, bytes: VmSharedBytes) -> Result<u64, Fault> {

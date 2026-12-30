@@ -1155,7 +1155,7 @@ fn import_statem_call_support(program: &mut Program) {
 /// Link a parsed standalone program against the bundled standard library.
 /// Keep the entry's own names so selectors, diagnostics and nominal types
 /// still refer to the declarations in the input file.
-pub fn link_standard_imports(program:Program)->Result<Program>{link_code_imports(program,Vec::new())}
+pub fn link_standard_imports(program:Program)->Result<Program>{link_code_imports(program,code_path::sdk_cbin_directories())}
 pub fn link_code_imports(program:Program,directories:Vec<PathBuf>)->Result<Program>{link_code_image(program,directories).map(|(p,_)|p)}
 pub fn link_code_image(program:Program,directories:Vec<PathBuf>)->Result<(Program,Vec<String>)>{
  link_source_image_with_ccm(program,directories,None,"<source>")
@@ -1170,7 +1170,7 @@ pub fn link_code_image_with_ccm(
 const SNIPPET_MODULE:&str="<snippet>";
 pub const EVAL_SNIPPET_ENTRY:&str="__cel_eval_entry";
 pub fn link_standard_snippet(program:Program)->Result<(Program,Vec<String>)>{
- link_source_image_with_ccm(program,Vec::new(),None,SNIPPET_MODULE)
+ link_source_image_with_ccm(program,code_path::sdk_cbin_directories(),None,SNIPPET_MODULE)
 }
 fn link_source_image_with_ccm(
  mut program:Program,
@@ -1179,14 +1179,14 @@ fn link_source_image_with_ccm(
  anonymous:&str,
 )->Result<(Program,Vec<String>)>{
  resolve_standard_imports(&mut program,&directories,false)?;
- if program.imports.is_empty()&&anonymous==SNIPPET_MODULE{return Ok((program,Vec::new()));}
- if program.imports.is_empty()&&(!directories.is_empty()||in_memory_ccm.is_some()) {
+ if !directories.is_empty()||in_memory_ccm.is_some() {
   for name in discovery::referenced_modules(&program){
-   if valid_module(&name)&&program.module.as_deref()!=Some(&name)&&(in_memory_ccm.is_some_and(|m|m.contains_key(&name))||code_path::which(&directories,&name)?.is_some()){
+   if valid_module(&name)&&program.module.as_deref()!=Some(&name)&&!program.imports.contains(&name)&&(in_memory_ccm.is_some_and(|m|m.contains_key(&name))||code_path::which(&directories,&name)?.is_some()){
     program.imports.push(name);
    }
   }
  }
+ if program.imports.is_empty()&&anonymous==SNIPPET_MODULE{return Ok((program,Vec::new()));}
  if program.imports.is_empty(){
   if let Some(module)=program.module.as_deref(){
    let info=module_info::describe(module,&program)?;

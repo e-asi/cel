@@ -1,4 +1,4 @@
-//! 二进制字节串的边界检查、拼接与编码。
+//! 二进制字节串的边界检查、拼接、编码与预编译模式匹配（`Cp`）。
 module binary.
 export_all.
 
@@ -47,6 +47,7 @@ base64url_encode(bytes: Binary): String -> std::binary::base64url_encode(bytes).
 base64url_decode(text: String): Result<Binary, String> -> std::binary::base64url_decode(text).
 
 /// 返回首次匹配的字节偏移。空模式匹配偏移 0。
+/// 若同一固定非空模式需在循环/请求处理中高频重复匹配，或需在大包体中同时匹配多个分隔符，请优先使用预编译 `Cp`（`compile_pattern` / `compile_patterns`）。
 find(bytes: Binary, pattern: Binary): Option<u64> -> std::binary::find(bytes, pattern).
 
 /// 按原始字节比较前缀。
@@ -151,3 +152,96 @@ match(subject: Binary, pattern: Binary): Option<{u64, u64}> ->
 /// 按字节偏移、位宽（8/16/32/64）和字节序读取有符号整数。
 read_i64(bytes: Binary, offset: u64, bits: u64, little_endian: bool): i64 ->
     std::binary::read_i64(bytes, offset, bits, little_endian).
+
+/// 预编译二进制匹配模式（对应 Erlang `binary:cp()`），可存入 Actor 状态、`persistent_term` 或跨进程消息零重编译复用。
+///
+/// ### 底层机制
+/// - **单模式（1 个非空子串）**：预构建 Two-Way + SIMD 稀有字节对向量搜索器（1 字节模式退化为纯 SIMD `memchr`），通过线程本地无锁 `cache_id` O(1) 直取，省去每次调用重建跳跃表的初始化成本。
+/// - **多模式（2..=256 个非空子串）**：预构建稠密 DFA Aho-Corasick 自动机（带 1..3 首字节 SIMD 预过滤），一次前向扫描同时匹配全部候选模式，严格遵循 Erlang **最左起始优先、同起点最长匹配优先** 规则。
+///
+/// ### 适用场景（推荐使用 `Cp`）
+/// 1. **大包体分界搜索**（>= 512 B ~ 数十 MB）：如 Multipart 文件流定位 `--boundary`、长文本/大块流中定位块尾标记、二进制协议帧同步字检索。
+/// 2. **多分隔符单趟扫描 / 切分 / 脱敏**：如同时按 `[<<"\r\n">>, <<"\n">>]` 切分跨平台日志/NDJSON/SSE 行、同时检索或批量替换多个敏感词/HTML/SQL 转义字节序列（单趟 $O(N)$，避免对同一大 Buffer 扫多遍）。
+/// 3. **高频重复固定模式搜索**：在连接循环或常驻 Worker 初始化时 `compile_pattern` 一次（或放入 `persistent_term`），后续成千上万次 `match_cp` / `split_all_cp` 复用同一个 `Cp`，消除每次调用构建搜索器的固定开销。
+///
+/// ### 不适用场景（无需使用 `Cp`）
+/// 1. **短结构化协议头的单趟全字段解析**（如 <= 512 B 的 HTTP/1.x 请求行+首部解析）：直接用 `.cer` 原生 `while` + `buf[i]` 单趟寄存器状态机同时提取多个字段偏移更快，无需先 `match_cp` 找尾部再扫第二遍。
+/// 2. **每次模式动态变化且仅匹配一次**（如一次性临时子串查找）：直接调 `binary:find(subject, pattern)` 即可，避免一次性编译并注册自动机的额外成本。
+struct Cp {
+    patterns: Vec<Binary>,
+    cache_id: u64
+}
+
+/// 预编译单个非空二进制模式（对应 Erlang `binary:compile_pattern(Bin)`）。
+/// 空模式或超过 4096 字节上限时返回 `Err`。适合在初始化阶段或 `persistent_term` 中构建后跨请求高频复用。
+compile_pattern(pattern: Binary): Result<Cp, String> ->
+    pats: Vec<Binary> = [pattern],
+    id = std::binary::compile_pattern_id(clone(pats))?,
+    Ok(Cp { patterns: pats, cache_id: id }).
+
+/// 预编译多个非空二进制模式为单个稠密 Aho-Corasick 自动机（对应 Erlang `binary:compile_pattern([Bin1, Bin2, ...])`）。
+/// 支持 1..=256 个非空模式（总字节数 <= 4096），任一模式为空或列表为空返回 `Err`。
+/// 适合同时按 `[<<"\r\n">>, <<"\n">>]` 切分流文本、多关键字嗅探或单趟多词脱敏替换。
+compile_patterns(patterns: Vec<Binary>): Result<Cp, String> ->
+    id = std::binary::compile_pattern_id(clone(patterns))?,
+    Ok(Cp { patterns, cache_id: id }).
+
+/// 使用预编译模式 `cp` 查找首个匹配的 `{起始字节偏移, 匹配字节长度}`（对应 Erlang `binary:match(Subject, CP)`）。
+/// 多模式下保证返回最左起始匹配；同一起始偏移命中多个模式时返回最长匹配。
+match_cp(subject: Binary, cp: Cp): Option<{u64, u64}> ->
+    std::binary::match_cp(clone(subject), cp.cache_id, cp.patterns, 0, len(subject)).
+
+/// 在 `subject[pos .. pos + length]` 指定区间内原地查找首个匹配的全局 `{起始偏移, 匹配长度}`（零子切片分配，对应 Erlang `binary:match(Subject, CP, [{scope, {Pos, Len}}])`）。
+/// 若 `pos` 或 `length` 越界则返回 `None`，适合在大缓冲区上按游标增量推进扫描而不产生中间切片。
+match_cp(subject: Binary, cp: Cp, pos: u64, length: u64): Option<{u64, u64}> ->
+    std::binary::match_cp(subject, cp.cache_id, cp.patterns, pos, length).
+
+/// 使用预编译模式 `cp` 查找首个匹配的起始字节偏移（`find/2` 的预编译加速版本）。
+find_cp(subject: Binary, cp: Cp): Option<u64> ->
+    case match_cp(subject, cp) of
+        Some({pos, _}) -> Some(pos);
+        None -> None
+    end.
+
+/// 使用预编译模式 `cp` 查找所有不重叠匹配的 `{起始偏移, 匹配长度}`（对应 Erlang `binary:matches(Subject, CP)`）。
+matches_cp(subject: Binary, cp: Cp): Vec<{u64, u64}> ->
+    std::binary::matches_cp(clone(subject), cp.cache_id, cp.patterns, 0, len(subject)).
+
+/// 在 `subject[pos .. pos + length]` 区间内查找所有不重叠匹配的全局 `{起始偏移, 匹配长度}`（对应 Erlang `binary:matches(Subject, CP, [{scope, {Pos, Len}}])`）。
+matches_cp(subject: Binary, cp: Cp, pos: u64, length: u64): Vec<{u64, u64}> ->
+    std::binary::matches_cp(subject, cp.cache_id, cp.patterns, pos, length).
+
+/// 使用预编译模式 `cp` 按首个匹配将 `subject` 切分为零拷贝子切片（对应 Erlang `binary:split(Subject, CP)`）。
+split_cp(subject: Binary, cp: Cp): Vec<Binary> ->
+    std::binary::split_cp(subject, cp.cache_id, cp.patterns, false).
+
+/// 使用预编译模式 `cp` 按所有不重叠匹配将 `subject` 全局切分为零拷贝子切片（对应 Erlang `binary:split(Subject, CP, [global])`）。
+/// 典型场景：传入 `compile_patterns([<<"\r\n">>, <<"\n">>])` 单趟切分混合换行符大文件或日志块。
+split_all_cp(subject: Binary, cp: Cp): Vec<Binary> ->
+    std::binary::split_cp(subject, cp.cache_id, cp.patterns, true).
+
+/// 使用预编译模式 `cp` 替换首个匹配片段（对应 Erlang `binary:replace(Subject, CP, Replacement)`）。
+replace_cp(subject: Binary, cp: Cp, replacement: Binary): Result<Binary, String> ->
+    std::binary::replace_cp(subject, cp.cache_id, cp.patterns, replacement, false).
+
+/// 使用预编译模式 `cp` 单趟全局替换所有不重叠匹配片段（对应 Erlang `binary:replace(Subject, CP, Replacement, [global])`）。
+replace_all_cp(subject: Binary, cp: Cp, replacement: Binary): Result<Binary, String> ->
+    std::binary::replace_cp(subject, cp.cache_id, cp.patterns, replacement, true).
+
+/// 从字节偏移 `start` 起在 `bytes[start..]` 中原地执行 SIMD 子串搜索，返回命中处的全局字节偏移（零子切片分配）。
+/// 若 `start > len(bytes)` 返回 `None`；空模式且 `start <= len(bytes)` 时返回 `Some(start)`。
+find_from(bytes: Binary, pattern: Binary, start: u64): Option<u64> ->
+    std::binary::find_from(bytes, pattern, start).
+
+/// 按网络字节序 32-bit 周期掩码（`mask_be32` 低 32 位对应 `[m0, m1, m2, m3]`）对整个 `bytes` 执行 64-bit / SIMD 批量异或（如 RFC 6455 WebSocket 帧掩码与解掩码）。
+/// 当 `mask_be32` 低 32 位为 `0` 或 `bytes` 为空时直接零拷贝返回视图；否则仅执行单次连续缓冲分配。
+xor_mask4(bytes: Binary, mask_be32: u64): Result<Binary, String> ->
+    std::binary::xor_mask4(bytes, mask_be32).
+
+/// 使用 RFC 7541 / RFC 9204（HTTP/2 HPACK 与 HTTP/3 QPACK 通用静态表）规范 Huffman 编码字节串，自动填充高位全 1 EOS 补齐位。
+hpack_huffman_encode(raw: Binary): Result<Binary, String> ->
+    std::binary::hpack_huffman_encode(raw).
+
+/// 使用 4-bit 半字节状态表高速解码 RFC 7541 / RFC 9204 规范 Huffman 字节串，严格校验 Section 5.2 EOS 与 `<= 7` 位全 1 补齐规则。
+hpack_huffman_decode(wire: Binary): Result<Binary, String> ->
+    std::binary::hpack_huffman_decode(wire).

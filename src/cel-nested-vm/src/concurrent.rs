@@ -996,6 +996,10 @@ impl Registry {
             || point.operation.starts_with("new_")
             || point.operation == "close"
             || point.operation == "scan"
+            || matches!(
+                point.operation,
+                "register_name" | "set_access" | "self_id" | "owner_id" | "set_heir" | "give_away"
+            )
         {
             return match self.execute(owner, &Weak::new(), point.module, point.operation, args, owns_resources)? {
                 Action::Reply(reply) => Ok(reply),

@@ -139,6 +139,15 @@ impl<S: Read + Write> TlsStream<S> {
         }
     }
 
+    /// The negotiated ALPN protocol identifier (e.g. `b"h2"`, `b"http/1.1"`), if any.
+    #[inline]
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        match self {
+            Self::Server(session) => session.conn.alpn_protocol(),
+            Self::Client(session) => session.conn.alpn_protocol(),
+        }
+    }
+
     /// The negotiated protocol version once the handshake has completed.
     pub fn protocol(&self) -> Option<&'static str> {
         let version = match self {
@@ -434,8 +443,22 @@ fn pem_certificates(pem: &[u8]) -> Result<Vec<rustls::pki_types::CertificateDer<
     Ok(certificates)
 }
 
-/// Builds one immutable server configuration from PEM text.
-pub fn server_config(certificate_pem: &[u8], key_pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
+/// Parse a comma-separated ALPN list (e.g. `"h2,http/1.1"`) into wire protocol byte vectors.
+pub fn parse_alpn_csv(alpn_csv: &str) -> Vec<Vec<u8>> {
+    alpn_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec())
+        .collect()
+}
+
+/// Builds one immutable server configuration from PEM text with optional ALPN protocols.
+pub fn server_config_alpn(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    alpn_protocols: &[Vec<u8>],
+) -> Result<Arc<ServerConfig>, String> {
     if certificate_pem.is_empty() || key_pem.is_empty() {
         return Err("TLS certificate and private key are both required".into());
     }
@@ -443,13 +466,21 @@ pub fn server_config(certificate_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Serve
     let key = rustls_pemfile::private_key(&mut &key_pem[..])
         .map_err(|error| format!("invalid TLS private key PEM: {error}"))?
         .ok_or_else(|| "TLS key PEM contains no PRIVATE KEY block".to_owned())?;
-    let config = ServerConfig::builder_with_provider(provider())
+    let mut config = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .map_err(|error| format!("TLS certificate and key do not match: {error}"))?;
+    if !alpn_protocols.is_empty() {
+        config.alpn_protocols = alpn_protocols.to_vec();
+    }
     Ok(Arc::new(config))
+}
+
+/// Builds one immutable server configuration from PEM text.
+pub fn server_config(certificate_pem: &[u8], key_pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
+    server_config_alpn(certificate_pem, key_pem, &[])
 }
 
 /// Builds a mutual-TLS (mTLS) server configuration requiring client certificates
@@ -554,6 +585,63 @@ pub fn client_config_public() -> Result<Arc<ClientConfig>, String> {
         .clone()
 }
 
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn public_root_store() -> Arc<RootCertStore> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(ROOTS.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    }))
+}
+
 fn build_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String> {
     if roots.is_empty() {
         return Err("no trust anchors available: the TLS client cannot verify any server".into());
@@ -564,6 +652,71 @@ fn build_client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, String
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+/// Cached client configuration supporting custom CA PEM, `verify_none` (for dev/local self-signed certs),
+/// and ALPN protocol negotiation (`h2`, `http/1.1`).
+pub fn client_config_opts(
+    ca_pem: Option<&[u8]>,
+    verify_none: bool,
+    alpn_protocols: &[Vec<u8>],
+) -> Result<Arc<ClientConfig>, String> {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    type CacheKey = (bool, Vec<u8>, Vec<Vec<u8>>);
+    static OPT_CACHE: OnceLock<RwLock<HashMap<CacheKey, Arc<ClientConfig>>>> = OnceLock::new();
+
+    if !verify_none && ca_pem.is_none() && alpn_protocols.is_empty() {
+        return client_config_public();
+    }
+    let ca_key: Vec<u8> = match ca_pem {
+        Some(b) if !verify_none => b.to_vec(),
+        _ => Vec::new(),
+    };
+    let key: CacheKey = (verify_none, ca_key, alpn_protocols.to_vec());
+    let cache = OPT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(Arc::clone(hit));
+    }
+    let prov = provider();
+    let mut cfg = if verify_none {
+        ClientConfig::builder_with_provider(Arc::clone(&prov))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(prov)))
+            .with_no_client_auth()
+    } else if let Some(pem) = ca_pem {
+        let mut roots = RootCertStore::empty();
+        for certificate in pem_certificates(pem)? {
+            roots
+                .add(certificate)
+                .map_err(|error| format!("unusable CA certificate: {error}"))?;
+        }
+        if roots.is_empty() {
+            return Err("no trust anchors available: the TLS client cannot verify any server".into());
+        }
+        ClientConfig::builder_with_provider(prov)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        ClientConfig::builder_with_provider(prov)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("TLS protocol versions rejected: {error}"))?
+            .with_root_certificates(public_root_store())
+            .with_no_client_auth()
+    };
+    if !alpn_protocols.is_empty() {
+        cfg.alpn_protocols = alpn_protocols.to_vec();
+    }
+    let arc = Arc::new(cfg);
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() < 128 {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
 }
 
 /// Validates the name used for both certificate checking and SNI.

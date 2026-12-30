@@ -144,6 +144,7 @@ struct SharedRuntime {
     parked_count: CachePadded<AtomicUsize>,
     idle_bits: CachePadded<Box<[AtomicUsize]>>,
     has_io_hook: AtomicBool,
+    io_hook_version: AtomicU64,
     io_hook: Mutex<Option<std::sync::Weak<dyn IdlePollHook>>>,
     engine_ctx: std::sync::atomic::AtomicPtr<()>,
 }
@@ -156,6 +157,7 @@ type NextSlotItem = (u32, i64, u8);
 struct LocalSchedSlots {
     next: Option<NextSlotItem>,
     lookahead: Option<u32>,
+    local_io: std::collections::VecDeque<u32>,
 }
 
 #[inline(always)]
@@ -181,6 +183,25 @@ type ActiveWorkerCtx = (
     *const Worker<u32>,
     *mut HierarchicalWheel<RecvWait>,
 );
+
+thread_local! {
+    static ACTIVE_IO_POLL: Cell<bool> = const { Cell::new(false) };
+}
+
+struct IoPollScopeGuard;
+impl IoPollScopeGuard {
+    #[inline]
+    fn enter() -> Self {
+        let _ = ACTIVE_IO_POLL.try_with(|c| c.set(true));
+        Self
+    }
+}
+impl Drop for IoPollScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = ACTIVE_IO_POLL.try_with(|c| c.set(false));
+    }
+}
 
 thread_local! {
     static ACTIVE_PROC_WORKER: Cell<Option<ActiveWorkerCtx>> = const { Cell::new(None) };
@@ -353,6 +374,22 @@ impl SharedRuntime {
                     self.wake_any_preferred(home);
                 }
                 return;
+                }
+            }
+        }
+
+        if ACTIVE_IO_POLL.try_with(|c| c.get()).unwrap_or(false) {
+            if let Ok(Some((id, _w_idx, next_ptr, _norm_ptr, high_ptr, _wheel_ptr))) =
+                ACTIVE_PROC_WORKER.try_with(|c| c.get())
+            {
+                if id == self_id {
+                    slot.sched_hops.store(0, Ordering::Relaxed);
+                    if high_prio {
+                        unsafe { (*high_ptr).push(slot_index) };
+                    } else {
+                        unsafe { (*next_ptr).local_io.push_back(slot_index) };
+                    }
+                    return;
                 }
             }
         }
@@ -2512,26 +2549,39 @@ fn proc_worker_loop(
             }
         }
 
-        let io_opt = if shared.has_io_hook.load(Ordering::Relaxed) {
-            shared
+    };
+
+    let mut local_io_ver: u64 = 0;
+    let mut local_io_hook: Option<Arc<dyn IdlePollHook>> = None;
+    let refresh_and_poll_home_io = |local_io_ver: &mut u64,
+                                    local_io_hook: &mut Option<Arc<dyn IdlePollHook>>,
+                                    _local_normal: &Worker<u32>|
+     -> bool {
+        if !shared.has_io_hook.load(Ordering::Relaxed) {
+            return false;
+        }
+        let ver = shared.io_hook_version.load(Ordering::Acquire);
+        if ver != *local_io_ver || local_io_hook.is_none() {
+            *local_io_ver = ver;
+            *local_io_hook = shared
                 .io_hook
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .and_then(|w| w.upgrade())
-        } else {
-            None
-        };
-        if let Some(hook) = io_opt {
-            let _ = hook.poll_home_nonblocking(worker_idx);
+                .and_then(|w| w.upgrade());
         }
+        let Some(ref hook) = *local_io_hook else {
+            return false;
+        };
+        let _io_scope = IoPollScopeGuard::enter();
+        hook.poll_home_nonblocking(worker_idx)
     };
 
     let pop_next_work = |next_slot: &mut LocalSchedSlots,
                          local_high: &Worker<u32>,
                          local_normal: &Worker<u32>,
                          high_burst: &mut u8,
-                         rng_seed: &mut usize|
+                         _rng_seed: &mut usize|
      -> Option<NextSlotItem> {
         let rq = &shared.remote_queues[worker_idx].0;
 
@@ -2539,6 +2589,7 @@ fn proc_worker_loop(
         // if 8 high-priority turns ran consecutively and normal work is waiting, yield 1 slot to normal work!
         let force_normal_interleave = *high_burst >= HIGH_RUNQ_BURST_LIMIT
             && (next_slot.next.is_some()
+                || !next_slot.local_io.is_empty()
                 || next_slot.lookahead.is_some()
                 || !local_normal.is_empty()
                 || !rq.ext_normal.is_empty());
@@ -2605,6 +2656,12 @@ fn proc_worker_loop(
         if let Some(pair) = next_slot.next.take() {
             return Some(pair);
         }
+        if let Some(s) = next_slot.local_io.pop_front() {
+            if let Some(&nxt) = next_slot.local_io.front() {
+                prefetch_pcb_slot(&shared.table, nxt);
+            }
+            return Some((s, CONTEXT_REDS, 0));
+        }
 
         if let Some(s) = next_slot.lookahead.take().or_else(|| local_normal.pop()) {
             if !local_normal.is_empty() {
@@ -2636,7 +2693,14 @@ fn proc_worker_loop(
             *high_burst = 1;
             return Some((s, CONTEXT_REDS, 0));
         }
+        None
+    };
 
+    let steal_peer_work = |local_high: &Worker<u32>,
+                           local_normal: &Worker<u32>,
+                           high_burst: &mut u8,
+                           rng_seed: &mut usize|
+     -> Option<NextSlotItem> {
         if nw > 1 {
             *rng_seed = rng_seed
                 .wrapping_mul(6364136223846793005)
@@ -2701,9 +2765,12 @@ fn proc_worker_loop(
                 &mut fired_biz,
                 &local_normal,
             );
+            let _ = refresh_and_poll_home_io(&mut local_io_ver, &mut local_io_hook, &local_normal);
             reds_since_tick = 0;
             steps_since_tick = 0;
             last_wheel_tick = now;
+        } else if (steps_since_tick & 15) == 15 {
+            let _ = refresh_and_poll_home_io(&mut local_io_ver, &mut local_io_hook, &local_normal);
         }
         steps_since_tick = steps_since_tick.wrapping_add(1);
 
@@ -2714,7 +2781,23 @@ fn proc_worker_loop(
             &mut high_burst,
             &mut rng_seed,
         );
-        if work_item.is_none() && nw > 1 {
+        // Harvest ready I/O on this worker's home epoll shard BEFORE stealing from peers
+        // so socket-owning actors preserve core/shard affinity with zero cross-core ping-pong.
+        if work_item.is_none() {
+            if refresh_and_poll_home_io(&mut local_io_ver, &mut local_io_hook, &local_normal) {
+                work_item = pop_next_work(
+                    &mut next_slot,
+                    &local_high,
+                    &local_normal,
+                    &mut high_burst,
+                    &mut rng_seed,
+                );
+            }
+            if work_item.is_none() {
+                work_item = steal_peer_work(&local_high, &local_normal, &mut high_burst, &mut rng_seed);
+            }
+        }
+        if work_item.is_none() && nw > 1 && !shared.has_io_hook.load(Ordering::Relaxed) {
             let rq = &shared.remote_queues[worker_idx].0;
             for _ in 0..16u32 {
                 for _ in 0..4 {
@@ -2753,7 +2836,9 @@ fn proc_worker_loop(
                 &local_normal,
                 &mut high_burst,
                 &mut rng_seed,
-            ) {
+            )
+            .or_else(|| steal_peer_work(&local_high, &local_normal, &mut high_burst, &mut rng_seed))
+            {
                 next_slot.next = Some(work);
                 continue;
             }
@@ -2774,7 +2859,9 @@ fn proc_worker_loop(
                 &local_normal,
                 &mut high_burst,
                 &mut rng_seed,
-            ) {
+            )
+            .or_else(|| steal_peer_work(&local_high, &local_normal, &mut high_burst, &mut rng_seed))
+            {
                 if (idle_word.fetch_and(!idle_mask, Ordering::SeqCst) & idle_mask) != 0 {
                     shared.parked_count.0.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -2793,17 +2880,7 @@ fn proc_worker_loop(
                     }
                 }
             }
-            let io_opt = if shared.has_io_hook.load(Ordering::Relaxed) {
-                shared
-                    .io_hook
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .and_then(|w| w.upgrade())
-            } else {
-                None
-            };
-            if let Some(ref hook) = io_opt {
+            if let Some(ref hook) = local_io_hook {
                 if let Some(id) = hook.next_deadline(worker_idx) {
                     min_due = Some(min_due.map_or(id, |d| d.min(id)));
                 }
@@ -2817,14 +2894,18 @@ fn proc_worker_loop(
 
             if !sleep_dur.is_zero() && (idle_word.load(Ordering::SeqCst) & idle_mask) != 0 {
                 let mut handled = false;
-                if let Some(hook) = io_opt {
+                if let Some(ref hook) = local_io_hook {
                     let poll_ms = (sleep_dur.as_nanos().saturating_add(999_999) / 1_000_000)
                         .clamp(1, i32::MAX as u128) as i32;
                     let should_park = || {
                         !shared.stopped.load(Ordering::Relaxed)
                             && (idle_word.load(Ordering::SeqCst) & idle_mask) != 0
                     };
-                    if hook.poll_blocking(worker_idx, poll_ms, &should_park).is_some() {
+                    let block_res = {
+                        let _io_scope = IoPollScopeGuard::enter();
+                        hook.poll_blocking(worker_idx, poll_ms, &should_park)
+                    };
+                    if block_res.is_some() {
                         handled = true;
                     }
                 }
@@ -3206,6 +3287,7 @@ impl ProcRuntime {
             parked_count: CachePadded(AtomicUsize::new(0)),
             idle_bits: CachePadded(idle_bits),
             has_io_hook: AtomicBool::new(false),
+            io_hook_version: AtomicU64::new(0),
             io_hook: Mutex::new(None),
             engine_ctx: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         });
@@ -3384,6 +3466,7 @@ impl ProcHandle {
             .io_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        self.shared.io_hook_version.fetch_add(1, Ordering::AcqRel);
         self.shared.has_io_hook.store(true, Ordering::SeqCst);
         if let Some(threads) = self.shared.threads.get() {
             for t in threads {
@@ -3394,20 +3477,24 @@ impl ProcHandle {
 
     #[inline]
     pub fn wake_idle_for_io(&self, shard_hint: usize) {
-        if self.shared.parked_count.0.load(Ordering::Acquire) == 0 {
-            return;
-        }
         let n = self.shared.worker_count();
         if n == 0 {
             return;
         }
         let w = shard_hint % n;
+        let self_id = (&*self.shared as *const SharedRuntime) as usize;
+        if let Ok(Some((id, cur_w, ..))) = ACTIVE_PROC_WORKER.try_with(|c| c.get()) {
+            if id == self_id && cur_w == w {
+                return;
+            }
+        }
+        if self.shared.parked_count.0.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let bpw = usize::BITS as usize;
         let mask = 1usize << (w % bpw);
         if (self.shared.idle_bits.0[w / bpw].load(Ordering::Acquire) & mask) != 0 {
             self.shared.wake_worker(w);
-        } else {
-            self.shared.wake_any_preferred(w);
         }
     }
 
@@ -3631,12 +3718,36 @@ impl ProcHandle {
     }
 
     #[inline]
+    pub fn pin_home_worker(&self, pid: Pid, worker_hint: usize) {
+        let nw = self.shared.worker_count();
+        if nw == 0 {
+            return;
+        }
+        let Some(dst) = self.shared.table.resolve(pid) else {
+            return;
+        };
+        if (dst.generation.load(Ordering::Acquire) & GEN_MASK) != pid.generation() {
+            return;
+        }
+        dst.home_worker
+            .store((worker_hint % nw) as u16, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn notify_io_ready(&self, pid: Pid) -> bool {
         let Some(dst) = self.shared.table.resolve(pid) else {
             return false;
         };
         if (dst.generation.load(Ordering::Acquire) & GEN_MASK) != pid.generation() {
             return false;
+        }
+        if ACTIVE_IO_POLL.try_with(|c| c.get()).unwrap_or(false) {
+            let self_id = (&*self.shared as *const SharedRuntime) as usize;
+            if let Ok(Some((id, w_idx, ..))) = ACTIVE_PROC_WORKER.try_with(|c| c.get()) {
+                if id == self_id {
+                    dst.home_worker.store(w_idx as u16, Ordering::Relaxed);
+                }
+            }
         }
         self.shared.notify_slot(pid.slot_index(), dst, None);
         true

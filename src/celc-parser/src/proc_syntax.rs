@@ -83,6 +83,14 @@ pub const PROC_TCP_NODELAY: &str = "__cel_proc_tcp_nodelay";
 pub const PROC_TCP_SET_NODELAY: &str = "__cel_proc_tcp_set_nodelay";
 pub const PROC_TCP_SET_ACTIVE: &str = "__cel_proc_tcp_set_active";
 pub const PROC_TCP_CONTROLLING_PROCESS: &str = "__cel_proc_tcp_controlling_process";
+pub const PROC_TCP_WRITE_VECTORED: &str = "__cel_proc_tcp_write_vectored";
+pub const PROC_TCP_LINGER_CLOSE: &str = "__cel_proc_tcp_linger_close";
+pub const PROC_TLS_LISTEN: &str = "__cel_proc_tls_listen";
+pub const PROC_TLS_CONNECT: &str = "__cel_proc_tls_connect";
+pub const PROC_TLS_UPGRADE_CLIENT: &str = "__cel_proc_tls_upgrade_client";
+pub const PROC_TLS_HANDSHAKE: &str = "__cel_proc_tls_handshake";
+pub const PROC_TLS_ALPN_PROTOCOL: &str = "__cel_proc_tls_alpn_protocol";
+pub const PROC_DNS_RESOLVE: &str = "__cel_proc_dns_resolve";
 
 pub fn is_proc_intrinsic(name: &str) -> bool {
     name.starts_with(PROC_PREFIX)

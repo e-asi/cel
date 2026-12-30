@@ -1,0 +1,1362 @@
+//! RFC 9113 HTTP/2 服务端双模多路复用引擎（同时提供零派生内联快路径与无队头阻塞异步并发流工作池，支持 64 MiB 窗口、O(N) 精确大帧接收与批量 writev）。
+module wsHttp2.
+import binary.
+import option.
+import process.
+import tcp.
+import vec.
+import wsHpack.
+import wsProto.
+export_all.
+
+bin_eq(a: Binary, b: Binary): bool ->
+    len(a) == len(b) andalso std::binary::starts_with(a, b).
+
+/// 单条活跃 HTTP/2 请求流的接收组装状态。
+struct H2Stream {
+    stream_id: u64,
+    header_fragments: Vec<Binary>,
+    headers_done: bool,
+    headers: Vec<{Binary, Binary}>,
+    method: Binary,
+    raw_path: Binary,
+    scheme: Binary,
+    authority: Binary,
+    data_chunks: Vec<Binary>,
+    data_bytes: u64,
+    send_window: u64
+}
+
+/// 异步并发流工作协程完成回调后投递回连接多路复用器的响应信封（独立名义类型，100% 静态 SchemaTypeId）。
+struct H2AsyncStreamReply {
+    stream_id: u64,
+    req_method: Binary,
+    req_headers: Vec<{Binary, Binary}>,
+    status: u64,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary
+}
+
+/// 异步连接主循环单步事件。
+enum H2MuxEvent {
+    NetChunk(Binary),
+    NetPassive,
+    NetClosed,
+    StreamDone(H2AsyncStreamReply),
+    IdleTimeout
+}
+
+/// 编码 9 字节 HTTP/2 帧头 + 负载。
+encode_frame(ftype: u64, flags: u64, stream_id: u64, payload: Binary): Result<Binary, String> ->
+    plen = len(payload),
+    b0 = (plen bsr 16) band 255,
+    b1 = (plen bsr 8) band 255,
+    b2 = plen band 255,
+    sid = stream_id band 2147483647,
+    s0 = (sid bsr 24) band 127,
+    s1 = (sid bsr 16) band 255,
+    s2 = (sid bsr 8) band 255,
+    s3 = sid band 255,
+    hdr = <<b0:8, b1:8, b2:8, ftype:8, flags:8, s0:8, s1:8, s2:8, s3:8>>,
+    if plen == 0 -> return Ok(hdr) end,
+    binary:concat(hdr, payload).
+
+/// 构造服务端初始 SETTINGS 帧（MAX_CONCURRENT_STREAMS=256, INITIAL_WINDOW_SIZE=64MiB, MAX_FRAME_SIZE=1MiB）。
+build_server_settings(): Result<Binary, String> ->
+    s_conc: u64 = 256,
+    s_win: u64 = 67108864,
+    s_frame: u64 = 1048576,
+    payload = <<
+        3:16, s_conc:32,
+        4:16, s_win:32,
+        5:16, s_frame:32
+    >>,
+    encode_frame(4, 0, 0, payload).
+
+/// 构造 WINDOW_UPDATE 帧。
+build_window_update(stream_id: u64, increment: u64): Result<Binary, String> ->
+    inc = increment band 2147483647,
+    encode_frame(8, 0, stream_id, <<inc:32>>).
+
+/// 构造 RST_STREAM 帧。
+build_rst_stream(stream_id: u64, err_code: u64): Result<Binary, String> ->
+    encode_frame(3, 0, stream_id, <<err_code:32>>).
+
+/// 构造 GOAWAY 帧。
+build_goaway(last_stream_id: u64, err_code: u64): Result<Binary, String> ->
+    lsid = last_stream_id band 2147483647,
+    encode_frame(7, 0, 0, <<lsid:32, err_code:32>>).
+
+/// 在活跃流列表中按 `stream_id` 查找下标。
+find_stream_idx(streams: Vec<H2Stream>, sid: u64): Option<u64> ->
+    n = len(streams),
+    i: u64 = 0,
+    while i < n {
+        st = clone(streams[i]),
+        if st.stream_id == sid -> return Some(i) end,
+        i += 1
+    },
+    None.
+
+set_stream_at(xs: Vec<H2Stream>, idx: u64, val: H2Stream): Vec<H2Stream> ->
+    v = xs,
+    last = len(v),
+    vec:push(v, val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+/// O(1) 按下标移除已完成的流（零 Vec 重建分配）。
+remove_stream_at(streams: Vec<H2Stream>, rm_idx: u64): Vec<H2Stream> ->
+    v = streams,
+    n = len(v),
+    if rm_idx >= n -> return v end,
+    last = n - 1,
+    if rm_idx != last ->
+        vec:swap(v, rm_idx, last)
+    end,
+    _ = vec:pop(v),
+    v.
+
+/// 剥离 HEADERS / DATA 帧可选的 PADDED (0x8) 与 PRIORITY (0x20) 字段。
+strip_frame_padding_and_priority(payload: Binary, flags: u64, is_headers: bool): Result<Binary, String> ->
+    plen = len(payload),
+    pos: u64 = 0,
+    pad_len: u64 = 0,
+    if (flags band 8) != 0 -> begin
+        if plen < 1 -> return Err("padded frame empty") end,
+        pad_len = payload[0],
+        pos += 1
+    end end,
+    if is_headers andalso (flags band 32) != 0 -> begin
+        if pos + 5 > plen -> return Err("headers priority truncated") end,
+        pos += 5
+    end end,
+    if pos + pad_len > plen ->
+        return Err("frame padding exceeds payload length")
+    end,
+    Ok(binary_slice(payload, pos, plen - pad_len)).
+
+/// 从解码后的 HPACK 首部列表提取 HTTP/2 伪首部与普通首部。
+extract_pseudo_headers(
+    decoded: Vec<{Binary, Binary}>
+): Result<{Binary, Binary, Binary, Binary, Vec<{Binary, Binary}>}, String> ->
+    method = <<>>,
+    raw_path = <<>>,
+    scheme = <<"http">>,
+    authority = <<>>,
+    n = len(decoded),
+    regular: Vec<{Binary, Binary}> = vec:with_capacity(n),
+    seen_regular = false,
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(decoded[i]),
+        if len(k) > 0 andalso k[0] == 58 -> begin
+            if seen_regular -> return Err("pseudo-header after regular header") end,
+            if bin_eq(k, <<":method">>) -> method = v;
+               bin_eq(k, <<":path">>) -> raw_path = v;
+               bin_eq(k, <<":scheme">>) -> scheme = v;
+               bin_eq(k, <<":authority">>) -> authority = v;
+               _ -> return Err("unknown request pseudo-header")
+            end
+        end; _ -> begin
+            seen_regular = true,
+            if bin_eq(k, <<"host">>) andalso len(authority) == 0 ->
+                authority = clone(v)
+            end,
+            vec:push(regular, {wsProto:ascii_lower(k), v})
+        end end,
+        i += 1
+    },
+    if len(method) == 0 orelse len(raw_path) == 0 ->
+        return Err("missing required :method or :path pseudo-header")
+    end,
+    Ok({method, raw_path, scheme, authority, regular}).
+
+/// 将业务响应直接编码为 HTTP/2 HEADERS + DATA 帧并原地推入连接级批量发送队列（零每流临时 Vec 分配）。
+push_h2_response_frames(
+    out_frames_in: Vec<Binary>,
+    out_bytes_in: u64,
+    enc_ctx_in: wsHpack::HpackCtx,
+    stream_id: u64,
+    req_method: Binary,
+    req_headers: Vec<{Binary, Binary}>,
+    status_in: u64,
+    headers_in: Vec<{Binary, Binary}>,
+    body_in: Binary,
+    auto_gzip: bool,
+    peer_max_frame_size: u64
+): Result<{Vec<Binary>, u64, wsHpack::HpackCtx}, String> ->
+    out_frames = out_frames_in,
+    out_bytes = out_bytes_in,
+    {status, norm_headers, wire_body, cl_num} = wsProto:normalize_final_response(
+        req_method, status_in, headers_in, body_in, auto_gzip, req_headers
+    ),
+    n = len(norm_headers),
+    h2_hdrs: Vec<{Binary, Binary}> = vec:with_capacity(n + 2),
+    vec:push(h2_hdrs, {<<":status">>, wsProto:u64_to_bin(status)}),
+    has_cl = false,
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(norm_headers[i]),
+        kl = wsProto:ascii_lower(k),
+        if not bin_eq(kl, <<"connection">>) andalso not bin_eq(kl, <<"keep-alive">>) andalso not bin_eq(kl, <<"transfer-encoding">>) andalso not bin_eq(kl, <<"upgrade">>) -> begin
+            if bin_eq(kl, <<"content-length">>) -> has_cl = true end,
+            vec:push(h2_hdrs, {kl, v})
+        end end,
+        i += 1
+    },
+    if not has_cl andalso status != 204 andalso status != 304 ->
+        vec:push(h2_hdrs, {<<"content-length">>, wsProto:u64_to_bin(cl_num)})
+    end,
+    {hblock, enc_ctx} = wsHpack:encode_headers(enc_ctx_in, h2_hdrs, false)?,
+    blen = len(wire_body),
+    max_chunk: u64 = if peer_max_frame_size < 16384 -> 16384;
+                   peer_max_frame_size > 1048576 -> 1048576;
+                   _ -> peer_max_frame_size
+                end,
+    h_flags: u64 = if blen == 0 -> 5; _ -> 4 end,
+    if len(hblock) <= max_chunk -> begin
+        hf = encode_frame(1, h_flags, stream_id, hblock)?,
+        out_bytes += len(hf),
+        vec:push(out_frames, hf)
+    end; _ -> begin
+        first_part = binary_slice(hblock, 0, max_chunk),
+        first_flags: u64 = if blen == 0 -> 1; _ -> 0 end,
+        hf0 = encode_frame(1, first_flags, stream_id, first_part)?,
+        out_bytes += len(hf0),
+        vec:push(out_frames, hf0),
+        hoff = max_chunk,
+        hlen = len(hblock),
+        while hoff < hlen {
+            rem = hlen - hoff,
+            take = if rem > max_chunk -> max_chunk; _ -> rem end,
+            cflags: u64 = if hoff + take >= hlen -> 4; _ -> 0 end,
+            cf = encode_frame(9, cflags, stream_id, binary_slice(hblock, hoff, hoff + take))?,
+            out_bytes += len(cf),
+            vec:push(out_frames, cf),
+            hoff += take
+        }
+    end end,
+    if blen > 0 -> begin
+        cs = stream_id band 2147483647,
+        cs0 = (cs bsr 24) band 127,
+        cs1 = (cs bsr 16) band 255,
+        cs2 = (cs bsr 8) band 255,
+        cs3 = cs band 255,
+        off: u64 = 0,
+        while off < blen {
+            rem = blen - off,
+            take = if rem > max_chunk -> max_chunk; _ -> rem end,
+            dflags: u64 = if off + take >= blen -> 1; _ -> 0 end,
+            chunk = if off == 0 andalso take == blen -> clone(wire_body); _ -> binary_slice(wire_body, off, off + take) end,
+            clen = len(chunk),
+            cb0 = (clen bsr 16) band 255,
+            cb1 = (clen bsr 8) band 255,
+            cb2 = clen band 255,
+            vec:push(out_frames, <<cb0:8, cb1:8, cb2:8, 0:8, dflags:8, cs0:8, cs1:8, cs2:8, cs3:8>>),
+            vec:push(out_frames, chunk),
+            out_bytes += 9 + clen,
+            off += take
+        }
+    end end,
+    Ok({out_frames, out_bytes, enc_ctx}).
+
+/// 兼容导出接口：将业务响应编码为独立 HTTP/2 帧数组。
+append_h2_response_frames(
+    enc_ctx_in: wsHpack::HpackCtx,
+    stream_id: u64,
+    req_method: Binary,
+    req_headers: Vec<{Binary, Binary}>,
+    status_in: u64,
+    headers_in: Vec<{Binary, Binary}>,
+    body_in: Binary,
+    auto_gzip: bool,
+    peer_max_frame_size: u64
+): Result<{Vec<Binary>, wsHpack::HpackCtx}, String> ->
+    {frames, _bytes, nenc} = push_h2_response_frames(
+        vec:new(), 0, enc_ctx_in, stream_id, req_method, req_headers,
+        status_in, headers_in, body_in, auto_gzip, peer_max_frame_size
+    )?,
+    Ok({frames, nenc}).
+
+/// 批量刷出 HTTP/2 发送帧列表（自动按 240 段拆分 `writev`）。
+flush_h2_frames(sock: u64, out_frames: Vec<Binary>, write_timeout_ms: u64): bool ->
+    total_segs = len(out_frames),
+    if total_segs == 0 -> return true end,
+    if total_segs == 1 -> begin
+        w1: Result<u64, String> = tcp:write_timeout(sock, clone(out_frames[0]), write_timeout_ms),
+        return case w1 of Ok(_) -> true; Err(_) -> false end
+    end end,
+    if total_segs <= 240 -> begin
+        wa: Result<u64, String> = tcp:write_vectored_timeout(sock, out_frames, write_timeout_ms),
+        return case wa of Ok(_) -> true; Err(_) -> false end
+    end end,
+    soff: u64 = 0,
+    while soff < total_segs {
+        rem_s = total_segs - soff,
+        take_s: u64 = if rem_s > 240 -> 240; _ -> rem_s end,
+        seg_batch: Vec<Binary> = vec:with_capacity(take_s),
+        si: u64 = 0,
+        while si < take_s {
+            vec:push(seg_batch, clone(out_frames[soff + si])),
+            si += 1
+        },
+        wb: Result<u64, String> = tcp:write_vectored_timeout(sock, seg_batch, write_timeout_ms),
+        case wb of
+            Ok(_) -> begin end;
+            Err(_) -> return false
+        end,
+        soff += take_s
+    },
+    true.
+
+/// 运行 HTTP/2 服务端内联快路径主循环（含大帧单次 `recv_exact` O(N) 组装，消除多包累加 O(K^2) 重拷）。
+serve_h2_conn(
+    sock: u64,
+    peer_addr: String,
+    initial_buf: Binary,
+    preface_already_stripped: bool,
+    auto_gzip: bool,
+    idle_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_headers: u64,
+    max_body_bytes: u64,
+    on_req: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
+): void ->
+    buf = initial_buf,
+    pref = wsProto:h2_preface(),
+    if not preface_already_stripped -> begin
+        while len(buf) < 24 {
+            r_res: Result<Binary, String> = tcp:recv_timeout(sock, 32768, idle_timeout_ms),
+            case r_res of
+                Ok(chunk) -> begin
+                    if len(chunk) == 0 -> return end,
+                    buf = if len(buf) == 0 -> chunk;
+                             _ -> case binary:concat(buf, chunk) of Ok(nb) -> nb; Err(_) -> return end
+                          end
+                end;
+                Err(_) -> return
+            end
+        },
+        if not std::binary::starts_with(clone(buf), pref) ->
+            return
+        end,
+        buf = binary_slice(buf, 24, len(buf))
+    end end,
+
+    init_out: Vec<Binary> = vec:new(),
+    case build_server_settings() of
+        Ok(sf) -> vec:push(init_out, sf);
+        Err(_) -> return
+    end,
+    case build_window_update(0, 67043329) of
+        Ok(wf) -> vec:push(init_out, wf);
+        Err(_) -> return
+    end,
+    if not flush_h2_frames(sock, init_out, write_timeout_ms) ->
+        return
+    end,
+
+    dec_ctx = wsHpack:new_ctx(4096),
+    enc_ctx = wsHpack:new_ctx(4096),
+    streams: Vec<H2Stream> = vec:new(),
+    peer_max_frame_size: u64 = 16384,
+    peer_init_window: u64 = 65535,
+    conn_recv_consumed: u64 = 0,
+    last_sid: u64 = 0,
+    continuation_sid: u64 = 0,
+    running = true,
+
+    while running {
+        out_frames: Vec<Binary> = vec:new(),
+        out_bytes: u64 = 0,
+        need_recv = false,
+        exact_missing: u64 = 0,
+        while running andalso not need_recv {
+            if len(out_frames) >= 192 orelse out_bytes >= 262144 -> begin
+                mid_send = out_frames,
+                out_frames = vec:new(),
+                out_bytes = 0,
+                if not flush_h2_frames(sock, mid_send, write_timeout_ms) ->
+                    running = false
+                end
+            end end,
+            blen = len(buf),
+            if blen < 9 -> begin
+                need_recv = true
+            end; _ -> begin
+                flen = buf[0] * 65536 + buf[1] * 256 + buf[2],
+                if flen > 1048576 -> begin
+                    case build_goaway(last_sid, 6) of
+                        Ok(gf) -> vec:push(out_frames, gf);
+                        Err(_) -> begin end
+                    end,
+                    running = false
+                end; blen < 9 + flen -> begin
+                    need_recv = true,
+                    exact_missing = (9 + flen) - blen
+                end; _ -> begin
+                    ftype = buf[3],
+                    flags = buf[4],
+                    sid = ((buf[5] band 127) * 16777216) + buf[6] * 65536 + buf[7] * 256 + buf[8],
+                    fpayload = binary_slice(buf, 9, 9 + flen),
+                    buf = if 9 + flen >= blen -> <<>>; _ -> binary_slice(buf, 9 + flen, blen) end,
+
+                    if continuation_sid != 0 andalso (ftype != 9 orelse sid != continuation_sid) -> begin
+                        case build_goaway(last_sid, 1) of
+                            Ok(gf) -> vec:push(out_frames, gf);
+                            Err(_) -> begin end
+                        end,
+                        running = false
+                    end; ftype == 4 -> begin
+                        if sid != 0 -> begin
+                            running = false
+                        end; (flags band 1) != 0 -> begin
+                            if flen != 0 -> running = false end
+                        end; (flen % 6) != 0 -> begin
+                            running = false
+                        end; _ -> begin
+                            soff: u64 = 0,
+                            while soff + 6 <= flen {
+                                id = fpayload[soff] * 256 + fpayload[soff + 1],
+                                sval = fpayload[soff + 2] * 16777216 + fpayload[soff + 3] * 65536 + fpayload[soff + 4] * 256 + fpayload[soff + 5],
+                                if id == 4 -> begin
+                                    if sval > 2147483647 -> running = false;
+                                       _ -> peer_init_window = sval
+                                    end
+                                end; id == 5 -> begin
+                                    if sval < 16384 orelse sval > 16777215 -> running = false;
+                                       _ -> peer_max_frame_size = sval
+                                    end
+                                end; id == 1 -> begin
+                                    cap: u64 = if sval > 65536 -> 65536; _ -> sval end,
+                                    case wsHpack:resize_dynamic(clone(enc_ctx), cap) of
+                                        Ok(nc) -> enc_ctx = nc;
+                                        Err(_) -> begin end
+                                    end
+                                end end,
+                                soff += 6
+                            },
+                            if running -> begin
+                                case encode_frame(4, 1, 0, <<>>) of
+                                    Ok(ack) -> vec:push(out_frames, ack);
+                                    Err(_) -> running = false
+                                end
+                            end end
+                        end end
+                    end; ftype == 6 -> begin
+                        if sid != 0 orelse flen != 8 -> begin
+                            running = false
+                        end; (flags band 1) == 0 -> begin
+                            case encode_frame(6, 1, 0, fpayload) of
+                                Ok(pack) -> vec:push(out_frames, pack);
+                                Err(_) -> running = false
+                            end
+                        end end
+                    end; ftype == 8 -> begin
+                        if flen != 4 -> running = false end
+                    end; ftype == 2 -> begin
+                        if flen != 5 -> running = false end
+                    end; ftype == 3 -> begin
+                        case find_stream_idx(clone(streams), sid) of
+                            Some(idx) -> streams = remove_stream_at(streams, idx);
+                            None -> begin end
+                        end
+                    end; ftype == 7 -> begin
+                        running = false
+                    end; ftype == 1 -> begin
+                        if sid == 0 orelse (sid % 2) == 0 -> begin
+                            running = false
+                        end; _ -> begin
+                            if sid > last_sid -> last_sid = sid end,
+                            case strip_frame_padding_and_priority(fpayload, flags, true) of
+                                Err(_) -> running = false;
+                                Ok(hfrag) -> begin
+                                    end_headers = (flags band 4) != 0,
+                                    end_stream = (flags band 1) != 0,
+                                    if not end_headers -> begin
+                                        continuation_sid = sid,
+                                        frags: Vec<Binary> = [hfrag],
+                                        vec:push(streams, H2Stream {
+                                            stream_id: sid,
+                                            header_fragments: frags,
+                                            headers_done: false,
+                                            headers: vec:new(),
+                                            method: <<>>,
+                                            raw_path: <<>>,
+                                            scheme: <<"http">>,
+                                            authority: <<>>,
+                                            data_chunks: vec:new(),
+                                            data_bytes: 0,
+                                            send_window: peer_init_window
+                                        })
+                                    end; _ -> begin
+                                        case wsHpack:decode_headers(clone(dec_ctx), hfrag, max_headers) of
+                                            Err(_) -> running = false;
+                                            Ok({decoded, ndec}) -> begin
+                                                dec_ctx = ndec,
+                                                case extract_pseudo_headers(decoded) of
+                                                    Err(_) -> begin
+                                                        case build_rst_stream(sid, 1) of
+                                                            Ok(rf) -> vec:push(out_frames, rf);
+                                                            Err(_) -> begin end
+                                                        end
+                                                    end;
+                                                    Ok({m, rp, sch, auth, reg_hdrs}) -> begin
+                                                        if end_stream -> begin
+                                                            {path, query} = wsProto:split_path_query(clone(rp)),
+                                                            hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(reg_hdrs); _ -> vec:new() end,
+                                                            req = wsProto::WsReq {
+                                                                method: clone(m),
+                                                                raw_path: rp,
+                                                                path,
+                                                                query,
+                                                                scheme: sch,
+                                                                authority: auth,
+                                                                version: 20,
+                                                                headers: reg_hdrs,
+                                                                body: <<>>,
+                                                                peer_addr: clone(peer_addr),
+                                                                sock,
+                                                                stream_id: sid,
+                                                                keep_alive: true
+                                                            },
+                                                            {st_code, resp_hdrs, resp_body} = on_req(req),
+                                                            cur_out = out_frames,
+                                                            out_frames = vec:new(),
+                                                            case push_h2_response_frames(
+                                                                cur_out, out_bytes, clone(enc_ctx), sid, m, hdrs_for_gzip,
+                                                                st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                            ) of
+                                                                Ok({nof, nbytes, nenc}) -> begin
+                                                                    out_frames = nof,
+                                                                    out_bytes = nbytes,
+                                                                    enc_ctx = nenc
+                                                                end;
+                                                                Err(_) -> running = false
+                                                            end
+                                                        end; _ -> begin
+                                                            vec:push(streams, H2Stream {
+                                                                stream_id: sid,
+                                                                header_fragments: vec:new(),
+                                                                headers_done: true,
+                                                                headers: reg_hdrs,
+                                                                method: m,
+                                                                raw_path: rp,
+                                                                scheme: sch,
+                                                                authority: auth,
+                                                                data_chunks: vec:new(),
+                                                                data_bytes: 0,
+                                                                send_window: peer_init_window
+                                                            })
+                                                        end end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end end
+                                end
+                            end
+                        end end
+                    end; ftype == 9 -> begin
+                        case find_stream_idx(clone(streams), sid) of
+                            None -> running = false;
+                            Some(sidx) -> begin
+                                st = clone(streams[sidx]),
+                                frags = clone(st.header_fragments),
+                                vec:push(frags, fpayload),
+                                end_headers = (flags band 4) != 0,
+                                if not end_headers -> begin
+                                    streams = set_stream_at(streams, sidx, H2Stream {
+                                        stream_id: st.stream_id,
+                                        header_fragments: frags,
+                                        headers_done: false,
+                                        headers: clone(st.headers),
+                                        method: clone(st.method),
+                                        raw_path: clone(st.raw_path),
+                                        scheme: clone(st.scheme),
+                                        authority: clone(st.authority),
+                                        data_chunks: clone(st.data_chunks),
+                                        data_bytes: st.data_bytes,
+                                        send_window: st.send_window
+                                    })
+                                end; _ -> begin
+                                    continuation_sid = 0,
+                                    case binary:concat_parts(frags) of
+                                        Err(_) -> running = false;
+                                        Ok(full_hblock) -> begin
+                                            case wsHpack:decode_headers(clone(dec_ctx), full_hblock, max_headers) of
+                                                Err(_) -> running = false;
+                                                Ok({decoded, ndec}) -> begin
+                                                    dec_ctx = ndec,
+                                                    case extract_pseudo_headers(decoded) of
+                                                        Err(_) -> begin
+                                                            streams = remove_stream_at(streams, sidx),
+                                                            case build_rst_stream(sid, 1) of
+                                                                Ok(rf) -> vec:push(out_frames, rf);
+                                                                Err(_) -> begin end
+                                                            end
+                                                        end;
+                                                        Ok({m, rp, sch, auth, reg_hdrs}) -> begin
+                                                            streams = set_stream_at(streams, sidx, H2Stream {
+                                                                stream_id: st.stream_id,
+                                                                header_fragments: vec:new(),
+                                                                headers_done: true,
+                                                                headers: reg_hdrs,
+                                                                method: m,
+                                                                raw_path: rp,
+                                                                scheme: sch,
+                                                                authority: auth,
+                                                                data_chunks: clone(st.data_chunks),
+                                                                data_bytes: st.data_bytes,
+                                                                send_window: st.send_window
+                                                            })
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end end
+                            end
+                        end
+                    end; ftype == 0 -> begin
+                        if flen > 0 -> begin
+                            conn_recv_consumed += flen,
+                            if conn_recv_consumed >= 1048576 -> begin
+                                case build_window_update(0, conn_recv_consumed) of
+                                    Ok(wu) -> vec:push(out_frames, wu);
+                                    Err(_) -> begin end
+                                end,
+                                conn_recv_consumed = 0
+                            end end
+                        end end,
+                        case strip_frame_padding_and_priority(fpayload, flags, false) of
+                            Err(_) -> running = false;
+                            Ok(dchunk) -> begin
+                                case find_stream_idx(clone(streams), sid) of
+                                    None -> begin
+                                        case build_rst_stream(sid, 5) of
+                                            Ok(rf) -> vec:push(out_frames, rf);
+                                            Err(_) -> begin end
+                                        end
+                                    end;
+                                    Some(sidx) -> begin
+                                        st = clone(streams[sidx]),
+                                        new_total = st.data_bytes + len(dchunk),
+                                        if new_total > max_body_bytes -> begin
+                                            streams = remove_stream_at(streams, sidx),
+                                            case build_rst_stream(sid, 11) of
+                                                Ok(rf) -> vec:push(out_frames, rf);
+                                                Err(_) -> begin end
+                                            end
+                                        end; _ -> begin
+                                            if len(dchunk) >= 65536 -> begin
+                                                case build_window_update(sid, len(dchunk)) of
+                                                    Ok(swu) -> vec:push(out_frames, swu);
+                                                    Err(_) -> begin end
+                                                end
+                                            end end,
+                                            dchunks = clone(st.data_chunks),
+                                            if len(dchunk) > 0 -> vec:push(dchunks, dchunk) end,
+                                            end_stream = (flags band 1) != 0,
+                                            if not end_stream -> begin
+                                                streams = set_stream_at(streams, sidx, H2Stream {
+                                                    stream_id: st.stream_id,
+                                                    header_fragments: clone(st.header_fragments),
+                                                    headers_done: st.headers_done,
+                                                    headers: clone(st.headers),
+                                                    method: clone(st.method),
+                                                    raw_path: clone(st.raw_path),
+                                                    scheme: clone(st.scheme),
+                                                    authority: clone(st.authority),
+                                                    data_chunks: dchunks,
+                                                    data_bytes: new_total,
+                                                    send_window: st.send_window
+                                                })
+                                            end; _ -> begin
+                                                streams = remove_stream_at(streams, sidx),
+                                                body = case binary:concat_parts(dchunks) of
+                                                    Ok(b) -> b;
+                                                    Err(_) -> <<>>
+                                                end,
+                                                {path, query} = wsProto:split_path_query(clone(st.raw_path)),
+                                                hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(st.headers); _ -> vec:new() end,
+                                                req = wsProto::WsReq {
+                                                    method: clone(st.method),
+                                                    raw_path: clone(st.raw_path),
+                                                    path,
+                                                    query,
+                                                    scheme: clone(st.scheme),
+                                                    authority: clone(st.authority),
+                                                    version: 20,
+                                                    headers: st.headers,
+                                                    body,
+                                                    peer_addr: clone(peer_addr),
+                                                    sock,
+                                                    stream_id: sid,
+                                                    keep_alive: true
+                                                },
+                                                {st_code, resp_hdrs, resp_body} = on_req(req),
+                                                cur_out2 = out_frames,
+                                                out_frames = vec:new(),
+                                                case push_h2_response_frames(
+                                                    cur_out2, out_bytes, clone(enc_ctx), sid, st.method, hdrs_for_gzip,
+                                                    st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                ) of
+                                                    Ok({nof, nbytes, nenc}) -> begin
+                                                        out_frames = nof,
+                                                        out_bytes = nbytes,
+                                                        enc_ctx = nenc
+                                                    end;
+                                                    Err(_) -> running = false
+                                                end
+                                            end end
+                                        end end
+                                    end
+                                end
+                            end
+                        end
+                    end end
+                end end
+            end end
+        },
+        if len(out_frames) > 0 -> begin
+            if not flush_h2_frames(sock, out_frames, write_timeout_ms) ->
+                running = false
+            end
+        end end,
+        if running andalso need_recv -> begin
+            if exact_missing > 16384 -> begin
+                ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, exact_missing, idle_timeout_ms),
+                case ex_res of
+                    Ok(tail) -> begin
+                        case binary:concat(buf, tail) of
+                            Ok(nb) -> buf = nb;
+                            Err(_) -> running = false
+                        end
+                    end;
+                    Err(_) -> running = false
+                end
+            end; _ -> begin
+                r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536, idle_timeout_ms),
+                case r_res of
+                    Ok(chunk) -> begin
+                        if len(chunk) == 0 -> begin
+                            running = false
+                        end; _ -> begin
+                            if len(buf) == 0 -> begin
+                                buf = chunk
+                            end; _ -> begin
+                                case binary:concat(buf, chunk) of
+                                    Ok(nb) -> buf = nb;
+                                    Err(_) -> running = false
+                                end
+                            end end
+                        end end
+                    end;
+                    Err(_) -> running = false
+                end
+            end end
+        end end
+    }.
+
+/// 派生单条 HTTP/2 流的无栈并发执行协程。
+spawn_h2_stream_worker(
+    mux_pid: Pid,
+    req: wsProto::WsReq,
+    auto_gzip: bool,
+    on_req: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
+): void ->
+    sid = req.stream_id,
+    rmethod = clone(req.method),
+    rhdrs: Vec<{Binary, Binary}> = if auto_gzip -> clone(req.headers); _ -> vec:new() end,
+    _ = process:spawn(fn[mux_pid: Pid, sid: u64, rmethod: Binary, rhdrs: Vec<{Binary, Binary}>, req: wsProto::WsReq, on_req: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>]() ->
+        {st_code, resp_hdrs, resp_body} = on_req(req),
+        process:send(mux_pid, H2AsyncStreamReply {
+            stream_id: sid,
+            req_method: rmethod,
+            req_headers: rhdrs,
+            status: st_code,
+            headers: resp_hdrs,
+            body: resp_body
+        })
+    end).
+
+/// 运行无队头阻塞的并发异步流 HTTP/2 连接引擎：
+/// 基于 `tcp:active_n` 全双工邮箱驱动，每条流由独立 C1M 轻量协程并发执行（受 `max_concurrent_streams` 有界排队背压保护），
+/// 慢数据库/大模型流绝不阻塞同连接上的快请求、`PING` 与 `WINDOW_UPDATE`。
+serve_h2_conn_async(
+    sock: u64,
+    peer_addr: String,
+    initial_buf: Binary,
+    preface_already_stripped: bool,
+    auto_gzip: bool,
+    max_concurrent_streams: u64,
+    idle_timeout_ms: u64,
+    write_timeout_ms: u64,
+    max_headers: u64,
+    max_body_bytes: u64,
+    on_req: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
+): void ->
+    buf = initial_buf,
+    pref = wsProto:h2_preface(),
+    if not preface_already_stripped -> begin
+        while len(buf) < 24 {
+            r_res: Result<Binary, String> = tcp:recv_timeout(sock, 32768, idle_timeout_ms),
+            case r_res of
+                Ok(chunk) -> begin
+                    if len(chunk) == 0 -> return end,
+                    buf = if len(buf) == 0 -> chunk;
+                             _ -> case binary:concat(buf, chunk) of Ok(nb) -> nb; Err(_) -> return end
+                          end
+                end;
+                Err(_) -> return
+            end
+        },
+        if not std::binary::starts_with(clone(buf), pref) ->
+            return
+        end,
+        buf = binary_slice(buf, 24, len(buf))
+    end end,
+
+    eff_conc: u64 = if max_concurrent_streams == 0 -> 128; max_concurrent_streams > 1024 -> 1024; _ -> max_concurrent_streams end,
+    init_out: Vec<Binary> = vec:new(),
+    case build_server_settings() of
+        Ok(sf) -> vec:push(init_out, sf);
+        Err(_) -> return
+    end,
+    case build_window_update(0, 67043329) of
+        Ok(wf) -> vec:push(init_out, wf);
+        Err(_) -> return
+    end,
+    if not flush_h2_frames(sock, init_out, write_timeout_ms) ->
+        return
+    end,
+
+    case tcp:active_n(sock, 256, tcp::ActivePacket::Raw, 65536) of
+        Ok(true) -> begin end;
+        _ -> return
+    end,
+
+    me = process:self(),
+    dec_ctx = wsHpack:new_ctx(4096),
+    enc_ctx = wsHpack:new_ctx(4096),
+    streams: Vec<H2Stream> = vec:new(),
+    queued_reqs: Vec<wsProto::WsReq> = vec:new(),
+    q_head: u64 = 0,
+    in_flight: u64 = 0,
+    rx_chunks: Vec<Binary> = vec:new(),
+    rx_extra_bytes: u64 = 0,
+    peer_max_frame_size: u64 = 16384,
+    peer_init_window: u64 = 65535,
+    conn_recv_consumed: u64 = 0,
+    last_sid: u64 = 0,
+    continuation_sid: u64 = 0,
+    peer_closed = false,
+    running = true,
+
+    while running {
+        out_frames: Vec<Binary> = vec:new(),
+        out_bytes: u64 = 0,
+
+        // 1. 解析当前已收齐的所有完整 HTTP/2 帧（大帧在 rx_chunks 中延迟至总长满足时单次 O(N) 拼接）
+        if rx_extra_bytes > 0 -> begin
+            if len(buf) < 9 -> begin
+                merged_p: Vec<Binary> = vec:with_capacity(len(rx_chunks) + 1),
+                if len(buf) > 0 -> vec:push(merged_p, buf) end,
+                mi: u64 = 0,
+                while mi < len(rx_chunks) {
+                    vec:push(merged_p, clone(rx_chunks[mi])),
+                    mi += 1
+                },
+                rx_chunks = vec:new(),
+                rx_extra_bytes = 0,
+                buf = case binary:concat_parts(merged_p) of Ok(nb) -> nb; Err(_) -> <<>> end
+            end; _ -> begin
+                need_flen = buf[0] * 65536 + buf[1] * 256 + buf[2],
+                if len(buf) + rx_extra_bytes >= 9 + need_flen -> begin
+                    merged_p2: Vec<Binary> = vec:with_capacity(len(rx_chunks) + 1),
+                    vec:push(merged_p2, buf),
+                    mi2: u64 = 0,
+                    while mi2 < len(rx_chunks) {
+                        vec:push(merged_p2, clone(rx_chunks[mi2])),
+                        mi2 += 1
+                    },
+                    rx_chunks = vec:new(),
+                    rx_extra_bytes = 0,
+                    buf = case binary:concat_parts(merged_p2) of Ok(nb) -> nb; Err(_) -> <<>> end
+                end end
+            end end
+        end end,
+
+        parsing_frames = rx_extra_bytes == 0,
+        while running andalso parsing_frames {
+            blen = len(buf),
+            if blen < 9 -> begin
+                parsing_frames = false
+            end; _ -> begin
+                flen = buf[0] * 65536 + buf[1] * 256 + buf[2],
+                if flen > 1048576 -> begin
+                    case build_goaway(last_sid, 6) of
+                        Ok(gf) -> vec:push(out_frames, gf);
+                        Err(_) -> begin end
+                    end,
+                    running = false
+                end; blen < 9 + flen -> begin
+                    parsing_frames = false
+                end; _ -> begin
+                    ftype = buf[3],
+                    flags = buf[4],
+                    sid = ((buf[5] band 127) * 16777216) + buf[6] * 65536 + buf[7] * 256 + buf[8],
+                    fpayload = binary_slice(buf, 9, 9 + flen),
+                    buf = if 9 + flen >= blen -> <<>>; _ -> binary_slice(buf, 9 + flen, blen) end,
+
+                    if continuation_sid != 0 andalso (ftype != 9 orelse sid != continuation_sid) -> begin
+                        case build_goaway(last_sid, 1) of
+                            Ok(gf) -> vec:push(out_frames, gf);
+                            Err(_) -> begin end
+                        end,
+                        running = false
+                    end; ftype == 4 -> begin
+                        if sid != 0 -> begin
+                            running = false
+                        end; (flags band 1) != 0 -> begin
+                            if flen != 0 -> running = false end
+                        end; (flen % 6) != 0 -> begin
+                            running = false
+                        end; _ -> begin
+                            soff: u64 = 0,
+                            while soff + 6 <= flen {
+                                id = fpayload[soff] * 256 + fpayload[soff + 1],
+                                sval = fpayload[soff + 2] * 16777216 + fpayload[soff + 3] * 65536 + fpayload[soff + 4] * 256 + fpayload[soff + 5],
+                                if id == 4 -> begin
+                                    if sval > 2147483647 -> running = false; _ -> peer_init_window = sval end
+                                end; id == 5 -> begin
+                                    if sval < 16384 orelse sval > 16777215 -> running = false; _ -> peer_max_frame_size = sval end
+                                end; id == 1 -> begin
+                                    cap: u64 = if sval > 65536 -> 65536; _ -> sval end,
+                                    case wsHpack:resize_dynamic(clone(enc_ctx), cap) of
+                                        Ok(nc) -> enc_ctx = nc;
+                                        Err(_) -> begin end
+                                    end
+                                end end,
+                                soff += 6
+                            },
+                            if running -> begin
+                                case encode_frame(4, 1, 0, <<>>) of
+                                    Ok(ack) -> vec:push(out_frames, ack);
+                                    Err(_) -> running = false
+                                end
+                            end end
+                        end end
+                    end; ftype == 6 -> begin
+                        if sid != 0 orelse flen != 8 -> running = false;
+                           (flags band 1) == 0 -> begin
+                               case encode_frame(6, 1, 0, fpayload) of
+                                   Ok(pack) -> vec:push(out_frames, pack);
+                                   Err(_) -> running = false
+                               end
+                           end
+                        end
+                    end; ftype == 8 -> begin
+                        if flen != 4 -> running = false end
+                    end; ftype == 2 -> begin
+                        if flen != 5 -> running = false end
+                    end; ftype == 3 -> begin
+                        case find_stream_idx(clone(streams), sid) of
+                            Some(idx) -> streams = remove_stream_at(streams, idx);
+                            None -> begin end
+                        end
+                    end; ftype == 7 -> begin
+                        peer_closed = true
+                    end; ftype == 1 -> begin
+                        if sid == 0 orelse (sid % 2) == 0 -> begin
+                            running = false
+                        end; _ -> begin
+                            if sid > last_sid -> last_sid = sid end,
+                            case strip_frame_padding_and_priority(fpayload, flags, true) of
+                                Err(_) -> running = false;
+                                Ok(hfrag) -> begin
+                                    end_headers = (flags band 4) != 0,
+                                    end_stream = (flags band 1) != 0,
+                                    if not end_headers -> begin
+                                        continuation_sid = sid,
+                                        vec:push(streams, H2Stream {
+                                            stream_id: sid,
+                                            header_fragments: [hfrag],
+                                            headers_done: false,
+                                            headers: vec:new(),
+                                            method: <<>>,
+                                            raw_path: <<>>,
+                                            scheme: <<"http">>,
+                                            authority: <<>>,
+                                            data_chunks: vec:new(),
+                                            data_bytes: 0,
+                                            send_window: peer_init_window
+                                        })
+                                    end; _ -> begin
+                                        case wsHpack:decode_headers(clone(dec_ctx), hfrag, max_headers) of
+                                            Err(_) -> running = false;
+                                            Ok({decoded, ndec}) -> begin
+                                                dec_ctx = ndec,
+                                                case extract_pseudo_headers(decoded) of
+                                                    Err(_) -> begin
+                                                        case build_rst_stream(sid, 1) of
+                                                            Ok(rf) -> vec:push(out_frames, rf);
+                                                            Err(_) -> begin end
+                                                        end
+                                                    end;
+                                                    Ok({m, rp, sch, auth, reg_hdrs}) -> begin
+                                                        if end_stream -> begin
+                                                            {path, query} = wsProto:split_path_query(clone(rp)),
+                                                            req = wsProto::WsReq {
+                                                                method: m,
+                                                                raw_path: rp,
+                                                                path,
+                                                                query,
+                                                                scheme: sch,
+                                                                authority: auth,
+                                                                version: 20,
+                                                                headers: reg_hdrs,
+                                                                body: <<>>,
+                                                                peer_addr: clone(peer_addr),
+                                                                sock,
+                                                                stream_id: sid,
+                                                                keep_alive: true
+                                                            },
+                                                            if in_flight < eff_conc -> begin
+                                                                in_flight += 1,
+                                                                spawn_h2_stream_worker(clone(me), req, auto_gzip, clone(on_req))
+                                                            end; _ -> begin
+                                                                vec:push(queued_reqs, req)
+                                                            end end
+                                                        end; _ -> begin
+                                                            vec:push(streams, H2Stream {
+                                                                stream_id: sid,
+                                                                header_fragments: vec:new(),
+                                                                headers_done: true,
+                                                                headers: reg_hdrs,
+                                                                method: m,
+                                                                raw_path: rp,
+                                                                scheme: sch,
+                                                                authority: auth,
+                                                                data_chunks: vec:new(),
+                                                                data_bytes: 0,
+                                                                send_window: peer_init_window
+                                                            })
+                                                        end end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end end
+                                end
+                            end
+                        end end
+                    end; ftype == 9 -> begin
+                        case find_stream_idx(clone(streams), sid) of
+                            None -> running = false;
+                            Some(sidx) -> begin
+                                st = clone(streams[sidx]),
+                                frags = clone(st.header_fragments),
+                                vec:push(frags, fpayload),
+                                end_headers = (flags band 4) != 0,
+                                if not end_headers -> begin
+                                    streams = set_stream_at(streams, sidx, H2Stream {
+                                        stream_id: st.stream_id,
+                                        header_fragments: frags,
+                                        headers_done: false,
+                                        headers: clone(st.headers),
+                                        method: clone(st.method),
+                                        raw_path: clone(st.raw_path),
+                                        scheme: clone(st.scheme),
+                                        authority: clone(st.authority),
+                                        data_chunks: clone(st.data_chunks),
+                                        data_bytes: st.data_bytes,
+                                        send_window: st.send_window
+                                    })
+                                end; _ -> begin
+                                    continuation_sid = 0,
+                                    case binary:concat_parts(frags) of
+                                        Err(_) -> running = false;
+                                        Ok(full_hblock) -> begin
+                                            case wsHpack:decode_headers(clone(dec_ctx), full_hblock, max_headers) of
+                                                Err(_) -> running = false;
+                                                Ok({decoded, ndec}) -> begin
+                                                    dec_ctx = ndec,
+                                                    case extract_pseudo_headers(decoded) of
+                                                        Err(_) -> begin
+                                                            streams = remove_stream_at(streams, sidx),
+                                                            case build_rst_stream(sid, 1) of
+                                                                Ok(rf) -> vec:push(out_frames, rf);
+                                                                Err(_) -> begin end
+                                                            end
+                                                        end;
+                                                        Ok({m, rp, sch, auth, reg_hdrs}) -> begin
+                                                            streams = set_stream_at(streams, sidx, H2Stream {
+                                                                stream_id: st.stream_id,
+                                                                header_fragments: vec:new(),
+                                                                headers_done: true,
+                                                                headers: reg_hdrs,
+                                                                method: m,
+                                                                raw_path: rp,
+                                                                scheme: sch,
+                                                                authority: auth,
+                                                                data_chunks: clone(st.data_chunks),
+                                                                data_bytes: st.data_bytes,
+                                                                send_window: st.send_window
+                                                            })
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end end
+                            end
+                        end
+                    end; ftype == 0 -> begin
+                        if flen > 0 -> begin
+                            conn_recv_consumed += flen,
+                            if conn_recv_consumed >= 1048576 -> begin
+                                case build_window_update(0, conn_recv_consumed) of
+                                    Ok(wu) -> vec:push(out_frames, wu);
+                                    Err(_) -> begin end
+                                end,
+                                conn_recv_consumed = 0
+                            end end
+                        end end,
+                        case strip_frame_padding_and_priority(fpayload, flags, false) of
+                            Err(_) -> running = false;
+                            Ok(dchunk) -> begin
+                                case find_stream_idx(clone(streams), sid) of
+                                    None -> begin
+                                        case build_rst_stream(sid, 5) of
+                                            Ok(rf) -> vec:push(out_frames, rf);
+                                            Err(_) -> begin end
+                                        end
+                                    end;
+                                    Some(sidx) -> begin
+                                        st = clone(streams[sidx]),
+                                        new_total = st.data_bytes + len(dchunk),
+                                        if new_total > max_body_bytes -> begin
+                                            streams = remove_stream_at(streams, sidx),
+                                            case build_rst_stream(sid, 11) of
+                                                Ok(rf) -> vec:push(out_frames, rf);
+                                                Err(_) -> begin end
+                                            end
+                                        end; _ -> begin
+                                            if len(dchunk) >= 65536 -> begin
+                                                case build_window_update(sid, len(dchunk)) of
+                                                    Ok(swu) -> vec:push(out_frames, swu);
+                                                    Err(_) -> begin end
+                                                end
+                                            end end,
+                                            dchunks = clone(st.data_chunks),
+                                            if len(dchunk) > 0 -> vec:push(dchunks, dchunk) end,
+                                            end_stream = (flags band 1) != 0,
+                                            if not end_stream -> begin
+                                                streams = set_stream_at(streams, sidx, H2Stream {
+                                                    stream_id: st.stream_id,
+                                                    header_fragments: clone(st.header_fragments),
+                                                    headers_done: st.headers_done,
+                                                    headers: clone(st.headers),
+                                                    method: clone(st.method),
+                                                    raw_path: clone(st.raw_path),
+                                                    scheme: clone(st.scheme),
+                                                    authority: clone(st.authority),
+                                                    data_chunks: dchunks,
+                                                    data_bytes: new_total,
+                                                    send_window: st.send_window
+                                                })
+                                            end; _ -> begin
+                                                streams = remove_stream_at(streams, sidx),
+                                                body = case binary:concat_parts(dchunks) of
+                                                    Ok(b) -> b;
+                                                    Err(_) -> <<>>
+                                                end,
+                                                {path, query} = wsProto:split_path_query(clone(st.raw_path)),
+                                                req = wsProto::WsReq {
+                                                    method: st.method,
+                                                    raw_path: st.raw_path,
+                                                    path,
+                                                    query,
+                                                    scheme: st.scheme,
+                                                    authority: st.authority,
+                                                    version: 20,
+                                                    headers: st.headers,
+                                                    body,
+                                                    peer_addr: clone(peer_addr),
+                                                    sock,
+                                                    stream_id: sid,
+                                                    keep_alive: true
+                                                },
+                                                if in_flight < eff_conc -> begin
+                                                    in_flight += 1,
+                                                    spawn_h2_stream_worker(clone(me), req, auto_gzip, clone(on_req))
+                                                end; _ -> begin
+                                                    vec:push(queued_reqs, req)
+                                                end end
+                                            end end
+                                        end end
+                                    end
+                                end
+                            end
+                        end
+                    end end
+                end end
+            end end
+        },
+
+        // 2. 非阻塞排空邮箱中所有已完成的并发流响应（通过 after 0 聚批为一次 writev！）
+        draining_done = running,
+        while draining_done {
+            done_opt: Option<H2AsyncStreamReply> = receive
+                H2AsyncStreamReply {
+                    stream_id: d_sid,
+                    req_method: d_rm,
+                    req_headers: d_rh,
+                    status: d_st,
+                    headers: d_hdrs,
+                    body: d_body
+                } -> Some(H2AsyncStreamReply {
+                    stream_id: d_sid,
+                    req_method: d_rm,
+                    req_headers: d_rh,
+                    status: d_st,
+                    headers: d_hdrs,
+                    body: d_body
+                })
+            after 0 ->
+                None
+            end,
+            case done_opt of
+                None -> draining_done = false;
+                Some(rep) -> begin
+                    if in_flight > 0 -> in_flight -= 1 end,
+                    if q_head < len(queued_reqs) andalso in_flight < eff_conc -> begin
+                        next_req = clone(queued_reqs[q_head]),
+                        q_head += 1,
+                        if q_head >= len(queued_reqs) -> begin
+                            queued_reqs = vec:new(),
+                            q_head = 0
+                        end end,
+                        in_flight += 1,
+                        spawn_h2_stream_worker(clone(me), next_req, auto_gzip, clone(on_req))
+                    end end,
+                    cur_out = out_frames,
+                    out_frames = vec:new(),
+                    case push_h2_response_frames(
+                        cur_out, out_bytes, clone(enc_ctx), rep.stream_id, rep.req_method, rep.req_headers,
+                        rep.status, rep.headers, rep.body, auto_gzip, peer_max_frame_size
+                    ) of
+                        Ok({nof, nbytes, nenc}) -> begin
+                            out_frames = nof,
+                            out_bytes = nbytes,
+                            enc_ctx = nenc
+                        end;
+                        Err(_) -> begin
+                            running = false,
+                            draining_done = false
+                        end
+                    end
+                end
+            end
+        },
+
+        if len(out_frames) > 0 -> begin
+            if not flush_h2_frames(sock, out_frames, write_timeout_ms) ->
+                running = false
+            end
+        end end,
+
+        if peer_closed andalso in_flight == 0 ->
+            running = false
+        end,
+
+        // 3. 阻塞等待下一条网络包或并发流完成事件
+        if running -> begin
+            ev: H2MuxEvent = receive
+                {'tcp', s, chunk} ->
+                    if s == sock -> H2MuxEvent::NetChunk(chunk); _ -> H2MuxEvent::NetPassive end;
+                {'tcp_passive', s} ->
+                    if s == sock -> H2MuxEvent::NetPassive; _ -> H2MuxEvent::NetPassive end;
+                {'tcp_closed', s} ->
+                    if s == sock -> H2MuxEvent::NetClosed; _ -> H2MuxEvent::NetPassive end;
+                {'tcp_error', s, _err} ->
+                    if s == sock -> H2MuxEvent::NetClosed; _ -> H2MuxEvent::NetPassive end;
+                H2AsyncStreamReply {
+                    stream_id: w_sid,
+                    req_method: w_rm,
+                    req_headers: w_rh,
+                    status: w_st,
+                    headers: w_hdrs,
+                    body: w_body
+                } -> H2MuxEvent::StreamDone(H2AsyncStreamReply {
+                    stream_id: w_sid,
+                    req_method: w_rm,
+                    req_headers: w_rh,
+                    status: w_st,
+                    headers: w_hdrs,
+                    body: w_body
+                })
+            after idle_timeout_ms ->
+                H2MuxEvent::IdleTimeout
+            end,
+            case ev of
+                H2MuxEvent::NetChunk(chunk) -> begin
+                    if len(chunk) == 0 -> begin
+                        peer_closed = true
+                    end; len(buf) == 0 andalso rx_extra_bytes == 0 -> begin
+                        buf = chunk
+                    end; _ -> begin
+                        rx_extra_bytes += len(chunk),
+                        vec:push(rx_chunks, chunk)
+                    end end
+                end;
+                H2MuxEvent::NetPassive -> begin
+                    if not peer_closed -> begin
+                        case tcp:active_n(sock, 256, tcp::ActivePacket::Raw, 65536) of
+                            Ok(true) -> begin end;
+                            _ -> peer_closed = true
+                        end
+                    end end
+                end;
+                H2MuxEvent::NetClosed -> begin
+                    peer_closed = true,
+                    if in_flight == 0 -> running = false end
+                end;
+                H2MuxEvent::IdleTimeout -> begin
+                    if in_flight == 0 -> running = false end
+                end;
+                H2MuxEvent::StreamDone(rep) -> begin
+                    if in_flight > 0 -> in_flight -= 1 end,
+                    if q_head < len(queued_reqs) andalso in_flight < eff_conc -> begin
+                        next_req = clone(queued_reqs[q_head]),
+                        q_head += 1,
+                        if q_head >= len(queued_reqs) -> begin
+                            queued_reqs = vec:new(),
+                            q_head = 0
+                        end end,
+                        in_flight += 1,
+                        spawn_h2_stream_worker(clone(me), next_req, auto_gzip, clone(on_req))
+                    end end,
+                    w_frames: Vec<Binary> = vec:new(),
+                    case push_h2_response_frames(
+                        w_frames, 0, clone(enc_ctx), rep.stream_id, rep.req_method, rep.req_headers,
+                        rep.status, rep.headers, rep.body, auto_gzip, peer_max_frame_size
+                    ) of
+                        Ok({nof, _nbytes, nenc}) -> begin
+                            enc_ctx = nenc,
+                            if not flush_h2_frames(sock, nof, write_timeout_ms) ->
+                                running = false
+                            end
+                        end;
+                        Err(_) -> running = false
+                    end
+                end
+            end
+        end end
+    }.

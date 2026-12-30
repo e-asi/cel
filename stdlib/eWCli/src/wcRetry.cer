@@ -1,0 +1,106 @@
+//! 幂等感知重试策略、`Retry-After` 解析、抖动指数退避与 LLM `stream_started` 禁重试防重计费边界。
+module wcRetry.
+import binary.
+import option.
+import string.
+import vec.
+import wcUrl.
+export_all.
+
+bin_eq(a: Binary, b: Binary): bool ->
+    len(a) == len(b) andalso std::binary::starts_with(a, b).
+
+ascii_lower(b: Binary): Binary ->
+    n = len(b),
+    i: u64 = 0,
+    has_up = false,
+    while i < n {
+        c = b[i],
+        if c >= 65 andalso c <= 90 -> begin
+            has_up = true,
+            break
+        end end,
+        i += 1
+    },
+    if not has_up -> return b end,
+    case binary:to_utf8(clone(b)) of
+        Ok(s) -> binary:from_utf8(string:lower_ascii(s));
+        Err(_) -> b
+    end.
+
+/// RFC 9110 幂等方法判定（`GET` / `HEAD` / `PUT` / `DELETE` / `OPTIONS` / `TRACE`）。
+is_idempotent(method: Binary): bool ->
+    bin_eq(clone(method), <<"GET">>)
+        orelse bin_eq(clone(method), <<"HEAD">>)
+        orelse bin_eq(clone(method), <<"PUT">>)
+        orelse bin_eq(clone(method), <<"DELETE">>)
+        orelse bin_eq(clone(method), <<"OPTIONS">>)
+        orelse bin_eq(method, <<"TRACE">>).
+
+/// 可重试的瞬态 HTTP 状态码（`408` / `429` / `500` / `502` / `503` / `504`）。
+is_retryable_status(status: u64): bool ->
+    status == 408 orelse status == 429 orelse status == 500
+        orelse status == 502 orelse status == 503 orelse status == 504.
+
+/// 解析响应头中的 `Retry-After` 秒数并转为毫秒。
+parse_retry_after_ms(headers: Vec<{Binary, Binary}>, cap_ms: u64): Option<u64> ->
+    n = len(headers),
+    i: u64 = 0,
+    while i < n {
+        {k, v} = clone(headers[i]),
+        kl = ascii_lower(k),
+        if bin_eq(kl, <<"retry-after">>) -> begin
+            trimmed = binary:from_utf8(string:trim(case binary:to_utf8(v) of Ok(s) -> s; Err(_) -> "" end)),
+            case wcUrl:parse_u64_dec(trimmed) of
+                Some(sec) -> begin
+                    ms = sec * 1000,
+                    clamped: u64 = if ms > cap_ms -> cap_ms; _ -> ms end,
+                    return Some(clamped)
+                end;
+                None -> return None
+            end
+        end end,
+        i += 1
+    },
+    None.
+
+/// 严格重试准入判定：一旦 `stream_started == true`（调用方已收到首段流字节），无条件禁止自动重试以杜绝 LLM 重复扣费与重复输出。
+should_retry(
+    method: Binary,
+    retry_non_idempotent: bool,
+    stream_started: bool,
+    attempt: u64,
+    max_retries: u64,
+    is_transport_error: bool,
+    status: u64
+): bool ->
+    if stream_started -> return false end,
+    if attempt >= max_retries -> return false end,
+    if not retry_non_idempotent andalso not is_idempotent(method) ->
+        return false
+    end,
+    if is_transport_error -> return true end,
+    is_retryable_status(status).
+
+/// 计算带伪随机抖动的指数退避毫秒数（优先遵守服务端 `Retry-After`）。
+backoff_ms(
+    attempt: u64,
+    base_ms: u64,
+    max_ms: u64,
+    headers: Vec<{Binary, Binary}>,
+    seed: u64
+): u64 ->
+    cap: u64 = if max_ms == 0 -> 10000; _ -> max_ms end,
+    case parse_retry_after_ms(headers, cap) of
+        Some(ra) -> return ra;
+        None -> begin end
+    end,
+    b0: u64 = if base_ms == 0 -> 50; _ -> base_ms end,
+    shift: u64 = if attempt > 8 -> 8; _ -> attempt end,
+    one_r: u64 = 1,
+    exp_ms = b0 * (one_r bsl shift),
+    clamped: u64 = if exp_ms > cap -> cap; _ -> exp_ms end,
+    span: u64 = if clamped / 4 == 0 -> 1; _ -> clamped / 4 end,
+    jmix = seed bxor (seed bsl 13) bxor (seed bsr 7),
+    jitter = jmix % span,
+    clamped - (span / 2) + jitter.

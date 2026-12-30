@@ -1,0 +1,422 @@
+//! RFC 3986 URL 零 String 堆分配快速线级解析器（`WireUrl` L1/L2 热路径零 UTF-8 物化）、IPv4/IPv6 Host 规范化与 Basic Auth 首部构造。
+module wcUrl.
+import binary.
+import option.
+import string.
+import vec.
+export_all.
+
+/// 完整字符串化的 URL 解析结果（兼容外部与冷路径使用）。
+struct ParsedUrl {
+    scheme: Binary,
+    is_tls: bool,
+    is_ws: bool,
+    host: String,
+    port_num: u64,
+    authority: Binary,
+    raw_path: Binary,
+    path: Binary,
+    query: Binary,
+    origin_key: String,
+    endpoint_key: String,
+    origin_hash: u64
+}
+
+/// 零 String 分配的热路径线级 URL 表示：在连接池 L1/L2 命中路径上不产生任何 `String` 解码与拼接，仅在拨号或重定向时按需物化。
+struct WireUrl {
+    scheme: Binary,
+    is_tls: bool,
+    is_ws: bool,
+    is_ipv6: bool,
+    host_bin: Binary,
+    port_num: u64,
+    authority: Binary,
+    raw_path: Binary,
+    path: Binary,
+    query: Binary,
+    origin_bin: Binary,
+    endpoint_bin: Binary,
+    origin_hash: u64,
+    endpoint_hash: u64
+}
+
+bin_eq(a: Binary, b: Binary): bool ->
+    len(a) == len(b) andalso std::binary::starts_with(a, b).
+
+ci_eq_range(buf: Binary, start: u64, stop: u64, b_lower: Binary): bool ->
+    n = stop - start,
+    if n != len(b_lower) -> return false end,
+    i: u64 = 0,
+    while i < n {
+        c = buf[start + i],
+        cl: u64 = if c >= 65 andalso c <= 90 -> c + 32; _ -> c end,
+        if cl != b_lower[i] -> return false end,
+        i += 1
+    },
+    true.
+
+/// 48-bit 非零端点哈希（供 `wcPool` 分片/L1 槽位与 `wcAltSvc` ETS 寄存器键统一共享）。
+endpoint_hash_bin(b: Binary): u64 ->
+    n = len(b),
+    h: u64 = 5381,
+    mask48: u64 = 281474976710655,
+    i: u64 = 0,
+    while i < n {
+        h = (((h bsl 5) + h) bxor b[i]) band mask48,
+        i += 1
+    },
+    out_h: u64 = if h == 0 -> 1; _ -> h end,
+    out_h.
+
+/// 直接在 `buf[start..stop]` 上零切片计算 48-bit 非零哈希。
+endpoint_hash_range(buf: Binary, start: u64, stop: u64): u64 ->
+    h: u64 = 5381,
+    mask48: u64 = 281474976710655,
+    i = start,
+    while i < stop {
+        h = (((h bsl 5) + h) bxor buf[i]) band mask48,
+        i += 1
+    },
+    if h == 0 -> 1; _ -> h end.
+
+/// 零 String 分配端口号转 ASCII Binary（1..65535 全走内联栈字节）。
+port_to_bin(val: u64): Binary ->
+    if val < 10 -> begin
+        d0 = 48 + val,
+        return <<d0:8>>
+    end end,
+    if val < 100 -> begin
+        d1 = 48 + (val / 10),
+        d0 = 48 + (val % 10),
+        return <<d1:8, d0:8>>
+    end end,
+    if val < 1000 -> begin
+        d2 = 48 + (val / 100),
+        r1 = val % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d2:8, d1:8, d0:8>>
+    end end,
+    if val < 10000 -> begin
+        d3 = 48 + (val / 1000),
+        r2 = val % 1000,
+        d2 = 48 + (r2 / 100),
+        r1 = r2 % 100,
+        d1 = 48 + (r1 / 10),
+        d0 = 48 + (r1 % 10),
+        return <<d3:8, d2:8, d1:8, d0:8>>
+    end end,
+    d4 = 48 + (val / 10000),
+    r3 = val % 10000,
+    d3 = 48 + (r3 / 1000),
+    r2 = r3 % 1000,
+    d2 = 48 + (r2 / 100),
+    r1 = r2 % 100,
+    d1 = 48 + (r1 / 10),
+    d0 = 48 + (r1 % 10),
+    <<d4:8, d3:8, d2:8, d1:8, d0:8>>.
+
+parse_u64_dec(b: Binary): Option<u64> ->
+    n = len(b),
+    s: u64 = 0,
+    while s < n andalso (b[s] == 32 orelse b[s] == 9) {
+        s += 1
+    },
+    e = n,
+    while e > s andalso (b[e - 1] == 32 orelse b[e - 1] == 9) {
+        e -= 1
+    },
+    tlen = e - s,
+    if tlen == 0 orelse tlen > 19 -> return None end,
+    acc: u64 = 0,
+    i = s,
+    while i < e {
+        c = b[i],
+        if c < 48 orelse c > 57 -> return None end,
+        acc = acc * 10 + (c - 48),
+        i += 1
+    },
+    Some(acc).
+
+/// 零 String 堆分配解析 HTTP / HTTPS / WS / WSS URL（热路径 L1/L2 复用全程零 `binary:to_utf8`）。
+parse_wire(url: String): Result<WireUrl, String> ->
+    raw_b = binary:from_utf8(url),
+    raw_n = len(raw_b),
+    bs: u64 = 0,
+    while bs < raw_n andalso raw_b[bs] <= 32 {
+        bs += 1
+    },
+    be = raw_n,
+    while be > bs andalso raw_b[be - 1] <= 32 {
+        be -= 1
+    },
+    b = if bs == 0 andalso be == raw_n -> raw_b; _ -> binary_slice(raw_b, bs, be) end,
+    blen = len(b),
+    if blen < 5 -> return Err("URL missing scheme://") end,
+
+    sep_pos: u64 = blen,
+    si0: u64 = 0,
+    while si0 + 2 < blen andalso si0 <= 8 {
+        if b[si0] == 58 andalso b[si0 + 1] == 47 andalso b[si0 + 2] == 47 -> begin
+            sep_pos = si0,
+            break
+        end end,
+        si0 += 1
+    },
+    if sep_pos == blen ->
+        return Err("URL missing scheme://")
+    end,
+    if sep_pos == 0 ->
+        return Err("empty URL scheme")
+    end,
+
+    scheme = <<>>,
+    is_tls = false,
+    is_ws = false,
+    if sep_pos == 4 andalso ci_eq_range(clone(b), 0, 4, <<"http">>) -> begin
+        scheme = <<"http">>,
+        is_tls = false,
+        is_ws = false
+    end; sep_pos == 5 andalso ci_eq_range(clone(b), 0, 5, <<"https">>) -> begin
+        scheme = <<"https">>,
+        is_tls = true,
+        is_ws = false
+    end; sep_pos == 2 andalso ci_eq_range(clone(b), 0, 2, <<"ws">>) -> begin
+        scheme = <<"ws">>,
+        is_tls = false,
+        is_ws = true
+    end; sep_pos == 3 andalso ci_eq_range(clone(b), 0, 3, <<"wss">>) -> begin
+        scheme = <<"wss">>,
+        is_tls = true,
+        is_ws = true
+    end; _ -> begin
+        return Err("unsupported URL scheme")
+    end end,
+
+    default_port: u64 = if is_tls -> 443; _ -> 80 end,
+    auth_start = sep_pos + 3,
+    slash_pos = blen,
+    at_pos = blen,
+    si = auth_start,
+    while si < blen {
+        ch = b[si],
+        if ch == 47 orelse ch == 63 orelse ch == 35 -> begin
+            slash_pos = si,
+            break
+        end end,
+        if ch == 64 ->
+            at_pos = si
+        end,
+        si += 1
+    },
+    if slash_pos == auth_start ->
+        return Err("URL missing host")
+    end,
+    hp_start: u64 = if at_pos < slash_pos -> at_pos + 1; _ -> auth_start end,
+    if hp_start >= slash_pos ->
+        return Err("URL empty host after userinfo")
+    end,
+
+    host_bin = <<>>,
+    port_num = default_port,
+    has_explicit_port = false,
+    is_ipv6 = false,
+    if b[hp_start] == 91 -> begin
+        is_ipv6 = true,
+        close_br = slash_pos,
+        bi = hp_start + 1,
+        while bi < slash_pos {
+            if b[bi] == 93 -> begin
+                close_br = bi,
+                break
+            end end,
+            bi += 1
+        },
+        if close_br == slash_pos ->
+            return Err("unclosed IPv6 bracket in URL")
+        end,
+        host_bin = binary_slice(b, hp_start + 1, close_br),
+        if close_br + 1 < slash_pos -> begin
+            if b[close_br + 1] != 58 ->
+                return Err("unexpected token after IPv6 literal")
+            end,
+            pbin = binary_slice(b, close_br + 2, slash_pos),
+            case parse_u64_dec(pbin) of
+                Some(pn) -> begin
+                    if pn == 0 orelse pn > 65535 -> return Err("URL port out of range") end,
+                    port_num = pn,
+                    has_explicit_port = true
+                end;
+                None -> return Err("invalid URL port")
+            end
+        end end
+    end; _ -> begin
+        cpos = slash_pos,
+        ci = hp_start,
+        while ci < slash_pos {
+            if b[ci] == 58 -> begin
+                cpos = ci,
+                break
+            end end,
+            ci += 1
+        },
+        if cpos < slash_pos -> begin
+            host_bin = binary_slice(b, hp_start, cpos),
+            pbin = binary_slice(b, cpos + 1, slash_pos),
+            case parse_u64_dec(pbin) of
+                Some(pn) -> begin
+                    if pn == 0 orelse pn > 65535 -> return Err("URL port out of range") end,
+                    port_num = pn,
+                    has_explicit_port = true
+                end;
+                None -> return Err("invalid URL port")
+            end
+        end; _ -> begin
+            host_bin = binary_slice(b, hp_start, slash_pos)
+        end end
+    end end,
+
+    if len(host_bin) == 0 -> return Err("empty host") end,
+
+    frag_pos = blen,
+    qpos_abs = blen,
+    ti = slash_pos,
+    while ti < blen {
+        tch = b[ti],
+        if tch == 35 -> begin
+            frag_pos = ti,
+            break
+        end end,
+        if tch == 63 andalso qpos_abs == blen ->
+            qpos_abs = ti
+        end,
+        ti += 1
+    },
+
+    raw_path = <<"/">>,
+    path = <<"/">>,
+    query = <<>>,
+    if frag_pos == slash_pos -> begin
+        raw_path = <<"/">>,
+        path = <<"/">>,
+        query = <<>>
+    end; b[slash_pos] == 63 -> begin
+        no_frag = binary_slice(b, slash_pos, frag_pos),
+        raw_path = case binary:concat(<<"/">>, clone(no_frag)) of
+            Ok(joined) -> joined;
+            Err(_) -> <<"/">>
+        end,
+        path = <<"/">>,
+        query = binary_slice(b, slash_pos + 1, frag_pos)
+    end; _ -> begin
+        raw_path = binary_slice(b, slash_pos, frag_pos),
+        if qpos_abs < frag_pos -> begin
+            path = binary_slice(b, slash_pos, qpos_abs),
+            query = binary_slice(b, qpos_abs + 1, frag_pos)
+        end; _ -> begin
+            path = clone(raw_path),
+            query = <<>>
+        end end
+    end end,
+
+    // 超快零拼接路径：常见无 userinfo 的显式端口小写 http/https URL（如 http://127.0.0.1:8080/api）直接原位切片哈希！
+    if not is_ipv6 andalso at_pos == blen andalso has_explicit_port andalso not is_ws andalso b[0] >= 97 -> begin
+        ep_slice = binary_slice(b, hp_start, slash_pos),
+        orig_slice = binary_slice(b, 0, slash_pos),
+        authority = if port_num == default_port -> clone(host_bin); _ -> clone(ep_slice) end,
+        oh = endpoint_hash_range(clone(b), 0, slash_pos),
+        eh = endpoint_hash_range(b, hp_start, slash_pos),
+        return Ok(WireUrl {
+            scheme,
+            is_tls,
+            is_ws,
+            is_ipv6,
+            host_bin,
+            port_num,
+            authority,
+            raw_path,
+            path,
+            query,
+            origin_bin: orig_slice,
+            endpoint_bin: ep_slice,
+            origin_hash: oh,
+            endpoint_hash: eh
+        })
+    end end,
+
+    p_bin = port_to_bin(port_num),
+    ep_bin = if is_ipv6 -> begin
+                 ep_p: Vec<Binary> = [<<"[">>, clone(host_bin), <<"]:">>, p_bin],
+                 binary:concat_parts(ep_p)?
+             end; _ -> begin
+                 ep_p2: Vec<Binary> = [clone(host_bin), <<":">>, p_bin],
+                 binary:concat_parts(ep_p2)?
+             end end,
+    authority = if port_num != default_port -> clone(ep_bin);
+                   is_ipv6 -> begin
+                       ap: Vec<Binary> = [<<"[">>, clone(host_bin), <<"]">>],
+                       binary:concat_parts(ap)?
+                   end;
+                   _ -> clone(host_bin)
+                end,
+    norm_sch_bin = if is_tls -> <<"https://">>; _ -> <<"http://">> end,
+    orig_bin = binary:concat(norm_sch_bin, clone(ep_bin))?,
+    oh = endpoint_hash_bin(clone(orig_bin)),
+    eh = endpoint_hash_bin(clone(ep_bin)),
+    Ok(WireUrl {
+        scheme,
+        is_tls,
+        is_ws,
+        is_ipv6,
+        host_bin,
+        port_num,
+        authority,
+        raw_path,
+        path,
+        query,
+        origin_bin: orig_bin,
+        endpoint_bin: ep_bin,
+        origin_hash: oh,
+        endpoint_hash: eh
+    }).
+
+/// 按需从 `WireUrl` 解码主机名 `String`（仅冷拨号时调用）。
+wire_host_str(u: WireUrl): Result<String, String> ->
+    binary:to_utf8(u.host_bin).
+
+/// 按需从 `WireUrl` 解码 `origin_key` `String`（仅 `Alt-Svc` 或相对重定向时调用）。
+wire_origin_str(u: WireUrl): String ->
+    case binary:to_utf8(u.origin_bin) of
+        Ok(s) -> s;
+        Err(_) -> ""
+    end.
+
+/// 完整解析 URL 并物化 `String` 字段（兼容所有外部/测试接口）。
+parse(url: String): Result<ParsedUrl, String> ->
+    w = parse_wire(url)?,
+    host_str = binary:to_utf8(w.host_bin)?,
+    orig_str = binary:to_utf8(w.origin_bin)?,
+    ep_str = binary:to_utf8(w.endpoint_bin)?,
+    Ok(ParsedUrl {
+        scheme: w.scheme,
+        is_tls: w.is_tls,
+        is_ws: w.is_ws,
+        host: host_str,
+        port_num: w.port_num,
+        authority: w.authority,
+        raw_path: w.raw_path,
+        path: w.path,
+        query: w.query,
+        origin_key: orig_str,
+        endpoint_key: ep_str,
+        origin_hash: w.origin_hash
+    }).
+
+/// 生成 RFC 7617 HTTP Basic Authentication 首部值 `<<"Basic <base64>">>`。
+basic_auth_value(username: String, password: String): Binary ->
+    cred = binary:from_utf8(string:concat(string:concat(username, ":"), password)),
+    b64 = binary:from_utf8(binary:base64_encode(cred)),
+    case binary:concat(<<"Basic ">>, b64) of
+        Ok(v) -> v;
+        Err(_) -> <<"Basic ">>
+    end.

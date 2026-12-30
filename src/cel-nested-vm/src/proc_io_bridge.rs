@@ -12,16 +12,17 @@
 //!   so crashing or `'kill'`ed processes deterministically close their OS file descriptors with
 //!   zero fd leaks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::mem::MaybeUninit;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use arc_swap::ArcSwapOption;
 use cel_net::sockets::{
-    self, DirectAcceptArm, DirectConnectArm, DirectConnectResume, DirectListener, DirectModeReadArm,
+    self, DirectConnectArm, DirectConnectResume, DirectListener, DirectModeReadArm,
     DirectPollEvent, DirectPoller, DirectReadActiveOutcome, DirectReadArmWith, DirectReadHook,
     DirectReadMode, DirectReadTicket, DirectTcp, DirectWriteArm, HandleAllocator, SocketSlots,
 };
@@ -101,6 +102,38 @@ pub(crate) struct ProcListenerEntry {
     pub handle: u64,
     pub listener: Arc<DirectListener>,
     pub owner_pid: AtomicU64,
+    pub waiters: Mutex<VecDeque<Pid>>,
+}
+
+impl ProcListenerEntry {
+    fn remove_waiter(&self, pid: Pid) {
+        let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|&p| p != pid);
+    }
+
+    fn wake_all_waiters(&self, proc_handle: &ProcHandle) {
+        let drained: Vec<Pid> = {
+            let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        for pid in drained {
+            let _ = proc_handle.notify_io_ready(pid);
+        }
+    }
+
+    fn wake_some_waiters(&self, proc_handle: &ProcHandle, max_wake: usize) {
+        let mut batch = Vec::new();
+        {
+            let mut q = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..max_wake {
+                let Some(pid) = q.pop_front() else { break };
+                batch.push(pid);
+            }
+        }
+        for pid in batch {
+            let _ = proc_handle.notify_io_ready(pid);
+        }
+    }
 }
 
 type StreamPage = Box<[ArcSwapOption<ProcTcpEntry>]>;
@@ -148,12 +181,15 @@ impl ProcSocketShard {
     }
 }
 
+type DnsCacheMap = HashMap<String, (Instant, Arc<[IpAddr]>)>;
+
 pub(crate) struct ProcIoBridge {
     proc_handle: ProcHandle,
     poller: Arc<DirectPoller>,
     slots: SocketSlots,
     shards: Box<[ProcSocketShard]>,
     shard_mask: usize,
+    worker_count: usize,
     next_shard: AtomicUsize,
     listener_count: AtomicUsize,
     tags: TcpSchemaTags,
@@ -161,6 +197,7 @@ pub(crate) struct ProcIoBridge {
     atom_tcp_closed: u64,
     atom_tcp_error: u64,
     atom_tcp_passive: u64,
+    dns_cache: RwLock<DnsCacheMap>,
 }
 
 static ACTIVE_BRIDGES: OnceLock<RwLock<Vec<Weak<ProcIoBridge>>>> = OnceLock::new();
@@ -195,6 +232,24 @@ impl DirectReadHook for PassiveWakeHook {
     #[inline]
     fn on_direct_write(&self, _ticket: DirectReadTicket, _timed_out: bool, _writable: bool) {
         let _ = self.proc_handle.notify_io_ready(self.pid);
+    }
+}
+
+struct ListenerMultiWakeHook {
+    entry: Weak<ProcListenerEntry>,
+    proc_handle: ProcHandle,
+}
+
+impl DirectReadHook for ListenerMultiWakeHook {
+    #[inline]
+    fn on_direct_read(&self, _ticket: DirectReadTicket, _timed_out: bool, readable: bool) {
+        if let Some(entry) = self.entry.upgrade() {
+            if readable {
+                entry.wake_some_waiters(&self.proc_handle, 4);
+            } else {
+                entry.wake_all_waiters(&self.proc_handle);
+            }
+        }
     }
 }
 
@@ -246,7 +301,16 @@ pub(crate) enum PendingIoOp {
         direct: Arc<DirectTcp>,
     },
     Accept {
-        listener: Arc<DirectListener>,
+        entry: Arc<ProcListenerEntry>,
+        owner: Pid,
+    },
+    TlsHandshake {
+        handle: u64,
+        direct: Arc<DirectTcp>,
+    },
+    DnsResolve {
+        slot: Arc<Mutex<Option<Result<SharedBytes, String>>>>,
+        cancelled: Arc<AtomicBool>,
     },
     Read {
         direct: Arc<DirectTcp>,
@@ -281,8 +345,14 @@ impl PendingIoOp {
             Self::Connect { direct, .. } => {
                 direct.close_now();
             }
-            Self::Accept { listener } => {
-                listener.cancel_direct_acceptor();
+            Self::Accept { entry, owner } => {
+                entry.remove_waiter(*owner);
+            }
+            Self::TlsHandshake { direct, .. } => {
+                direct.cancel_direct_writer();
+            }
+            Self::DnsResolve { cancelled, .. } => {
+                cancelled.store(true, Ordering::Release);
             }
             Self::Read { direct, .. } => {
                 direct.cancel_direct_reader();
@@ -349,6 +419,7 @@ impl ProcIoBridge {
             slots: SocketSlots::unbounded(),
             shards: shards.into_boxed_slice(),
             shard_mask: shard_count - 1,
+            worker_count: workers.max(1),
             next_shard: AtomicUsize::new(0),
             listener_count: AtomicUsize::new(0),
             tags,
@@ -356,6 +427,7 @@ impl ProcIoBridge {
             atom_tcp_closed: AtomId::from("tcp_closed").raw(),
             atom_tcp_error: AtomId::from("tcp_error").raw(),
             atom_tcp_passive: AtomId::from("tcp_passive").raw(),
+            dns_cache: RwLock::new(HashMap::new()),
         });
         {
             let mut guard = active_bridges().write().unwrap_or_else(|e| e.into_inner());
@@ -392,6 +464,7 @@ impl ProcIoBridge {
                     for cell in page.iter() {
                         if let Some(entry) = cell.swap(None) {
                             entry.listener.close_now();
+                            entry.wake_all_waiters(&self.proc_handle);
                             shard.allocator.release(entry.handle);
                         }
                     }
@@ -404,6 +477,7 @@ impl ProcIoBridge {
                     .unwrap_or_else(|e| e.into_inner());
                 for (_, entry) in ov.drain() {
                     entry.listener.close_now();
+                    entry.wake_all_waiters(&self.proc_handle);
                     shard.allocator.release(entry.handle);
                 }
             }
@@ -582,6 +656,7 @@ impl ProcIoBridge {
             if entry.owner_pid.load(Ordering::Acquire) == owner_raw {
                 if let Some(taken) = self.take_listener(handle) {
                     taken.listener.close_now();
+                    taken.wake_all_waiters(&self.proc_handle);
                     self.release_handle(handle);
                 }
                 return true;
@@ -619,6 +694,54 @@ impl ProcIoBridge {
             handle,
             listener,
             owner_pid: AtomicU64::new(owner.raw()),
+            waiters: Mutex::new(VecDeque::new()),
+        });
+        self.insert_listener(entry);
+        if !self
+            .proc_handle
+            .attach_owned_resource(owner, handle, on_proc_socket_owner_exit)
+        {
+            return Err("owning process already exiting".into());
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn tls_listen(
+        &self,
+        owner: Pid,
+        addr_str: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        alpn_csv: &str,
+    ) -> Result<u64, String> {
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid socket address `{addr_str}`: {e}"))?;
+        let slot_guard = self.slots.acquire().map_err(|e| e.to_string())?;
+        let shard_idx = self.next_shard.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
+        let handle = self.alloc_handle_on_shard(shard_idx);
+        let listener = match DirectListener::bind_direct_tls(
+            addr,
+            cert_pem,
+            key_pem,
+            alpn_csv,
+            handle,
+            self.slots.clone(),
+            Arc::clone(&self.poller),
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                drop(slot_guard);
+                self.release_handle(handle);
+                return Err(e.to_string());
+            }
+        };
+        drop(slot_guard);
+        let entry = Arc::new(ProcListenerEntry {
+            handle,
+            listener,
+            owner_pid: AtomicU64::new(owner.raw()),
+            waiters: Mutex::new(VecDeque::new()),
         });
         self.insert_listener(entry);
         if !self
@@ -646,6 +769,7 @@ impl ProcIoBridge {
         if let Some(entry) = self.take_listener(handle) {
             let prev_owner = entry.owner_pid.load(Ordering::Acquire);
             let closed = entry.listener.close_now();
+            entry.wake_all_waiters(&self.proc_handle);
             if prev_owner != 0 {
                 let _ = self
                     .proc_handle
@@ -655,6 +779,32 @@ impl ProcIoBridge {
             return Ok(closed);
         }
         Ok(false)
+    }
+
+    pub(crate) fn linger_close(&self, caller: Pid, handle: u64) -> Result<bool, String> {
+        if let Some(entry) = self.take_stream(handle) {
+            entry.is_active.store(false, Ordering::Release);
+            let prev_owner = entry.owner_pid.load(Ordering::Acquire);
+            let closed = entry.direct.linger_close_now();
+            if prev_owner != 0 {
+                let _ = self
+                    .proc_handle
+                    .detach_owned_resource(Pid::from_raw(prev_owner), handle);
+            }
+            self.release_handle(handle);
+            return Ok(closed);
+        }
+        self.close(caller, handle)
+    }
+
+    pub(crate) fn tls_alpn_protocol(&self, handle: u64) -> Result<String, String> {
+        if let Some(entry) = self.get_stream(handle) {
+            return entry
+                .direct
+                .alpn_protocol_direct()
+                .map_err(|e| e.to_string());
+        }
+        Err("unknown or closed socket handle".into())
     }
 
     pub(crate) fn local_addr(&self, handle: u64) -> Result<String, String> {
@@ -736,6 +886,8 @@ impl ProcIoBridge {
         }
         entry.direct.set_owner(new_raw);
         entry.direct.clear_hook();
+        self.proc_handle
+            .pin_home_worker(new_owner, (handle as usize) & self.shard_mask);
 
         if !self
             .proc_handle
@@ -1260,46 +1412,62 @@ impl ProcIoBridge {
         }
     }
 
-    pub(crate) fn accept_start(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tls_connect_start(
         &self,
         owner: Pid,
-        listener_handle: u64,
+        addr_str: &str,
+        server_name: &str,
+        ca: &str,
+        verify_none: bool,
+        alpn_csv: &str,
         timeout_ms: u64,
     ) -> IoPollOutcome {
-        let Some(l_entry) = self.get_listener(listener_handle) else {
-            return IoPollOutcome::ReadyU64(Err("unknown or closed listener handle".into()));
+        let addr: SocketAddr = match addr_str.parse() {
+            Ok(a) => a,
+            Err(e) => return IoPollOutcome::ReadyU64(Err(format!("invalid address: {e}"))),
         };
-        self.poll_accept(owner, &l_entry.listener, timeout_ms == 0)
-    }
-
-    fn poll_accept(
-        &self,
-        owner: Pid,
-        listener: &Arc<DirectListener>,
-        timed_out: bool,
-    ) -> IoPollOutcome {
-        listener.cancel_direct_acceptor();
+        let slot_guard = match self.slots.acquire() {
+            Ok(s) => s,
+            Err(e) => return IoPollOutcome::ReadyU64(Err(e.to_string())),
+        };
         let ticket = DirectReadTicket {
             invocation: 1,
             ordinal: 1,
         };
-        match listener.try_accept_or_arm(owner.raw(), None, ticket, || self.make_passive_hook(owner))
-        {
-            DirectAcceptArm::Immediate(accepted, slot_guard) => {
-                let shard_idx = accepted
-                    .symmetric_shard_hint()
+        let proc_handle = self.proc_handle.clone();
+        let mut allocated_handle = 0u64;
+        let ca_opt = if ca.is_empty() { None } else { Some(ca) };
+        let arm = DirectTcp::start_direct_connect_tls_sharded(
+            addr,
+            server_name,
+            ca_opt,
+            verify_none,
+            alpn_csv,
+            owner.raw(),
+            slot_guard,
+            Arc::clone(&self.poller),
+            None,
+            ticket,
+            || {
+                Arc::new(PassiveWakeHook {
+                    proc_handle,
+                    pid: owner,
+                })
+            },
+            |hint| {
+                let shard_idx = hint
                     .unwrap_or_else(|| self.next_shard.fetch_add(1, Ordering::Relaxed))
                     & self.shard_mask;
-                let sock_handle = self.alloc_handle_on_shard(shard_idx);
-                let direct = DirectTcp::from_accepted_direct(
-                    accepted,
-                    sock_handle,
-                    owner.raw(),
-                    slot_guard,
-                    Arc::clone(&self.poller),
-                );
+                let h = self.alloc_handle_on_shard(shard_idx);
+                allocated_handle = h;
+                h
+            },
+        );
+        match arm {
+            DirectConnectArm::Connected(direct) => {
                 let entry = Arc::new(ProcTcpEntry {
-                    handle: sock_handle,
+                    handle: allocated_handle,
                     direct,
                     owner_pid: AtomicU64::new(owner.raw()),
                     is_active: AtomicBool::new(false),
@@ -1310,28 +1478,379 @@ impl ProcIoBridge {
                 self.insert_stream(entry);
                 if !self.proc_handle.attach_owned_resource(
                     owner,
-                    sock_handle,
+                    allocated_handle,
                     on_proc_socket_owner_exit,
                 ) {
                     return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
                 }
-                IoPollOutcome::ReadyU64(Ok(sock_handle))
+                IoPollOutcome::ReadyU64(Ok(allocated_handle))
             }
-            DirectAcceptArm::Armed => {
-                if timed_out {
-                    listener.cancel_direct_acceptor();
-                    IoPollOutcome::ReadyU64(Err("timed out".into()))
+            DirectConnectArm::Armed(direct) => {
+                if timeout_ms == 0 {
+                    direct.close_now();
+                    if allocated_handle != 0 {
+                        self.release_handle(allocated_handle);
+                    }
+                    return IoPollOutcome::ReadyU64(Err("timed out".into()));
+                }
+                let entry = Arc::new(ProcTcpEntry {
+                    handle: allocated_handle,
+                    direct: Arc::clone(&direct),
+                    owner_pid: AtomicU64::new(owner.raw()),
+                    is_active: AtomicBool::new(false),
+                    pumping: AtomicBool::new(false),
+                    repump: AtomicBool::new(false),
+                    active: Mutex::new(None),
+                });
+                self.insert_stream(entry);
+                if !self.proc_handle.attach_owned_resource(
+                    owner,
+                    allocated_handle,
+                    on_proc_socket_owner_exit,
+                ) {
+                    return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
+                }
+                self.proc_handle
+                    .wake_idle_for_io((allocated_handle as usize) & self.shard_mask);
+                IoPollOutcome::Armed(PendingIoOp::Connect {
+                    handle: allocated_handle,
+                    direct,
+                })
+            }
+            DirectConnectArm::Err(e) => {
+                if allocated_handle != 0 {
+                    self.release_handle(allocated_handle);
+                }
+                IoPollOutcome::ReadyU64(Err(e.to_string()))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tls_upgrade_client_start(
+        &self,
+        owner: Pid,
+        handle: u64,
+        server_name: &str,
+        ca: &str,
+        verify_none: bool,
+        alpn_csv: &str,
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        let Some(entry) = self.get_stream(handle) else {
+            return IoPollOutcome::ReadyBytes(Err("unknown or closed socket handle".into()));
+        };
+        if entry.owner_pid.load(Ordering::Acquire) != owner.raw() {
+            return IoPollOutcome::ReadyBytes(Err("not current socket controller".into()));
+        }
+        if entry.is_active.load(Ordering::Acquire) {
+            return IoPollOutcome::ReadyBytes(Err(
+                "cannot upgrade active socket to TLS; switch to passive first".into(),
+            ));
+        }
+        let ticket = DirectReadTicket {
+            invocation: 1,
+            ordinal: 1,
+        };
+        let ca_opt = if ca.is_empty() { None } else { Some(ca) };
+        match entry.direct.start_tls_upgrade_client(
+            owner.raw(),
+            server_name,
+            ca_opt,
+            verify_none,
+            alpn_csv,
+            ticket,
+            || self.make_passive_hook(owner),
+        ) {
+            Ok(Some(alpn)) => {
+                IoPollOutcome::ReadyBytes(Ok(SharedBytes::from_vec(alpn.into_bytes())))
+            }
+            Ok(None) => {
+                if timeout_ms == 0 {
+                    let _ = self.close(owner, handle);
+                    IoPollOutcome::ReadyBytes(Err("timed out".into()))
                 } else {
                     self.proc_handle
-                        .wake_idle_for_io((listener.handle() as usize) & self.shard_mask);
-                    IoPollOutcome::Armed(PendingIoOp::Accept {
-                        listener: Arc::clone(listener),
+                        .wake_idle_for_io((handle as usize) & self.shard_mask);
+                    IoPollOutcome::Armed(PendingIoOp::TlsHandshake {
+                        handle,
+                        direct: Arc::clone(&entry.direct),
                     })
                 }
             }
-            DirectAcceptArm::Err(e) => IoPollOutcome::ReadyU64(Err(e.to_string())),
-            DirectAcceptArm::Fallback => {
-                IoPollOutcome::ReadyU64(Err("listener closed or concurrent accept busy".into()))
+            Err(e) => {
+                let _ = self.close(owner, handle);
+                IoPollOutcome::ReadyBytes(Err(e.to_string()))
+            }
+        }
+    }
+
+    pub(crate) fn tls_handshake_start(
+        &self,
+        owner: Pid,
+        handle: u64,
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        let Some(entry) = self.get_stream(handle) else {
+            return IoPollOutcome::ReadyBytes(Err("unknown or closed socket handle".into()));
+        };
+        if entry.owner_pid.load(Ordering::Acquire) != owner.raw() {
+            return IoPollOutcome::ReadyBytes(Err("not current socket controller".into()));
+        }
+        self.poll_tls_handshake(owner, handle, &entry.direct, timeout_ms == 0)
+    }
+
+    fn poll_tls_handshake(
+        &self,
+        owner: Pid,
+        handle: u64,
+        direct: &Arc<DirectTcp>,
+        timed_out: bool,
+    ) -> IoPollOutcome {
+        let ticket = DirectReadTicket {
+            invocation: 1,
+            ordinal: 1,
+        };
+        match direct.poll_tls_handshake(owner.raw(), ticket, || self.make_passive_hook(owner)) {
+            Ok(Some(alpn)) => {
+                IoPollOutcome::ReadyBytes(Ok(SharedBytes::from_vec(alpn.into_bytes())))
+            }
+            Ok(None) => {
+                if timed_out {
+                    let _ = self.close(owner, handle);
+                    IoPollOutcome::ReadyBytes(Err("timed out".into()))
+                } else {
+                    self.proc_handle
+                        .wake_idle_for_io((handle as usize) & self.shard_mask);
+                    IoPollOutcome::Armed(PendingIoOp::TlsHandshake {
+                        handle,
+                        direct: Arc::clone(direct),
+                    })
+                }
+            }
+            Err(e) => {
+                let _ = self.close(owner, handle);
+                IoPollOutcome::ReadyBytes(Err(e.to_string()))
+            }
+        }
+    }
+
+    pub(crate) fn dns_resolve_start(
+        &self,
+        owner: Pid,
+        host: &str,
+        port: u64,
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        let trimmed = host.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 253
+            || !trimmed.is_ascii()
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b == b' ' || b == b' ')
+            || !(1..=65_535).contains(&port)
+        {
+            return IoPollOutcome::ReadyBytes(Err(
+                "DNS requires host up to 253 ASCII bytes and port 1..65535".into(),
+            ));
+        }
+        let port_u16 = port as u16;
+        let bare = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            let formatted = SocketAddr::new(ip, port_u16).to_string();
+            return IoPollOutcome::ReadyBytes(Ok(SharedBytes::from_vec(formatted.into_bytes())));
+        }
+        if bare.eq_ignore_ascii_case("localhost") {
+            let formatted = format!("127.0.0.1:{port_u16}\n[::1]:{port_u16}");
+            return IoPollOutcome::ReadyBytes(Ok(SharedBytes::from_vec(formatted.into_bytes())));
+        }
+        let host_key = bare.to_ascii_lowercase();
+        let now = Instant::now();
+        if let Some((exp, ips)) = self
+            .dns_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&host_key)
+            .cloned()
+        {
+            if now < exp && !ips.is_empty() {
+                let mut out = String::new();
+                for (i, ip) in ips.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(&SocketAddr::new(*ip, port_u16).to_string());
+                }
+                return IoPollOutcome::ReadyBytes(Ok(SharedBytes::from_vec(out.into_bytes())));
+            }
+        }
+        if timeout_ms == 0 {
+            return IoPollOutcome::ReadyBytes(Err("timed out".into()));
+        }
+        let slot: Arc<Mutex<Option<Result<SharedBytes, String>>>> = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let slot_bg = Arc::clone(&slot);
+        let cancel_bg = Arc::clone(&cancelled);
+        let proc_handle = self.proc_handle.clone();
+        let weak_bridge = {
+            let guard = active_bridges().read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .find(|w| std::ptr::eq(w.as_ptr(), self as *const Self))
+                .cloned()
+        };
+        std::thread::spawn(move || {
+            let res = (host_key.as_str(), port_u16).to_socket_addrs();
+            if cancel_bg.load(Ordering::Acquire) {
+                return;
+            }
+            let reply = match res {
+                Ok(iter) => {
+                    let mut ips = Vec::new();
+                    let mut out = String::new();
+                    for sa in iter {
+                        if !ips.contains(&sa.ip()) {
+                            if !ips.is_empty() {
+                                out.push('\n');
+                            }
+                            ips.push(sa.ip());
+                            out.push_str(&sa.to_string());
+                        }
+                    }
+                    if ips.is_empty() {
+                        Err(format!("DNS lookup returned no addresses for `{host_key}`"))
+                    } else {
+                        if let Some(wb) = weak_bridge.and_then(|w| w.upgrade()) {
+                            let mut g = wb.dns_cache.write().unwrap_or_else(|e| e.into_inner());
+                            if g.len() > 4096 {
+                                g.clear();
+                            }
+                            g.insert(
+                                host_key,
+                                (Instant::now() + Duration::from_secs(30), ips.into()),
+                            );
+                        }
+                        Ok(SharedBytes::from_vec(out.into_bytes()))
+                    }
+                }
+                Err(e) => Err(format!("DNS lookup failed: {e}")),
+            };
+            *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply);
+            let _ = proc_handle.notify_io_ready(owner);
+        });
+        IoPollOutcome::Armed(PendingIoOp::DnsResolve { slot, cancelled })
+    }
+
+    pub(crate) fn accept_start(
+        &self,
+        owner: Pid,
+        listener_handle: u64,
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        let Some(l_entry) = self.get_listener(listener_handle) else {
+            return IoPollOutcome::ReadyU64(Err("unknown or closed listener handle".into()));
+        };
+        self.poll_accept(owner, &l_entry, timeout_ms == 0)
+    }
+
+    fn finish_accepted_socket(
+        &self,
+        owner: Pid,
+        l_entry: &Arc<ProcListenerEntry>,
+        accepted: sockets::DirectAcceptedStream,
+        slot_guard: sockets::SocketSlot,
+    ) -> IoPollOutcome {
+        l_entry.remove_waiter(owner);
+        let has_more_waiters = !l_entry
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if has_more_waiters {
+            l_entry.wake_some_waiters(&self.proc_handle, 1);
+        }
+        let shard_idx = self.next_shard.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
+        self.proc_handle.pin_home_worker(owner, shard_idx);
+        let sock_handle = self.alloc_handle_on_shard(shard_idx);
+        let direct = DirectTcp::from_accepted_direct(
+            accepted,
+            sock_handle,
+            owner.raw(),
+            slot_guard,
+            Arc::clone(&self.poller),
+        );
+        let entry = Arc::new(ProcTcpEntry {
+            handle: sock_handle,
+            direct,
+            owner_pid: AtomicU64::new(owner.raw()),
+            is_active: AtomicBool::new(false),
+            pumping: AtomicBool::new(false),
+            repump: AtomicBool::new(false),
+            active: Mutex::new(None),
+        });
+        self.insert_stream(entry);
+        if !self.proc_handle.attach_owned_resource(
+            owner,
+            sock_handle,
+            on_proc_socket_owner_exit,
+        ) {
+            return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
+        }
+        IoPollOutcome::ReadyU64(Ok(sock_handle))
+    }
+
+    fn poll_accept(
+        &self,
+        owner: Pid,
+        l_entry: &Arc<ProcListenerEntry>,
+        timed_out: bool,
+    ) -> IoPollOutcome {
+        match l_entry.listener.try_accept_immediate() {
+            Ok(Some((accepted, slot_guard))) => {
+                return self.finish_accepted_socket(owner, l_entry, accepted, slot_guard);
+            }
+            Err(e) => {
+                l_entry.remove_waiter(owner);
+                return IoPollOutcome::ReadyU64(Err(e.to_string()));
+            }
+            Ok(None) => {}
+        }
+        if timed_out {
+            l_entry.remove_waiter(owner);
+            return IoPollOutcome::ReadyU64(Err("timed out".into()));
+        }
+        {
+            let mut q = l_entry.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if !q.contains(&owner) {
+                q.push_back(owner);
+            }
+        }
+        let weak_entry = Arc::downgrade(l_entry);
+        let ph = self.proc_handle.clone();
+        match l_entry.listener.arm_shared_acceptor(u64::MAX, || {
+            Arc::new(ListenerMultiWakeHook {
+                entry: weak_entry,
+                proc_handle: ph,
+            })
+        }) {
+            Ok(Some((accepted, slot_guard))) => {
+                self.finish_accepted_socket(owner, l_entry, accepted, slot_guard)
+            }
+            Ok(None) => {
+                self.proc_handle
+                    .wake_idle_for_io((l_entry.listener.handle() as usize) & self.shard_mask);
+                IoPollOutcome::Armed(PendingIoOp::Accept {
+                    entry: Arc::clone(l_entry),
+                    owner,
+                })
+            }
+            Err(e) => {
+                l_entry.remove_waiter(owner);
+                IoPollOutcome::ReadyU64(Err(e.to_string()))
             }
         }
     }
@@ -1737,6 +2256,95 @@ impl ProcIoBridge {
         }
     }
 
+    pub(crate) fn write_vectored_start(
+        &self,
+        owner: Pid,
+        handle: u64,
+        chunks: &[SharedBytes],
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        const MAX_VECTORED_WRITE_CHUNKS: usize = 256;
+        if chunks.len() > MAX_VECTORED_WRITE_CHUNKS {
+            return IoPollOutcome::ReadyU64(Err("too many socket write chunks".into()));
+        }
+        let mut total = 0usize;
+        let mut single_non_empty: Option<usize> = None;
+        let mut non_empty_count = 0usize;
+        for (i, c) in chunks.iter().enumerate() {
+            if !c.is_empty() {
+                total = total.saturating_add(c.len());
+                if total > sockets::MAX_BYTES {
+                    return IoPollOutcome::ReadyU64(Err(
+                        "vectored write exceeds byte limit".into(),
+                    ));
+                }
+                if non_empty_count == 0 {
+                    single_non_empty = Some(i);
+                }
+                non_empty_count += 1;
+            }
+        }
+        let Some(entry) = self.get_stream(handle) else {
+            return IoPollOutcome::ReadyU64(Err("unknown or closed socket handle".into()));
+        };
+        if entry.owner_pid.load(Ordering::Acquire) != owner.raw() {
+            return IoPollOutcome::ReadyU64(Err("not current socket controller".into()));
+        }
+        if non_empty_count == 0 {
+            return IoPollOutcome::ReadyU64(Ok(0));
+        }
+        if non_empty_count == 1 {
+            let idx = single_non_empty.unwrap();
+            return self.poll_write(
+                owner,
+                &entry.direct,
+                chunks[idx].clone(),
+                0,
+                total as u64,
+                timeout_ms == 0,
+            );
+        }
+        let mut skip = 0usize;
+        if non_empty_count <= MAX_VECTORED_WRITE_CHUNKS {
+            let mut stack_iov = [MaybeUninit::<io::IoSlice<'_>>::uninit(); MAX_VECTORED_WRITE_CHUNKS];
+            let mut iov_n = 0usize;
+            for c in chunks {
+                if !c.is_empty() {
+                    stack_iov[iov_n].write(io::IoSlice::new(c.as_slice()));
+                    iov_n += 1;
+                }
+            }
+            let slices = unsafe {
+                std::slice::from_raw_parts(stack_iov.as_ptr().cast::<io::IoSlice<'_>>(), iov_n)
+            };
+            if let Some(sent) = entry.direct.try_writev_plain(owner.raw(), slices) {
+                if sent == total {
+                    return IoPollOutcome::ReadyU64(Ok(total as u64));
+                }
+                skip = sent;
+            }
+        }
+        let mut rem = Vec::with_capacity(total - skip);
+        let mut rem_skip = skip;
+        for c in chunks {
+            let s = c.as_slice();
+            if rem_skip >= s.len() {
+                rem_skip -= s.len();
+            } else {
+                rem.extend_from_slice(&s[rem_skip..]);
+                rem_skip = 0;
+            }
+        }
+        self.poll_write(
+            owner,
+            &entry.direct,
+            SharedBytes::from_vec(rem),
+            0,
+            total as u64,
+            timeout_ms == 0,
+        )
+    }
+
     pub(crate) fn write_start(
         &self,
         owner: Pid,
@@ -1910,7 +2518,21 @@ impl ProcIoBridge {
                     }
                 }
             }
-            PendingIoOp::Accept { listener } => self.poll_accept(owner, &listener, timed_out),
+            PendingIoOp::Accept { entry, .. } => self.poll_accept(owner, &entry, timed_out),
+            PendingIoOp::TlsHandshake { handle, direct } => {
+                self.poll_tls_handshake(owner, handle, &direct, timed_out)
+            }
+            PendingIoOp::DnsResolve { slot, cancelled } => {
+                let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match taken {
+                    Some(res) => IoPollOutcome::ReadyBytes(res),
+                    None if timed_out => {
+                        cancelled.store(true, Ordering::Release);
+                        IoPollOutcome::ReadyBytes(Err("timed out".into()))
+                    }
+                    None => IoPollOutcome::Armed(PendingIoOp::DnsResolve { slot, cancelled }),
+                }
+            }
             PendingIoOp::Read { direct, max_bytes } => {
                 self.poll_read(owner, &direct, max_bytes, timed_out)
             }
@@ -1987,8 +2609,9 @@ impl cel_scheduler::IdlePollHook for ProcIoBridge {
         should_park: &dyn Fn() -> bool,
     ) -> Option<bool> {
         let mut events = [MaybeUninit::<DirectPollEvent>::uninit(); 256];
-        let n = self.poller.poll_blocking_events_uninit(
+        let n = self.poller.poll_home_or_orphan_blocking_events_uninit(
             worker_index,
+            self.worker_count,
             &mut events,
             timeout_ms,
             should_park,
