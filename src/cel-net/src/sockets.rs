@@ -1751,7 +1751,7 @@ impl DirectTcp{
    ||self.closed.load(Ordering::Acquire){
    return DirectModeReadArm::Fallback;
   }
-  let Ok(mut state)=self.inner.try_lock() else{return DirectModeReadArm::Fallback;};
+  let mut state=lock_direct(&self.inner);
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
@@ -1992,7 +1992,7 @@ impl DirectTcp{
    if (f&FLAG_IS_TLS)!=0{
     return self.try_write_tls_or_arm(actor_id,bytes,offset,ticket,make_hook,on_before_arm);
    }
-   let Ok(mut state)=self.inner.try_lock() else{return DirectWriteArm::Fallback{written:offset};};
+   let mut state=lock_direct(&self.inner);
    if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
     ||!self.direct_enabled.load(Ordering::Acquire)
     ||self.closed.load(Ordering::Acquire)
@@ -2087,7 +2087,7 @@ impl DirectTcp{
  where F:FnOnce()->Arc<dyn DirectReadHook>,A:FnOnce()->Option<Instant>
  {
   enum TlsArm{Armed,Retry,Fallback}
-  let Ok(mut state)=self.inner.try_lock() else{return DirectWriteArm::Fallback{written:offset};};
+  let mut state=lock_direct(&self.inner);
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
@@ -2301,7 +2301,7 @@ impl DirectTcp{
     }
    }
   }
-  let Ok(mut state)=self.inner.try_lock() else{return DirectReadArmWith::Fallback;};
+  let mut state=lock_direct(&self.inner);
   if self.owner_actor_id.load(Ordering::Acquire)!=actor_id
    ||!self.direct_enabled.load(Ordering::Acquire)
    ||self.closed.load(Ordering::Acquire)
@@ -5705,6 +5705,187 @@ fn read_frames<R:Read>(stream:&mut R,buffer:&mut StreamBuf,limit:usize,max_frame
   }
  }
 }
+#[cfg(target_os = "linux")]
+fn create_tuned_quic_udp_socket(addr: SocketAddr, reuse_port: bool) -> io::Result<std::net::UdpSocket> {
+    use std::os::fd::FromRawFd;
+    let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+    let fd = unsafe {
+        libc::socket(
+            domain,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_UDP,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let one: libc::c_int = 1;
+    let buf_sz: libc::c_int = 4 * 1024 * 1024;
+    unsafe {
+        if addr.is_ipv6() {
+            let zero: libc::c_int = 0;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&raw const zero).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        if reuse_port {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&raw const one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&raw const one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const buf_sz).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const buf_sz).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let rc = match addr {
+        SocketAddr::V4(v4) => {
+            let sin = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: v4.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const sin).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            let sin6 = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                },
+                sin6_scope_id: v6.scope_id(),
+            };
+            unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const sin6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            let _ = libc::close(fd);
+        }
+        return Err(err);
+    }
+    Ok(unsafe { std::net::UdpSocket::from_raw_fd(fd) })
+}
+
+/// Bind one or more nonblocking QUIC UDP server sockets with enlarged kernel socket buffers
+/// and Linux `SO_REUSEPORT` multi-queue fanout across worker threads.
+pub fn bind_quic_udp_sockets(addr: SocketAddr, count: usize) -> io::Result<Vec<std::net::UdpSocket>> {
+    let target = count.max(1);
+    #[cfg(target_os = "linux")]
+    {
+        let use_reuse = target > 1;
+        let first = create_tuned_quic_udp_socket(addr, use_reuse)?;
+        let actual_addr = first.local_addr()?;
+        let mut out = Vec::with_capacity(target);
+        out.push(first);
+        for _ in 1..target {
+            match create_tuned_quic_udp_socket(actual_addr, true) {
+                Ok(s) => out.push(s),
+                Err(_) => break,
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target;
+        let sock = std::net::UdpSocket::bind(addr)?;
+        sock.set_nonblocking(true)?;
+        Ok(vec![sock])
+    }
+}
+
+/// Bind a nonblocking QUIC UDP client socket with enlarged kernel send/receive buffers.
+pub fn bind_quic_client_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    #[cfg(target_os = "linux")]
+    {
+        create_tuned_quic_udp_socket(addr, false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let sock = std::net::UdpSocket::bind(addr)?;
+        sock.set_nonblocking(true)?;
+        Ok(sock)
+    }
+}
+
+/// Query the effective kernel-granted `SO_RCVBUF` capacity (in payload-equivalent bytes)
+/// for a bound UDP socket so QUIC connection flow-control windows never exceed the OS ceiling.
+pub fn udp_effective_rcvbuf_bytes(sock: &std::net::UdpSocket) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw mut val).cast(),
+                &raw mut len,
+            )
+        };
+        if rc == 0 && val > 0 {
+            let raw = val as usize;
+            // Linux doubles sk_rcvbuf to account for sk_buff metadata overhead.
+            #[cfg(target_os = "linux")]
+            {
+                return (raw / 2).max(65_536);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return raw.max(65_536);
+            }
+        }
+    }
+    let _ = sock;
+    212_992
+}
+
 #[cfg(test)]
 #[path="sockets_tests.rs"] mod tests;
 

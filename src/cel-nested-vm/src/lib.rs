@@ -58,6 +58,7 @@ pub mod service_events;
 pub mod std_io;
 pub mod process;
 pub mod local_actor;
+pub(crate) mod proc_h3_bridge;
 pub(crate) mod proc_io_bridge;
 pub mod proc_engine;
 use std::collections::HashMap;

@@ -198,6 +198,7 @@ pub(crate) struct ProcIoBridge {
     atom_tcp_error: u64,
     atom_tcp_passive: u64,
     dns_cache: RwLock<DnsCacheMap>,
+    pub(crate) h3: crate::proc_h3_bridge::ProcH3Bridge,
 }
 
 static ACTIVE_BRIDGES: OnceLock<RwLock<Vec<Weak<ProcIoBridge>>>> = OnceLock::new();
@@ -336,6 +337,7 @@ pub(crate) enum PendingIoOp {
         written: usize,
         reported_len: u64,
     },
+    H3(crate::proc_h3_bridge::PendingH3Op),
 }
 
 impl PendingIoOp {
@@ -383,14 +385,26 @@ impl PendingIoOp {
                     direct.close_now();
                 }
             }
+            Self::H3(h3_op) => h3_op.abort(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn creates_owned_resource(&self) -> bool {
+        match self {
+            Self::Accept { .. } => true,
+            Self::H3(h3_op) => h3_op.creates_owned_resource(),
+            _ => false,
         }
     }
 }
 
 pub(crate) enum IoPollOutcome {
     ReadyU64(Result<u64, String>),
+    ReadyBool(Result<bool, String>),
     ReadyBytes(Result<SharedBytes, String>),
     ReadyOptBytes(Result<Option<SharedBytes>, String>),
+    ReadyBinVec(Result<Vec<SharedBytes>, String>),
     Armed(PendingIoOp),
     YieldMore(PendingIoOp),
 }
@@ -428,6 +442,7 @@ impl ProcIoBridge {
             atom_tcp_error: AtomId::from("tcp_error").raw(),
             atom_tcp_passive: AtomId::from("tcp_passive").raw(),
             dns_cache: RwLock::new(HashMap::new()),
+            h3: crate::proc_h3_bridge::ProcH3Bridge::new(proc_handle.clone()),
         });
         {
             let mut guard = active_bridges().write().unwrap_or_else(|e| e.into_inner());
@@ -483,6 +498,7 @@ impl ProcIoBridge {
             }
         }
         self.listener_count.store(0, Ordering::Release);
+        self.h3.shutdown_all();
         let mut guard = active_bridges().write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), self as *const Self));
     }
@@ -641,6 +657,9 @@ impl ProcIoBridge {
     }
 
     fn close_if_owned_by(&self, handle: u64, owner: Pid) -> bool {
+        if crate::proc_h3_bridge::is_h3_handle(handle) {
+            return self.h3.close_if_owned_by(handle, owner);
+        }
         let owner_raw = owner.raw();
         if let Some(entry) = self.get_stream(handle) {
             if entry.owner_pid.load(Ordering::Acquire) == owner_raw {
@@ -1648,7 +1667,7 @@ impl ProcIoBridge {
             || !trimmed.is_ascii()
             || trimmed
                 .bytes()
-                .any(|b| b.is_ascii_control() || b == b' ' || b == b' ')
+                .any(|b| b.is_ascii_control() || b == b' ' || b == b'\0')
             || !(1..=65_535).contains(&port)
         {
             return IoPollOutcome::ReadyBytes(Err(
@@ -2558,6 +2577,7 @@ impl ProcIoBridge {
                 written,
                 reported_len,
             } => self.poll_write(owner, &direct, bytes, written, reported_len, timed_out),
+            PendingIoOp::H3(h3_op) => self.h3.resume_pending(owner, h3_op, timed_out),
         }
     }
 

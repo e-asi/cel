@@ -96,6 +96,12 @@ pub fn is_suspending_proc_callee(callee: &str) -> bool {
             | ast::proc_syntax::PROC_TLS_UPGRADE_CLIENT
             | ast::proc_syntax::PROC_TLS_HANDSHAKE
             | ast::proc_syntax::PROC_DNS_RESOLVE
+            | ast::proc_syntax::PROC_H3_CONNECT
+            | ast::proc_syntax::PROC_H3_ACCEPT
+            | ast::proc_syntax::PROC_H3_ACCEPT_REQUEST
+            | ast::proc_syntax::PROC_H3_READ_REQUEST
+            | ast::proc_syntax::PROC_H3_RESPOND
+            | ast::proc_syntax::PROC_H3_REQUEST
     ) || callee.starts_with("__cel_proc_gs_call__")
         || callee.starts_with("__cel_proc_recv_wait_take__")
         || callee.starts_with("__cel_proc_recv_wait_take_opt__")

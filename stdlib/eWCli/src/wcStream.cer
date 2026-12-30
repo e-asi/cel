@@ -1,9 +1,5 @@
 //! W3C Server-Sent Events (SSE)、NDJSON 游标式零中间切片流解析器与 `multipart/form-data` 编码器。
 module wcStream.
-import binary.
-import option.
-import string.
-import vec.
 export_all.
 
 /// 单条解析后的 SSE 事件（`is_done == true` 表示命中 `data: [DONE]` 终止哨兵）。
@@ -39,17 +35,16 @@ find_sse_boundary_from(buf: Binary, start: u64): Option<{u64, u64}> ->
     while i + 1 < n {
         case binary:find_from(clone(buf), <<10>>, i) of
             None -> return None;
-            Some(lf) -> begin
-                if lf + 1 < n andalso buf[lf + 1] == 10 -> begin
+            Some(lf) ->
+                if lf + 1 < n andalso buf[lf + 1] == 10 ->
                     bend: u64 = if lf > start andalso buf[lf - 1] == 13 -> lf - 1; _ -> lf end,
                     return Some({bend, lf + 2})
-                end end,
-                if lf + 2 < n andalso buf[lf + 1] == 13 andalso buf[lf + 2] == 10 -> begin
+                end,
+                if lf + 2 < n andalso buf[lf + 1] == 13 andalso buf[lf + 2] == 10 ->
                     bend2: u64 = if lf > start andalso buf[lf - 1] == 13 -> lf - 1; _ -> lf end,
                     return Some({bend2, lf + 3})
-                end end,
+                end,
                 i = lf + 1
-            end
         end
     },
     None.
@@ -65,7 +60,7 @@ parse_single_sse_block(block: Binary): Option<SseEvent> ->
     ev_id = <<>>,
     first_data = <<>>,
     has_first_data = false,
-    extra_data: Vec<Binary> = vec:new(),
+    extra_data: Vec<Binary> = [],
     pos: u64 = 0,
     while pos < blen {
         lf = case binary:find_from(clone(block), <<10>>, pos) of
@@ -73,58 +68,52 @@ parse_single_sse_block(block: Binary): Option<SseEvent> ->
             None -> blen
         end,
         le: u64 = if lf > pos andalso block[lf - 1] == 13 -> lf - 1; _ -> lf end,
-        if le > pos andalso block[pos] != 58 -> begin
+        if le > pos andalso block[pos] != 58 ->
             cpos = le,
             ci = pos,
             while ci < le {
-                if block[ci] == 58 -> begin
+                if block[ci] == 58 ->
                     cpos = ci,
                     break
-                end end,
+                end,
                 ci += 1
             },
-            if cpos < le -> begin
+            if cpos < le ->
                 flen = cpos - pos,
                 vs: u64 = if cpos + 1 < le andalso block[cpos + 1] == 32 -> cpos + 2; _ -> cpos + 1 end,
                 val = binary_slice(block, vs, le),
-                if flen == 4 andalso block[pos] == 100 andalso block[pos + 1] == 97 andalso block[pos + 2] == 116 andalso block[pos + 3] == 97 -> begin
-                    if not has_first_data -> begin
+                if flen == 4 andalso block[pos] == 100 andalso block[pos + 1] == 97 andalso block[pos + 2] == 116 andalso block[pos + 3] == 97 ->
+                    if not has_first_data ->
                         first_data = val,
-                        has_first_data = true
-                    end; _ -> begin
-                        vec:push(extra_data, val)
-                    end end
-                end; flen == 5 andalso block[pos] == 101 andalso block[pos + 1] == 118 andalso block[pos + 2] == 101 andalso block[pos + 3] == 110 andalso block[pos + 4] == 116 -> begin
-                    ev_type = val
-                end; flen == 2 andalso block[pos] == 105 andalso block[pos + 1] == 100 -> begin
+                        has_first_data = true; _ ->
+                        extra_data.push(val)
+                    end; flen == 5 andalso block[pos] == 101 andalso block[pos + 1] == 118 andalso block[pos + 2] == 101 andalso block[pos + 3] == 110 andalso block[pos + 4] == 116 ->
+                    ev_type = val; flen == 2 andalso block[pos] == 105 andalso block[pos + 1] == 100 ->
                     ev_id = val
-                end end
-            end; _ -> begin
-                if le - pos == 4 andalso block[pos] == 100 andalso block[pos + 1] == 97 andalso block[pos + 2] == 116 andalso block[pos + 3] == 97 -> begin
-                    if not has_first_data -> begin
+                end; _ ->
+                if le - pos == 4 andalso block[pos] == 100 andalso block[pos + 1] == 97 andalso block[pos + 2] == 116 andalso block[pos + 3] == 97 ->
+                    if not has_first_data ->
                         first_data = <<>>,
-                        has_first_data = true
-                    end; _ -> begin
-                        vec:push(extra_data, <<>>)
-                    end end
-                end end
-            end end
-        end end,
+                        has_first_data = true; _ ->
+                        extra_data.push(<<>>)
+                    end
+                end
+            end
+        end,
         pos = lf + 1
     },
     if not has_first_data -> return None end,
     data = if len(extra_data) == 0 -> first_data;
-              _ -> begin
+              _ ->
                   joined_parts: Vec<Binary> = [first_data],
                   en = len(extra_data),
                   ei: u64 = 0,
                   while ei < en {
-                      vec:push(joined_parts, <<10>>),
-                      vec:push(joined_parts, clone(extra_data[ei])),
+                      joined_parts.push(<<10>>),
+                      joined_parts.push(clone(extra_data[ei])),
                       ei += 1
                   },
                   unwrap_bin(binary:concat_parts(joined_parts))
-              end
            end,
     is_done = bin_eq(clone(data), <<"[DONE]">>),
     Some(SseEvent {
@@ -141,20 +130,19 @@ feed_sse(buf_in: Binary, new_chunk: Binary): {Vec<SseEvent>, Binary} ->
              _ -> unwrap_bin(binary:concat(buf_in, new_chunk))
           end,
     blen = len(buf),
-    events: Vec<SseEvent> = vec:new(),
+    events: Vec<SseEvent> = [],
     pos: u64 = 0,
     scanning = true,
     while scanning {
         case find_sse_boundary_from(clone(buf), pos) of
             None -> scanning = false;
-            Some({bend, next_pos}) -> begin
+            Some({bend, next_pos}) ->
                 block = binary_slice(buf, pos, bend),
                 pos = next_pos,
                 case parse_single_sse_block(block) of
-                    Some(ev) -> vec:push(events, ev);
-                    None -> begin end
+                    Some(ev) -> events.push(ev);
+                    None -> _ = 0u64
                 end
-            end
         end
     },
     rem = if pos == 0 -> buf;
@@ -170,19 +158,18 @@ feed_ndjson(buf_in: Binary, new_chunk: Binary): {Vec<Binary>, Binary} ->
              _ -> unwrap_bin(binary:concat(buf_in, new_chunk))
           end,
     blen = len(buf),
-    lines: Vec<Binary> = vec:new(),
+    lines: Vec<Binary> = [],
     pos: u64 = 0,
     scanning = true,
     while scanning {
         case binary:find_from(clone(buf), <<10>>, pos) of
             None -> scanning = false;
-            Some(lf) -> begin
+            Some(lf) ->
                 le: u64 = if lf > pos andalso buf[lf - 1] == 13 -> lf - 1; _ -> lf end,
                 if le > pos ->
-                    vec:push(lines, binary_slice(buf, pos, le))
+                    lines.push(binary_slice(buf, pos, le))
                 end,
                 pos = lf + 1
-            end
         end
     },
     rem = if pos == 0 -> buf;
@@ -193,15 +180,15 @@ feed_ndjson(buf_in: Binary, new_chunk: Binary): {Vec<Binary>, Binary} ->
 
 /// 编码 `multipart/form-data` 请求头值与完整二进制请求体：`Ok({content_type_value, body})`。
 encode_multipart(parts: Vec<MultipartPart>, boundary: String): Result<{Binary, Binary}, String> ->
-    is_default_b = str_eq(clone(boundary), ""),
+    is_default_b = clone(boundary) == "",
     part_prefix = if is_default_b -> <<"------eWCliBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"">>;
-                     _ -> binary:from_utf8(string:concat(string:concat("--", clone(boundary)), "\r\nContent-Disposition: form-data; name=\""))
+                     _ -> binary:from_utf8("--${clone(boundary)}\r\nContent-Disposition: form-data; name=\"")
                   end,
     end_marker = if is_default_b -> <<"------eWCliBoundary7MA4YWxkTrZu0gW--\r\n">>;
-                    _ -> binary:from_utf8(string:concat(string:concat("--", clone(boundary)), "--\r\n"))
+                    _ -> binary:from_utf8("--${clone(boundary)}--\r\n")
                  end,
     ct = if is_default_b -> <<"multipart/form-data; boundary=----eWCliBoundary7MA4YWxkTrZu0gW">>;
-            _ -> binary:from_utf8(string:concat("multipart/form-data; boundary=", boundary))
+            _ -> binary:from_utf8("multipart/form-data; boundary=${boundary}")
          end,
 
     n = len(parts),
@@ -209,31 +196,28 @@ encode_multipart(parts: Vec<MultipartPart>, boundary: String): Result<{Binary, B
     i: u64 = 0,
     while i < n {
         p = clone(parts[i]),
-        vec:push(chunks, clone(part_prefix)),
-        vec:push(chunks, binary:from_utf8(p.name)),
-        has_fn = not str_eq(clone(p.filename), ""),
-        has_ct = not str_eq(clone(p.content_type), ""),
-        if not has_fn andalso not has_ct -> begin
-            vec:push(chunks, <<"\"\r\n\r\n">>)
-        end; has_fn andalso not has_ct -> begin
-            vec:push(chunks, <<"\"; filename=\"">>),
-            vec:push(chunks, binary:from_utf8(p.filename)),
-            vec:push(chunks, <<"\"\r\n\r\n">>)
-        end; not has_fn andalso has_ct -> begin
-            vec:push(chunks, <<"\"\r\nContent-Type: ">>),
-            vec:push(chunks, binary:from_utf8(p.content_type)),
-            vec:push(chunks, <<"\r\n\r\n">>)
-        end; _ -> begin
-            vec:push(chunks, <<"\"; filename=\"">>),
-            vec:push(chunks, binary:from_utf8(p.filename)),
-            vec:push(chunks, <<"\"\r\nContent-Type: ">>),
-            vec:push(chunks, binary:from_utf8(p.content_type)),
-            vec:push(chunks, <<"\r\n\r\n">>)
-        end end,
-        vec:push(chunks, p.data),
-        vec:push(chunks, <<"\r\n">>),
+        chunks.push(clone(part_prefix)),
+        chunks.push(binary:from_utf8(p.name)),
+        has_fn = clone(p.filename) != "",
+        has_ct = clone(p.content_type) != "",
+        if not has_fn andalso not has_ct ->
+            chunks.push(<<"\"\r\n\r\n">>); has_fn andalso not has_ct ->
+            chunks.push(<<"\"; filename=\"">>),
+            chunks.push(binary:from_utf8(p.filename)),
+            chunks.push(<<"\"\r\n\r\n">>); not has_fn andalso has_ct ->
+            chunks.push(<<"\"\r\nContent-Type: ">>),
+            chunks.push(binary:from_utf8(p.content_type)),
+            chunks.push(<<"\r\n\r\n">>); _ ->
+            chunks.push(<<"\"; filename=\"">>),
+            chunks.push(binary:from_utf8(p.filename)),
+            chunks.push(<<"\"\r\nContent-Type: ">>),
+            chunks.push(binary:from_utf8(p.content_type)),
+            chunks.push(<<"\r\n\r\n">>)
+        end,
+        chunks.push(p.data),
+        chunks.push(<<"\r\n">>),
         i += 1
     },
-    vec:push(chunks, end_marker),
+    chunks.push(end_marker),
     body = binary:concat_parts(chunks)?,
     Ok({ct, body}).

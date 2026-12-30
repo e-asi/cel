@@ -1,0 +1,669 @@
+//! 客户端 HTTP/3 (QUIC + TLS 1.3, RFC 9114) 跨 Actor 零邮箱瓶颈 4 通道条带化共享多路复用池与显式并发会话：
+//! - 热路径 `persistent_term` 0-ns 取表句柄 + 25ns 公共 ETS 表查询，按调用方 `Pid` 哈希条带化至 4 条并行 QUIC 连接，吃满多核 UDP 与 AEAD 加解密吞吐（单 Actor `c=1` 仍按需仅建 1 条连接）。
+//! - 传输层直接投递 origin-form 路径（如 `"/one"`），省去热路径每次请求重复拼接与二次解析 `"https://host:port"` URL 字符串。
+//! - 16 分片冷启动协调器合并并发 QUIC 1-RTT 握手防止惊群，并通过 `http3:controlling_process` 托管生命周期。
+module wcH3.
+import wcAltSvc.
+import wcConn.
+import wcSock.
+import wcUrl.
+export_all.
+
+bin_eq(a: Binary, b: Binary): bool ->
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
+
+/// 显式持久化 HTTP/3 客户端会话状态。
+struct H3Client {
+    handle: u64,
+    host: String,
+    port_num: u64,
+    authority_str: String,
+    healthy: bool
+}
+
+/// HTTP/3 批量并发请求项。
+struct H3BatchReq {
+    method: String,
+    raw_path: String,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary
+}
+
+/// 批量并发流单工作协程返回信封。
+struct H3BatchDone {
+    idx: u64,
+    ok: bool,
+    resp: wcConn::RawResp,
+    err: String
+}
+
+struct H3DirInflight {
+    pool_key: u64,
+    waiters: Vec<Pid>
+}
+
+enum H3DirCmd {
+    Acquire({Pid, u64, String, u64, bool, String, u64}),
+    DialResult({u64, u64, String}),
+    Evict({u64, u64})
+}
+
+enum H3DirReply {
+    Ready(u64),
+    DialErr(String)
+}
+
+pack_u64_be(v: u64): Binary ->
+    b0 = (v bsr 56) band 255u64,
+    b1 = (v bsr 48) band 255u64,
+    b2 = (v bsr 40) band 255u64,
+    b3 = (v bsr 32) band 255u64,
+    b4 = (v bsr 24) band 255u64,
+    b5 = (v bsr 16) band 255u64,
+    b6 = (v bsr 8) band 255u64,
+    b7 = v band 255u64,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+unpack_u64_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1u64] bsl 48)
+        bor (b[off + 2u64] bsl 40)
+        bor (b[off + 3u64] bsl 32)
+        bor (b[off + 4u64] bsl 24)
+        bor (b[off + 5u64] bsl 16)
+        bor (b[off + 6u64] bsl 8)
+        bor b[off + 7u64].
+
+ensure_h3_pool_table(): u64 ->
+    pt_tid = <<"__ewcli_h3_tid_v1">>,
+    case persistent_term:get(clone(pt_tid)) of
+        Ok(Some(tb)) ->
+            if tb.len() == 8u64 ->
+                return unpack_u64_be(tb, 0u64)
+            end;
+        _ ->
+            _ = 0u64
+    end,
+    tname = "ewcli_h3_pool_v1",
+    case ets:whereis(clone(tname)) of
+        Ok(Some(tid0)) ->
+            _ = persistent_term:put(pt_tid, pack_u64_be(tid0)),
+            return tid0;
+        _ ->
+            _ = 0u64
+    end,
+    case ets:new_set("u64,u64,u64,u64", 0u64) of
+        Ok(tid) ->
+            _ = ets:set_access(tid, "public"),
+            final_tid: u64 = case ets:register_name(tid, clone(tname)) of
+                Ok(true) -> tid;
+                _ ->
+                    _ = ets:close(tid),
+                    case ets:whereis(tname) of
+                        Ok(Some(existing)) -> existing;
+                        _ -> 0u64
+                    end
+            end,
+            if final_tid > 0u64 ->
+                _ = persistent_term:put(pt_tid, pack_u64_be(final_tid))
+            end,
+            final_tid;
+        Err(_) ->
+            0u64
+    end.
+
+caller_h3_lane(): u64 ->
+    raw = process:pid_to_u64(process:self()),
+    (raw bxor (raw bsr 4) bxor (raw bsr 9)) band 3u64.
+
+compute_h3_pool_key(origin_hash: u64, port_num: u64, verify_none: bool, ca_pem: String, lane: u64): u64 ->
+    mask48: u64 = 281474976710655u64,
+    vn_mix: u64 = if verify_none -> 16598013u64; _ -> 0u64 end,
+    ca_mix: u64 = if clone(ca_pem) == "" -> 0u64; _ -> wcUrl:endpoint_hash_bin(binary:from_utf8(ca_pem)) end,
+    lane_mix = (lane band 3u64) * 2654435761u64,
+    port_mix = (port_num band 65535u64) * 65537u64,
+    k = ((origin_hash bxor port_mix) bxor vn_mix bxor ca_mix bxor lane_mix) band mask48,
+    if k == 0u64 -> 1u64; _ -> k end.
+
+method_bin_to_str(m: Binary): Result<String, String> ->
+    mlen = m.len(),
+    if mlen == 3u64 ->
+        if bin_eq(clone(m), <<"GET">>) -> return Ok("GET") end,
+        if bin_eq(clone(m), <<"PUT">>) -> return Ok("PUT") end
+    end,
+    if mlen == 4u64 ->
+        if bin_eq(clone(m), <<"POST">>) -> return Ok("POST") end,
+        if bin_eq(clone(m), <<"HEAD">>) -> return Ok("HEAD") end
+    end,
+    if mlen == 5u64 andalso bin_eq(clone(m), <<"PATCH">>) -> return Ok("PATCH") end,
+    if mlen == 6u64 andalso bin_eq(clone(m), <<"DELETE">>) -> return Ok("DELETE") end,
+    if mlen == 7u64 andalso bin_eq(clone(m), <<"OPTIONS">>) -> return Ok("OPTIONS") end,
+    binary:to_utf8(m).
+
+raw_path_to_origin_form(raw_path: Binary): Result<String, String> ->
+    if raw_path.len() == 0u64 ->
+        return Ok("/")
+    end,
+    if bin_eq(clone(raw_path), <<"/">>) ->
+        return Ok("/")
+    end,
+    s = binary:to_utf8(raw_path)?,
+    if string:starts_with(clone(s), "/") ->
+        Ok(s);
+    _ ->
+        Ok("/${s}")
+    end.
+
+is_forbidden_h3_req_header(kl: Binary): bool ->
+    klen = kl.len(),
+    if klen == 2u64 -> bin_eq(kl, <<"te">>);
+       klen == 4u64 -> bin_eq(kl, <<"host">>);
+       klen == 7u64 -> bin_eq(kl, <<"upgrade">>);
+       klen == 10u64 -> bin_eq(clone(kl), <<"connection">>) orelse bin_eq(kl, <<"keep-alive">>);
+       klen == 16u64 -> bin_eq(kl, <<"proxy-connection">>);
+       klen == 17u64 -> bin_eq(kl, <<"transfer-encoding">>);
+       _ -> false
+    end.
+
+flatten_h3_req_headers(
+    headers: Vec<{Binary, Binary}>,
+    body_len: u64,
+    auto_decompress: bool
+): Vec<Binary> ->
+    n = headers.len(),
+    if n == 0u64 andalso body_len == 0u64 ->
+        if auto_decompress ->
+            return [<<"user-agent">>, <<"eWCli/1.0">>, <<"accept-encoding">>, <<"gzip">>];
+        _ ->
+            return [<<"user-agent">>, <<"eWCli/1.0">>]
+        end
+    end,
+    if n == 1u64 ->
+        {k0, v0} = clone(headers[0u64]),
+        if bin_eq(clone(k0), <<"content-type">>) ->
+            if body_len > 0u64 ->
+                cl_b = wcUrl:port_to_bin(body_len),
+                if auto_decompress ->
+                    return [
+                        <<"content-type">>, v0,
+                        <<"user-agent">>, <<"eWCli/1.0">>,
+                        <<"accept-encoding">>, <<"gzip">>,
+                        <<"content-length">>, cl_b
+                    ];
+                _ ->
+                    return [
+                        <<"content-type">>, v0,
+                        <<"user-agent">>, <<"eWCli/1.0">>,
+                        <<"content-length">>, cl_b
+                    ]
+                end
+            end
+        end
+    end,
+    flat: Vec<Binary> = vec:with_capacity(n * 2u64 + 6u64),
+    has_ua = false,
+    has_ae = false,
+    has_cl = false,
+    for i in 0u64..n {
+        {k, v} = clone(headers[i]),
+        kl = wcConn:ascii_lower(k),
+        if not is_forbidden_h3_req_header(clone(kl)) ->
+            if bin_eq(clone(kl), <<"user-agent">>) -> has_ua = true end,
+            if bin_eq(clone(kl), <<"accept-encoding">>) -> has_ae = true end,
+            if bin_eq(clone(kl), <<"content-length">>) -> has_cl = true end,
+            flat.push(kl),
+            flat.push(v)
+        end
+    },
+    if not has_ua ->
+        flat.push(<<"user-agent">>),
+        flat.push(<<"eWCli/1.0">>)
+    end,
+    if auto_decompress andalso not has_ae ->
+        flat.push(<<"accept-encoding">>),
+        flat.push(<<"gzip">>)
+    end,
+    if body_len > 0u64 andalso not has_cl ->
+        flat.push(<<"content-length">>),
+        flat.push(wcUrl:port_to_bin(body_len))
+    end,
+    flat.
+
+decode_h3_response_vec(
+    origin_hash: u64,
+    parts: Vec<Binary>,
+    auto_decompress: bool
+): Result<wcConn::RawResp, String> ->
+    plen = parts.len(),
+    if plen < 2u64 ->
+        return Err("malformed HTTP/3 response vector")
+    end,
+    st_bin = clone(parts[0u64]),
+    status: u64 = if bin_eq(clone(st_bin), <<"200">>) -> 200u64;
+                     bin_eq(clone(st_bin), <<"204">>) -> 204u64;
+                     bin_eq(clone(st_bin), <<"404">>) -> 404u64;
+                     _ -> wcUrl:parse_u64_dec(st_bin) ?? 0u64
+                  end,
+    if status < 100u64 ->
+        return Err("invalid HTTP/3 status code")
+    end,
+    raw_body = clone(parts[1u64]),
+    hdr_cnt = (plen - 2u64) / 2u64,
+    headers: Vec<{Binary, Binary}> = vec:with_capacity(hdr_cnt),
+    is_gzip = false,
+    check_meta = auto_decompress orelse origin_hash > 0u64,
+    i: u64 = 2u64,
+    while i + 1u64 < plen {
+        hk = clone(parts[i]),
+        hv = clone(parts[i + 1u64]),
+        if check_meta ->
+            if auto_decompress andalso bin_eq(clone(hk), <<"content-encoding">>) andalso wcConn:ci_contains(clone(hv), <<"gzip">>) ->
+                is_gzip = true
+            end,
+            if origin_hash > 0u64 andalso bin_eq(clone(hk), <<"alt-svc">>) ->
+                wcAltSvc:record_alt_svc_hash(origin_hash, clone(hv), time:monotonic_ms())
+            end
+        end,
+        headers.push({hk, hv}),
+        i += 2u64
+    },
+    final_body = if auto_decompress andalso is_gzip andalso raw_body.len() > 0u64 ->
+        case zlib:gunzip(clone(raw_body)) of
+            Ok(unpacked) -> unpacked;
+            Err(_) -> raw_body
+        end;
+    _ ->
+        raw_body
+    end,
+    Ok(wcConn::RawResp {
+        status,
+        version: 30u64,
+        headers,
+        body: final_body,
+        keep_alive: true
+    }).
+
+/// 通过 Happy Eyeballs 地址候选建立客户端 QUIC + HTTP/3 会话。
+dial_h3_handle(
+    host: String,
+    port_num: u64,
+    verify_none: bool,
+    ca_pem: String,
+    connect_timeout_ms: u64
+): Result<u64, String> ->
+    cands = wcSock:resolve_candidates(clone(host), port_num, connect_timeout_ms)?,
+    nc = cands.len(),
+    last_err = "HTTP/3 QUIC connect failed",
+    for i in 0u64..nc {
+        addr = clone(cands[i]),
+        step_ms: u64 = if i + 1u64 < nc andalso connect_timeout_ms > 400u64 -> 400u64; _ -> connect_timeout_ms end,
+        case http3:connect_opts_timeout(addr, clone(host), clone(ca_pem), verify_none, step_ms) of
+            Ok(sess) -> return Ok(sess);
+            Err(e) -> last_err = e
+        end
+    },
+    Err(last_err).
+
+find_inflight_idx(list: Vec<H3DirInflight>, pool_key: u64): Option<u64> ->
+    for i in 0u64..list.len() {
+        it = clone(list[i]),
+        if it.pool_key == pool_key -> return Some(i) end
+    },
+    None.
+
+set_inflight_at(xs: Vec<H3DirInflight>, idx: u64, val: H3DirInflight): Vec<H3DirInflight> ->
+    v = xs,
+    last = v.len(),
+    v.push(val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+remove_inflight_at(xs: Vec<H3DirInflight>, idx: u64): Vec<H3DirInflight> ->
+    v = xs,
+    n = v.len(),
+    if idx >= n -> return v end,
+    last = n - 1u64,
+    if idx != last ->
+        vec:swap(v, idx, last)
+    end,
+    _ = vec:pop(v),
+    v.
+
+h3_director_loop(tid: u64): void ->
+    me = process:self(),
+    inflight: Vec<H3DirInflight> = [],
+    while true {
+        cmd: H3DirCmd = receive
+            msg -> msg
+        end,
+        case cmd of
+            H3DirCmd::Acquire({caller, pk_in, host, pnum_in, vn_in, ca_pem, ct_in}) ->
+                pool_key: u64 = pk_in,
+                port_num: u64 = pnum_in,
+                verify_none: bool = vn_in,
+                connect_timeout_ms: u64 = ct_in,
+                existing = case ets:lookup_element_u64(tid, pool_key, 1u64) of
+                    Ok(Some(h)) -> h;
+                    _ -> 0u64
+                end,
+                if existing > 0u64 ->
+                    process:send(caller, H3DirReply::Ready(existing));
+                _ ->
+                    case find_inflight_idx(clone(inflight), pool_key) of
+                        Some(idx) ->
+                            cur = clone(inflight[idx]),
+                            ws = cur.waiters,
+                            ws.push(caller),
+                            inflight = set_inflight_at(inflight, idx, H3DirInflight { pool_key, waiters: ws });
+                        None ->
+                            inflight.push(H3DirInflight { pool_key, waiters: [caller] }),
+                            dir_pid = clone(me),
+                            _ = process:spawn(fn[
+                                dir_pid: Pid,
+                                pool_key: u64,
+                                host: String,
+                                port_num: u64,
+                                verify_none: bool,
+                                ca_pem: String,
+                                connect_timeout_ms: u64
+                            ]() ->
+                                case dial_h3_handle(host, port_num, verify_none, ca_pem, connect_timeout_ms) of
+                                    Ok(sess) ->
+                                        case http3:controlling_process(sess, clone(dir_pid)) of
+                                            Ok(true) ->
+                                                process:send(dir_pid, H3DirCmd::DialResult({pool_key, sess, ""}));
+                                            _ ->
+                                                _ = http3:close(sess),
+                                                process:send(dir_pid, H3DirCmd::DialResult({pool_key, 0u64, "HTTP/3 controlling_process failed"}))
+                                        end;
+                                    Err(e) ->
+                                        process:send(dir_pid, H3DirCmd::DialResult({pool_key, 0u64, e}))
+                                end
+                            end)
+                    end
+                end;
+            H3DirCmd::DialResult({pk2_in, sess2_in, err_msg}) ->
+                pk2: u64 = pk2_in,
+                sess2: u64 = sess2_in,
+                if sess2 > 0u64 ->
+                    _ = ets:insert_u64_4(tid, pk2, sess2, time:monotonic_ms(), 1u64)
+                end,
+                case find_inflight_idx(clone(inflight), pk2) of
+                    Some(idx2) ->
+                        cur2 = clone(inflight[idx2]),
+                        inflight = remove_inflight_at(inflight, idx2),
+                        ws2 = cur2.waiters,
+                        for wi in 0u64..ws2.len() {
+                            w = clone(ws2[wi]),
+                            if sess2 > 0u64 ->
+                                process:send(w, H3DirReply::Ready(sess2));
+                            _ ->
+                                process:send(w, H3DirReply::DialErr(clone(err_msg)))
+                            end
+                        };
+                    None ->
+                        _ = 0u64
+                end;
+            H3DirCmd::Evict({pk3_in, stale_in}) ->
+                pk3: u64 = pk3_in,
+                stale_sess: u64 = stale_in,
+                cur_sess = case ets:lookup_element_u64(tid, pk3, 1u64) of
+                    Ok(Some(h)) -> h;
+                    _ -> 0u64
+                end,
+                if cur_sess == stale_sess andalso stale_sess > 0u64 ->
+                    _ = ets:delete_u64(tid, pk3),
+                    _ = http3:close(stale_sess)
+                end
+        end
+    }.
+
+ensure_h3_directors(): Vec<Pid> ->
+    pt_key = <<"__ewcli_h3_dirs_v1">>,
+    case persistent_term:get(clone(pt_key)) of
+        Ok(Some(bin)) ->
+            if bin.len() == 128u64 ->
+                out: Vec<Pid> = vec:with_capacity(16u64),
+                for i in 0u64..16u64 {
+                    out.push(process:u64_to_pid(unpack_u64_be(clone(bin), i * 8u64)))
+                },
+                return out
+            end;
+        _ ->
+            _ = 0u64
+    end,
+    tid = ensure_h3_pool_table(),
+    pids: Vec<Pid> = vec:with_capacity(16u64),
+    parts: Vec<Binary> = vec:with_capacity(16u64),
+    for _s in 0u64..16u64 {
+        p = process:spawn(fn[tid: u64]() -> h3_director_loop(tid) end),
+        pids.push(clone(p)),
+        parts.push(pack_u64_be(process:pid_to_u64(p)))
+    },
+    case binary:concat_parts(parts) of
+        Ok(packed) -> _ = persistent_term:put(pt_key, packed);
+        Err(_) -> _ = 0u64
+    end,
+    pids.
+
+acquire_shared_h3_session(
+    tid: u64,
+    pool_key: u64,
+    host_bin: Binary,
+    port_num: u64,
+    verify_none: bool,
+    ca_pem: String,
+    connect_timeout_ms: u64
+): Result<{u64, bool}, String> ->
+    cached = case ets:lookup_element_u64(tid, pool_key, 1u64) of
+        Ok(Some(h)) -> h;
+        _ -> 0u64
+    end,
+    if cached > 0u64 ->
+        return Ok({cached, true})
+    end,
+    host_str = binary:to_utf8(host_bin)?,
+    dirs = ensure_h3_directors(),
+    shard_idx = pool_key band 15u64,
+    dir_pid = clone(dirs[shard_idx]),
+    process:send(dir_pid, H3DirCmd::Acquire({
+        process:self(),
+        pool_key,
+        host_str,
+        port_num,
+        verify_none,
+        ca_pem,
+        connect_timeout_ms
+    })),
+    wait_ms = connect_timeout_ms + 1000u64,
+    rep: H3DirReply = receive
+        msg -> msg
+    after wait_ms ->
+        H3DirReply::DialErr("HTTP/3 shared session acquire timed out")
+    end,
+    case rep of
+        H3DirReply::Ready(h) -> Ok({h, false});
+        H3DirReply::DialErr(e) -> Err(e)
+    end.
+
+evict_shared_h3_session(pool_key: u64, stale_sess: u64): void ->
+    dirs = ensure_h3_directors(),
+    shard_idx = pool_key band 15u64,
+    dir_pid = clone(dirs[shard_idx]),
+    process:send(dir_pid, H3DirCmd::Evict({pool_key, stale_sess})).
+
+/// 跨 Actor 4 通道条带化共享 QUIC 会话池单次 HTTP/3 请求执行（热路径 0-ns 取表 + 25ns ETS 命中 + origin-form 零 URL 重拼）。
+h3_shared_exchange(
+    origin_hash: u64,
+    host_bin: Binary,
+    _is_ipv6: bool,
+    target_port: u64,
+    verify_none: bool,
+    ca_pem: String,
+    method_bin: Binary,
+    raw_path: Binary,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    is_idempotent: bool,
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64
+): Result<wcConn::RawResp, String> ->
+    tid = ensure_h3_pool_table(),
+    if tid == 0u64 ->
+        return Err("HTTP/3 shared ETS pool unavailable")
+    end,
+    lane = caller_h3_lane(),
+    pool_key = compute_h3_pool_key(origin_hash, target_port, verify_none, clone(ca_pem), lane),
+    {sess, from_cache} = acquire_shared_h3_session(
+        tid, pool_key, clone(host_bin), target_port, verify_none, clone(ca_pem), connect_timeout_ms
+    )?,
+    method_str = method_bin_to_str(method_bin)?,
+    path_str = raw_path_to_origin_form(raw_path)?,
+    flat_hdrs = flatten_h3_req_headers(headers, clone(body).len(), auto_decompress),
+    case http3:send_request_timeout(sess, clone(method_str), clone(path_str), clone(flat_hdrs), clone(body), read_timeout_ms) of
+        Ok(parts) ->
+            decode_h3_response_vec(origin_hash, parts, auto_decompress);
+        Err(e1) ->
+            evict_shared_h3_session(pool_key, sess),
+            if from_cache andalso is_idempotent ->
+                {sess2, _} = acquire_shared_h3_session(
+                    tid, pool_key, host_bin, target_port, verify_none, ca_pem, connect_timeout_ms
+                )?,
+                case http3:send_request_timeout(sess2, method_str, path_str, flat_hdrs, body, read_timeout_ms) of
+                    Ok(parts2) ->
+                        return decode_h3_response_vec(origin_hash, parts2, auto_decompress);
+                    Err(e2) ->
+                        evict_shared_h3_session(pool_key, sess2),
+                        return Err(e2)
+                end
+            end,
+            Err(e1)
+    end.
+
+/// 建立显式持久化客户端 HTTP/3 会话。
+h3_client_connect(
+    url: String,
+    verify_none: bool,
+    ca_pem: String,
+    connect_timeout_ms: u64
+): Result<H3Client, String> ->
+    u = wcUrl:parse_wire(url)?,
+    if not u.is_tls ->
+        return Err("HTTP/3 requires an https:// URL")
+    end,
+    host_str = binary:to_utf8(clone(u.host_bin))?,
+    sess = dial_h3_handle(clone(host_str), u.port_num, verify_none, ca_pem, connect_timeout_ms)?,
+    auth_str = if u.is_ipv6 ->
+        if u.port_num == 443u64 -> "[${clone(host_str)}]"; _ -> "[${clone(host_str)}]:${u.port_num}" end;
+    _ ->
+        if u.port_num == 443u64 -> clone(host_str); _ -> "${clone(host_str)}:${u.port_num}" end
+    end,
+    Ok(H3Client {
+        handle: sess,
+        host: host_str,
+        port_num: u.port_num,
+        authority_str: auth_str,
+        healthy: true
+    }).
+
+normalize_origin_path_str(raw_path: String): String ->
+    if clone(raw_path) == "" -> "/";
+       string:starts_with(clone(raw_path), "/") -> raw_path;
+       _ -> "/${raw_path}"
+    end.
+
+/// 在显式持久化 HTTP/3 会话上执行单条请求（直接投递 origin-form 路径避免重复拼装完整 URL）。
+h3_client_exchange_single(
+    cli: H3Client,
+    method: String,
+    raw_path: String,
+    headers: Vec<{Binary, Binary}>,
+    body: Binary,
+    auto_decompress: bool,
+    read_timeout_ms: u64
+): Result<{wcConn::RawResp, H3Client}, String> ->
+    if not cli.healthy ->
+        return Err("H3Session already closed")
+    end,
+    eff_path = normalize_origin_path_str(raw_path),
+    flat_hdrs = flatten_h3_req_headers(headers, clone(body).len(), auto_decompress),
+    parts = http3:send_request_timeout(cli.handle, method, eff_path, flat_hdrs, body, read_timeout_ms)?,
+    raw = decode_h3_response_vec(0u64, parts, auto_decompress)?,
+    Ok({raw, cli}).
+
+/// 在显式持久化 HTTP/3 会话上并发多路复用执行 `N` 条请求流，按原序返回全部响应。
+h3_client_exchange_batch(
+    cli: H3Client,
+    items: Vec<H3BatchReq>,
+    auto_decompress: bool,
+    read_timeout_ms: u64
+): Result<{Vec<wcConn::RawResp>, H3Client}, String> ->
+    if not cli.healthy ->
+        return Err("H3Session already closed")
+    end,
+    n = items.len(),
+    if n == 0u64 ->
+        empty: Vec<wcConn::RawResp> = [],
+        return Ok({empty, cli})
+    end,
+    me = process:self(),
+    sess_h = cli.handle,
+    for idx in 0u64..n {
+        it = clone(items[idx]),
+        caller = clone(me),
+        _ = process:spawn(fn[
+            caller: Pid,
+            idx: u64,
+            sess_h: u64,
+            it: H3BatchReq,
+            auto_decompress: bool,
+            read_timeout_ms: u64
+        ]() ->
+            eff_p = normalize_origin_path_str(it.raw_path),
+            flat = flatten_h3_req_headers(it.headers, clone(it.body).len(), auto_decompress),
+            case http3:send_request_timeout(sess_h, it.method, eff_p, flat, it.body, read_timeout_ms) of
+                Ok(parts) ->
+                    case decode_h3_response_vec(0u64, parts, auto_decompress) of
+                        Ok(raw) ->
+                            process:send(caller, H3BatchDone { idx, ok: true, resp: raw, err: "" });
+                        Err(de) ->
+                            process:send(caller, H3BatchDone { idx, ok: false, resp: wcConn:empty_raw_resp(), err: de })
+                    end;
+                Err(e) ->
+                    process:send(caller, H3BatchDone { idx, ok: false, resp: wcConn:empty_raw_resp(), err: e })
+            end
+        end)
+    },
+    slots: Vec<wcConn::RawResp> = vec:with_capacity(n),
+    for _k in 0u64..n {
+        slots.push(wcConn:empty_raw_resp())
+    },
+    first_err = "",
+    wait_ms = read_timeout_ms + 2000u64,
+    for _r in 0u64..n {
+        done: H3BatchDone = receive
+            msg -> msg
+        after wait_ms ->
+            H3BatchDone { idx: 0u64, ok: false, resp: wcConn:empty_raw_resp(), err: "HTTP/3 batch timed out" }
+        end,
+        if done.ok ->
+            last = slots.len(),
+            slots.push(done.resp),
+            vec:swap(slots, done.idx, last),
+            _ = vec:pop(slots);
+        _ ->
+            if clone(first_err) == "" -> first_err = done.err end
+        end
+    },
+    if clone(first_err) != "" ->
+        return Err(first_err)
+    end,
+    Ok({slots, cli}).
+
+/// 关闭显式持久化 HTTP/3 会话。
+h3_client_close(cli: H3Client): void ->
+    if cli.healthy ->
+        _ = http3:close(cli.handle)
+    end.

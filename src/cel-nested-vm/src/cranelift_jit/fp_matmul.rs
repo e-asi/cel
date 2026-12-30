@@ -35,12 +35,17 @@ pub(super) struct Tile {
     k_cost: u64,
 }
 
+type PhiSrcs = Vec<(MirBlock, Reg)>;
+type BlockPhiList = Vec<(Reg, PhiSrcs)>;
+type ModCPhi = (usize, Reg, PhiSrcs);
+type CPhiEntry = (usize, Reg, PhiSrcs, Reg);
+
 impl Tile {
     pub(super) fn recognize(
         f: &Function,
         c_h: usize,
         c_loop_set: &HashSet<usize>,
-        block_phis: &[Vec<(Reg, Vec<(MirBlock, Reg)>)>],
+        block_phis: &[BlockPhiList],
         costs: &[u64],
         preds: &[usize],
     ) -> Option<Self> {
@@ -88,7 +93,7 @@ impl Tile {
         };
 
         // Identify the two modified phis on `c_h` (`c` and `hits`) with exact flattened slot offsets.
-        let mut mod_c_phis: Vec<(usize, Reg, Vec<(MirBlock, Reg)>)> = Vec::new();
+        let mut mod_c_phis: Vec<ModCPhi> = Vec::new();
         let mut slot_cursor = 0usize;
         for &(dest, ref srcs) in c_phis {
             let slot_len = super::ShapeLayout::of(&f.kinds[dest.0])?.slots.len();
@@ -118,7 +123,7 @@ impl Tile {
         if !c_loop_set.contains(&c_yes.0) || c_loop_set.contains(&c_no.0) {
             return None;
         }
-        let mut c_phi_entry: Option<(usize, Reg, Vec<(MirBlock, Reg)>, Reg)> = None;
+        let mut c_phi_entry: Option<CPhiEntry> = None;
         for op in &f.blocks[c_h].operations {
             match op {
                 Op::Phi { .. } | Op::Clone { .. } => {}
@@ -248,12 +253,11 @@ impl Tile {
                     op: Binary::Less,
                     left,
                     right,
-                } if *dest == k_cond => {
-                    if resolve(*left) == k_phi_reg && resolve(*right) == n_reg {
-                        k_cmp_ok = true;
-                    } else {
-                        return None;
-                    }
+                } if *dest == k_cond
+                    && resolve(*left) == k_phi_reg
+                    && resolve(*right) == n_reg =>
+                {
+                    k_cmp_ok = true;
                 }
                 _ => return None,
             }

@@ -1072,9 +1072,9 @@ impl Actor{
   if !self.can_fast_direct(){return None;}
   let leaf=self.plan.leaf(handler)?;
   let _reservation=self.mailbox_quota.as_ref().map(|quota|quota.reserve_values(args)).transpose().ok()?;
-  if self.hot_state.is_some(){
-   if !self.plan.retain_scalar_state{return None;}
-   let hot=self.hot_state.as_mut().expect("checked hot_state");
+  let retain_scalar_state=self.plan.retain_scalar_state;
+  if let Some(hot)=self.hot_state.as_mut(){
+   if !retain_scalar_state{return None;}
    let next_deferred=hot.deferred_revisions.checked_add(u64::from(hot.dirty))?.checked_add(1)?;
    if hot.revision.checked_add(next_deferred).is_none_or(|r|r>=u64::MAX-1){
     return None;

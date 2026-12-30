@@ -1,85 +1,138 @@
-//! `eWSrv` 与 `eWCli` 商业级高并发高可靠全协议零回退回归测试（覆盖全部 6 大极致性能支柱，严格仅调用 `eWSrv` 与 `eWCli`）。
+//! `eWSrv` 与 `eWCli` 商业级高并发高可靠全协议（HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + SSE + Static/Range）零 C1M 回退回归测试。
 module ew_srv_cli_test.
-import binary.
 import eWCli.
 import eWSrv.
-import file.
-import fs.
-import process.
-import string.
-import time.
-import vec.
 
 struct WorkerDone {
     ok: bool,
+    version: u64 = 0u64,
     elapsed_ms: u64
 }
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
+
+test_cert_pem(): String ->
+    string:join([
+        "-----BEGIN CERTIFICATE-----",
+        "MIIDTTCCAjWgAwIBAgIUTxCPOGqIalOYnpRvkJCVqOeF4BowDQYJKoZIhvcNAQEL",
+        "BQAwGDEWMBQGA1UEAwwNdWNlbGwgdGVzdCBDQTAeFw0yNjExMTUwODIwMTBaFw0z",
+        "NjExMTIwODIwMTBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJKoZIhvcN",
+        "AQEBBQADggEPADCCAQoCggEBAL8OTmUZIMORy46sc0SdKf2gk3abULyIs01kBiqy",
+        "lqqjbLrP+lCAXLv9gF59pQhK9y9oQHoC2iRiCxmqoKNYkEttHEoNlL+TGrEUOQ6n",
+        "DWXyIBqmo4JTaDnH4KjfDgWL1bob4BA7eZtUs7IuCT6n2dae0EnppD1hcL2ii3Rf",
+        "ZWQv1ziO6P7HzVY+siX/1AIunbVhWiNT/Uy7SLhIproQdWv8ogE2AfxZfqG5Xxvw",
+        "9+wYcfMfUjRE1x2rdVOQfsE74eeSQ2xL9Hn60dy17FqWGjozJPgM0L4pWms6PRYs",
+        "NSuer6hGsYHRkuokj9PmIDVPX8jmVgRXIKQKL6zfccMK8ZMCAwEAAaOBkjCBjzAM",
+        "BgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcD",
+        "ATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFIe46O5RnahQ",
+        "VwhyzpF4B8AzTpqRMB8GA1UdIwQYMBaAFNHLjl3nW41dmXK/MmyGLPfDIrp6MA0G",
+        "CSqGSIb3DQEBCwUAA4IBAQBws2a28zUOagkpK0T+Ufq01Ccr9Lfy8D5eEL1UK7Cd",
+        "vEOSU+TWFOoMkzlg5SphQ/vIti7D49emLzhApWzV8dhNakgH0TOwYgr+mnxTjiE/",
+        "51TKULROeAAK+5Mn9EgUi7XmCxqCB1+yiZ4fj8mu6AVyWQ1gnlI4zyrsfFlYWc2h",
+        "iNHQnhTq9VhdRMb+0XQgirQ1Bo/LgFEIi6CHL+5BQXEGazVBZhZaupmBJYiwUmA5",
+        "oaxCUjftCWqKrdO2zQtTB7yZOzMp5KJguFTm0f+kC8SrUJqsXiq0+3+H4Sn4u463",
+        "f0SiiQsnAZEdv5zy05Pz98mgd/bV0w8IwBDvXweG+IqN",
+        "-----END CERTIFICATE-----",
+        ""
+    ], "\n").
+
+test_key_pem(): String ->
+    string:join([
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/Dk5lGSDDkcuO",
+        "rHNEnSn9oJN2m1C8iLNNZAYqspaqo2y6z/pQgFy7/YBefaUISvcvaEB6AtokYgsZ",
+        "qqCjWJBLbRxKDZS/kxqxFDkOpw1l8iAapqOCU2g5x+Co3w4Fi9W6G+AQO3mbVLOy",
+        "Lgk+p9nWntBJ6aQ9YXC9oot0X2VkL9c4juj+x81WPrIl/9QCLp21YVojU/1Mu0i4",
+        "SKa6EHVr/KIBNgH8WX6huV8b8PfsGHHzH1I0RNcdq3VTkH7BO+HnkkNsS/R5+tHc",
+        "texalho6MyT4DNC+KVprOj0WLDUrnq+oRrGB0ZLqJI/T5iA1T1/I5lYEVyCkCi+s",
+        "33HDCvGTAgMBAAECggEAIBXI+JV1uSI86yLu4LD8IknbOenvbxoN8os/td/0CYgU",
+        "dHME+Iv2BuQVsMis9G2SgXWijlr4Q2/rqU3MWGJBKUmTnKQXPOz5aI+a3WkUiPBW",
+        "j+M4RmS3diyo//MlqazIIc8Ym+FBFOLuope0mb8aiD53gFIqcNxyUIaBoPN8VYyg",
+        "8cgglugDIoL3Av3SXIxutN8cK7zHqeyshjd/cwC1hcr+/7Izleg1E6NdUKDRYyuI",
+        "8LWdZcJFgNj9Y3PRevZSQ38EsJ5sK+vQmeQyD69gtHyE4bzPmVX2IqzYNQ5GgTcv",
+        "p2dijD7jL7/1Q5qZPFUYJ/5bU7yrbeE+QNgvNHknoQKBgQDekOIAIYJeuANtm1j5",
+        "AtwIR1PpnJOtGM6XT28BEU9bqV8CJF+TX6lTmcjTcEdyLBvEQS1DvReJQCqA8Dbr",
+        "yzAqBNyMMjaXIFCkXdPqb4PszziJdVdY9PNZN/IREaHfqfjzzft+uVwwekBk7CXA",
+        "3yMoaFTyBDM8frly1uXlkfUnqwKBgQDbwae8vUBcRuk3qBRg93E2FHWG+dHdg7Lb",
+        "rPR/ONLEGuYVlsAegIB2TdlbPkpXjkg5e3UlyWK5866tqtK8t854KEYoAAAiE1+M",
+        "H9Ljur/rvBTcByie3APqNGAn4ThsIIVKAR0lBY1y2AXq52HqyDt2qm4NGU7BbdMV",
+        "dF2QjKDVuQKBgQCZCtVtM52bFju9PepjaFT3GF0aMcHWcE12/HcfK9D+/atIJMzX",
+        "4RrlUsUmp3lph+0b+Zlvj/JEPaw8d3G8mD6pVih1+v1Q1Da/n4leFoqH50JAO0Dx",
+        "+ZXwTqkUlaRS0WVP+N8sF7fN2fK3sy6OvqFFYuCufrbgrV9GGYGCZ+hE+wKBgQCE",
+        "s5lt4L53up5kbIv5zhJAPPSHkF4JrNiZzQRLuu2TXEbqbIERKjnotrP1ZFUSMCov",
+        "A/1G1yhV7+/gkVH2gewdJPzQdMefzCEbhbAcso3odUgHYg9GdseqavxRuLAQo0a5",
+        "3JhT3dl/qzFPm2/GjilSTDJumIS1S3N29jD18+W/iQKBgDeuuA6OeSoMdGK1D0Wr",
+        "eBDmmfZzU9BqQhBKmrYqVMIxsaFfBA5o1WE3VmJCmdhLCW2ZJdtZ+NJ6W5jMlj6K",
+        "xQR8BE8HP/wLPSRM2ug+3gu7eJmbwSyjDdPbPr8ScSNfVbpEiFlQyDUf/4jTGgPK",
+        "WdwCnL8D/dNfGKgU5aQ5gWIB",
+        "-----END PRIVATE KEY-----",
+        ""
+    ], "\n").
 
 handle_http(req: eWSrv::Req): eWSrv::Resp ->
-    if bin_eq(clone(req.path), <<"/hang">>) -> begin
-        time:sleep_ms(1500),
+    if bin_eq(clone(req.path), <<"/hang">>) ->
+        time:sleep_ms(1500u64),
         return eWSrv:ok(<<"hung">>)
-    end end,
-    if bin_eq(clone(req.path), <<"/slow180">>) -> begin
-        time:sleep_ms(180),
+    end,
+    if bin_eq(clone(req.path), <<"/slow180">>) ->
+        time:sleep_ms(180u64),
         return eWSrv:ok(<<"slow_ok">>)
-    end end,
+    end,
     if bin_eq(clone(req.path), <<"/one">>) ->
         return eWSrv:ok(<<"one">>)
     end,
     if bin_eq(clone(req.path), <<"/peer">>) ->
-        return eWSrv:text(200, eWSrv:peer_addr(req))
+        return eWSrv:text(200u64, eWSrv:peer_addr(req))
     end,
-    if bin_eq(clone(req.path), <<"/hdr_echo">>) -> begin
+    if bin_eq(clone(req.path), <<"/hdr_echo">>) ->
         case eWSrv:header(clone(req), <<"x-big-hdr">>) of
-            Some(v) -> return eWSrv:response(200, [{<<"x-echo-hdr">>, clone(v)}], v);
-            None -> return eWSrv:text(400, "missing x-big-hdr")
+            Some(v) -> return eWSrv:response(200u64, [{<<"x-echo-hdr">>, clone(v)}], v);
+            None -> return eWSrv:text(400u64, "missing x-big-hdr")
         end
-    end end,
+    end,
     if bin_eq(clone(req.path), <<"/static_big">>) ->
-        return eWSrv:static_file(req, ".", "ewsrv_static_600k_tmp.bin", 2097152)
+        return eWSrv:static_file(req, ".", "ewsrv_static_600k_tmp.bin", 2097152u64)
     end,
     if bin_eq(clone(req.path), <<"/echo">>) ->
-        return eWSrv:json(200, req.body)
+        return eWSrv:json(200u64, req.body)
     end,
-    if bin_eq(clone(req.path), <<"/gzip">>) -> begin
-        body = binary:from_utf8(string:repeat("Cel-eWSrv-Gzip-Payload-0123456789-", 64)),
+    if bin_eq(clone(req.path), <<"/gzip">>) ->
+        body = binary:from_utf8(string:repeat("Cel-eWSrv-Gzip-Payload-0123456789-", 64u64)),
         return eWSrv:ok(body)
-    end end,
-    if bin_eq(clone(req.path), <<"/sse">>) -> begin
+    end,
+    if bin_eq(clone(req.path), <<"/sse">>) ->
         e1 = eWSrv:sse_event(<<"token">>, <<"{\"delta\":\"Hi\"}">>, <<"1">>),
         e2 = eWSrv:sse_event(<<>>, <<"[DONE]">>, <<"2">>),
-        evs: Vec<Binary> = [e1, e2],
-        return eWSrv:sse_reply(evs)
-    end end,
-    eWSrv:text(404, "not found").
+        return eWSrv:sse_reply([e1, e2])
+    end,
+    eWSrv:text(404u64, "not found").
 
 handle_ws(sock: u64, _req: eWSrv::Req, msg: eWSrv::WsMessage): bool ->
     case msg of
-        eWSrv::WsMessage::Text(t) -> begin
-            _ = eWSrv:ws_send_text(sock, string:concat("ws:", t)),
-            true
-        end;
-        eWSrv::WsMessage::Binary(b) -> begin
+        eWSrv::WsMessage::Text(t) ->
+            _ = eWSrv:ws_send_text(sock, "ws:${t}"),
+            true;
+        eWSrv::WsMessage::Binary(b) ->
             _ = eWSrv:ws_send_binary(sock, b),
+            true;
+        eWSrv::WsMessage::Close(_) ->
+            false;
+        _ ->
             true
-        end;
-        eWSrv::WsMessage::Close(_) -> false;
-        _ -> true
     end.
 
 main(): bool ->
-    base_cfg = eWSrv:default_config(0),
     cfg = eWSrv::ServerConfig {
-        host: base_cfg.host, port: 0, acceptors: 8, tls_enable: false,
-        cert_pem: "", key_pem: "", enable_h2: true, auto_gzip: true,
-        nodelay: true, idle_timeout_ms: 15000, header_timeout_ms: 5000,
-        body_timeout_ms: 5000, write_timeout_ms: 5000, max_connections: 1024,
-        max_uri_bytes: 8192, max_header_bytes: 32768, max_headers: 128,
-        max_body_bytes: 65536, max_ws_frame_bytes: 1048576
+        acceptors: 8u64,
+        auto_gzip: true,
+        idle_timeout_ms: 15000u64,
+        header_timeout_ms: 5000u64,
+        body_timeout_ms: 5000u64,
+        write_timeout_ms: 5000u64,
+        max_connections: 1024u64,
+        max_body_bytes: 65536u64,
+        max_ws_frame_bytes: 1048576u64
     },
     srv = case eWSrv:start_full(
         cfg,
@@ -90,148 +143,144 @@ main(): bool ->
         Err(_) -> return false
     end,
     p = eWSrv:bound_port(clone(srv)),
-    base_url = string:concat("http://127.0.0.1:", to_string(p)),
+    base_url = "http://127.0.0.1:${p}",
 
     // 1. HTTP/1.1 Keep-Alive + 16-shard Pool + Lazy peer_addr + Gzip + 413 Linger Close
-    i: u64 = 0,
-    while i < 4 {
-        r = case eWCli:http_get(string:concat(clone(base_url), "/one")) of Ok(v) -> v; Err(_) -> return false end,
-        assert(r.status == 200 andalso bin_eq(r.body, <<"one">>)),
-        i += 1
+    for _i in 0u64..4u64 {
+        r = case eWCli:http_get("${clone(base_url)}/one") of Ok(v) -> v; Err(_) -> return false end,
+        assert(r.status == 200u64 andalso bin_eq(r.body, <<"one">>))
     },
-    rpeer = case eWCli:http_get(string:concat(clone(base_url), "/peer")) of Ok(v) -> v; Err(_) -> return false end,
+    rpeer = case eWCli:http_get("${clone(base_url)}/peer") of Ok(v) -> v; Err(_) -> return false end,
     peer_txt = case binary:to_utf8(rpeer.body) of Ok(s) -> s; Err(_) -> "" end,
-    assert(rpeer.status == 200 andalso string:starts_with(peer_txt, "127.0.0.1:")),
+    assert(rpeer.status == 200u64 andalso string:starts_with(peer_txt, "127.0.0.1:")),
 
-    rgz = case eWCli:http_get(string:concat(clone(base_url), "/gzip")) of Ok(v) -> v; Err(_) -> return false end,
-    exp_gz: u64 = 34 * 64,
-    assert(rgz.status == 200 andalso len(rgz.body) == exp_gz),
+    rgz = case eWCli:http_get("${clone(base_url)}/gzip") of Ok(v) -> v; Err(_) -> return false end,
+    exp_gz: u64 = 34u64 * 64u64,
+    assert(rgz.status == 200u64 andalso rgz.body.len() == exp_gz),
 
-    r413 = case eWCli:http_post(string:concat(clone(base_url), "/echo"), "text/plain", binary:from_utf8(string:repeat("X", 70000))) of
+    r413 = case eWCli:http_post("${clone(base_url)}/echo", "text/plain", binary:from_utf8(string:repeat("X", 70000u64))) of
         Ok(v) -> v;
         Err(_) -> return false
     end,
-    assert(r413.status == 413),
+    assert(r413.status == 413u64),
 
     // 2. Large 2 KiB Header over HTTP/1.1 (SIMD find_from >= 512B scanner) & HTTP/2 (Native 4-bit Nibble Huffman + Ring Dynamic Table)
-    big_val = binary:from_utf8(string:repeat("HuffmanSimdHeaderToken-01234567", 64)),
+    big_val = binary:from_utf8(string:repeat("HuffmanSimdHeaderToken-01234567", 64u64)),
     nh_opts = eWCli::RequestOpts {
-        connect_timeout_ms: 5000, read_timeout_ms: 10000, write_timeout_ms: 10000,
-        first_byte_timeout_ms: 10000, chunk_idle_timeout_ms: 10000, pool_wait_timeout_ms: 5000,
-        verify_none: false, ca_pem: "", prefer_h2: false, h2c_prior_knowledge: false,
-        auto_decompress: false, max_retries: 1, retry_non_idempotent: false,
-        retry_base_ms: 50, retry_max_ms: 1000, max_redirects: 3, max_body_bytes: 33554432,
-        proxy: (eWCli:default_opts()).proxy
+        read_timeout_ms: 10000u64,
+        write_timeout_ms: 10000u64,
+        first_byte_timeout_ms: 10000u64,
+        chunk_idle_timeout_ms: 10000u64,
+        auto_decompress: false,
+        max_retries: 1u64,
+        retry_max_ms: 1000u64,
+        max_redirects: 3u64
     },
-    rh1_big = case eWCli:http_get_opts(string:concat(clone(base_url), "/hdr_echo"), [{<<"X-Big-Hdr">>, clone(big_val)}], clone(nh_opts)) of
+    rh1_big = case eWCli:http_get_opts("${clone(base_url)}/hdr_echo", [{<<"X-Big-Hdr">>, clone(big_val)}], clone(nh_opts)) of
         Ok(v) -> v;
         Err(_) -> return false
     end,
-    assert(rh1_big.status == 200 andalso bin_eq(rh1_big.body, clone(big_val))),
+    assert(rh1_big.status == 200u64 andalso bin_eq(rh1_big.body, clone(big_val))),
 
     h2s = case eWCli:h2_connect(clone(base_url), clone(nh_opts)) of Ok(s) -> s; Err(_) -> return false end,
-    items: Vec<eWCli::BatchItem> = vec:new(),
-    bi: u64 = 0,
-    while bi < 16 {
+    items: Vec<eWCli::BatchItem> = [],
+    for bi in 0u64..16u64 {
         hdr_i: Vec<{Binary, Binary}> = [
             {<<"x-big-hdr">>, clone(big_val)},
-            {binary:from_utf8(string:concat("x-dyn-evict-", to_string(bi))), binary:from_utf8(string:repeat("evict-val-", 32))}
+            {binary:from_utf8("x-dyn-evict-${bi}"), binary:from_utf8(string:repeat("evict-val-", 32u64))}
         ],
-        vec:push(items, eWCli::BatchItem { method: "GET", path: "/hdr_echo", headers: hdr_i, body: <<>> }),
-        bi += 1
+        items.push(eWCli::BatchItem { method: "GET", path: "/hdr_echo", headers: hdr_i })
     },
     {h2_resps, h2s2} = case eWCli:h2_batch(h2s, items, clone(nh_opts)) of Ok(pair) -> pair; Err(_) -> return false end,
-    assert(len(h2_resps) == 16 andalso bin_eq((clone(h2_resps[15])).body, big_val)),
+    assert(h2_resps.len() == 16u64 andalso bin_eq((clone(h2_resps[15u64])).body, big_val)),
     eWCli:h2_close(h2s2),
 
     // 3. SSE Streaming ([DONE] boundary + single-cursor feed_sse)
-    {sse_st, sse_evs} = case eWCli:stream_sse_collect("GET", string:concat(clone(base_url), "/sse"), vec:new(), <<>>, eWCli:default_opts()) of
+    {sse_st, sse_evs} = case eWCli:stream_sse_collect("GET", "${clone(base_url)}/sse", [], <<>>, eWCli:default_opts()) of
         Ok(pair) -> pair;
         Err(_) -> return false
     end,
-    assert(sse_st == 200 andalso len(sse_evs) == 2),
+    assert(sse_st == 200u64 andalso sse_evs.len() == 2u64),
 
     // 4. WebSocket Upgrade + 256 KiB Large Binary Frame SIMD xor_mask4 & O(N) Exact Recv + Clean Close
-    ws_url = string:concat(string:concat("ws://127.0.0.1:", to_string(p)), "/ws"),
-    wsc = case eWCli:ws_connect(ws_url, vec:new(), eWCli:default_opts()) of Ok(c) -> c; Err(_) -> return false end,
+    ws_url = "ws://127.0.0.1:${p}/ws",
+    wsc = case eWCli:ws_connect(ws_url, [], eWCli:default_opts()) of Ok(c) -> c; Err(_) -> return false end,
     _ = eWCli:ws_send_text(clone(wsc), "ping"),
-    {wev, wsc2} = case eWCli:ws_recv(wsc, 3000) of Ok(pair) -> pair; Err(_) -> return false end,
-    assert(wev.kind == 1 andalso str_eq(wev.text_data, "ws:ping")),
+    {wev, wsc2} = case eWCli:ws_recv(wsc, 3000u64) of Ok(pair) -> pair; Err(_) -> return false end,
+    assert(wev.kind == 1u64 andalso wev.text_data == "ws:ping"),
 
-    big_ws_bin = binary:from_utf8(string:repeat("0123456789abcdefABCDEF0123456789", 8192)),
-    assert(len(clone(big_ws_bin)) == 262144),
+    big_ws_bin = binary:from_utf8(string:repeat("0123456789abcdefABCDEF0123456789", 8192u64)),
+    assert(clone(big_ws_bin).len() == 262144u64),
     _ = eWCli:ws_send_binary(clone(wsc2), clone(big_ws_bin)),
-    {wev_bin, wsc3} = case eWCli:ws_recv(wsc2, 5000) of Ok(pair) -> pair; Err(_) -> return false end,
-    assert(wev_bin.kind == 2 andalso len(clone(wev_bin.bin_data)) == 262144 andalso bin_eq(wev_bin.bin_data, big_ws_bin)),
-    eWCli:ws_close(wsc3, 1000, "ok"),
+    {wev_bin, wsc3} = case eWCli:ws_recv(wsc2, 5000u64) of Ok(pair) -> pair; Err(_) -> return false end,
+    assert(wev_bin.kind == 2u64 andalso clone(wev_bin.bin_data).len() == 262144u64 andalso bin_eq(wev_bin.bin_data, big_ws_bin)),
+    eWCli:ws_close(wsc3, 1000u64, "ok"),
 
     // 5. Large 600 KiB Static File Constant-Memory Streaming (Resp.mode == 2) + HTTP Range (206)
-    big_file_data = binary:from_utf8(string:repeat("StaticStreamBlock-0123456789ABCD", 19200)),
-    assert(len(clone(big_file_data)) == 614400),
+    big_file_data = binary:from_utf8(string:repeat("StaticStreamBlock-0123456789ABCD", 19200u64)),
+    assert(clone(big_file_data).len() == 614400u64),
     _ = case fs:write("ewsrv_static_600k_tmp.bin", clone(big_file_data)) of Ok(_) -> true; Err(_) -> return false end,
-    rst_full = case eWCli:http_get_opts(string:concat(clone(base_url), "/static_big"), vec:new(), clone(nh_opts)) of
+    rst_full = case eWCli:http_get_opts("${clone(base_url)}/static_big", [], clone(nh_opts)) of
         Ok(v) -> v;
-        Err(_) -> begin _ = file:delete("ewsrv_static_600k_tmp.bin"), return false end
+        Err(_) ->
+            _ = file:delete("ewsrv_static_600k_tmp.bin"),
+            return false
     end,
     rst_range = case eWCli:http_get_opts(
-        string:concat(clone(base_url), "/static_big"),
+        "${clone(base_url)}/static_big",
         [{<<"range">>, <<"bytes=32-95">>}],
         clone(nh_opts)
     ) of
         Ok(v) -> v;
-        Err(_) -> begin _ = file:delete("ewsrv_static_600k_tmp.bin"), return false end
+        Err(_) ->
+            _ = file:delete("ewsrv_static_600k_tmp.bin"),
+            return false
     end,
     _ = file:delete("ewsrv_static_600k_tmp.bin"),
-    assert(rst_full.status == 200 andalso len(clone(rst_full.body)) == 614400 andalso bin_eq(rst_full.body, clone(big_file_data))),
-    assert(rst_range.status == 206 andalso len(clone(rst_range.body)) == 64 andalso bin_eq(rst_range.body, binary_slice(big_file_data, 32, 96))),
+    assert(rst_full.status == 200u64 andalso clone(rst_full.body).len() == 614400u64 andalso bin_eq(rst_full.body, clone(big_file_data))),
+    assert(rst_range.status == 206u64 andalso clone(rst_range.body).len() == 64u64 andalso bin_eq(rst_range.body, binary_slice(big_file_data, 32u64, 96u64))),
 
     // 6. Single-Actor 5-Origin Round-Robin Loop: L1 4-Slot LRU -> L2 DonateIdle Zero-Drop Demotion
-    ms_urls: Vec<String> = vec:new(),
-    ms_srvs: Vec<eWSrv::Server> = vec:new(),
-    mi: u64 = 0,
-    while mi < 5 {
-        mcfg = eWSrv:default_config(0),
+    ms_urls: Vec<String> = [],
+    ms_srvs: Vec<eWSrv::Server> = [],
+    for _mi in 0u64..5u64 {
+        mcfg = eWSrv:default_config(0u64),
         ms = case eWSrv:start_with_config(mcfg, fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end) of
             Ok(s) -> s;
             Err(_) -> return false
         end,
         mp = eWSrv:bound_port(clone(ms)),
-        vec:push(ms_urls, string:concat(string:concat("http://127.0.0.1:", to_string(mp)), "/one")),
-        vec:push(ms_srvs, ms),
-        mi += 1
+        ms_urls.push("http://127.0.0.1:${mp}/one"),
+        ms_srvs.push(ms)
     },
     gstats_before = eWCli:pool_stats(eWCli:default_pool()),
-    round: u64 = 0,
-    while round < 4 {
-        ui: u64 = 0,
-        while ui < 5 {
+    for _round in 0u64..4u64 {
+        for ui in 0u64..5u64 {
             mr = case eWCli:http_get(clone(ms_urls[ui])) of Ok(v) -> v; Err(_) -> return false end,
-            assert(mr.status == 200),
-            ui += 1
-        },
-        round += 1
+            assert(mr.status == 200u64)
+        }
     },
     gstats_after = eWCli:pool_stats(eWCli:default_pool()),
     new_dials = gstats_after.pool_misses - gstats_before.pool_misses,
-    assert(new_dials == 5),
-    si: u64 = 0,
-    while si < 5 {
-        eWSrv:shutdown(clone(ms_srvs[si])),
-        si += 1
+    assert(new_dials == 5u64),
+    for si in 0u64..5u64 {
+        eWSrv:shutdown(clone(ms_srvs[si]))
     },
 
     // 7. Full-Duplex Concurrent H2 Server (eWSrv:start_h2_concurrent) + Cross-Actor Shared Client H2 Pool
     h2_srv_cfg = eWSrv::ServerConfig {
-        host: "127.0.0.1", port: 0, acceptors: 4, tls_enable: false,
-        cert_pem: "", key_pem: "", enable_h2: true, auto_gzip: false,
-        nodelay: true, idle_timeout_ms: 15000, header_timeout_ms: 5000,
-        body_timeout_ms: 5000, write_timeout_ms: 5000, max_connections: 1024,
-        max_uri_bytes: 8192, max_header_bytes: 32768, max_headers: 128,
-        max_body_bytes: 65536, max_ws_frame_bytes: 1048576
+        acceptors: 4u64,
+        idle_timeout_ms: 15000u64,
+        header_timeout_ms: 5000u64,
+        body_timeout_ms: 5000u64,
+        write_timeout_ms: 5000u64,
+        max_connections: 1024u64,
+        max_body_bytes: 65536u64,
+        max_ws_frame_bytes: 1048576u64
     },
     h2_srv = case eWSrv:start_h2_concurrent(
         h2_srv_cfg,
-        64,
+        64u64,
         fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end,
         fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage): bool -> handle_ws(s, r, m) end
     ) of
@@ -239,80 +288,251 @@ main(): bool ->
         Err(_) -> return false
     end,
     h2_port = eWSrv:bound_port(clone(h2_srv)),
-    h2_base = string:concat("http://127.0.0.1:", to_string(h2_port)),
+    h2_base = "http://127.0.0.1:${h2_port}",
     h2_cli_opts = eWCli:opts_h2(clone(nh_opts), true),
 
     me = process:self(),
-    slow_i: u64 = 0,
-    while slow_i < 4 {
+    for _slow_i in 0u64..4u64 {
         p_me = clone(me),
-        u_slow = string:concat(clone(h2_base), "/slow180"),
+        u_slow = "${clone(h2_base)}/slow180",
         o_slow = clone(h2_cli_opts),
         _ = process:spawn(fn[p_me: Pid, u_slow: String, o_slow: eWCli::RequestOpts]() ->
             t0 = time:monotonic_ms(),
-            ok = case eWCli:http_get_opts(u_slow, vec:new(), o_slow) of
-                Ok(r) -> r.status == 200 andalso bin_eq(r.body, <<"slow_ok">>);
-                Err(_) -> false
+            {ok, ver} = case eWCli:http_get_opts(u_slow, [], o_slow) of
+                Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"slow_ok">>), r.version};
+                Err(_) -> {false, 0u64}
             end,
-            process:send(p_me, WorkerDone { ok, elapsed_ms: time:monotonic_ms() - t0 })
-        end),
-        slow_i += 1
+            process:send(p_me, WorkerDone { ok, version: ver, elapsed_ms: time:monotonic_ms() - t0 })
+        end)
     },
-    // 等待 25ms 确保 4 条慢流已在同一共享 H2 连接上阻塞执行中
-    time:sleep_ms(25),
-    fast_t0 = time:monotonic_ms(),
-    fast_i: u64 = 0,
-    while fast_i < 12 {
+    time:sleep_ms(25u64),
+    for _fast_i in 0u64..12u64 {
         p_me = clone(me),
-        u_fast = string:concat(clone(h2_base), "/one"),
+        u_fast = "${clone(h2_base)}/one",
         o_fast = clone(h2_cli_opts),
         _ = process:spawn(fn[p_me: Pid, u_fast: String, o_fast: eWCli::RequestOpts]() ->
             t0 = time:monotonic_ms(),
-            ok = case eWCli:http_get_opts(u_fast, vec:new(), o_fast) of
-                Ok(r) -> r.status == 200 andalso bin_eq(r.body, <<"one">>);
-                Err(_) -> false
+            {ok, ver} = case eWCli:http_get_opts(u_fast, [], o_fast) of
+                Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"one">>), r.version};
+                Err(_) -> {false, 0u64}
             end,
-            process:send(p_me, WorkerDone { ok, elapsed_ms: time:monotonic_ms() - t0 })
-        end),
-        fast_i += 1
+            process:send(p_me, WorkerDone { ok, version: ver, elapsed_ms: time:monotonic_ms() - t0 })
+        end)
     },
 
-    done_cnt: u64 = 0,
-    fast_under_100ms: u64 = 0,
-    while done_cnt < 16 {
+    fast_under_100ms: u64 = 0u64,
+    for _done_cnt in 0u64..16u64 {
         wd: WorkerDone = receive
-            WorkerDone { ok, elapsed_ms } -> WorkerDone { ok, elapsed_ms }
+            WorkerDone { ok, version, elapsed_ms } -> WorkerDone { ok, version, elapsed_ms }
         after 5000 ->
-            WorkerDone { ok: false, elapsed_ms: 9999 }
+            WorkerDone { ok: false, elapsed_ms: 9999u64 }
         end,
-        assert(wd.ok),
-        if wd.elapsed_ms < 110 ->
-            fast_under_100ms += 1
-        end,
-        done_cnt += 1
+        assert(wd.ok andalso wd.version == 20u64),
+        if wd.elapsed_ms < 110u64 ->
+            fast_under_100ms += 1u64
+        end
     },
-    _fast_wall = time:monotonic_ms() - fast_t0,
-    // 12 条快流在 4 条 180ms 慢流睡眠期间早已全部无队头阻塞提前返回！
-    assert(fast_under_100ms >= 12),
-    // 16 个并发调用方 Actor 共享双通道 H2 连接池，服务端总新建连接数 <= 2！
+    assert(fast_under_100ms >= 12u64),
     h2_acc = eWSrv:accepted_total(clone(h2_srv)),
-    assert(h2_acc >= 1 andalso h2_acc <= 2),
+    assert(h2_acc >= 1u64 andalso h2_acc <= 2u64),
     eWSrv:shutdown(h2_srv),
 
     // 8. Borrower Crash Monitor Reclamation
-    tpool = eWCli::Pool { inner: eWCli:new_pool(1, 60000) },
+    tpool = eWCli::Pool { inner: eWCli:new_pool(1u64, 60000u64) },
     tp_c = clone(tpool),
     u_c = clone(base_url),
     {victim, vmref} = process:spawn_monitor(fn[tp_c: eWCli::Pool, u_c: String]() ->
-        _ = eWCli:request_with_pool(tp_c.inner, "GET", string:concat(u_c, "/hang"), vec:new(), <<>>, eWCli:default_opts())
+        _ = eWCli:request_with_pool(tp_c.inner, "GET", "${u_c}/hang", [], <<>>, eWCli:default_opts())
     end),
-    time:sleep_ms(30),
+    time:sleep_ms(30u64),
     _ = process:exit(clone(victim), 'kill'),
     _ = receive {'DOWN', ^vmref, ^victim, r} -> r == 'killed' after 2000 -> false end,
-    time:sleep_ms(25),
+    time:sleep_ms(25u64),
     st = eWCli:pool_stats(clone(tpool.inner)),
-    assert(st.crash_reclaimed == 1 andalso st.active_leases == 0),
+    assert(st.crash_reclaimed == 1u64 andalso st.active_leases == 0u64),
     eWCli:stop_pool(tpool.inner),
+
+    // 9. HTTP/3 (QUIC + TLS 1.3) Dual-Stack + Shared Cross-Actor QUIC Pool + Explicit H3 Batch + Alt-Svc Auto-Upgrade
+    cert_pem = test_cert_pem(),
+    key_pem = test_key_pem(),
+    h3_dual_cfg = eWSrv::ServerConfig {
+        acceptors: 4u64,
+        auto_gzip: true,
+        idle_timeout_ms: 15000u64,
+        body_timeout_ms: 5000u64,
+        write_timeout_ms: 5000u64,
+        ..eWSrv:default_tls_h3_config(0u64, clone(cert_pem), clone(key_pem))
+    },
+    h3_srv = case eWSrv:start_full(
+        h3_dual_cfg,
+        fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end,
+        fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage): bool -> handle_ws(s, r, m) end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    tls_p = eWSrv:bound_port(clone(h3_srv)),
+    quic_p = eWSrv:bound_h3_port(clone(h3_srv)),
+    assert(tls_p > 0u64 andalso quic_p > 0u64),
+
+    h3_direct_base = "https://127.0.0.1:${quic_p}",
+    h3_opts = eWCli:opts_h3(eWCli:opts_insecure(eWCli:default_opts())),
+
+    // 9a. Direct HTTP/3 GET / POST / Auto-Gzip / Lazy QUIC peer_addr
+    rh3_one = case eWCli:http_get_opts("${clone(h3_direct_base)}/one", [], clone(h3_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh3_one.status == 200u64 andalso rh3_one.version == 30u64 andalso bin_eq(rh3_one.body, <<"one">>)),
+
+    rh3_post = case eWCli:http_post_opts(
+        "${clone(h3_direct_base)}/echo",
+        [{<<"content-type">>, <<"application/json">>}],
+        <<"{\"quic\":3}">>,
+        clone(h3_opts)
+    ) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh3_post.status == 200u64 andalso rh3_post.version == 30u64 andalso bin_eq(rh3_post.body, <<"{\"quic\":3}">>)),
+
+    rh3_gz = case eWCli:http_get_opts("${clone(h3_direct_base)}/gzip", [], clone(h3_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh3_gz.status == 200u64 andalso rh3_gz.version == 30u64 andalso rh3_gz.body.len() == exp_gz),
+
+    rh3_peer = case eWCli:http_get_opts("${clone(h3_direct_base)}/peer", [], clone(h3_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    h3_peer_txt = case binary:to_utf8(rh3_peer.body) of Ok(s) -> s; Err(_) -> "" end,
+    assert(rh3_peer.status == 200u64 andalso rh3_peer.version == 30u64 andalso string:starts_with(h3_peer_txt, "127.0.0.1:")),
+
+    // 9b. Explicit Persistent H3Session + 16-Stream Concurrent h3_batch Multiplexing
+    h3_sess = case eWCli:h3_connect(clone(h3_direct_base), clone(h3_opts)) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    {rh3_single, h3_sess2} = case eWCli:h3_request(h3_sess, "GET", "/one", [], <<>>, clone(h3_opts)) of
+        Ok(pair) -> pair;
+        Err(_) -> return false
+    end,
+    assert(rh3_single.status == 200u64 andalso rh3_single.version == 30u64 andalso bin_eq(rh3_single.body, <<"one">>)),
+
+    h3_items: Vec<eWCli::BatchItem> = [],
+    for hbi in 0u64..16u64 {
+        h3_items.push(eWCli::BatchItem {
+            method: "POST",
+            path: "/echo",
+            headers: [{<<"content-type">>, <<"text/plain">>}],
+            body: binary:from_utf8("h3-item-${hbi}")
+        })
+    },
+    {h3_resps, h3_sess3} = case eWCli:h3_batch(h3_sess2, h3_items, clone(h3_opts)) of
+        Ok(pair) -> pair;
+        Err(_) -> return false
+    end,
+    assert(
+        h3_resps.len() == 16u64
+            andalso (clone(h3_resps[0u64])).version == 30u64
+            andalso bin_eq((clone(h3_resps[0u64])).body, <<"h3-item-0">>)
+            andalso bin_eq((clone(h3_resps[15u64])).body, <<"h3-item-15">>)
+    ),
+    eWCli:h3_close(h3_sess3),
+
+    // 9c. 16 Concurrent C1M Actors Sharing Global Zero-Lock ETS QUIC Session Pool (Zero Head-of-Line Blocking)
+    for _hs_i in 0u64..4u64 {
+        p_me = clone(me),
+        u_slow = "${clone(h3_direct_base)}/slow180",
+        o_slow = clone(h3_opts),
+        _ = process:spawn(fn[p_me: Pid, u_slow: String, o_slow: eWCli::RequestOpts]() ->
+            t0 = time:monotonic_ms(),
+            {ok, ver} = case eWCli:http_get_opts(u_slow, [], o_slow) of
+                Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"slow_ok">>), r.version};
+                Err(_) -> {false, 0u64}
+            end,
+            process:send(p_me, WorkerDone { ok, version: ver, elapsed_ms: time:monotonic_ms() - t0 })
+        end)
+    },
+    time:sleep_ms(25u64),
+    for _hf_i in 0u64..12u64 {
+        p_me = clone(me),
+        u_fast = "${clone(h3_direct_base)}/one",
+        o_fast = clone(h3_opts),
+        _ = process:spawn(fn[p_me: Pid, u_fast: String, o_fast: eWCli::RequestOpts]() ->
+            t0 = time:monotonic_ms(),
+            {ok, ver} = case eWCli:http_get_opts(u_fast, [], o_fast) of
+                Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"one">>), r.version};
+                Err(_) -> {false, 0u64}
+            end,
+            process:send(p_me, WorkerDone { ok, version: ver, elapsed_ms: time:monotonic_ms() - t0 })
+        end)
+    },
+    h3_fast_under_100ms: u64 = 0u64,
+    for _hd_i in 0u64..16u64 {
+        wd3: WorkerDone = receive
+            WorkerDone { ok, version, elapsed_ms } -> WorkerDone { ok, version, elapsed_ms }
+        after 5000 ->
+            WorkerDone { ok: false, elapsed_ms: 9999u64 }
+        end,
+        assert(wd3.ok andalso wd3.version == 30u64),
+        if wd3.elapsed_ms < 110u64 ->
+            h3_fast_under_100ms += 1u64
+        end
+    },
+    assert(h3_fast_under_100ms >= 12u64),
+
+    // 9d. Alt-Svc: h3=":port" Automatic Discovery & Seamless Protocol Upgrade (HTTPS H1.1 -> HTTP/3 QUIC)
+    https_dual_url = "https://127.0.0.1:${tls_p}/one",
+    auto_h3_opts = eWCli:opts_auto_h3(eWCli:opts_insecure(eWCli:default_opts())),
+    r_alt_first = case eWCli:http_get_opts(clone(https_dual_url), [], clone(auto_h3_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(r_alt_first.status == 200u64 andalso r_alt_first.version == 11u64 andalso bin_eq(r_alt_first.body, <<"one">>)),
+    alt_hdr = eWCli:resp_header(r_alt_first, <<"alt-svc">>) ?? <<>>,
+    assert(alt_hdr.len() > 0u64),
+
+    r_alt_upgraded = case eWCli:http_get_opts(https_dual_url, [], auto_h3_opts) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(r_alt_upgraded.status == 200u64 andalso r_alt_upgraded.version == 30u64 andalso bin_eq(r_alt_upgraded.body, <<"one">>)),
+    eWSrv:shutdown(h3_srv),
+
+    // 9e. Standalone Pure-UDP QUIC Server (eWSrv:start_h3_only)
+    h3_only_srv = case eWSrv:start_h3_only(
+        0u64,
+        cert_pem,
+        key_pem,
+        fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    only_qp = eWSrv:bound_h3_port(clone(h3_only_srv)),
+    assert(h3_only_srv.listener == 0u64 andalso only_qp > 0u64 andalso eWSrv:bound_port(clone(h3_only_srv)) == only_qp),
+    // 等待 300ms 跨越 250ms accept_timeout 轮转窗口，验证新 QUIC 会话零孤儿任务误关
+    time:sleep_ms(300u64),
+    for _idle_c in 0u64..4u64 {
+        s_post_idle = case eWCli:h3_connect("https://localhost:${only_qp}", clone(h3_opts)) of
+            Ok(sc) -> sc;
+            Err(_) -> return false
+        end,
+        {r_pi, s_pi2} = case eWCli:h3_request(s_post_idle, "GET", "/one", [], <<>>, clone(h3_opts)) of
+            Ok(pair) -> pair;
+            Err(_) -> return false
+        end,
+        assert(r_pi.status == 200u64 andalso r_pi.version == 30u64 andalso bin_eq(r_pi.body, <<"one">>)),
+        eWCli:h3_close(s_pi2)
+    },
+    rh3_only = case eWCli:http_get_opts("https://localhost:${only_qp}/one", [], h3_opts) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh3_only.status == 200u64 andalso rh3_only.version == 30u64 andalso bin_eq(rh3_only.body, <<"one">>)),
+    eWSrv:shutdown(h3_only_srv),
 
     eWSrv:shutdown(srv),
     true.

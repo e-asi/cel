@@ -7496,27 +7496,27 @@ fn params_never_mutated_in_place<'a>(
                                 mark_carries(f, &mut carries_pre, &mut changed, *source);
                             }
                         }
-                        Op::Call { dest, name, args } => {
-                            if args.iter().any(|a| carries_pre.contains(a)) {
-                                match classify_heap_intrinsic(name) {
-                                    Some(HeapIntrinsic::HeapPack) => {}
-                                    Some(HeapIntrinsic::OwnedPack) => {
-                                        mark_carries(f, &mut carries_pre, &mut changed, *dest);
-                                    }
-                                    Some(HeapIntrinsic::HeapUnpack) => {
-                                        if elided.contains(dest) {
-                                            mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
-                                        }
-                                    }
-                                    _ if is_std_term_box_fn(name) => {}
-                                    _ if is_std_term_unbox_fn(name) => {
-                                        if elided.contains(dest) {
-                                            mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
-                                        }
-                                    }
-                                    _ => {
+                        Op::Call { dest, name, args }
+                            if args.iter().any(|a| carries_pre.contains(a)) =>
+                        {
+                            match classify_heap_intrinsic(name) {
+                                Some(HeapIntrinsic::HeapPack) => {}
+                                Some(HeapIntrinsic::OwnedPack) => {
+                                    mark_carries(f, &mut carries_pre, &mut changed, *dest);
+                                }
+                                Some(HeapIntrinsic::HeapUnpack) => {
+                                    if elided.contains(dest) {
                                         mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
                                     }
+                                }
+                                _ if is_std_term_box_fn(name) => {}
+                                _ if is_std_term_unbox_fn(name) => {
+                                    if elided.contains(dest) {
+                                        mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
+                                    }
+                                }
+                                _ => {
+                                    mark_extracted(f, &mut carries_pre, &mut pre_container, &mut changed, *dest);
                                 }
                             }
                         }
@@ -14108,13 +14108,11 @@ pub(super) fn compile_function(
                                 local_u64_consts_simd.insert(*dest, *n);
                             }
                             Op::Binary { dest, op: celc_mir::nested::Binary::Add, left, right }
-                                if *dest == iv_latch_src_simd =>
+                                if *dest == iv_latch_src_simd
+                                    && ((*left == iv_phi_reg_simd && local_u64_consts_simd.get(right) == Some(&1))
+                                        || (*right == iv_phi_reg_simd && local_u64_consts_simd.get(left) == Some(&1))) =>
                             {
-                                if (*left == iv_phi_reg_simd && local_u64_consts_simd.get(right) == Some(&1))
-                                    || (*right == iv_phi_reg_simd && local_u64_consts_simd.get(left) == Some(&1))
-                                {
-                                    iv_is_unit_stride = true;
-                                }
+                                iv_is_unit_stride = true;
                             }
                             _ => {}
                         }
@@ -19144,9 +19142,7 @@ pub(super) fn compile_function(
                                                 {
                                                     return None;
                                                 }
-                                                let Some((ps, pv)) = proven_var else {
-                                                    return None;
-                                                };
+                                                let (ps, pv) = proven_var?;
                                                 if ps != *source || pv != *variant {
                                                     return None;
                                                 }

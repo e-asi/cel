@@ -909,6 +909,35 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
                         {
                             return Ok(mk_call(ps::PROC_TLS_ALPN_PROTOCOL, args));
                         }
+                        if (name == "http3::peer_addr"
+                            || name.ends_with("_std_5_http3__peer_addr")
+                            || name == ps::PROC_H3_PEER_ADDR)
+                            && args.len() == 1
+                        {
+                            return Ok(mk_call(ps::PROC_H3_PEER_ADDR, args));
+                        }
+                        if (name == "http3::controlling_process"
+                            || name.ends_with("_std_5_http3__controlling_process")
+                            || name == ps::PROC_H3_CONTROLLING_PROCESS)
+                            && args.len() == 2
+                        {
+                            return Ok(mk_call(ps::PROC_H3_CONTROLLING_PROCESS, args));
+                        }
+                        if (name == "http3::connect_opts"
+                            || name.ends_with("_std_5_http3__connect_opts"))
+                            && args.len() == 4
+                        {
+                            let mut a = args;
+                            a.push(Expr::UnsignedInteger(u64::MAX));
+                            return Ok(mk_call(ps::PROC_H3_CONNECT, a));
+                        }
+                        if (name == "http3::connect_opts_timeout"
+                            || name.ends_with("_std_5_http3__connect_opts_timeout")
+                            || name == ps::PROC_H3_CONNECT)
+                            && args.len() == 5
+                        {
+                            return Ok(mk_call(ps::PROC_H3_CONNECT, args));
+                        }
                         // Auto-type `gen_server:bind_from(req, from)` from active `Call::Variant -> ReplyTy`
                         if (name == "bind_from" || name.ends_with("_10_gen_server__bind_from"))
                             && args.len() == 2
@@ -1508,6 +1537,42 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
             Some(Type {
                 name: "Result".into(),
                 arguments: vec![plain("String"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_H3_PEER_ADDR,
+            vec![Parameter {
+                name: "handle".into(),
+                ty: plain("u64"),
+            }],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("String"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_H3_CONTROLLING_PROCESS,
+            vec![
+                Parameter { name: "handle".into(), ty: plain("u64") },
+                Parameter { name: "new_owner".into(), ty: plain(ps::PROC_PID_TYPE) },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("bool"), plain("String")],
+            }),
+        ),
+        (
+            ps::PROC_H3_CONNECT,
+            vec![
+                Parameter { name: "addr".into(), ty: plain("String") },
+                Parameter { name: "server_name".into(), ty: plain("String") },
+                Parameter { name: "ca".into(), ty: plain("String") },
+                Parameter { name: "verify_none".into(), ty: plain("bool") },
+                Parameter { name: "timeout_ms".into(), ty: plain("u64") },
+            ],
+            Some(Type {
+                name: "Result".into(),
+                arguments: vec![plain("u64"), plain("String")],
             }),
         ),
     ] {
@@ -5799,6 +5864,14 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | ps::PROC_TCP_WRITE_VECTORED
         | ps::PROC_TLS_LISTEN
         | ps::PROC_TLS_CONNECT
+        | ps::PROC_H3_LISTEN
+        | ps::PROC_H3_CONNECT
+        | ps::PROC_H3_ACCEPT
+        | ps::PROC_H3_ACCEPT_REQUEST
+        | "std::http3::listen"
+        | "std::http3::connect"
+        | "std::http3::accept"
+        | "std::http3::accept_request"
         | "std::net::tcp_listen"
         | "std::net::tls_listen"
         | "std::net::tcp_connect"
@@ -5825,6 +5898,13 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
             name: "Vec".into(),
             arguments: vec![plain("String")],
         })),
+        ps::PROC_H3_READ_REQUEST
+        | ps::PROC_H3_REQUEST
+        | "std::http3::read_request"
+        | "std::http3::request" => Some(res_ty(Type {
+            name: "Vec".into(),
+            arguments: vec![plain("Binary")],
+        })),
         ps::PROC_TCP_READ_PACKET
         | "std::net::tcp_read_frame"
         | "std::net::tcp_read_frame_or_shutdown"
@@ -5840,6 +5920,11 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | ps::PROC_TCP_SET_NODELAY
         | ps::PROC_TCP_SET_ACTIVE
         | ps::PROC_TCP_CONTROLLING_PROCESS
+        | ps::PROC_H3_CONTROLLING_PROCESS
+        | ps::PROC_H3_RESPOND
+        | ps::PROC_H3_CLOSE
+        | "std::http3::respond"
+        | "std::http3::close"
         | "std::net::tcp_close"
         | "std::net::tcp_nodelay"
         | "std::net::tcp_set_nodelay"
@@ -5847,6 +5932,9 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         ps::PROC_TCP_LOCAL_ADDR
         | ps::PROC_TCP_PEER_ADDR
         | ps::PROC_TLS_ALPN_PROTOCOL
+        | ps::PROC_H3_LOCAL_ADDR
+        | ps::PROC_H3_PEER_ADDR
+        | "std::http3::local_addr"
         | "std::net::tcp_local_addr"
         | "std::net::tcp_peer_addr" => Some(res_ty(plain("String"))),
         _ => None,
@@ -5946,6 +6034,36 @@ fn try_specialize_proc_tcp_call(
             ps::PROC_TLS_ALPN_PROTOCOL,
             vec![param("socket", "u64")],
             res_ty(plain("String")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_H3_PEER_ADDR && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_H3_PEER_ADDR,
+            vec![param("handle", "u64")],
+            res_ty(plain("String")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_H3_CONTROLLING_PROCESS && arguments.len() == 2 {
+        register_sig(
+            ps::PROC_H3_CONTROLLING_PROCESS,
+            vec![param("handle", "u64"), param("new_owner", ps::PROC_PID_TYPE)],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_H3_CONNECT && arguments.len() == 5 {
+        register_sig(
+            ps::PROC_H3_CONNECT,
+            vec![
+                param("addr", "String"),
+                param("server_name", "String"),
+                param("ca", "String"),
+                param("verify_none", "bool"),
+                param("timeout_ms", "u64"),
+            ],
+            res_ty(plain("u64")),
         );
         return;
     }
@@ -6304,6 +6422,146 @@ fn try_specialize_proc_tcp_call(
                 res_ty(plain("Binary")),
             );
             **callee = Expr::Variable("__cel_dns_resolve_vec".into());
+        }
+        "std::http3::listen" if arguments.len() >= 3 => {
+            arguments.truncate(3);
+            register_sig(
+                ps::PROC_H3_LISTEN,
+                vec![
+                    param("addr", "String"),
+                    param("cert", "String"),
+                    param("key", "String"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_LISTEN.into());
+        }
+        "std::http3::local_addr" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_H3_LOCAL_ADDR,
+                vec![param("listener", "u64")],
+                res_ty(plain("String")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_LOCAL_ADDR.into());
+        }
+        "std::http3::close" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_H3_CLOSE,
+                vec![param("handle", "u64")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_CLOSE.into());
+        }
+        "std::http3::connect" if arguments.len() >= 3 => {
+            let addr = arguments[0].clone();
+            let sni = arguments[1].clone();
+            let ca = arguments[2].clone();
+            let t_ms = if has_timeout && arguments.len() >= 4 {
+                arguments[3].clone()
+            } else {
+                Expr::UnsignedInteger(u64::MAX)
+            };
+            *arguments = vec![addr, sni, ca, Expr::Boolean(false), t_ms];
+            register_sig(
+                ps::PROC_H3_CONNECT,
+                vec![
+                    param("addr", "String"),
+                    param("server_name", "String"),
+                    param("ca", "String"),
+                    param("verify_none", "bool"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_CONNECT.into());
+        }
+        "std::http3::accept" if !arguments.is_empty() => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_H3_ACCEPT,
+                vec![param("listener", "u64"), param("timeout_ms", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_ACCEPT.into());
+        }
+        "std::http3::accept_request" if !arguments.is_empty() => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_H3_ACCEPT_REQUEST,
+                vec![param("session", "u64"), param("timeout_ms", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_ACCEPT_REQUEST.into());
+        }
+        "std::http3::read_request" if !arguments.is_empty() => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_H3_READ_REQUEST,
+                vec![param("request", "u64"), param("timeout_ms", "u64")],
+                res_ty(Type {
+                    name: "Vec".into(),
+                    arguments: vec![plain("Binary")],
+                }),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_READ_REQUEST.into());
+        }
+        "std::http3::respond" if arguments.len() >= 4 => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_H3_RESPOND,
+                vec![
+                    param("request", "u64"),
+                    param("status", "u64"),
+                    Parameter {
+                        name: "headers".into(),
+                        ty: Type {
+                            name: "Vec".into(),
+                            arguments: vec![plain("Binary")],
+                        },
+                    },
+                    param("body", "Binary"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_RESPOND.into());
+        }
+        "std::http3::request" if arguments.len() >= 5 => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_H3_REQUEST,
+                vec![
+                    param("session", "u64"),
+                    param("method", "String"),
+                    param("uri", "String"),
+                    Parameter {
+                        name: "headers".into(),
+                        ty: Type {
+                            name: "Vec".into(),
+                            arguments: vec![plain("Binary")],
+                        },
+                    },
+                    param("body", "Binary"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(Type {
+                    name: "Vec".into(),
+                    arguments: vec![plain("Binary")],
+                }),
+            );
+            **callee = Expr::Variable(ps::PROC_H3_REQUEST.into());
         }
         _ => {}
     }

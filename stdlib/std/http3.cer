@@ -1,77 +1,95 @@
-//! HTTP/3 客户端与服务端，基于 QUIC 和 TLS。
+//! HTTP/3 客户端与服务端，基于 QUIC 和 TLS 1.3（RFC 9114）。
 //!
-//! Actor 可共用监听器和会话发起接受连接、接受请求或客户端请求。接受请求的 Actor 负责读取、应答或关闭该请求句柄。关闭监听器和会话由各自的控制 Actor 执行。会话的请求队列满时，驱动以 H3_EXCESSIVE_LOAD 关闭该会话。
+//! C1M 进程与 Actor 可共用监听器和会话并发发起接受连接、接受请求或客户端多路复用请求。
+//! 接受请求的进程负责读取、应答或关闭该请求句柄；关闭监听器和会话由各自的控制进程执行。
+//! 会话请求队列超过 4096 并发流上限时，驱动以 `H3_EXCESSIVE_LOAD` 关闭该会话。
 module http3.
 export_all.
 
-/// 监听指定地址。
+/// 监听指定 UDP 地址并启用 QUIC + ALPN `"h3"`。
 listen(address: String, certificate: String, key: String): Result<u64, String> ->
     std::http3::listen(address, certificate, key).
 
-/// 监听指定地址。使用毫秒超时。
+/// 监听指定 UDP 地址（带毫秒超时）。
 listen_timeout(address: String, certificate: String, key: String, timeout_ms: u64): Result<u64, String> ->
     std::http3::listen_timeout(address, certificate, key, timeout_ms).
 
-/// 返回监听地址和实际端口。
+/// 返回监听器或会话绑定的本地地址与实际端口。
 local_addr(listener: u64): Result<String, String> ->
     std::http3::local_addr(listener).
 
-/// 返回监听地址和实际端口。使用毫秒超时。
+/// 返回监听器或会话绑定的本地地址与实际端口（带毫秒超时）。
 local_addr_timeout(listener: u64, timeout_ms: u64): Result<String, String> ->
     std::http3::local_addr_timeout(listener, timeout_ms).
 
-/// 建立客户端会话。
+/// 返回服务端会话、客户端会话或请求流的远端 QUIC 对端地址。
+peer_addr(handle: u64): Result<String, String> ->
+    Err("http3:peer_addr/1 requires C1M process runtime").
+
+/// 将 HTTP/3 监听器或会话的控制权移交给目标进程 `new_owner`。
+controlling_process<P>(handle: u64, new_owner: P): Result<bool, String> ->
+    Err("http3:controlling_process/2 requires C1M process runtime").
+
+/// 建立客户端 QUIC + HTTP/3 会话（`ca == ""` 使用系统公共信任根，否则按 PEM CA 校验）。
 connect(address: String, server_name: String, ca: String): Result<u64, String> ->
     std::http3::connect(address, server_name, ca).
 
-/// 建立客户端会话。使用毫秒超时。
+/// 建立客户端 QUIC + HTTP/3 会话（带毫秒超时）。
 connect_timeout(address: String, server_name: String, ca: String, timeout_ms: u64): Result<u64, String> ->
     std::http3::connect_timeout(address, server_name, ca, timeout_ms).
 
-/// 接收并建立服务端会话。
+/// 带可选 PEM CA 与 `verify_none` 证书跳过开关（用于开发/自签名证书）建立客户端 HTTP/3 会话。
+connect_opts(address: String, server_name: String, ca: String, verify_none: bool): Result<u64, String> ->
+    std::http3::connect(address, server_name, ca).
+
+/// 带可选 PEM CA、`verify_none` 开关与毫秒超时建立客户端 HTTP/3 会话。
+connect_opts_timeout(address: String, server_name: String, ca: String, verify_none: bool, timeout_ms: u64): Result<u64, String> ->
+    std::http3::connect_timeout(address, server_name, ca, timeout_ms).
+
+/// 接收并建立服务端 QUIC + HTTP/3 会话。
 accept(listener: u64): Result<u64, String> ->
     std::http3::accept(listener).
 
-/// 接收并建立服务端会话。使用毫秒超时。
+/// 接收并建立服务端 QUIC + HTTP/3 会话（带毫秒超时）。
 accept_timeout(listener: u64, timeout_ms: u64): Result<u64, String> ->
     std::http3::accept_timeout(listener, timeout_ms).
 
-/// 发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。
+/// 发送请求并读取响应，结果依次为 `[状态码 ASCII, 正文, 名0, 值0, ...]`。
 send_request(session: u64, method: String, uri: String, headers: Vec<Binary>, body: Binary): Result<Vec<Binary>, String> ->
     std::http3::request(session, method, uri, headers, body).
 
-/// 发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。使用毫秒超时。
+/// 发送请求并读取响应（带毫秒超时），结果依次为 `[状态码 ASCII, 正文, 名0, 值0, ...]`。
 send_request_timeout(session: u64, method: String, uri: String, headers: Vec<Binary>, body: Binary, timeout_ms: u64): Result<Vec<Binary>, String> ->
     std::http3::request_timeout(session, method, uri, headers, body, timeout_ms).
 
-/// 取得下一个请求句柄。
+/// 从服务端会话取得下一个请求流句柄。
 accept_request(session: u64): Result<u64, String> ->
     std::http3::accept_request(session).
 
-/// 取得下一个请求句柄。使用毫秒超时。
+/// 从服务端会话取得下一个请求流句柄（带毫秒超时）。
 accept_request_timeout(session: u64, timeout_ms: u64): Result<u64, String> ->
     std::http3::accept_request_timeout(session, timeout_ms).
 
-/// 读取请求的方法、URI、正文以及重复的字段名与值。
+/// 读取请求的方法、URI、正文以及扁平化小写名值对 `[method, uri, body, k0, v0, ...]`。
 read_request(request: u64): Result<Vec<Binary>, String> ->
     std::http3::read_request(request).
 
-/// 读取请求的方法、URI、正文以及重复的字段名与值。使用毫秒超时。
+/// 读取请求的方法、URI、正文以及扁平化小写名值对（带毫秒超时）。
 read_request_timeout(request: u64, timeout_ms: u64): Result<Vec<Binary>, String> ->
     std::http3::read_request_timeout(request, timeout_ms).
 
-/// 回复请求并释放请求句柄。
+/// 回复请求并释放请求流句柄。
 respond(request: u64, status: u64, headers: Vec<Binary>, body: Binary): Result<bool, String> ->
     std::http3::respond(request, status, headers, body).
 
-/// 回复请求并释放请求句柄。使用毫秒超时。
+/// 回复请求并释放请求流句柄（带毫秒超时）。
 respond_timeout(request: u64, status: u64, headers: Vec<Binary>, body: Binary, timeout_ms: u64): Result<bool, String> ->
     std::http3::respond_timeout(request, status, headers, body, timeout_ms).
 
-/// 释放监听器、会话或请求。
+/// 释放监听器、会话或未应答的请求流句柄。
 close(handle: u64): Result<bool, String> ->
     std::http3::close(handle).
 
-/// 释放监听器、会话或请求。使用毫秒超时。
+/// 释放监听器、会话或未应答的请求流句柄（带毫秒超时）。
 close_timeout(handle: u64, timeout_ms: u64): Result<bool, String> ->
     std::http3::close_timeout(handle, timeout_ms).

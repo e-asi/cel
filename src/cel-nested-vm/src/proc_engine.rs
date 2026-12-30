@@ -3669,7 +3669,18 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ProcFastOp::TlsUpgradeClient
             | ProcFastOp::TlsHandshake
             | ProcFastOp::TlsAlpnProtocol
-            | ProcFastOp::DnsResolve => {
+            | ProcFastOp::DnsResolve
+            | ProcFastOp::H3Listen
+            | ProcFastOp::H3LocalAddr
+            | ProcFastOp::H3PeerAddr
+            | ProcFastOp::H3ControllingProcess
+            | ProcFastOp::H3Close
+            | ProcFastOp::H3Connect
+            | ProcFastOp::H3Accept
+            | ProcFastOp::H3AcceptRequest
+            | ProcFastOp::H3ReadRequest
+            | ProcFastOp::H3Respond
+            | ProcFastOp::H3Request => {
                 self.exec_tcp_words_inline(fast_op, arg_words, ret_words, codec, ticket_fn)
             }
             _ => {
@@ -4582,7 +4593,18 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ps::PROC_TLS_UPGRADE_CLIENT
             | ps::PROC_TLS_HANDSHAKE
             | ps::PROC_TLS_ALPN_PROTOCOL
-            | ps::PROC_DNS_RESOLVE => {
+            | ps::PROC_DNS_RESOLVE
+            | ps::PROC_H3_LISTEN
+            | ps::PROC_H3_LOCAL_ADDR
+            | ps::PROC_H3_PEER_ADDR
+            | ps::PROC_H3_CONTROLLING_PROCESS
+            | ps::PROC_H3_CLOSE
+            | ps::PROC_H3_CONNECT
+            | ps::PROC_H3_ACCEPT
+            | ps::PROC_H3_ACCEPT_REQUEST
+            | ps::PROC_H3_READ_REQUEST
+            | ps::PROC_H3_RESPOND
+            | ps::PROC_H3_REQUEST => {
                 self.exec_tcp_value_inline(fast_op, args, ticket_fn)
             }
             _ => {
@@ -4655,6 +4677,21 @@ impl ProcDirectHost<'_, '_> {
                     force_safepoint: false,
                 })
             }
+            IoPollOutcome::ReadyBool(Ok(v)) => {
+                ret_words[0] = 0;
+                ret_words[1] = u64::from(v);
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyBool(Err(msg)) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(msg)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
             IoPollOutcome::ReadyBytes(Ok(bytes)) => {
                 ret_words[0] = 0;
                 ret_words[1] = codec.alloc_binary(bytes)?;
@@ -4686,6 +4723,21 @@ impl ProcDirectHost<'_, '_> {
                 })
             }
             IoPollOutcome::ReadyOptBytes(Err(msg)) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(msg)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyBinVec(Ok(items)) => {
+                ret_words[0] = 0;
+                ret_words[1] = codec.alloc_binary_vec(items)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyBinVec(Err(msg)) => {
                 ret_words.fill(0);
                 ret_words[0] = 1;
                 ret_words[1] = codec.alloc_text(msg)?;
@@ -4945,6 +4997,98 @@ impl ProcDirectHost<'_, '_> {
                 let out = bridge.dns_resolve_start(self.self_pid, &host, port, timeout_ms);
                 self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
             }
+            ProcFastOp::H3Listen if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let addr = codec.export_text(arg_words[0])?;
+                let cert = codec.export_text(arg_words[1])?;
+                let key = codec.export_text(arg_words[2])?;
+                let res = bridge.h3.listen(self.self_pid, &addr, &cert, &key);
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                write_res_u64(res, ret_words, codec)
+            }
+            ProcFastOp::H3LocalAddr if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_str(bridge.h3.local_addr(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::H3PeerAddr if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_str(bridge.h3.peer_addr(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::H3ControllingProcess if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let target = Pid::from_raw(arg_words[1]);
+                write_res_bool(
+                    bridge.h3.controlling_process(self.self_pid, arg_words[0], target),
+                    ret_words,
+                    codec,
+                )
+            }
+            ProcFastOp::H3Close if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.h3.close(self.self_pid, arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::H3Connect if arg_words.len() == 5 && ret_words.len() == 2 => {
+                let addr = codec.export_text(arg_words[0])?;
+                let sni = codec.export_text(arg_words[1])?;
+                let ca = codec.export_text(arg_words[2])?;
+                let verify_none = arg_words[3] != 0;
+                let timeout_ms = arg_words[4];
+                let out = bridge
+                    .h3
+                    .connect_start(self.self_pid, &addr, &sni, &ca, verify_none, timeout_ms);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::H3Accept if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[1];
+                let out = bridge.h3.accept_start(self.self_pid, arg_words[0], timeout_ms);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::H3AcceptRequest if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[1];
+                let out = bridge
+                    .h3
+                    .accept_request_start(self.self_pid, arg_words[0], timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::H3ReadRequest if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[1];
+                let out = bridge
+                    .h3
+                    .read_request_start(self.self_pid, arg_words[0], timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::H3Respond if arg_words.len() == 5 && ret_words.len() == 2 => {
+                let req_id = arg_words[0];
+                let status = arg_words[1];
+                let headers = codec.export_binary_vec(arg_words[2])?;
+                let body = codec.export_binary(arg_words[3])?;
+                let timeout_ms = arg_words[4];
+                let out = bridge
+                    .h3
+                    .respond_start(self.self_pid, req_id, status, &headers, body, timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::H3Request if arg_words.len() == 6 && ret_words.len() == 2 => {
+                let sess_id = arg_words[0];
+                let method = codec.export_text(arg_words[1])?;
+                let uri = codec.export_text(arg_words[2])?;
+                let headers = codec.export_binary_vec(arg_words[3])?;
+                let body = codec.export_binary(arg_words[4])?;
+                let timeout_ms = arg_words[5];
+                let out = bridge.h3.request_start(
+                    self.self_pid,
+                    sess_id,
+                    &method,
+                    &uri,
+                    &headers,
+                    body,
+                    timeout_ms,
+                );
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
             _ => Ok(ProcWordsOutcome::UseValuePath),
         }
     }
@@ -4975,6 +5119,14 @@ impl ProcDirectHost<'_, '_> {
                     Ok(mk_ok(Value::Some(Box::new(Value::Bytes(b)))))
                 }
                 IoPollOutcome::ReadyOptBytes(Err(e)) => Ok(mk_err(e)),
+                IoPollOutcome::ReadyBool(Ok(v)) => Ok(mk_ok(Value::Bool(v))),
+                IoPollOutcome::ReadyBool(Err(e)) => Ok(mk_err(e)),
+                IoPollOutcome::ReadyBinVec(Ok(items)) => {
+                    let capacity = items.len();
+                    let elements = items.into_iter().map(Value::Bytes).collect();
+                    Ok(mk_ok(Value::Vector { capacity, elements }))
+                }
+                IoPollOutcome::ReadyBinVec(Err(e)) => Ok(mk_err(e)),
                 IoPollOutcome::Armed(op) | IoPollOutcome::YieldMore(op) => {
                     let yield_more = false;
                     let Some(ticket) = ticket_fn() else {
@@ -5218,6 +5370,125 @@ impl ProcDirectHost<'_, '_> {
                     self.self_pid,
                     &str_at(args, 0),
                     u64_at(args, 1),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::H3Listen => {
+                let res = bridge.h3.listen(
+                    self.self_pid,
+                    &str_at(args, 0),
+                    &str_at(args, 1),
+                    &str_at(args, 2),
+                );
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                Ok(match res {
+                    Ok(h) => mk_ok(Value::U64(h)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::H3LocalAddr => Ok(match bridge.h3.local_addr(u64_at(args, 0)) {
+                Ok(s) => mk_ok(Value::Text(s)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::H3PeerAddr => Ok(match bridge.h3.peer_addr(u64_at(args, 0)) {
+                Ok(s) => mk_ok(Value::Text(s)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::H3ControllingProcess => {
+                let target = decode_pid(&args[1]).unwrap_or(Pid::INVALID);
+                Ok(
+                    match bridge.h3.controlling_process(self.self_pid, u64_at(args, 0), target) {
+                        Ok(b) => mk_ok(Value::Bool(b)),
+                        Err(e) => mk_err(e),
+                    },
+                )
+            }
+            ProcFastOp::H3Close => Ok(match bridge.h3.close(self.self_pid, u64_at(args, 0)) {
+                Ok(b) => mk_ok(Value::Bool(b)),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::H3Connect => {
+                let t = u64_at(args, 4);
+                let verify_none = matches!(args.get(3), Some(Value::Bool(true)));
+                let out = bridge.h3.connect_start(
+                    self.self_pid,
+                    &str_at(args, 0),
+                    &str_at(args, 1),
+                    &str_at(args, 2),
+                    verify_none,
+                    t,
+                );
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::H3Accept => {
+                let t = u64_at(args, 1);
+                let out = bridge.h3.accept_start(self.self_pid, u64_at(args, 0), t);
+                if matches!(out, IoPollOutcome::ReadyU64(Ok(_)) | IoPollOutcome::Armed(_)) {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::H3AcceptRequest => {
+                let t = u64_at(args, 1);
+                let out = bridge.h3.accept_request_start(self.self_pid, u64_at(args, 0), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::H3ReadRequest => {
+                let t = u64_at(args, 1);
+                let out = bridge.h3.read_request_start(self.self_pid, u64_at(args, 0), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::H3Respond => {
+                let t = u64_at(args, 4);
+                let mut hdrs = Vec::new();
+                if let Some(Value::Vector { elements, .. }) = args.get(2) {
+                    hdrs.reserve(elements.len());
+                    for el in elements.iter() {
+                        match el {
+                            Value::Bytes(b) => hdrs.push(b.clone()),
+                            _ => return Ok(mk_err("HTTP/3 headers must be Vec<Binary>".into())),
+                        }
+                    }
+                } else {
+                    return Ok(mk_err("HTTP/3 headers must be Vec<Binary>".into()));
+                }
+                let out = bridge.h3.respond_start(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    u64_at(args, 1),
+                    &hdrs,
+                    bin_at(args, 3),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::H3Request => {
+                let t = u64_at(args, 5);
+                let mut hdrs = Vec::new();
+                if let Some(Value::Vector { elements, .. }) = args.get(3) {
+                    hdrs.reserve(elements.len());
+                    for el in elements.iter() {
+                        match el {
+                            Value::Bytes(b) => hdrs.push(b.clone()),
+                            _ => return Ok(mk_err("HTTP/3 headers must be Vec<Binary>".into())),
+                        }
+                    }
+                } else {
+                    return Ok(mk_err("HTTP/3 headers must be Vec<Binary>".into()));
+                }
+                let out = bridge.h3.request_start(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    &str_at(args, 1),
+                    &str_at(args, 2),
+                    &hdrs,
+                    bin_at(args, 4),
                     t,
                 );
                 finish_poll(out, t, ticket_fn)
@@ -5663,7 +5934,7 @@ impl VmProcessState {
                 timeout_ms,
                 ..
             } => {
-                let is_accept = matches!(op, PendingIoOp::Accept { .. });
+                let is_accept = op.creates_owned_resource();
                 let rem_ms = if timeout_ms == TIMEOUT_INFINITY {
                     TIMEOUT_INFINITY
                 } else if let Some(dl) = self.recv_deadline {
@@ -5714,6 +5985,26 @@ impl VmProcessState {
                         let val = match res {
                             Ok(None) => Value::Ok(Box::new(Value::None)),
                             Ok(Some(b)) => Value::Ok(Box::new(Value::Some(Box::new(Value::Bytes(b))))),
+                            Err(e) => Value::Err(Box::new(Value::Text(e))),
+                        };
+                        let _ = self.frame.resume_trusted(ticket, Some(val));
+                    }
+                    IoPollOutcome::ReadyBool(res) => {
+                        self.recv_deadline = None;
+                        let val = match res {
+                            Ok(v) => Value::Ok(Box::new(Value::Bool(v))),
+                            Err(e) => Value::Err(Box::new(Value::Text(e))),
+                        };
+                        let _ = self.frame.resume_trusted(ticket, Some(val));
+                    }
+                    IoPollOutcome::ReadyBinVec(res) => {
+                        self.recv_deadline = None;
+                        let val = match res {
+                            Ok(items) => {
+                                let capacity = items.len();
+                                let elements = items.into_iter().map(Value::Bytes).collect();
+                                Value::Ok(Box::new(Value::Vector { capacity, elements }))
+                            }
                             Err(e) => Value::Err(Box::new(Value::Text(e))),
                         };
                         let _ = self.frame.resume_trusted(ticket, Some(val));
@@ -7650,6 +7941,9 @@ enum OwnedWakeup<'a> {
         bytes: SharedBytes,
         is_some_opt: bool,
     },
+    IoBinVecOk {
+        items: Vec<SharedBytes>,
+    },
     IoErr {
         err_text: String,
         total_words: usize,
@@ -8111,7 +8405,7 @@ fn step_cold_jit_proc(
             let Some(op) = aux_mut.io_wait.take() else {
                 return Err(ExitReason::Custom(Arc::from("missing IoWait pending op")));
             };
-            let is_accept = matches!(op, PendingIoOp::Accept { .. });
+            let is_accept = op.creates_owned_resource();
             let bridge = match cold.shared.io_bridge() {
                 Ok(b) => b,
                 Err(e) => {
@@ -8168,6 +8462,30 @@ fn step_cold_jit_proc(
                     };
                 }
                 IoPollOutcome::ReadyOptBytes(Err(e)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoErr {
+                        err_text: e,
+                        total_words: 2,
+                    };
+                }
+                IoPollOutcome::ReadyBool(Ok(v)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    let mut buf = [0u64; 8];
+                    buf[1] = u64::from(v);
+                    owned_wakeup = OwnedWakeup::WordsInline { buf, len: 2 };
+                }
+                IoPollOutcome::ReadyBool(Err(e)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoErr {
+                        err_text: e,
+                        total_words: 2,
+                    };
+                }
+                IoPollOutcome::ReadyBinVec(Ok(items)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoBinVecOk { items };
+                }
+                IoPollOutcome::ReadyBinVec(Err(e)) => {
                     cold.wait_deadline_us = WAIT_DEADLINE_INF;
                     owned_wakeup = OwnedWakeup::IoErr {
                         err_text: e,
@@ -8324,6 +8642,7 @@ fn step_cold_jit_proc(
         OwnedWakeup::IoBinaryOk { bytes, is_some_opt } => {
             StacklessWakeup::IoBinaryOk { bytes, is_some_opt }
         }
+        OwnedWakeup::IoBinVecOk { items } => StacklessWakeup::IoBinVecOk { items },
         OwnedWakeup::IoErr {
             err_text,
             total_words,
@@ -9125,7 +9444,7 @@ unsafe fn step_pcb_cold_jit_proc(
         let Some(op) = rare_mut.io_wait.take() else {
             return Err(ExitReason::Custom(Arc::from("missing IoWait pending op")));
         };
-        let is_accept = matches!(op, PendingIoOp::Accept { .. });
+        let is_accept = op.creates_owned_resource();
         let bridge = match shared.io_bridge() {
             Ok(b) => b,
             Err(e) => {
@@ -9206,6 +9525,34 @@ unsafe fn step_pcb_cold_jit_proc(
                 };
             }
             IoPollOutcome::ReadyOptBytes(Err(e)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoErr {
+                    err_text: e,
+                    total_words: 2,
+                };
+            }
+            IoPollOutcome::ReadyBool(Ok(v)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                let mut buf = [0u64; 8];
+                buf[1] = u64::from(v);
+                owned_wakeup = OwnedWakeup::WordsInline { buf, len: 2 };
+            }
+            IoPollOutcome::ReadyBool(Err(e)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoErr {
+                    err_text: e,
+                    total_words: 2,
+                };
+            }
+            IoPollOutcome::ReadyBinVec(Ok(items)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoBinVecOk { items };
+            }
+            IoPollOutcome::ReadyBinVec(Err(e)) => {
                 wait_deadline_us = WAIT_DEADLINE_INF;
                 unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
                 owned_wakeup = OwnedWakeup::IoErr {
@@ -9581,6 +9928,7 @@ unsafe fn step_pcb_cold_jit_proc(
         OwnedWakeup::IoBinaryOk { bytes, is_some_opt } => {
             StacklessWakeup::IoBinaryOk { bytes, is_some_opt }
         }
+        OwnedWakeup::IoBinVecOk { items } => StacklessWakeup::IoBinVecOk { items },
         OwnedWakeup::IoErr {
             err_text,
             total_words,

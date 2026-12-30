@@ -1,9 +1,5 @@
 //! 幂等感知重试策略、`Retry-After` 解析、抖动指数退避与 LLM `stream_started` 禁重试防重计费边界。
 module wcRetry.
-import binary.
-import option.
-import string.
-import vec.
 import wcUrl.
 export_all.
 
@@ -16,10 +12,10 @@ ascii_lower(b: Binary): Binary ->
     has_up = false,
     while i < n {
         c = b[i],
-        if c >= 65 andalso c <= 90 -> begin
+        if c >= 65 andalso c <= 90 ->
             has_up = true,
             break
-        end end,
+        end,
         i += 1
     },
     if not has_up -> return b end,
@@ -49,17 +45,16 @@ parse_retry_after_ms(headers: Vec<{Binary, Binary}>, cap_ms: u64): Option<u64> -
     while i < n {
         {k, v} = clone(headers[i]),
         kl = ascii_lower(k),
-        if bin_eq(kl, <<"retry-after">>) -> begin
+        if bin_eq(kl, <<"retry-after">>) ->
             trimmed = binary:from_utf8(string:trim(case binary:to_utf8(v) of Ok(s) -> s; Err(_) -> "" end)),
             case wcUrl:parse_u64_dec(trimmed) of
-                Some(sec) -> begin
+                Some(sec) ->
                     ms = sec * 1000,
                     clamped: u64 = if ms > cap_ms -> cap_ms; _ -> ms end,
-                    return Some(clamped)
-                end;
+                    return Some(clamped);
                 None -> return None
             end
-        end end,
+        end,
         i += 1
     },
     None.
@@ -93,7 +88,7 @@ backoff_ms(
     cap: u64 = if max_ms == 0 -> 10000; _ -> max_ms end,
     case parse_retry_after_ms(headers, cap) of
         Some(ra) -> return ra;
-        None -> begin end
+        None -> _ = 0u64
     end,
     b0: u64 = if base_ms == 0 -> 50; _ -> base_ms end,
     shift: u64 = if attempt > 8 -> 8; _ -> attempt end,

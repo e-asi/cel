@@ -4635,6 +4635,7 @@ pub(crate) trait ProcJitWordCodec {
     fn export_binary(&mut self, handle: u64) -> Result<VmSharedBytes, Fault>;
     fn export_binary_vec(&mut self, vec_handle: u64) -> Result<Vec<VmSharedBytes>, Fault>;
     fn alloc_binary(&mut self, bytes: VmSharedBytes) -> Result<u64, Fault>;
+    fn alloc_binary_vec(&mut self, items: Vec<VmSharedBytes>) -> Result<u64, Fault>;
     fn export_child_heap(
         &mut self,
         param_shapes: &[ValueShape],
@@ -5195,6 +5196,29 @@ impl ProcJitWordCodec for JitContext<'_> {
             self.fault = FAULT_MEMORY;
             Fault::InvalidValue("actor binary pool limit exceeded".into())
         })
+    }
+
+    fn alloc_binary_vec(&mut self, items: Vec<VmSharedBytes>) -> Result<u64, Fault> {
+        let count = items.len();
+        let Some(mut data) = vec::try_alloc_words(self, count) else {
+            self.fault = FAULT_MEMORY;
+            return Err(Fault::InvalidValue("actor memory limit exceeded".into()));
+        };
+        for b in items {
+            let bh = self.alloc_binary(b)?;
+            data.push(bh);
+        }
+        let max_len = celc_mir::sum_layout::max_container_items().max(count);
+        Ok(vec::push_vec(
+            self,
+            vec::JitVec {
+                elem_slots: 1,
+                elem_shape_id: super::BINARY_SINGLE_PLAN_ID,
+                max_len,
+                capacity: count,
+                data: vec::VecStorage::Owned(data),
+            },
+        ))
     }
 
     fn export_child_heap(
@@ -10490,6 +10514,9 @@ pub(crate) enum StacklessWakeup<'a> {
         #[allow(dead_code)]
         is_some_opt: bool,
     },
+    IoBinVecOk {
+        items: Vec<VmSharedBytes>,
+    },
     IoErr {
         err_text: String,
         total_words: usize,
@@ -10809,6 +10836,15 @@ where
                 Ok(bh) => {
                     runner.ctx.ret_slots[0] = 0;
                     runner.ctx.ret_slots[1] = bh;
+                }
+                Err(f) => wakeup_err = Some(f.into()),
+            }
+        }
+        StacklessWakeup::IoBinVecOk { items } => {
+            match runner.ctx.alloc_binary_vec(items) {
+                Ok(vh) => {
+                    runner.ctx.ret_slots[0] = 0;
+                    runner.ctx.ret_slots[1] = vh;
                 }
                 Err(f) => wakeup_err = Some(f.into()),
             }

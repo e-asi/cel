@@ -31,38 +31,39 @@ fn error(e: impl Display) -> String {
 }
 
 struct H3BodyBuf {
+    first: Option<Bytes>,
     pooled: Option<Arc<Vec<u8>>>,
     plain: Vec<u8>,
+    hint: usize,
 }
 
 impl H3BodyBuf {
     fn new() -> Self {
         Self {
+            first: None,
             pooled: None,
             plain: Vec::new(),
+            hint: 0,
         }
     }
 
     fn with_hint(prealloc: usize) -> Self {
-        if prealloc > 65536 && prealloc <= 4 * 1024 * 1024 {
-            Self {
-                pooled: Some(SharedBytes::take_large_buf(prealloc)),
-                plain: Vec::new(),
-            }
-        } else {
-            Self {
-                pooled: None,
-                plain: if prealloc > 0 {
-                    Vec::with_capacity(prealloc)
-                } else {
-                    Vec::new()
-                },
-            }
+        Self {
+            first: None,
+            pooled: None,
+            plain: Vec::new(),
+            hint: prealloc,
         }
     }
 
     fn len(&self) -> usize {
-        self.pooled.as_ref().map_or(self.plain.len(), |p| p.len())
+        if let Some(p) = self.pooled.as_ref() {
+            p.len()
+        } else if let Some(f) = self.first.as_ref() {
+            f.len()
+        } else {
+            self.plain.len()
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -70,32 +71,42 @@ impl H3BodyBuf {
     }
 
     fn reserve_hint(&mut self, prealloc: usize) {
-        if !self.is_empty() || prealloc == 0 {
-            return;
-        }
-        if prealloc > 65536 && prealloc <= 4 * 1024 * 1024 {
-            self.pooled = Some(SharedBytes::take_large_buf(prealloc));
-        } else {
-            self.plain.reserve(prealloc);
+        if self.is_empty() && prealloc > 0 {
+            self.hint = prealloc;
         }
     }
 
     fn append(&mut self, mut chunk: impl Buf, limit: usize) -> Result<()> {
         let rem = chunk.remaining();
-        if rem > limit.saturating_sub(self.len()) {
+        if rem == 0 {
+            return Ok(());
+        }
+        let cur_len = self.len();
+        if rem > limit.saturating_sub(cur_len) {
             return Err("HTTP/3 body exceeds byte limit".into());
         }
-        let next_len = self.plain.len().saturating_add(rem);
-        if self.pooled.is_none() && next_len > 8192 && limit > 65536 {
-            let cap = limit.min(1024 * 1024).max(next_len);
-            if cap <= 4 * 1024 * 1024 {
-                let mut large = SharedBytes::take_large_buf(cap);
-                let buf = Arc::get_mut(&mut large).unwrap();
-                if !self.plain.is_empty() {
-                    buf.extend_from_slice(&self.plain);
-                    self.plain = Vec::new();
-                }
-                self.pooled = Some(large);
+        if cur_len == 0 && self.pooled.is_none() && chunk.chunk().len() == rem {
+            self.first = Some(chunk.copy_to_bytes(rem));
+            return Ok(());
+        }
+        let next_total = cur_len.saturating_add(rem);
+        let desired_cap = self.hint.max(next_total).min(limit);
+        if self.pooled.is_none() && (16_384..=4 * 1024 * 1024).contains(&desired_cap) {
+            let mut large = SharedBytes::take_large_buf(desired_cap.max(65_536.min(limit)));
+            let buf = Arc::get_mut(&mut large).unwrap();
+            if let Some(f) = self.first.take() {
+                buf.extend_from_slice(&f);
+            } else if !self.plain.is_empty() {
+                buf.extend_from_slice(&self.plain);
+                self.plain = Vec::new();
+            }
+            self.pooled = Some(large);
+        } else if self.pooled.is_none() {
+            if let Some(f) = self.first.take() {
+                self.plain.reserve(desired_cap);
+                self.plain.extend_from_slice(&f);
+            } else {
+                self.plain.reserve(rem);
             }
         }
         let target: &mut Vec<u8> = if let Some(p) = self.pooled.as_mut() {
@@ -114,6 +125,8 @@ impl H3BodyBuf {
     fn into_shared(self) -> SharedBytes {
         if let Some(p) = self.pooled {
             SharedBytes::from_large_pooled(p)
+        } else if let Some(b) = self.first {
+            SharedBytes::from_owner(b)
         } else if self.plain.is_empty() {
             SharedBytes::new()
         } else {
@@ -122,17 +135,43 @@ impl H3BodyBuf {
     }
 }
 
+const MAX_QUIC_UDP_PAYLOAD: u16 = 6_528;
+
+fn endpoint_cfg() -> quinn::EndpointConfig {
+    let mut cfg = quinn::EndpointConfig::default();
+    let _ = cfg.max_udp_payload_size(MAX_QUIC_UDP_PAYLOAD);
+    cfg
+}
+
 fn transport() -> Arc<TransportConfig> {
-    let mut transport = TransportConfig::default();
-    transport
-        .max_concurrent_bidi_streams(MAX_STREAMS.into())
-        .max_concurrent_uni_streams(8u32.into())
-        .stream_receive_window((8 * 1024 * 1024u32).into())
-        .receive_window((32 * 1024 * 1024u32).into())
-        .send_window(32 * 1024 * 1024)
-        .datagram_receive_buffer_size(None)
-        .datagram_send_buffer_size(0);
-    Arc::new(transport)
+    static CFG: std::sync::OnceLock<Arc<TransportConfig>> = std::sync::OnceLock::new();
+    Arc::clone(CFG.get_or_init(|| {
+        let eff_rcv = cel_net::sockets::bind_quic_client_udp_socket(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map(|s| cel_net::sockets::udp_effective_rcvbuf_bytes(&s))
+            .unwrap_or(212_992);
+        let conn_rwnd = ((eff_rcv * 2) / 3).clamp(136 * 1024, 16 * 1024 * 1024) as u32;
+        let stream_rwnd = conn_rwnd;
+        let send_wnd = (u64::from(conn_rwnd) * 2).max(512 * 1024);
+        let init_cwnd = (eff_rcv / 2).clamp(128 * 1024, 512 * 1024) as u64;
+
+        let mut mtu = quinn::MtuDiscoveryConfig::default();
+        mtu.upper_bound(MAX_QUIC_UDP_PAYLOAD);
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(init_cwnd);
+        let mut transport = TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(MAX_STREAMS.into())
+            .max_concurrent_uni_streams(32u32.into())
+            .stream_receive_window(stream_rwnd.into())
+            .receive_window(conn_rwnd.into())
+            .send_window(send_wnd)
+            .initial_rtt(std::time::Duration::from_millis(5))
+            .mtu_discovery_config(Some(mtu))
+            .congestion_controller_factory(Arc::new(cubic))
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0);
+        Arc::new(transport)
+    }))
 }
 
 struct Listener(Endpoint);
@@ -150,8 +189,12 @@ fn listen(address: SocketAddr, cert: &str, key: &str) -> Result<Listener> {
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     cfg.transport_config(transport())
         .max_incoming(4096)
-        .incoming_buffer_size_total(32 * 1024 * 1024);
-    Ok(Listener(Endpoint::server(cfg, address).map_err(error)?))
+        .incoming_buffer_size_total(64 * 1024 * 1024);
+    let qrt = quinn::default_runtime().ok_or_else(|| "no QUIC Tokio runtime".to_owned())?;
+    let sock = cel_net::sockets::bind_quic_client_udp_socket(address).map_err(error)?;
+    Ok(Listener(
+        Endpoint::new(endpoint_cfg(), Some(cfg), sock, qrt).map_err(error)?,
+    ))
 }
 
 /// Closing a session stops its control-stream driver and its children on the wire.
@@ -210,7 +253,9 @@ async fn connect(
     } else {
         SocketAddr::from(([0; 8], 0))
     };
-    let endpoint = Endpoint::client(bind_addr).map_err(error)?;
+    let qrt = quinn::default_runtime().ok_or_else(|| "no QUIC Tokio runtime".to_owned())?;
+    let sock = cel_net::sockets::bind_quic_client_udp_socket(bind_addr).map_err(error)?;
+    let endpoint = Endpoint::new(endpoint_cfg(), None, sock, qrt).map_err(error)?;
     let connection = endpoint
         .connect_with(cfg, address, server_name)
         .map_err(error)?

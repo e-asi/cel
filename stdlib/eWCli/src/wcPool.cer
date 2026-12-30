@@ -1,15 +1,6 @@
 //! 两级商业高并发连接池（L1 Actor 私有 4 槽 LRU 粘性热连接 + 满槽自动降级归还 L2 16 分片共享池）：
 //! 彻底根除单 Actor 访问 3+ 多上游微服务时的连接误关重连风暴，兼顾 < 40ns 零锁命中、跨短命进程共享与崩溃 `DOWN` 自动回收。
 module wcPool.
-import binary.
-import ets.
-import option.
-import persistent_term.
-import process.
-import process_dict.
-import tcp.
-import time.
-import vec.
 import wcAltSvc.
 export_all.
 
@@ -157,7 +148,7 @@ count_active_for_origin(leases: Vec<ActiveLease>, origin_hash: u64): u64 ->
 set_lease_at(xs: Vec<ActiveLease>, idx: u64, val: ActiveLease): Vec<ActiveLease> ->
     v = xs,
     last = len(v),
-    vec:push(v, val),
+    v.push(val),
     vec:swap(v, idx, last),
     _ = vec:pop(v),
     v.
@@ -170,14 +161,14 @@ remove_lease_by_id(leases_in: Vec<ActiveLease>, lid: u64): {Option<ActiveLease>,
     while idx > 0 {
         idx -= 1,
         item = clone(leases[idx]),
-        if item.lease_id == lid -> begin
+        if item.lease_id == lid ->
             last = n - 1,
             if idx != last ->
                 vec:swap(leases, idx, last)
             end,
             _ = vec:pop(leases),
             return {Some(item), leases}
-        end end
+        end
     },
     {None, leases}.
 
@@ -196,13 +187,13 @@ remove_watched_pid(watched_in: Vec<u64>, pid_u64: u64): Vec<u64> ->
     idx = n,
     while idx > 0 {
         idx -= 1,
-        if watched[idx] == pid_u64 -> begin
+        if watched[idx] == pid_u64 ->
             last = len(watched) - 1,
             if idx != last ->
                 vec:swap(watched, idx, last)
             end,
             _ = vec:pop(watched)
-        end end
+        end
     },
     watched.
 
@@ -212,14 +203,13 @@ ensure_borrower_monitored(watched_in: Vec<u64>, borrower: Pid, borrower_u64: u64
         return watched_in
     end,
     watched = watched_in,
-    vec:push(watched, borrower_u64),
+    watched.push(borrower_u64),
     _ = process:spawn(fn[borrower: Pid, borrower_u64: u64, shard_me: Pid]() ->
         mref = process:monitor(borrower),
         receive
-            {'DOWN', ^mref, ^borrower, r} -> begin
+            {'DOWN', ^mref, ^borrower, r} ->
                 _is_norm = r == 'normal',
                 process:send(shard_me, ShardCmd::BorrowerDown(borrower_u64))
-            end
         end
     end),
     watched.
@@ -230,15 +220,13 @@ pop_lifo_idle(idle_in: Vec<IdleEntry>, origin_hash: u64, now_ms: u64, max_idle_m
     while len(idle) > 0 {
         top_idx = len(idle) - 1,
         top = clone(idle[top_idx]),
-        if now_ms > top.returned_ms andalso (now_ms - top.returned_ms) > max_idle_ms -> begin
+        if now_ms > top.returned_ms andalso (now_ms - top.returned_ms) > max_idle_ms ->
             _ = vec:pop(idle),
-            _ = tcp:close(top.sock)
-        end; top.origin_hash == origin_hash -> begin
+            _ = tcp:close(top.sock); top.origin_hash == origin_hash ->
             _ = vec:pop(idle),
-            return {Some(top.sock), idle}
-        end; _ -> begin
+            return {Some(top.sock), idle}; _ ->
             break
-        end end
+        end
     },
     n = len(idle),
     if n == 0 -> return {None, idle} end,
@@ -246,18 +234,17 @@ pop_lifo_idle(idle_in: Vec<IdleEntry>, origin_hash: u64, now_ms: u64, max_idle_m
     while idx > 0 {
         idx -= 1,
         entry = clone(idle[idx]),
-        if entry.origin_hash == origin_hash -> begin
+        if entry.origin_hash == origin_hash ->
             last = len(idle) - 1,
             if idx != last ->
                 vec:swap(idle, idx, last)
             end,
             _ = vec:pop(idle),
-            if now_ms > entry.returned_ms andalso (now_ms - entry.returned_ms) > max_idle_ms -> begin
-                _ = tcp:close(entry.sock)
-            end; _ -> begin
+            if now_ms > entry.returned_ms andalso (now_ms - entry.returned_ms) > max_idle_ms ->
+                _ = tcp:close(entry.sock); _ ->
                 return {Some(entry.sock), idle}
-            end end
-        end end
+            end
+        end
     },
     {None, idle}.
 
@@ -271,20 +258,18 @@ wake_next_waiter(
         return {None, waiters_in, 0}
     end,
     woken: Option<Pid> = None,
-    kept: Vec<Waiter> = vec:new(),
+    kept: Vec<Waiter> = [],
     expired_cnt: u64 = 0,
     n = len(waiters_in),
     i: u64 = 0,
     while i < n {
         w = clone(waiters_in[i]),
-        if w.deadline_ms <= now_ms -> begin
+        if w.deadline_ms <= now_ms ->
             expired_cnt += 1,
-            process:send(w.caller, CheckoutReply::BusyTimeout)
-        end; option:is_none(clone(woken)) andalso w.origin_hash == origin_hash -> begin
-            woken = Some(w.caller)
-        end; _ -> begin
-            vec:push(kept, w)
-        end end,
+            process:send(w.caller, CheckoutReply::BusyTimeout); option:is_none(clone(woken)) andalso w.origin_hash == origin_hash ->
+            woken = Some(w.caller); _ ->
+            kept.push(w)
+        end,
         i += 1
     },
     {woken, kept, expired_cnt}.
@@ -292,10 +277,10 @@ wake_next_waiter(
 /// 单个连接池分片主循环。
 shard_loop(cfg: PoolConfig): void ->
     me = process:self(),
-    idle: Vec<IdleEntry> = vec:new(),
-    leases: Vec<ActiveLease> = vec:new(),
-    waiters: Vec<Waiter> = vec:new(),
-    watched: Vec<u64> = vec:new(),
+    idle: Vec<IdleEntry> = [],
+    leases: Vec<ActiveLease> = [],
+    waiters: Vec<Waiter> = [],
+    watched: Vec<u64> = [],
     next_lid: u64 = 1,
     hits: u64 = 0,
     misses: u64 = 0,
@@ -318,39 +303,36 @@ shard_loop(cfg: PoolConfig): void ->
             None
         end,
         case cmd_opt of
-            None -> begin
+            None ->
                 approx_ms = time:monotonic_ms(),
                 now_ms = approx_ms,
-                if len(waiters) > 0 -> begin
-                    still: Vec<Waiter> = vec:new(),
+                if len(waiters) > 0 ->
+                    still: Vec<Waiter> = [],
                     wi: u64 = 0,
                     wn = len(waiters),
                     while wi < wn {
                         w = clone(waiters[wi]),
-                        if w.deadline_ms <= now_ms -> begin
+                        if w.deadline_ms <= now_ms ->
                             timeouts += 1,
-                            process:send(w.caller, CheckoutReply::BusyTimeout)
-                        end; _ -> begin
-                            vec:push(still, w)
-                        end end,
+                            process:send(w.caller, CheckoutReply::BusyTimeout); _ ->
+                            still.push(w)
+                        end,
                         wi += 1
                     },
                     waiters = still
-                end end
-            end;
-            Some(cmd) -> begin
-                now_ms: u64 = if len(waiters) > 0 -> begin approx_ms = time:monotonic_ms(), approx_ms end; _ -> approx_ms end,
+                end;
+            Some(cmd) ->
+                now_ms: u64 = if len(waiters) > 0 -> approx_ms = time:monotonic_ms(), approx_ms ; _ -> approx_ms end,
                 case cmd of
-                    ShardCmd::Stop -> begin
+                    ShardCmd::Stop ->
                         ii: u64 = 0,
                         while ii < len(idle) {
                             e = clone(idle[ii]),
                             _ = tcp:close(e.sock),
                             ii += 1
                         },
-                        running = false
-                    end;
-                    ShardCmd::QueryStats(reply_to) -> begin
+                        running = false;
+                    ShardCmd::QueryStats(reply_to) ->
                         st = PoolStats {
                             idle_connections: len(idle),
                             active_leases: len(leases),
@@ -359,56 +341,51 @@ shard_loop(cfg: PoolConfig): void ->
                             crash_reclaimed: reclaimed,
                             wait_timeouts: timeouts
                         },
-                        process:send(reply_to, st)
-                    end;
-                    ShardCmd::Checkout({caller, caller_u64, origin_hash, wait_ms}) -> begin
+                        process:send(reply_to, st);
+                    ShardCmd::Checkout({caller, caller_u64, origin_hash, wait_ms}) ->
                         watched = ensure_borrower_monitored(watched, clone(caller), caller_u64, clone(me)),
                         {hit_opt, next_idle} = pop_lifo_idle(idle, origin_hash, now_ms, cfg.max_idle_ms),
                         idle = next_idle,
                         case hit_opt of
-                            Some(sock) -> begin
+                            Some(sock) ->
                                 lid = next_lid,
                                 next_lid += 1,
                                 hits += 1,
-                                vec:push(leases, ActiveLease {
+                                leases.push(ActiveLease {
                                     lease_id: lid,
                                     origin_hash,
                                     owner_pid_u64: caller_u64,
                                     sock
                                 }),
                                 _ = tcp:controlling_process(sock, clone(caller)),
-                                process:send(caller, CheckoutReply::Hit({lid, sock}))
-                            end;
-                            None -> begin
+                                process:send(caller, CheckoutReply::Hit({lid, sock}));
+                            None ->
                                 act = count_active_for_origin(clone(leases), origin_hash),
-                                if act < cfg.max_per_shard -> begin
+                                if act < cfg.max_per_shard ->
                                     lid = next_lid,
                                     next_lid += 1,
                                     misses += 1,
-                                    vec:push(leases, ActiveLease {
+                                    leases.push(ActiveLease {
                                         lease_id: lid,
                                         origin_hash,
                                         owner_pid_u64: caller_u64,
                                         sock: 0
                                     }),
-                                    process:send(caller, CheckoutReply::DialSlot(lid))
-                                end; _ -> begin
-                                    vec:push(waiters, Waiter {
+                                    process:send(caller, CheckoutReply::DialSlot(lid)); _ ->
+                                    waiters.push(Waiter {
                                         caller,
                                         origin_hash,
                                         deadline_ms: now_ms + wait_ms
                                     })
-                                end end
-                            end
-                        end
-                    end;
-                    ShardCmd::BindDialed({lid, sock}) -> begin
+                                end
+                        end;
+                    ShardCmd::BindDialed({lid, sock}) ->
                         ln = len(leases),
                         li = ln,
                         while li > 0 {
                             li -= 1,
                             item = clone(leases[li]),
-                            if item.lease_id == lid -> begin
+                            if item.lease_id == lid ->
                                 leases = set_lease_at(leases, li, ActiveLease {
                                     lease_id: item.lease_id,
                                     origin_hash: item.origin_hash,
@@ -416,27 +393,98 @@ shard_loop(cfg: PoolConfig): void ->
                                     sock
                                 }),
                                 break
-                            end end
-                        }
-                    end;
-                    ShardCmd::ReleaseSlot(lid) -> begin
+                            end
+                        };
+                    ShardCmd::ReleaseSlot(lid) ->
                         {found_opt, rest_leases} = remove_lease_by_id(leases, lid),
                         leases = rest_leases,
                         case found_opt of
-                            None -> begin end;
-                            Some(old) -> begin
-                                if len(waiters) > 0 -> begin
+                            None -> _ = 0u64;
+                            Some(old) ->
+                                if len(waiters) > 0 ->
                                     {woken_opt, rest_w, exp_n} = wake_next_waiter(waiters, old.origin_hash, now_ms),
                                     waiters = rest_w,
                                     timeouts += exp_n,
                                     case woken_opt of
-                                        Some(next_caller) -> begin
+                                        Some(next_caller) ->
                                             next_u64 = process:pid_to_u64(clone(next_caller)),
                                             watched = ensure_borrower_monitored(watched, clone(next_caller), next_u64, clone(me)),
                                             nlid = next_lid,
                                             next_lid += 1,
                                             misses += 1,
-                                            vec:push(leases, ActiveLease {
+                                            leases.push(ActiveLease {
+                                                lease_id: nlid,
+                                                origin_hash: old.origin_hash,
+                                                owner_pid_u64: next_u64,
+                                                sock: 0
+                                            }),
+                                            process:send(next_caller, CheckoutReply::DialSlot(nlid));
+                                        None -> _ = 0u64
+                                    end
+                                end
+                        end;
+                    ShardCmd::DonateIdle({don_oh, don_sock, don_ms}) ->
+                        if don_sock > 0 ->
+                            {woken_opt, rest_w, exp_n} = wake_next_waiter(waiters, don_oh, now_ms),
+                            waiters = rest_w,
+                            timeouts += exp_n,
+                            case woken_opt of
+                                Some(next_caller) ->
+                                    next_u64 = process:pid_to_u64(clone(next_caller)),
+                                    watched = ensure_borrower_monitored(watched, clone(next_caller), next_u64, clone(me)),
+                                    nlid = next_lid,
+                                    next_lid += 1,
+                                    hits += 1,
+                                    leases.push(ActiveLease {
+                                        lease_id: nlid,
+                                        origin_hash: don_oh,
+                                        owner_pid_u64: next_u64,
+                                        sock: don_sock
+                                    }),
+                                    _ = tcp:controlling_process(don_sock, clone(next_caller)),
+                                    process:send(next_caller, CheckoutReply::Hit({nlid, don_sock}));
+                                None ->
+                                    if len(idle) < cfg.max_idle_per_shard ->
+                                        eff_ms: u64 = if don_ms > 1 -> don_ms; _ -> now_ms end,
+                                        idle.push(IdleEntry {
+                                            origin_hash: don_oh,
+                                            sock: don_sock,
+                                            returned_ms: eff_ms
+                                        }); _ ->
+                                        _ = tcp:close(don_sock)
+                                    end
+                            end
+                        end;
+                    ShardCmd::Checkin({lid, sock, reusable}) ->
+                        {found_opt, rest_leases} = remove_lease_by_id(leases, lid),
+                        leases = rest_leases,
+                        case found_opt of
+                            None ->
+                                if sock > 0 -> _ = tcp:close(sock) end;
+                            Some(old) ->
+                                eff_sock: u64 = if sock > 0 -> sock; _ -> old.sock end,
+                                {woken_opt, rest_waiters, exp_n} = wake_next_waiter(waiters, old.origin_hash, now_ms),
+                                waiters = rest_waiters,
+                                timeouts += exp_n,
+                                case woken_opt of
+                                    Some(next_caller) ->
+                                        next_u64 = process:pid_to_u64(clone(next_caller)),
+                                        watched = ensure_borrower_monitored(watched, clone(next_caller), next_u64, clone(me)),
+                                        nlid = next_lid,
+                                        next_lid += 1,
+                                        if reusable andalso eff_sock > 0 ->
+                                            hits += 1,
+                                            leases.push(ActiveLease {
+                                                lease_id: nlid,
+                                                origin_hash: old.origin_hash,
+                                                owner_pid_u64: next_u64,
+                                                sock: eff_sock
+                                            }),
+                                            _ = tcp:controlling_process(eff_sock, clone(next_caller)),
+                                            process:send(next_caller, CheckoutReply::Hit({nlid, eff_sock})); _ ->
+                                            if eff_sock > 0 -> _ = tcp:close(eff_sock) end,
+                                            misses += 1,
+                                            leases.push(ActiveLease {
                                                 lease_id: nlid,
                                                 origin_hash: old.origin_hash,
                                                 owner_pid_u64: next_u64,
@@ -444,118 +492,31 @@ shard_loop(cfg: PoolConfig): void ->
                                             }),
                                             process:send(next_caller, CheckoutReply::DialSlot(nlid))
                                         end;
-                                        None -> begin end
-                                    end
-                                end end
-                            end
-                        end
-                    end;
-                    ShardCmd::DonateIdle({don_oh, don_sock, don_ms}) -> begin
-                        if don_sock > 0 -> begin
-                            {woken_opt, rest_w, exp_n} = wake_next_waiter(waiters, don_oh, now_ms),
-                            waiters = rest_w,
-                            timeouts += exp_n,
-                            case woken_opt of
-                                Some(next_caller) -> begin
-                                    next_u64 = process:pid_to_u64(clone(next_caller)),
-                                    watched = ensure_borrower_monitored(watched, clone(next_caller), next_u64, clone(me)),
-                                    nlid = next_lid,
-                                    next_lid += 1,
-                                    hits += 1,
-                                    vec:push(leases, ActiveLease {
-                                        lease_id: nlid,
-                                        origin_hash: don_oh,
-                                        owner_pid_u64: next_u64,
-                                        sock: don_sock
-                                    }),
-                                    _ = tcp:controlling_process(don_sock, clone(next_caller)),
-                                    process:send(next_caller, CheckoutReply::Hit({nlid, don_sock}))
-                                end;
-                                None -> begin
-                                    if len(idle) < cfg.max_idle_per_shard -> begin
-                                        eff_ms: u64 = if don_ms > 1 -> don_ms; _ -> now_ms end,
-                                        vec:push(idle, IdleEntry {
-                                            origin_hash: don_oh,
-                                            sock: don_sock,
-                                            returned_ms: eff_ms
-                                        })
-                                    end; _ -> begin
-                                        _ = tcp:close(don_sock)
-                                    end end
-                                end
-                            end
-                        end end
-                    end;
-                    ShardCmd::Checkin({lid, sock, reusable}) -> begin
-                        {found_opt, rest_leases} = remove_lease_by_id(leases, lid),
-                        leases = rest_leases,
-                        case found_opt of
-                            None -> begin
-                                if sock > 0 -> _ = tcp:close(sock) end
-                            end;
-                            Some(old) -> begin
-                                eff_sock: u64 = if sock > 0 -> sock; _ -> old.sock end,
-                                {woken_opt, rest_waiters, exp_n} = wake_next_waiter(waiters, old.origin_hash, now_ms),
-                                waiters = rest_waiters,
-                                timeouts += exp_n,
-                                case woken_opt of
-                                    Some(next_caller) -> begin
-                                        next_u64 = process:pid_to_u64(clone(next_caller)),
-                                        watched = ensure_borrower_monitored(watched, clone(next_caller), next_u64, clone(me)),
-                                        nlid = next_lid,
-                                        next_lid += 1,
-                                        if reusable andalso eff_sock > 0 -> begin
-                                            hits += 1,
-                                            vec:push(leases, ActiveLease {
-                                                lease_id: nlid,
-                                                origin_hash: old.origin_hash,
-                                                owner_pid_u64: next_u64,
-                                                sock: eff_sock
-                                            }),
-                                            _ = tcp:controlling_process(eff_sock, clone(next_caller)),
-                                            process:send(next_caller, CheckoutReply::Hit({nlid, eff_sock}))
-                                        end; _ -> begin
-                                            if eff_sock > 0 -> _ = tcp:close(eff_sock) end,
-                                            misses += 1,
-                                            vec:push(leases, ActiveLease {
-                                                lease_id: nlid,
-                                                origin_hash: old.origin_hash,
-                                                owner_pid_u64: next_u64,
-                                                sock: 0
-                                            }),
-                                            process:send(next_caller, CheckoutReply::DialSlot(nlid))
-                                        end end
-                                    end;
-                                    None -> begin
-                                        if reusable andalso eff_sock > 0 andalso len(idle) < cfg.max_idle_per_shard -> begin
-                                            vec:push(idle, IdleEntry {
+                                    None ->
+                                        if reusable andalso eff_sock > 0 andalso len(idle) < cfg.max_idle_per_shard ->
+                                            idle.push(IdleEntry {
                                                 origin_hash: old.origin_hash,
                                                 sock: eff_sock,
                                                 returned_ms: now_ms
-                                            })
-                                        end; _ -> begin
+                                            }); _ ->
                                             if eff_sock > 0 -> _ = tcp:close(eff_sock) end
-                                        end end
-                                    end
+                                        end
                                 end
-                            end
-                        end
-                    end;
-                    ShardCmd::BorrowerDown(dead_u64) -> begin
+                        end;
+                    ShardCmd::BorrowerDown(dead_u64) ->
                         watched = remove_watched_pid(watched, dead_u64),
-                        kept_leases: Vec<ActiveLease> = vec:new(),
-                        freed_origins: Vec<u64> = vec:new(),
+                        kept_leases: Vec<ActiveLease> = [],
+                        freed_origins: Vec<u64> = [],
                         li: u64 = 0,
                         ln = len(leases),
                         while li < ln {
                             item = clone(leases[li]),
-                            if item.owner_pid_u64 == dead_u64 -> begin
+                            if item.owner_pid_u64 == dead_u64 ->
                                 if item.sock > 0 -> _ = tcp:close(item.sock) end,
                                 reclaimed += 1,
-                                vec:push(freed_origins, item.origin_hash)
-                            end; _ -> begin
-                                vec:push(kept_leases, item)
-                            end end,
+                                freed_origins.push(item.origin_hash); _ ->
+                                kept_leases.push(item)
+                            end,
                             li += 1
                         },
                         leases = kept_leases,
@@ -566,41 +527,38 @@ shard_loop(cfg: PoolConfig): void ->
                             waiters = rest_w,
                             timeouts += exp_n,
                             case woken_opt of
-                                Some(next_caller) -> begin
+                                Some(next_caller) ->
                                     next_u64 = process:pid_to_u64(clone(next_caller)),
                                     watched = ensure_borrower_monitored(watched, clone(next_caller), next_u64, clone(me)),
                                     nlid = next_lid,
                                     next_lid += 1,
                                     misses += 1,
-                                    vec:push(leases, ActiveLease {
+                                    leases.push(ActiveLease {
                                         lease_id: nlid,
                                         origin_hash: oh,
                                         owner_pid_u64: next_u64,
                                         sock: 0
                                     }),
-                                    process:send(next_caller, CheckoutReply::DialSlot(nlid))
-                                end;
-                                None -> begin end
+                                    process:send(next_caller, CheckoutReply::DialSlot(nlid));
+                                None -> _ = 0u64
                             end,
                             fi += 1
                         }
-                    end
                 end
-            end
         end
     }.
 
 /// 创建新的多分片连接池实例。
 start_pool(cfg: PoolConfig): Pool ->
     n: u64 = if cfg.num_shards == 0 -> 16; cfg.num_shards > 64 -> 64; _ -> cfg.num_shards end,
-    shards: Vec<Pid> = vec:new(),
+    shards: Vec<Pid> = [],
     i: u64 = 0,
     while i < n {
         c = clone(cfg),
         p = process:spawn(fn[c: PoolConfig]() ->
             shard_loop(c)
         end),
-        vec:push(shards, p),
+        shards.push(p),
         i += 1
     },
     Pool { shards, cfg }.
@@ -610,7 +568,7 @@ encode_shards_128(shards: Vec<Pid>): Binary ->
     i: u64 = 0,
     while i < 16 {
         raw_p = process:pid_to_u64(clone(shards[i])),
-        vec:push(parts, pack_u64_be(raw_p)),
+        parts.push(pack_u64_be(raw_p)),
         i += 1
     },
     case binary:concat_parts(parts) of
@@ -621,50 +579,47 @@ encode_shards_128(shards: Vec<Pid>): Binary ->
 /// 初始化或恢复运行域全局 16 分片连接池的 128 字节压缩 `Pid` 数组并写入 `persistent_term`。
 ensure_global_pool_bin(): Binary ->
     case persistent_term:get(<<"__ewcli_gpool_bin_v1">>) of
-        Ok(Some(bin)) -> begin
-            if len(bin) == 128 -> begin
+        Ok(Some(bin)) ->
+            if len(bin) == 128 ->
                 p0 = process:u64_to_pid(unpack_u64_be(clone(bin), 0)),
                 if process:is_alive(p0) ->
                     return bin
                 end
-            end end
-        end;
-        _ -> begin end
+            end;
+        _ -> _ = 0u64
     end,
 
     cfg = default_pool_config(),
     tname = "ewcli_global_pool_v1",
     case ets:whereis(clone(tname)) of
-        Ok(Some(tid)) -> begin
-            shards: Vec<Pid> = vec:new(),
+        Ok(Some(tid)) ->
+            shards: Vec<Pid> = [],
             i: u64 = 0,
             ok_all = true,
             while i < 16 {
                 case ets:lookup_element_u64(tid, i + 1, 1) of
-                    Ok(Some(raw_pid)) -> begin
+                    Ok(Some(raw_pid)) ->
                         p = process:u64_to_pid(raw_pid),
-                        if process:is_alive(clone(p)) -> vec:push(shards, p);
+                        if process:is_alive(clone(p)) -> shards.push(p);
                            _ -> ok_all = false
-                        end
-                    end;
+                        end;
                     _ -> ok_all = false
                 end,
                 i += 1
             },
-            if ok_all andalso len(shards) == 16 -> begin
+            if ok_all andalso len(shards) == 16 ->
                 packed = encode_shards_128(shards),
                 if len(packed) == 128 ->
                     _ = persistent_term:put(<<"__ewcli_gpool_bin_v1">>, clone(packed))
                 end,
                 return packed
-            end end
-        end;
-        _ -> begin end
+            end;
+        _ -> _ = 0u64
     end,
 
     fresh = start_pool(clone(cfg)),
     case ets:new_set("u64,u64,u64,u64", 0) of
-        Ok(tid) -> begin
+        Ok(tid) ->
             _ = ets:set_access(tid, "public"),
             si: u64 = 0,
             while si < len(fresh.shards) {
@@ -673,41 +628,37 @@ ensure_global_pool_bin(): Binary ->
                 si += 1
             },
             case ets:register_name(tid, clone(tname)) of
-                Ok(true) -> begin
+                Ok(true) ->
                     packed = encode_shards_128(fresh.shards),
                     if len(packed) == 128 ->
                         _ = persistent_term:put(<<"__ewcli_gpool_bin_v1">>, clone(packed))
                     end,
-                    return packed
-                end;
-                _ -> begin
+                    return packed;
+                _ ->
                     _ = ets:close(tid),
                     stop_pool(fresh),
                     case ets:whereis(tname) of
-                        Ok(Some(etid)) -> begin
-                            eshards: Vec<Pid> = vec:new(),
+                        Ok(Some(etid)) ->
+                            eshards: Vec<Pid> = [],
                             ei: u64 = 0,
                             while ei < 16 {
                                 case ets:lookup_element_u64(etid, ei + 1, 1) of
-                                    Ok(Some(rp)) -> vec:push(eshards, process:u64_to_pid(rp));
-                                    _ -> begin end
+                                    Ok(Some(rp)) -> eshards.push(process:u64_to_pid(rp));
+                                    _ -> _ = 0u64
                                 end,
                                 ei += 1
                             },
-                            if len(eshards) == 16 -> begin
+                            if len(eshards) == 16 ->
                                 packed = encode_shards_128(eshards),
                                 if len(packed) == 128 ->
                                     _ = persistent_term:put(<<"__ewcli_gpool_bin_v1">>, clone(packed))
                                 end,
                                 return packed
-                            end end
-                        end;
-                        _ -> begin end
+                            end;
+                        _ -> _ = 0u64
                     end
-                end
-            end
-        end;
-        Err(_) -> begin end
+            end;
+        Err(_) -> _ = 0u64
     end,
     fb = start_pool(cfg),
     packed_fb = encode_shards_128(fb.shards),
@@ -720,15 +671,15 @@ ensure_global_pool_bin(): Binary ->
 global_default_pool(): Pool ->
     cfg = default_pool_config(),
     bin = ensure_global_pool_bin(),
-    if len(bin) == 128 -> begin
-        shards: Vec<Pid> = vec:new(),
+    if len(bin) == 128 ->
+        shards: Vec<Pid> = [],
         i: u64 = 0,
         while i < 16 {
-            vec:push(shards, process:u64_to_pid(unpack_u64_be(clone(bin), i * 8))),
+            shards.push(process:u64_to_pid(unpack_u64_be(clone(bin), i * 8))),
             i += 1
         },
         return Pool { shards, cfg }
-    end end,
+    end,
     start_pool(cfg).
 
 /// 将从 Actor 本地 L1 槽位淘汰出的健康空闲连接平滑降级归还到 L2 16 分片池（零连接误杀重连）。
@@ -738,10 +689,10 @@ donate_evicted_to_l2(ev_oh: u64, ev_sock: u64, ev_ms: u64): void ->
         Ok(Some(b)) -> if len(b) == 128 -> b; _ -> ensure_global_pool_bin() end;
         _ -> ensure_global_pool_bin()
     end,
-    if len(gbin) < 128 -> begin
+    if len(gbin) < 128 ->
         _ = tcp:close(ev_sock),
         return
-    end end,
+    end,
     me_u64 = process:pid_to_u64(process:self()),
     mixed = me_u64 bxor (me_u64 bsr 12) bxor (me_u64 bsl 7) bxor ev_oh,
     sidx = mixed band 15,
@@ -755,8 +706,8 @@ donate_evicted_to_l2(ev_oh: u64, ev_sock: u64, ev_ms: u64): void ->
 checkout_global(origin_hash: u64, wait_timeout_ms: u64): Result<GlobalLease, String> ->
     seen_before = false,
     case process_dict:get(<<"__ewcli_l1">>) of
-        Ok(Some(l1_bin)) -> begin
-            if len(l1_bin) == 96 -> begin
+        Ok(Some(l1_bin)) ->
+            if len(l1_bin) == 96 ->
                 oh0 = unpack_u64_be(clone(l1_bin), 0),
                 s0 = unpack_u64_be(clone(l1_bin), 8),
                 m0 = unpack_u64_be(clone(l1_bin), 16),
@@ -771,38 +722,35 @@ checkout_global(origin_hash: u64, wait_timeout_ms: u64): Result<GlobalLease, Str
                 m3 = unpack_u64_be(l1_bin, 88),
                 hit_sock: u64 = 0,
                 hit_ms: u64 = 0,
-                if oh0 == origin_hash -> begin
+                if oh0 == origin_hash ->
                     seen_before = true,
-                    if s0 > 0 -> begin
+                    if s0 > 0 ->
                         hit_sock = s0,
                         hit_ms = m0,
                         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, 0, 1, oh1, s1, m1, oh2, s2, m2, oh3, s3, m3))
-                    end end
-                end; oh1 == origin_hash -> begin
+                    end; oh1 == origin_hash ->
                     seen_before = true,
-                    if s1 > 0 -> begin
+                    if s1 > 0 ->
                         hit_sock = s1,
                         hit_ms = m1,
                         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, 0, 1, oh0, s0, m0, oh2, s2, m2, oh3, s3, m3))
-                    end end
-                end; oh2 == origin_hash -> begin
+                    end; oh2 == origin_hash ->
                     seen_before = true,
-                    if s2 > 0 -> begin
+                    if s2 > 0 ->
                         hit_sock = s2,
                         hit_ms = m2,
                         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, 0, 1, oh0, s0, m0, oh1, s1, m1, oh3, s3, m3))
-                    end end
-                end; oh3 == origin_hash -> begin
+                    end; oh3 == origin_hash ->
                     seen_before = true,
-                    if s3 > 0 -> begin
+                    if s3 > 0 ->
                         hit_sock = s3,
                         hit_ms = m3,
                         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, 0, 1, oh0, s0, m0, oh1, s1, m1, oh2, s2, m2))
-                    end end
-                end end,
-                if hit_sock > 0 -> begin
+                    end
+                end,
+                if hit_sock > 0 ->
                     now_ms = time:monotonic_ms(),
-                    if now_ms <= hit_ms + 60000 -> begin
+                    if now_ms <= hit_ms + 60000 ->
                         return Ok(GlobalLease {
                             mode: 0,
                             sock: hit_sock,
@@ -810,14 +758,12 @@ checkout_global(origin_hash: u64, wait_timeout_ms: u64): Result<GlobalLease, Str
                             promote_to_l1: true,
                             shard_pid: process:self(),
                             lease_id: 0
-                        })
-                    end; _ -> begin
+                        }); _ ->
                         _ = tcp:close(hit_sock)
-                    end end
-                end end
-            end end
-        end;
-        _ -> begin end
+                    end
+                end
+            end;
+        _ -> _ = 0u64
     end,
 
     gbin = case persistent_term:get(<<"__ewcli_gpool_bin_v1">>) of
@@ -832,11 +778,11 @@ checkout_global(origin_hash: u64, wait_timeout_ms: u64): Result<GlobalLease, Str
     mixed = me_u64 bxor (me_u64 bsr 12) bxor (me_u64 bsl 7) bxor origin_hash,
     sidx = mixed band 15,
     shard_pid = process:u64_to_pid(unpack_u64_be(gbin, sidx * 8)),
-    if not process:is_alive(clone(shard_pid)) -> begin
+    if not process:is_alive(clone(shard_pid)) ->
         _ = persistent_term:erase(<<"__ewcli_gpool_bin_v1">>),
         gbin2 = ensure_global_pool_bin(),
         shard_pid = process:u64_to_pid(unpack_u64_be(gbin2, sidx * 8))
-    end end,
+    end,
 
     eff_wait: u64 = if wait_timeout_ms == 0 -> 5000; _ -> wait_timeout_ms end,
     process:send(clone(shard_pid), ShardCmd::Checkout({me, me_u64, origin_hash, eff_wait})),
@@ -887,44 +833,43 @@ put_l1_entry(origin_hash: u64, sock: u64, meta: u64): void ->
     oh2: u64 = 0, s2: u64 = 0, m2: u64 = 0,
     oh3: u64 = 0, s3: u64 = 0, m3: u64 = 0,
     case process_dict:get(<<"__ewcli_l1">>) of
-        Ok(Some(b)) -> begin
-            if len(b) == 96 -> begin
+        Ok(Some(b)) ->
+            if len(b) == 96 ->
                 oh0 = unpack_u64_be(clone(b), 0), s0 = unpack_u64_be(clone(b), 8), m0 = unpack_u64_be(clone(b), 16),
                 oh1 = unpack_u64_be(clone(b), 24), s1 = unpack_u64_be(clone(b), 32), m1 = unpack_u64_be(clone(b), 40),
                 oh2 = unpack_u64_be(clone(b), 48), s2 = unpack_u64_be(clone(b), 56), m2 = unpack_u64_be(clone(b), 64),
                 oh3 = unpack_u64_be(clone(b), 72), s3 = unpack_u64_be(clone(b), 80), m3 = unpack_u64_be(b, 88)
-            end end
-        end;
-        _ -> begin end
+            end;
+        _ -> _ = 0u64
     end,
-    if oh0 == origin_hash orelse oh0 == 0 -> begin
+    if oh0 == origin_hash orelse oh0 == 0 ->
         if oh0 == origin_hash andalso s0 > 0 andalso s0 != sock ->
             donate_evicted_to_l2(origin_hash, s0, m0)
         end,
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, sock, meta, oh1, s1, m1, oh2, s2, m2, oh3, s3, m3)),
         return
-    end end,
-    if oh1 == origin_hash orelse oh1 == 0 -> begin
+    end,
+    if oh1 == origin_hash orelse oh1 == 0 ->
         if oh1 == origin_hash andalso s1 > 0 andalso s1 != sock ->
             donate_evicted_to_l2(origin_hash, s1, m1)
         end,
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, sock, meta, oh0, s0, m0, oh2, s2, m2, oh3, s3, m3)),
         return
-    end end,
-    if oh2 == origin_hash orelse oh2 == 0 -> begin
+    end,
+    if oh2 == origin_hash orelse oh2 == 0 ->
         if oh2 == origin_hash andalso s2 > 0 andalso s2 != sock ->
             donate_evicted_to_l2(origin_hash, s2, m2)
         end,
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, sock, meta, oh0, s0, m0, oh1, s1, m1, oh3, s3, m3)),
         return
-    end end,
-    if oh3 == origin_hash -> begin
+    end,
+    if oh3 == origin_hash ->
         if s3 > 0 andalso s3 != sock ->
             donate_evicted_to_l2(origin_hash, s3, m3)
         end,
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, sock, meta, oh0, s0, m0, oh1, s1, m1, oh2, s2, m2)),
         return
-    end end,
+    end,
     // 4 个槽位均已被不同域名占满：将最久未用的 Slot 3 平滑降级捐回 L2 16 分片池，绝不误关健康长连接！
     if s3 > 0 andalso s3 != sock ->
         donate_evicted_to_l2(oh3, s3, m3)
@@ -933,20 +878,20 @@ put_l1_entry(origin_hash: u64, sock: u64, meta: u64): void ->
 
 /// 两级全局池快速归还：首次访问归还 L2 共享池（保证短命单次 Actor 跨进程复用），二次及以上访问自动晋升至 Actor 本地 L1 粘性槽。
 checkin_global(gl: GlobalLease, sock: u64, reusable: bool): void ->
-    if not reusable orelse sock == 0 -> begin
+    if not reusable orelse sock == 0 ->
         if sock > 0 -> _ = tcp:close(sock) end,
         if gl.lease_id > 0 ->
             process:send(gl.shard_pid, ShardCmd::Checkin({gl.lease_id, 0, false}))
         end,
         return
-    end end,
-    if gl.promote_to_l1 -> begin
+    end,
+    if gl.promote_to_l1 ->
         put_l1_entry(gl.origin_hash, sock, time:monotonic_ms()),
         if gl.lease_id > 0 ->
             process:send(gl.shard_pid, ShardCmd::ReleaseSlot(gl.lease_id))
         end,
         return
-    end end,
+    end,
     // 首次见到该域名：仅当 L1 尚有空槽时记录 seen_before 标记（不挤出 L1 已有的活跃热连接！）
     mark_l1_seen_if_free(gl.origin_hash),
     _ = tcp:controlling_process(sock, clone(gl.shard_pid)),
@@ -959,34 +904,33 @@ mark_l1_seen_if_free(origin_hash: u64): void ->
     oh2: u64 = 0, s2: u64 = 0, m2: u64 = 0,
     oh3: u64 = 0, s3: u64 = 0, m3: u64 = 0,
     case process_dict:get(<<"__ewcli_l1">>) of
-        Ok(Some(b)) -> begin
-            if len(b) == 96 -> begin
+        Ok(Some(b)) ->
+            if len(b) == 96 ->
                 oh0 = unpack_u64_be(clone(b), 0), s0 = unpack_u64_be(clone(b), 8), m0 = unpack_u64_be(clone(b), 16),
                 oh1 = unpack_u64_be(clone(b), 24), s1 = unpack_u64_be(clone(b), 32), m1 = unpack_u64_be(clone(b), 40),
                 oh2 = unpack_u64_be(clone(b), 48), s2 = unpack_u64_be(clone(b), 56), m2 = unpack_u64_be(clone(b), 64),
                 oh3 = unpack_u64_be(clone(b), 72), s3 = unpack_u64_be(clone(b), 80), m3 = unpack_u64_be(b, 88)
-            end end
-        end;
-        _ -> begin end
+            end;
+        _ -> _ = 0u64
     end,
     if oh0 == origin_hash orelse oh1 == origin_hash orelse oh2 == origin_hash orelse oh3 == origin_hash ->
         return
     end,
-    if oh0 == 0 orelse s0 == 0 -> begin
+    if oh0 == 0 orelse s0 == 0 ->
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(origin_hash, 0, 1, oh1, s1, m1, oh2, s2, m2, oh3, s3, m3)),
         return
-    end end,
-    if oh1 == 0 orelse s1 == 0 -> begin
+    end,
+    if oh1 == 0 orelse s1 == 0 ->
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(oh0, s0, m0, origin_hash, 0, 1, oh2, s2, m2, oh3, s3, m3)),
         return
-    end end,
-    if oh2 == 0 orelse s2 == 0 -> begin
+    end,
+    if oh2 == 0 orelse s2 == 0 ->
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(oh0, s0, m0, oh1, s1, m1, origin_hash, 0, 1, oh3, s3, m3)),
         return
-    end end,
-    if oh3 == 0 orelse s3 == 0 -> begin
+    end,
+    if oh3 == 0 orelse s3 == 0 ->
         _ = process_dict:put(<<"__ewcli_l1">>, pack_l1_four_slots(oh0, s0, m0, oh1, s1, m1, oh2, s2, m2, origin_hash, 0, 1))
-    end end.
+    end.
 
 /// 按预计算 `origin_hash` 直接向显式连接池借出热连接或并发拨号槽位（零 `String` 转换）。
 checkout_by_hash(pool: Pool, oh: u64, wait_timeout_ms: u64): Result<Lease, String> ->
@@ -1041,11 +985,11 @@ bind_dialed(lease: Lease, sock: u64): Lease ->
 
 /// 归还租约连接（`reusable == false` 时由分片立即关闭并唤醒等待者）。
 checkin(lease: Lease, sock: u64, reusable: bool): void ->
-    if sock > 0 -> begin
+    if sock > 0 ->
         if reusable -> _ = tcp:controlling_process(sock, clone(lease.shard_pid));
            _ -> _ = tcp:close(sock)
         end
-    end end,
+    end,
     sent_sock: u64 = if reusable -> sock; _ -> 0 end,
     process:send(lease.shard_pid, ShardCmd::Checkin({lease.lease_id, sent_sock, reusable})).
 
@@ -1082,15 +1026,14 @@ stats(pool: Pool): PoolStats ->
             None
         end,
         case s_opt of
-            Some(st) -> begin
+            Some(st) ->
                 idle += st.idle_connections,
                 active += st.active_leases,
                 hits += st.pool_hits,
                 misses += st.pool_misses,
                 reclaimed += st.crash_reclaimed,
-                timeouts += st.wait_timeouts
-            end;
-            None -> begin end
+                timeouts += st.wait_timeouts;
+            None -> _ = 0u64
         end,
         i += 1
     },

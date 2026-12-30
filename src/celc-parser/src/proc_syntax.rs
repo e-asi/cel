@@ -91,6 +91,17 @@ pub const PROC_TLS_UPGRADE_CLIENT: &str = "__cel_proc_tls_upgrade_client";
 pub const PROC_TLS_HANDSHAKE: &str = "__cel_proc_tls_handshake";
 pub const PROC_TLS_ALPN_PROTOCOL: &str = "__cel_proc_tls_alpn_protocol";
 pub const PROC_DNS_RESOLVE: &str = "__cel_proc_dns_resolve";
+pub const PROC_H3_LISTEN: &str = "__cel_proc_h3_listen";
+pub const PROC_H3_LOCAL_ADDR: &str = "__cel_proc_h3_local_addr";
+pub const PROC_H3_PEER_ADDR: &str = "__cel_proc_h3_peer_addr";
+pub const PROC_H3_CONTROLLING_PROCESS: &str = "__cel_proc_h3_controlling_process";
+pub const PROC_H3_CLOSE: &str = "__cel_proc_h3_close";
+pub const PROC_H3_CONNECT: &str = "__cel_proc_h3_connect";
+pub const PROC_H3_ACCEPT: &str = "__cel_proc_h3_accept";
+pub const PROC_H3_ACCEPT_REQUEST: &str = "__cel_proc_h3_accept_request";
+pub const PROC_H3_READ_REQUEST: &str = "__cel_proc_h3_read_request";
+pub const PROC_H3_RESPOND: &str = "__cel_proc_h3_respond";
+pub const PROC_H3_REQUEST: &str = "__cel_proc_h3_request";
 
 pub fn is_proc_intrinsic(name: &str) -> bool {
     name.starts_with(PROC_PREFIX)

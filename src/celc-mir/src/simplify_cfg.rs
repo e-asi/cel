@@ -1013,11 +1013,12 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
         }
     }
 
+    type MakeUndoEntry = (Reg, Option<(crate::sum_layout::SumVariant, Option<Reg>)>);
     enum Visit {
         Enter(usize),
         Leave {
             rec: Vec<(Reg, Option<Vec<Reg>>)>,
-            make: Vec<(Reg, Option<(crate::sum_layout::SumVariant, Option<Reg>)>)>,
+            make: Vec<MakeUndoEntry>,
             copy_alias: Vec<(Reg, Option<Reg>)>,
         },
     }
@@ -1127,14 +1128,13 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
                                 }
                             }
                         }
-                        Op::Clone { dest, source } => {
+                        Op::Clone { dest, source }
                             if func.kinds[dest.0].is_copy_value()
                                 && !func.kinds[dest.0].contains_heap()
-                                && func.kinds[dest.0] == func.kinds[source.0]
-                            {
-                                let resolved_s = resolve(*source, &active_alias);
-                                alias_undo.push((*dest, active_alias.insert(*dest, resolved_s)));
-                            }
+                                && func.kinds[dest.0] == func.kinds[source.0] =>
+                        {
+                            let resolved_s = resolve(*source, &active_alias);
+                            alias_undo.push((*dest, active_alias.insert(*dest, resolved_s)));
                         }
                         _ => {}
                     }

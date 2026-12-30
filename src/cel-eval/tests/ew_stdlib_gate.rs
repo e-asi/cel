@@ -20,7 +20,7 @@ fn ewsrv_and_ewcli_zero_config_full_stack_zero_c1m_fallback() {
     assert_eq!(
         cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
         (0, 0),
-        "eWSrv + eWCli must execute with zero C1M fallback spawns and zero fallback messages"
+        "eWSrv + eWCli (HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + SSE) must execute with zero C1M fallback spawns and zero fallback messages"
     );
 }
 
@@ -28,12 +28,6 @@ fn ewsrv_and_ewcli_zero_config_full_stack_zero_c1m_fallback() {
 fn binary_compiled_pattern_cp_semantics_and_zero_c1m_fallback() {
     let src = r#"
 module binary_cp_gate_test.
-import binary.
-import option.
-import process.
-import result.
-import string.
-import vec.
 
 struct ScanJob {
     cp: binary::Cp,
@@ -46,12 +40,12 @@ struct ScanReply {
 }
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 main(): bool ->
     // 1. Empty pattern / empty list rejected (aligned with Erlang badarg)
     assert(result:is_err(binary:compile_pattern(<<>>))),
-    empty_pats: Vec<Binary> = vec:new(),
+    empty_pats: Vec<Binary> = [],
     assert(result:is_err(binary:compile_patterns(empty_pats))),
 
     // 2. Single-pattern Cp: find_cp, match_cp/2, match_cp/4 (zero-slice scope), matches_cp/2,4
@@ -60,15 +54,15 @@ main(): bool ->
         Err(_) -> return false
     end,
     body = <<"preamble--BOUNDARYpart1--BOUNDARYpart2--BOUNDARY--">>,
-    assert(case binary:find_cp(clone(body), clone(cp_boundary)) of Some(p) -> p == 8; None -> false end),
-    assert(case binary:match_cp(clone(body), clone(cp_boundary), 18, len(body) - 18) of
-        Some({p2, l2}) -> p2 == 23 andalso l2 == 10;
+    assert((binary:find_cp(clone(body), clone(cp_boundary)) ?? 999u64) == 8u64),
+    assert(case binary:match_cp(clone(body), clone(cp_boundary), 18u64, clone(body).len() - 18u64) of
+        Some({p2, l2}) -> p2 == 23u64 andalso l2 == 10u64;
         None -> false
     end),
     all_hits = binary:matches_cp(clone(body), clone(cp_boundary)),
-    assert(len(all_hits) == 3),
-    scoped_hits = binary:matches_cp(body, cp_boundary, 20, 28),
-    assert(len(scoped_hits) == 2),
+    assert(all_hits.len() == 3u64),
+    scoped_hits = binary:matches_cp(body, cp_boundary, 20u64, 28u64),
+    assert(scoped_hits.len() == 2u64),
 
     // 3. Multi-pattern Aho-Corasick Cp: Erlang leftmost-start + longest-at-same-start rule
     cp_tie = case binary:compile_patterns([<<"ab">>, <<"abc">>, <<"bc">>]) of
@@ -76,7 +70,7 @@ main(): bool ->
         Err(_) -> return false
     end,
     assert(case binary:match_cp(<<"abcde">>, cp_tie) of
-        Some({p, l}) -> p == 0 andalso l == 3;
+        Some({p, l}) -> p == 0u64 andalso l == 3u64;
         None -> false
     end),
 
@@ -85,11 +79,11 @@ main(): bool ->
         Err(_) -> return false
     end,
     assert(case binary:match_cp(<<"abcde">>, clone(cp_overlap)) of
-        Some({p, l}) -> p == 0 andalso l == 5;
+        Some({p, l}) -> p == 0u64 andalso l == 5u64;
         None -> false
     end),
     assert(case binary:match_cp(<<"abcdx">>, cp_overlap) of
-        Some({p, l}) -> p == 1 andalso l == 2;
+        Some({p, l}) -> p == 1u64 andalso l == 2u64;
         None -> false
     end),
 
@@ -99,7 +93,13 @@ main(): bool ->
         Err(_) -> return false
     end,
     lines = binary:split_all_cp(<<"line1\r\nline2\nline3\r\n">>, clone(cp_nl)),
-    assert(len(lines) == 4 andalso bin_eq(clone(lines[0]), <<"line1">>) andalso bin_eq(clone(lines[1]), <<"line2">>) andalso bin_eq(clone(lines[2]), <<"line3">>) andalso len(lines[3]) == 0),
+    assert(
+        lines.len() == 4u64
+            andalso bin_eq(clone(lines[0u64]), <<"line1">>)
+            andalso bin_eq(clone(lines[1u64]), <<"line2">>)
+            andalso bin_eq(clone(lines[2u64]), <<"line3">>)
+            andalso clone(lines[3u64]).len() == 0u64
+    ),
     replaced = case binary:replace_all_cp(<<"a\r\nb\nc">>, clone(cp_nl), <<"|">>) of
         Ok(b) -> b;
         Err(_) -> return false
@@ -114,22 +114,18 @@ main(): bool ->
         after 5000 ->
             return
         end,
-        first_p: u64 = case binary:find_cp(clone(job.payload), clone(job.cp)) of
-            Some(pos) -> pos;
-            None -> 999999
-        end,
+        first_p: u64 = binary:find_cp(clone(job.payload), clone(job.cp)) ?? 999999u64,
         parts = binary:split_all_cp(job.payload, job.cp),
-        process:send(parent, ScanReply { lines: len(parts), first_pos: first_p })
+        process:send(parent, ScanReply { lines: parts.len(), first_pos: first_p })
     end),
-    big_log = binary:from_utf8(string:repeat("alpha=1\r\nbeta=2\ngamma=3\r\n", 100)),
+    big_log = binary:from_utf8(string:repeat("alpha=1\r\nbeta=2\ngamma=3\r\n", 100u64)),
     process:send(worker, ScanJob { cp: cp_nl, payload: big_log }),
-    rep = receive
+    {got_lines, got_fp} = receive
         ScanReply { lines: ln, first_pos: fp } -> {ln, fp}
     after 5000 ->
-        {0, 0}
+        {0u64, 0u64}
     end,
-    {got_lines, got_fp} = rep,
-    assert(got_lines == 301 andalso got_fp == 7),
+    assert(got_lines == 301u64 andalso got_fp == 7u64),
     true.
 "#;
 
