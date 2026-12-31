@@ -19,8 +19,6 @@ use hashbrown::HashTable;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-const DEFAULT_SHARDS: usize = 64;
-
 #[repr(align(64))]
 struct AlignedSetShard(StripedRwLock<SetShard>);
 
@@ -117,7 +115,7 @@ pub struct EtsSet {
 
 impl EtsSet {
     pub fn new(schema: Arc<RowSchema>) -> Self {
-        Self::with_shards(schema, DEFAULT_SHARDS)
+        Self::with_shards(schema, crate::hw_limits::default_ets_shards())
     }
 
     pub fn with_shards(schema: Arc<RowSchema>, shards: usize) -> Self {

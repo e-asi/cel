@@ -32,7 +32,7 @@ use crate::Fault;
 mod arena;
 use arena::{Arena, ArenaVec};
 #[path = "cranelift_jit/binary.rs"]
-mod binary;
+pub(crate) mod binary;
 #[path = "cranelift_jit/branches.rs"]
 mod branches;
 #[path = "cranelift_jit/codecs.rs"]
@@ -85,7 +85,7 @@ mod scalar_subtrees;
 mod tests;
 
 /// Fuel granted per safepoint slice (balances loop speed vs cancel latency).
-const FUEL_SLICE: i64 = 16384;
+const FUEL_SLICE: i64 = crate::MAX_SLICE_BUDGET as i64;
 
 pub(super) const FAULT_NONE: u32 = 0;
 pub(super) const FAULT_ARITHMETIC: u32 = 1;
@@ -3637,6 +3637,7 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
                 "cel_jit_text_eq" => Some(text::jit_text_eq as *const u8),
                 "cel_jit_text_concat" => Some(text::jit_text_concat as *const u8),
                 "cel_jit_text_append_word" => Some(text::jit_text_append_word as *const u8),
+                "cel_jit_text_reserve_loop" => Some(text::jit_text_reserve_loop as *const u8),
                 "cel_jit_text_slice" => Some(text::jit_text_slice as *const u8),
                 "cel_jit_text_splice" => Some(text::jit_text_splice as *const u8),
                 "cel_jit_text_truncate" => Some(text::jit_text_truncate as *const u8),

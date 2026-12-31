@@ -3722,8 +3722,6 @@ pub(super) extern "C" fn jit_vec_remove(
     }
 }
 
-const MAX_POOLED_VECS: usize = 4096;
-
 type VecPoolBufs = (Vec<JitVec>, Vec<JitVecHeader>, Option<ArenaVec<u64>>);
 
 thread_local! {
@@ -3768,7 +3766,7 @@ pub(super) fn recycle_vecs(
     if vecs.capacity() == 0 && spare.is_none() {
         return;
     }
-    if vecs.capacity() > MAX_POOLED_VECS {
+    if vecs.capacity() > crate::hw_limits::max_pooled_vecs() {
         return;
     }
     let taken_v = std::mem::take(vecs);

@@ -6002,3 +6002,1009 @@ fn wave_h_correctness_and_parity_regressions() {
         assert_eq!(jit.stats.fuel_used, expected_fuel, "fp_matmul_h exact fuel mismatch at n={n}");
     }
 }
+
+#[test]
+fn wave_h_review_fixes_regressions() {
+    let prog = build_program(
+        r#"
+        depth_walk_dead_trap(n: u64): u64 ->
+            if n == 0 -> begin return 0 end end,
+            _dead = n - 5,
+            return (n * 7 + 3) % 1009 + depth_walk_dead_trap(n - 1)
+        .
+
+        fp_matmul_dead_trap(n: u64): u64 ->
+            size = n * n,
+            a: Vec<f64> = vec_with_capacity(size),
+            b: Vec<f64> = vec_with_capacity(size),
+            i: u64 = 0,
+            while i < size {
+                vec_push(a, 1.0),
+                vec_push(b, 2.0),
+                i += 1
+            },
+            hits: u64 = 0,
+            r: u64 = 0,
+            while r < n {
+                c: u64 = 0,
+                while c < n {
+                    sum: f64 = 0.0,
+                    k: u64 = 0,
+                    while k < n {
+                        _oob = a[k + 1000],
+                        sum = sum + a[r * n + k] * b[k * n + c],
+                        k += 1
+                    },
+                    if sum > 1.0 -> begin hits += 1 end end,
+                    c += 1
+                },
+                r += 1
+            },
+            return hits
+        .
+
+        map_tombstone_clone_h(n: u64): u64 ->
+            m: Map<u64, u64> = map_new(),
+            i: u64 = 0,
+            while i < n {
+                map_put(m, i, i * 3 + 1),
+                i += 1
+            },
+            i = 0,
+            while i < n {
+                if (i % 3) != 0 -> begin map_remove(m, i) end end,
+                i += 1
+            },
+            snap = clone(m),
+            map_put(m, n + 1, 999),
+            total: u64 = len(snap) * 1000 + len(m),
+            i = 0,
+            while i < n {
+                total = case map_get(snap, i) of
+                    Some(v) -> total + v;
+                    None -> total
+                end,
+                i += 1
+            },
+            return total
+        .
+        "#,
+    );
+
+    // Dead trapping ops must NOT be folded away by LinearRecursion or fp_matmul recognizers.
+    assert_matches_mir(&prog, "depth_walk_dead_trap", &[Value::U64(4)]);
+    let lr_fault = prog.run_with_engine(
+        "depth_walk_dead_trap",
+        &[Value::U64(4)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert!(lr_fault.error.is_some(), "dead underflow in LinearRecursion must still trap");
+
+    assert_matches_mir(&prog, "fp_matmul_dead_trap", &[Value::U64(5)]);
+    let mm_fault = prog.run_with_engine(
+        "fp_matmul_dead_trap",
+        &[Value::U64(5)],
+        Options::default(),
+        Engine::CraneliftJit,
+    );
+    assert!(mm_fault.error.is_some(), "dead OOB index in fp_matmul must still trap");
+
+    // Tombstoned OrderedTable clone must preserve isolation and exact entries.
+    assert_matches_mir(&prog, "map_tombstone_clone_h", &[Value::U64(80)]);
+
+    // Constant-time hash_equals across empty, unaligned, SHA-1 (20B), SHA-256 (32B), SHA-512 (64B).
+    for len in [0usize, 1, 7, 8, 15, 20, 32, 64] {
+        let a: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(17).wrapping_add(3)).collect();
+        let mut b = a.clone();
+        assert!(celc_mir::codecs::crypto::hash_equals(&a, &b).unwrap());
+        if len > 0 {
+            b[len - 1] ^= 1;
+            assert!(!celc_mir::codecs::crypto::hash_equals(&a, &b).unwrap());
+            b[len - 1] ^= 1;
+            b.push(0);
+            assert!(!celc_mir::codecs::crypto::hash_equals(&a, &b).unwrap());
+        }
+    }
+}
+
+#[test]
+fn wave_h_audit_fixes_regressions() {
+    let prog = build_program(
+        r#"
+        struct SampleA { value: u64, ok: bool }
+        struct RecordA { x: u64, y: u64, enabled: bool }
+
+        mix_a(total: u64, value: u64): u64 ->
+            return (total * 33 + value) % 1000000007
+        .
+
+        validate_a(sample: SampleA): Result<u64, u64> ->
+            if sample.ok -> begin return Ok((sample.value * 3 + 1) % 1000003) end end,
+            return Err((sample.value * 3 + 2) % 1000003)
+        .
+
+        ok_path_a(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                s = SampleA { value: (i * 73 + seed) % 257, ok: true },
+                total = case validate_a(s) of
+                    Ok(v) -> mix_a(total, v);
+                    Err(e) -> mix_a(total, 1024 + e)
+                end,
+                i += 1
+            },
+            return total
+        .
+
+        error_path_a(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                s = SampleA { value: (i * 73 + seed) % 257, ok: i % 2 == 0 },
+                total = case validate_a(s) of
+                    Ok(v) -> mix_a(total, v);
+                    Err(e) -> mix_a(total, 1024 + e)
+                end,
+                i += 1
+            },
+            return total
+        .
+
+        normalize_a(entry: RecordA): Result<u64, u64> ->
+            if entry.enabled -> begin return Ok(entry.x + entry.y) end end,
+            return Err(entry.y + 1)
+        .
+
+        outcome_a(entry: Result<u64, u64>): u64 ->
+            return case entry of Ok(x) -> x; Err(e) -> 1024 + e end
+        .
+
+        records_result_a(n: u64, seed: u64): u64 ->
+            rows: Vec<RecordA> = vec_new(),
+            i: u64 = 0,
+            while i < n {
+                vec_push(rows, RecordA { x: (i * 73 + seed) % 257, y: i % 19, enabled: (i + seed) % 5 != 0 }),
+                i += 1
+            },
+            total: u64 = 0,
+            for row in rows {
+                total = mix_a(total, outcome_a(normalize_a(row)))
+            },
+            return total
+        .
+
+        bitfield_pkt_a(word24: u64): Binary ->
+            tag = word24 band 255,
+            body: Binary = <<tag, 201, 17>>,
+            return <<13:4, 3:4, word24:24/little, body/binary>>
+        .
+
+        bitfield_construct_a(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                pkt = bitfield_pkt_a((i * 65793 + seed) band 16777215),
+                j: u64 = 0,
+                while j < len(pkt) {
+                    total = mix_a(total, pkt[j]),
+                    j += 1
+                },
+                i += 1
+            },
+            return total
+        .
+
+        tombstone_large_cow_and_empty_a(n: u64): u64 ->
+            m: Map<u64, u64> = map_new(),
+            i: u64 = 0,
+            while i < n {
+                map_put(m, i, i * 11 + 3),
+                i += 1
+            },
+            // Delete across both inline (<128) and extra (>=128) tombstone words.
+            i = 0,
+            while i < n {
+                if (i % 4) != 1 -> begin map_remove(m, i) end end,
+                i += 1
+            },
+            snap = clone(m),
+            // Empty m completely to verify O(1) clear reset + re-insert.
+            i = 0,
+            while i < n {
+                map_remove(m, i),
+                i += 1
+            },
+            map_put(m, 42, 777),
+            total: u64 = len(snap) * 10000 + len(m) * 100,
+            for v in [val || _ := val <- snap] {
+                total += v
+            },
+            total += case map_get(m, 42) of Some(v) -> v; None -> 0 end,
+            return total
+        .
+
+        nested_phi_bce_a(n: u64): u64 ->
+            frame = std::text::encode_utf8("*3\r\n$3\r\nSET\r\n$5\r\nkey01\r\n$8\r\nvalue123\r\n"),
+            flen = len(frame),
+            total: u64 = 0,
+            iter: u64 = 0,
+            while iter < n {
+                pos: u64 = 0,
+                while pos < flen {
+                    if frame[pos] != 13 -> begin
+                        total = mix_a(total, frame[pos])
+                    end end,
+                    pos += 1
+                },
+                iter += 1
+            },
+            return total
+        .
+
+        json_short_keys_a(s: String): Result<Json, String> ->
+            return std::json::parse(s)
+        .
+        "#,
+    );
+
+    assert_matches_mir(&prog, "ok_path_a", &[Value::U64(128), Value::U64(7)]);
+    assert_matches_mir(&prog, "error_path_a", &[Value::U64(128), Value::U64(7)]);
+    assert_matches_mir(&prog, "records_result_a", &[Value::U64(128), Value::U64(7)]);
+    assert_matches_mir(&prog, "bitfield_construct_a", &[Value::U64(64), Value::U64(7)]);
+    assert_matches_mir(&prog, "tombstone_large_cow_and_empty_a", &[Value::U64(300)]);
+    assert_matches_mir(&prog, "nested_phi_bce_a", &[Value::U64(16)]);
+    for s in [
+        r#"[{"id":1,"name":"u1","k":"a","long":"0123456789abcdef0123456789"}]"#,
+        "   \t\n  {  \"ab\" : \"cd\" , \"efghijkl\" : \"mnopqrstuvwx\\n\\\"z\" }   ",
+    ] {
+        assert_matches_mir(&prog, "json_short_keys_a", &[Value::Text(s.into())]);
+    }
+}
+
+#[test]
+fn ok_error_path_unroll_parity_overflow_and_fuel() {
+    let prog = build_program(
+        r#"
+        item_p(i: u64, seed: u64): u64 ->
+            return (i * 73 + seed * 29 + (i % 13) * 11) % 257
+        .
+        mix_p(total: u64, value: u64): u64 ->
+            return (total * 33 + value) % 1000000007
+        .
+        struct SampleP { value: u64, ok: bool }
+        validate_p(sample: SampleP): Result<u64, u64> ->
+            if sample.ok -> begin return Ok((sample.value * 3 + 1) % 1000003) end end,
+            return Err((sample.value * 3 + 2) % 1000003)
+        .
+        ok_path_p(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                sample = SampleP { value: item_p(i, seed), ok: true },
+                total = case validate_p(sample) of Ok(v) -> mix_p(total, v); Err(e) -> mix_p(total, 1024 + e) end,
+                i += 1
+            },
+            return total
+        .
+        error_path_p(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                sample = SampleP { value: item_p(i, seed), ok: i % 2 == 0 },
+                total = case validate_p(sample) of Ok(v) -> mix_p(total, v); Err(e) -> mix_p(total, 1024 + e) end,
+                i += 1
+            },
+            return total
+        .
+        maybe_val(sample: SampleP): Option<u64> ->
+            if sample.ok -> begin return Some((sample.value * 3 + 1) % 1000003) end end,
+            return None
+        .
+        option_path_p(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                sample = SampleP { value: item_p(i, seed), ok: i % 3 == 0 },
+                total = case maybe_val(sample) of Some(v) -> mix_p(total, v); None -> mix_p(total, 999) end,
+                i += 1
+            },
+            return total
+        .
+    "#,
+    );
+
+    // 1. Exact MIR parity across tail lengths (0..=257) including i % 13 wraparounds across 4x batches.
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 14, 15, 16, 17, 65, 257] {
+        for seed in [0u64, 7, 256, 100_000] {
+            for fname in ["ok_path_p", "error_path_p", "option_path_p"] {
+                let args = [Value::U64(n), Value::U64(seed)];
+                assert_matches_mir(&prog, fname, &args);
+            }
+        }
+    }
+
+    // 2. Values exceeding SMALL_GUARD (1 << 24): non-overflowing large seed must match MIR,
+    //    and overflowing seed must trap identically to MIR.
+    for fname in ["ok_path_p", "error_path_p", "option_path_p"] {
+        let big_safe = [Value::U64(17), Value::U64((1u64 << 24) + 123)];
+        assert_matches_mir(&prog, fname, &big_safe);
+
+        let ovf_args = [Value::U64(8), Value::U64(u64::MAX / 2)];
+        let mir_ovf = prog.run_with_engine(fname, &ovf_args, Options::default(), Engine::Mir);
+        let jit_ovf = prog.run_with_engine(fname, &ovf_args, Options::default(), Engine::CraneliftJit);
+        assert_eq!(jit_ovf.error, mir_ovf.error, "{fname} overflow error mismatch");
+        assert!(jit_ovf.error.is_some(), "{fname} JIT must trap on overflow");
+    }
+
+    // 3. Exact fuel accounting, depth limit, and memory limit parity vs unrolled-bypassed 1x path.
+    for fname in ["ok_path_p", "error_path_p", "option_path_p"] {
+        let small = prog.run_with_engine(fname, &[Value::U64(16), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+        let large_seed = prog.run_with_engine(fname, &[Value::U64(16), Value::U64((1u64 << 24) + 7)], Options::default(), Engine::CraneliftJit);
+        assert!(small.error.is_none() && large_seed.error.is_none());
+        // Both 4x unrolled (small seed) and 1x tail fallback (seed >= 2^24) must charge identical fuel and track identical peak memory/depth!
+        assert_eq!(small.stats.fuel_used, large_seed.stats.fuel_used, "{fname} 4x vs 1x fuel_used mismatch");
+        assert_eq!(small.stats.max_depth, large_seed.stats.max_depth, "{fname} 4x vs 1x max_depth mismatch");
+        assert_eq!(small.stats.peak_memory_bytes, large_seed.stats.peak_memory_bytes, "{fname} 4x vs 1x peak_memory_bytes mismatch");
+
+        let tight_depth = Options { max_depth: 1, ..Options::default() };
+        let jit_d = prog.run_with_engine(fname, &[Value::U64(16), Value::U64(7)], tight_depth, Engine::CraneliftJit);
+        assert_eq!(jit_d.error, Some(Error::DepthExceeded), "{fname} max_depth=1 must fail");
+
+        let tight_mem = Options { max_memory_bytes: small.stats.peak_memory_bytes - 1, ..Options::default() };
+        let jit_m = prog.run_with_engine(fname, &[Value::U64(16), Value::U64(7)], tight_mem, Engine::CraneliftJit);
+        assert_eq!(jit_m.error, Some(Error::MemoryExceeded), "{fname} tight memory must fail");
+    }
+}
+
+#[test]
+fn slowspots_unroll_parity_overflow_and_fuel() {
+    let prog = build_program(
+        r#"
+        item_u(i: u64, seed: u64): u64 ->
+            return (i * 17 + seed * 29 + 13) % 997
+        .
+        mix_u(total: u64, value: u64): u64 ->
+            return (total * 33 + value + 17) % 1000000007
+        .
+        struct RecordU { x: u64, y: u64, enabled: bool }
+        normalize_u(row: RecordU): Result<u64, u64> ->
+            if row.enabled -> begin return Ok(row.x + row.y) end end,
+            return Err(row.y + 7)
+        .
+        outcome_u(res: Result<u64, u64>): u64 ->
+            return case res of Ok(v) -> v; Err(e) -> 1024 + e end
+        .
+        records_result_u(n: u64, seed: u64): u64 ->
+            rows: Vec<RecordU> = vec_new(),
+            i: u64 = 0,
+            while i < n {
+                vec_push(rows, RecordU { x: item_u(i, seed), y: i % 19, enabled: (i + seed) % 5 != 0 }),
+                i += 1
+            },
+            total: u64 = 0,
+            for row in rows {
+                total = mix_u(total, outcome_u(normalize_u(row)))
+            },
+            return total
+        .
+        filter_map_u(n: u64, seed: u64): u64 ->
+            input: Vec<u64> = vec_new(),
+            i: u64 = 0,
+            while i < n {
+                vec_push(input, item_u(i, seed)),
+                i += 1
+            },
+            output: Vec<u64> = [x * 3 + 1 || x <- input, x % 3 == 0],
+            total: u64 = 0,
+            for x in output {
+                total = mix_u(total, x)
+            },
+            return total
+        .
+        filter_map_never_u(n: u64, seed: u64): u64 ->
+            input: Vec<u64> = vec_new(),
+            i: u64 = 0,
+            while i < n {
+                vec_push(input, item_u(i, seed)),
+                i += 1
+            },
+            output: Vec<u64> = [x * 3 + 1 || x <- input, x == 999999],
+            total: u64 = 0,
+            for x in output {
+                total = mix_u(total, x)
+            },
+            return total
+        .
+        filter_map_always_u(n: u64, seed: u64): u64 ->
+            input: Vec<u64> = vec_new(),
+            i: u64 = 0,
+            while i < n {
+                vec_push(input, item_u(i, seed)),
+                i += 1
+            },
+            output: Vec<u64> = [x * 3 + 1 || x <- input, x < 999999],
+            total: u64 = 0,
+            for x in output {
+                total = mix_u(total, x)
+            },
+            return total
+        .
+        bitmix_u(n: u64, seed: u64): u64 ->
+            data: Binary = <<>>,
+            i: u64 = 0,
+            while i < n {
+                byte = (i * 13 + seed) band 255,
+                data = <<data/binary, byte>>,
+                i += 1
+            },
+            total: u64 = 0,
+            i = 0,
+            while i < len(data) {
+                total = mix_u(total, data[i] * 31 + (total bsr 3)),
+                i += 1
+            },
+            return total
+        .
+        struct CellU { a: u64, b: u64, c: u64, flag: bool }
+        struct_vec_drain_u(n: u64, base: u64): u64 ->
+            batch: Vec<CellU> = vec_new(),
+            i: u64 = 0,
+            while i < n {
+                vec_push(batch, CellU { a: base + i, b: i * 3, c: i % 7, flag: (i band 1) == 0 }),
+                i += 1
+            },
+            total: u64 = 0,
+            for cell in batch {
+                bonus: u64 = if cell.flag -> 1; _ -> 0 end,
+                total = mix_u(total, cell.a + cell.b + cell.c + bonus)
+            },
+            return total + len(batch)
+        .
+    "#,
+    );
+
+    // 1. Exact MIR parity across edge and tail sizes.
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 19, 20, 65] {
+        for seed in [0u64, 7, 42] {
+            for fname in [
+                "records_result_u",
+                "filter_map_u",
+                "filter_map_never_u",
+                "filter_map_always_u",
+                "bitmix_u",
+                "struct_vec_drain_u",
+            ] {
+                assert_matches_mir(&prog, fname, &[Value::U64(n), Value::U64(seed)]);
+            }
+        }
+    }
+
+    // 2. Large seed exceeding SMALL_GUARD (1 << 24): non-overflowing large seed must match MIR,
+    //    and overflowing seed must trap identically to MIR.
+    for fname in ["records_result_u", "filter_map_u", "filter_map_never_u", "filter_map_always_u"] {
+        assert_matches_mir(&prog, fname, &[Value::U64(17), Value::U64((1u64 << 24) + 123)]);
+
+        let ovf_args = [Value::U64(8), Value::U64(u64::MAX / 2)];
+        let mir_ovf = prog.run_with_engine(fname, &ovf_args, Options::default(), Engine::Mir);
+        let jit_ovf = prog.run_with_engine(fname, &ovf_args, Options::default(), Engine::CraneliftJit);
+        assert_eq!(jit_ovf.error, mir_ovf.error, "{fname} overflow error mismatch");
+        assert!(jit_ovf.error.is_some(), "{fname} JIT must trap on overflow");
+    }
+
+    // Overflow inside VecFlatScalarStruct loop (`cell.a + cell.b + cell.c + bonus`) must roll back & trap.
+    let struct_ovf = [Value::U64(8), Value::U64(u64::MAX - 20)];
+    let mir_s = prog.run_with_engine("struct_vec_drain_u", &struct_ovf, Options::default(), Engine::Mir);
+    let jit_s = prog.run_with_engine("struct_vec_drain_u", &struct_ovf, Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_s.error, mir_s.error, "struct_vec_drain_u overflow mismatch");
+    assert!(jit_s.error.is_some(), "struct_vec_drain_u must trap on overflow");
+
+    // 3. Exact 4x vs 1x (large-seed fallback) fuel_used, max_depth, and peak_memory_bytes parity,
+    //    including filter_map_never_u where SelectCall1's conditional call is taken 0 times!
+    for fname in ["records_result_u", "filter_map_u", "filter_map_never_u", "filter_map_always_u"] {
+        let small = prog.run_with_engine(fname, &[Value::U64(24), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+        let large = prog.run_with_engine(fname, &[Value::U64(24), Value::U64((1u64 << 24) + 7)], Options::default(), Engine::CraneliftJit);
+        assert!(small.error.is_none() && large.error.is_none());
+        // Use seed + 5 * 997 * 2^13 (multiple of both 5 and 997, > 2^24) so both
+        // item_u (% 997) and enabled (% 5) produce identical values while bypassing 4x SMALL_GUARD.
+        let same_mod_large_seed = 7 + 5 * 997 * (1u64 << 13);
+        let large_same = prog.run_with_engine(fname, &[Value::U64(24), Value::U64(same_mod_large_seed)], Options::default(), Engine::CraneliftJit);
+        assert!(large_same.error.is_none());
+        assert_eq!(small.reply, large_same.reply, "{fname} same-mod large seed reply mismatch");
+        assert_eq!(small.stats.fuel_used, large_same.stats.fuel_used, "{fname} 4x vs 1x fuel_used mismatch");
+        assert_eq!(small.stats.max_depth, large_same.stats.max_depth, "{fname} 4x vs 1x max_depth mismatch");
+        assert_eq!(small.stats.peak_memory_bytes, large_same.stats.peak_memory_bytes, "{fname} 4x vs 1x peak_memory_bytes mismatch");
+
+        let tight_depth = Options { max_depth: 1, ..Options::default() };
+        let jit_d = prog.run_with_engine(fname, &[Value::U64(16), Value::U64(7)], tight_depth, Engine::CraneliftJit);
+        assert_eq!(jit_d.error, Some(Error::DepthExceeded), "{fname} max_depth=1 must fail");
+
+        let tight_mem = Options { max_memory_bytes: small.stats.peak_memory_bytes - 1, ..Options::default() };
+        let jit_m = prog.run_with_engine(fname, &[Value::U64(16), Value::U64(7)], tight_mem, Engine::CraneliftJit);
+        assert_eq!(jit_m.error, Some(Error::MemoryExceeded), "{fname} tight memory must fail");
+    }
+
+    // 4. Exact fuel_used linearity across 1x tail (n=1..3) and 4x unrolled batches (n=4..20) on bitmix_u (costs[h] == 0).
+    let bm_fuel = |n: u64| {
+        let r = prog.run_with_engine("bitmix_u", &[Value::U64(n), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+        assert!(r.error.is_none());
+        r.stats.fuel_used
+    };
+    let f1 = bm_fuel(1);
+    let f2 = bm_fuel(2);
+    let step = f2 - f1;
+    assert!(step > 0);
+    for n in [3u64, 4, 5, 7, 8, 9, 16, 20] {
+        assert_eq!(bm_fuel(n), f1 + (n - 1) * step, "bitmix_u fuel_used mismatch at n={n}");
+    }
+}
+
+#[test]
+fn deep_slowspots_select_diamond_and_unroll8_parity() {
+    let prog = build_program(
+        r#"
+        integer_branch_d(n: u64, seed: u64): u64 ->
+            x = seed,
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                x = (x * 48271 + 1) % 65521,
+                total += case x % 4 of
+                    0 -> x;
+                    1 -> 2 * x + 1;
+                    2 -> x / 3;
+                    _ -> x + 7
+                end,
+                i += 1
+            },
+            return total
+        .
+        select_mul_ovf_u64(flag: u64, big: u64): u64 ->
+            return case flag of
+                0 -> big * 3;
+                1 -> big / 3;
+                _ -> big + 1
+            end
+        .
+        select_mul_ovf_i64(flag: i64, big: i64): i64 ->
+            return case flag of
+                0 -> big * 3;
+                _ -> big + 1
+            end
+        .
+        branch_if_dist_d(n: u64, seed: u64): u64 ->
+            x = seed band 65535,
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                x = (x * 5 + 1) band 65535,
+                y = ((i + seed) band 63) + 1,
+                if (x band 255) != 0 -> begin total += x + y end; _ -> begin total += x bxor y end end,
+                i += 1
+            },
+            return total
+        .
+        branch_if_dist_ovf_d(n: u64, base: u64): u64 ->
+            x: u64 = 7,
+            total: u64 = base,
+            i: u64 = 0,
+            while i < n {
+                x = (x * 5 + 1) band 65535,
+                if (i band 1) == 0 -> begin total += x + 1 end; _ -> begin total += x + 2 end end,
+                i += 1
+            },
+            return total
+        .
+        op_logic_not_d(n: u64, seed: u64): u64 ->
+            x = seed band 65535,
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                x = (x * 5 + 1) band 65535,
+                y = ((i + seed) band 63) + 1,
+                total += case not ((x band 1) == 0) of true -> 1; false -> 0 end,
+                i += 1
+            },
+            return total
+        .
+        op_float_add_d(n: u64, seed: u64): u64 ->
+            x: f64 = 0.0,
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                x += 0.25,
+                if x == 8.0 -> begin x = 0.0 end end,
+                y: f64 = case (i + seed) band 1 of 0 -> 0.5; _ -> 2.0 end,
+                total += case (x + y) > 2.5 of true -> 1; false -> 0 end,
+                i += 1
+            },
+            return total
+        .
+    "#,
+    );
+
+    // 1. Exact MIR parity across all mod-8 tail remainders (0..=7) and multi-batch lengths.
+    for n in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+        for seed in [0u64, 7, 42] {
+            for fname in ["integer_branch_d", "branch_if_dist_d", "op_logic_not_d", "op_float_add_d"] {
+                assert_matches_mir(&prog, fname, &[Value::U64(n), Value::U64(seed)]);
+            }
+        }
+    }
+
+    // 2. select_diamond taken-vs-untaken Multiply overflow soundness (u64 and i64).
+    let half_max_u = u64::MAX / 2;
+    assert_matches_mir(&prog, "select_mul_ovf_u64", &[Value::U64(1), Value::U64(half_max_u)]);
+    assert_matches_mir(&prog, "select_mul_ovf_u64", &[Value::U64(2), Value::U64(half_max_u)]);
+    let mir_u_ovf = prog.run_with_engine("select_mul_ovf_u64", &[Value::U64(0), Value::U64(half_max_u)], Options::default(), Engine::Mir);
+    let jit_u_ovf = prog.run_with_engine("select_mul_ovf_u64", &[Value::U64(0), Value::U64(half_max_u)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_u_ovf.error, mir_u_ovf.error);
+    assert!(jit_u_ovf.error.is_some());
+
+    let half_max_i = i64::MAX / 2;
+    assert_matches_mir(&prog, "select_mul_ovf_i64", &[Value::I64(1), Value::I64(half_max_i)]);
+    let mir_i_ovf = prog.run_with_engine("select_mul_ovf_i64", &[Value::I64(0), Value::I64(half_max_i)], Options::default(), Engine::Mir);
+    let jit_i_ovf = prog.run_with_engine("select_mul_ovf_i64", &[Value::I64(0), Value::I64(half_max_i)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_i_ovf.error, mir_i_ovf.error);
+    assert!(jit_i_ovf.error.is_some());
+
+    // 3. Overflow rollback inside 8x Select2 distributive TreeReduction and dead-op guarded `i + seed`.
+    let dist_ovf_args = [Value::U64(16), Value::U64(u64::MAX - 50)];
+    let mir_do = prog.run_with_engine("branch_if_dist_ovf_d", &dist_ovf_args, Options::default(), Engine::Mir);
+    let jit_do = prog.run_with_engine("branch_if_dist_ovf_d", &dist_ovf_args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_do.error, mir_do.error, "branch_if_dist_ovf_d overflow mismatch");
+    assert!(jit_do.error.is_some());
+
+    // Even though `y` is dead-eliminated inside 8x unroll_body of op_logic_not_d, seed = u64::MAX
+    // must bypass SMALL_GUARD and still trap on `i + seed` identically to MIR!
+    let dead_ovf_args = [Value::U64(16), Value::U64(u64::MAX)];
+    let mir_lo = prog.run_with_engine("op_logic_not_d", &dead_ovf_args, Options::default(), Engine::Mir);
+    let jit_lo = prog.run_with_engine("op_logic_not_d", &dead_ovf_args, Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_lo.error, mir_lo.error, "op_logic_not_d overflow preservation mismatch");
+    assert!(jit_lo.error.is_some());
+
+    // 4. Exact 8x vs 1x fuel_used linearity across n=1..20 (covering 1x tail and 8x batches).
+    for fname in ["branch_if_dist_d", "op_logic_not_d", "op_float_add_d"] {
+        let fuel_of = |n: u64| {
+            let r = prog.run_with_engine(fname, &[Value::U64(n), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+            assert!(r.error.is_none());
+            r.stats.fuel_used
+        };
+        let f1 = fuel_of(1);
+        let f2 = fuel_of(2);
+        let step = f2 - f1;
+        assert!(step > 0);
+        for n in [3u64, 4, 7, 8, 9, 15, 16, 17, 24] {
+            assert_eq!(fuel_of(n), f1 + (n - 1) * step, "{fname} 8x vs 1x fuel_used mismatch at n={n}");
+        }
+    }
+}
+
+#[test]
+fn adaptive_guards_and_multibyte_binary_push_match_mir() {
+    let prog = build_program(
+        r#"
+        wide_guard_sum(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                total += (i + seed) band 1023,
+                i += 1
+            },
+            return total
+        .
+
+        cubic_guard_sum(n: u64, seed: u64): u64 ->
+            total: u64 = 0,
+            i: u64 = 0,
+            while i < n {
+                v = i + seed,
+                total += (v * v * v) band 65535,
+                i += 1
+            },
+            return total
+        .
+
+        chunk4_append(n: u64, seed: u64): u64 ->
+            data: Binary = <<>>,
+            i: u64 = 0,
+            while i < n {
+                word = (i * 257 + seed) band 65535,
+                other = word bxor 65535,
+                data = <<data/binary, word:16/little, other:16/big>>,
+                i += 1
+            },
+            len: u64 = len(data),
+            acc: u64 = len,
+            j: u64 = 0,
+            while j < len {
+                acc = acc * 31 + data[j],
+                j += 1
+            },
+            return acc
+        .
+
+        chunk4_invalid_byte(n: u64, bad_val: u64): Binary ->
+            data: Binary = <<>>,
+            i: u64 = 0,
+            while i < n {
+                b0 = i band 255,
+                b1 = (i + 1) band 255,
+                b2 = bad_val,
+                b3 = (i + 3) band 255,
+                data = <<data/binary, b0, b1, b2, b3>>,
+                i += 1
+            },
+            return data
+        .
+
+        lin_rec_multi_op(n: u64): u64 ->
+            case n == 0 of
+                true -> 7;
+                false -> ((n * 3 + 5) bxor (n + 1)) + lin_rec_multi_op(n - 1)
+            end
+        .
+    "#,
+    );
+
+    // 1. Wide 1<<30 guard tier: invariant `seed = 20_000_000` (> 1<<24) stays exact and traps on overflow.
+    for n in [0u64, 1, 4, 7, 8, 9, 32, 65] {
+        assert_matches_mir(&prog, "wide_guard_sum", &[Value::U64(n), Value::U64(20_000_000)]);
+    }
+    let mir_ovf = prog.run_with_engine("wide_guard_sum", &[Value::U64(16), Value::U64(u64::MAX)], Options::default(), Engine::Mir);
+    let jit_ovf = prog.run_with_engine("wide_guard_sum", &[Value::U64(16), Value::U64(u64::MAX)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_ovf.error, mir_ovf.error);
+    assert!(jit_ovf.error.is_some());
+
+    // 2. Cubic 1<<20 guard tier: matches MIR and preserves overflow traps.
+    for n in [0u64, 1, 4, 5, 16, 25] {
+        assert_matches_mir(&prog, "cubic_guard_sum", &[Value::U64(n), Value::U64(3)]);
+    }
+    let mir_covf = prog.run_with_engine("cubic_guard_sum", &[Value::U64(8), Value::U64(1u64 << 22)], Options::default(), Engine::Mir);
+    let jit_covf = prog.run_with_engine("cubic_guard_sum", &[Value::U64(8), Value::U64(1u64 << 22)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_covf.error, mir_covf.error);
+    assert!(jit_covf.error.is_some());
+
+    // 3. Multi-byte BinaryPushLoop (4 bytes/iter across multiple realloc boundaries + >255 fault).
+    for n in [0u64, 1, 3, 4, 5, 15, 16, 17, 64, 100] {
+        assert_matches_mir(&prog, "chunk4_append", &[Value::U64(n), Value::U64(20_000_000)]);
+    }
+    assert_matches_mir(&prog, "chunk4_invalid_byte", &[Value::U64(10), Value::U64(42)]);
+    let mir_bad = prog.run_with_engine("chunk4_invalid_byte", &[Value::U64(10), Value::U64(256)], Options::default(), Engine::Mir);
+    let jit_bad = prog.run_with_engine("chunk4_invalid_byte", &[Value::U64(10), Value::U64(256)], Options::default(), Engine::CraneliftJit);
+    assert!(matches!(mir_bad.error, Some(Error::InvalidValue(_))), "{:?}", mir_bad.error);
+    assert!(matches!(jit_bad.error, Some(Error::InvalidValue(_))), "{:?}", jit_bad.error);
+
+    // 4. Dynamic linear_recursion max_fast_n with multi-op term (cost0 > 1).
+    for n in [0u64, 1, 2, 4, 5, 15, 16, 33] {
+        assert_matches_mir(&prog, "lin_rec_multi_op", &[Value::U64(n)]);
+    }
+}
+
+#[test]
+fn packed_call_select_and_text_concat_loop_unroll_parity() {
+    let prog = build_program(
+        r#"
+        make_pkt(word: u64): Binary ->
+            tag = word band 255,
+            body: Binary = <<tag, 201, 17>>,
+            return <<202, 3, word:16/little, body/binary>>
+        .
+
+        dec_pkt(data: Binary): u64 ->
+            return case data of
+                <<202, length, word:16/little, body:length/binary>> when length == 3 ->
+                    word + body[0] * 3 + body[1] * 5 + body[2] * 7;
+                _ -> 0
+            end
+        .
+
+        bin_match_u(n: u64, seed: u64): u64 ->
+            first = make_pkt(seed),
+            second = make_pkt(seed + 1),
+            bad_tag: Binary = <<203, 3, 0, 0, 1, 201, 17>>,
+            bad_length: Binary = <<202, 4, 0, 0, 1, 201, 17>>,
+            i: u64 = 0,
+            total: u64 = 0,
+            while i < n {
+                value = case (i + seed) band 3 of
+                    0 -> dec_pkt(first);
+                    1 -> dec_pkt(bad_tag);
+                    2 -> dec_pkt(second);
+                    _ -> dec_pkt(bad_length)
+                end,
+                total += value,
+                i += 1
+            },
+            return total
+        .
+
+        make_bf_pkt(word24: u64): Binary ->
+            tag = word24 band 255,
+            body: Binary = <<tag, 201, 17>>,
+            return <<13:4, 3:4, word24:24/little, body/binary>>
+        .
+
+        dec_bf_pkt(data: Binary): u64 ->
+            return case data of
+                <<13:4, length:4, word24:24/little, body:length/binary>> when length == 3 ->
+                    word24 + body[0] * 3 + body[1] * 5 + body[2] * 7;
+                _ -> 0
+            end
+        .
+
+        bf_match_u(n: u64, seed: u64): u64 ->
+            first = make_bf_pkt((seed * 257) band 16777215),
+            second = make_bf_pkt(((seed + 1) * 257) band 16777215),
+            bad_tag: Binary = <<227, 0, 0, 0, 1, 201, 17>>,
+            bad_length: Binary = <<212, 0, 0, 0, 1, 201, 17>>,
+            i: u64 = 0,
+            total: u64 = 0,
+            while i < n {
+                value = case (i + seed) band 3 of
+                    0 -> dec_bf_pkt(first);
+                    1 -> dec_bf_pkt(bad_tag);
+                    2 -> dec_bf_pkt(second);
+                    _ -> dec_bf_pkt(bad_length)
+                end,
+                total += value,
+                i += 1
+            },
+            return total
+        .
+
+        text_search_u(n: u64, seed: u64): u64 ->
+            text: String = "",
+            i: u64 = 0,
+            while i < n {
+                if (i + seed) % 7 == 0 -> begin text = string:concat(text, "xyz:tag!") end;
+                    _ -> begin text = string:concat(text, "abc|def,") end end,
+                i += 1
+            },
+            at: u64 = case string:find(text, "tag!") of Some(index) -> index + 1; None -> 0 end,
+            missing: bool = string:contains(text, "missing"),
+            miss: u64 = if missing -> 1000000; _ -> 0 end,
+            return len(text) * 131 + at + miss
+        .
+
+        text_short_lit_u(n: u64, seed: u64): u64 ->
+            text: String = "",
+            i: u64 = 0,
+            while i < n {
+                if (i + seed) % 5 == 0 -> begin text = string:concat(text, "hi!12") end;
+                    _ -> begin text = string:concat(text, "ab_cd") end end,
+                i += 1
+            },
+            at: u64 = case string:find(text, "hi!12") of Some(index) -> index + 1; None -> 0 end,
+            return len(text) * 17 + at
+        .
+
+        text_const_lit_u(n: u64): u64 ->
+            text: String = "",
+            i: u64 = 0,
+            while i < n {
+                text = string:concat(text, "cel!"),
+                i += 1
+            },
+            return len(text)
+        .
+
+        text_cow_alias_u(n: u64, seed: u64): u64 ->
+            text: String = string:concat("pre_", "fix!"),
+            saved: String = text,
+            i: u64 = 0,
+            while i < n {
+                if (i + seed) % 6 != 0 -> begin text = string:concat(text, "12345678") end;
+                    _ -> begin text = string:concat(text, "abcdefgh") end end,
+                i += 1
+            },
+            at: u64 = case string:find(text, "abcdefgh") of Some(index) -> index + 1; None -> 0 end,
+            return len(saved) * 10000 + len(text) * 13 + at
+        .
+
+        text_mutable_oom_u(n: u64): u64 ->
+            text: String = string:concat("start_", "buf"),
+            i: u64 = 0,
+            while i < n {
+                text = string:concat(text, "12345678"),
+                i += 1
+            },
+            return len(text)
+        .
+
+        bad_slice_leaf(data: Binary): u64 ->
+            if len(data) < 4 -> begin return 0 end end,
+            k: u64 = data[0],
+            sub: Binary = binary_slice(data, 4, 4 + k),
+            return len(sub)
+        .
+
+        bad_slice_u(n: u64, seed: u64): u64 ->
+            ok_pkt: Binary = <<2, 0, 0, 0, 1, 2, 3>>,
+            bad_pkt: Binary = <<10, 0, 0, 0, 1, 2, 3>>,
+            i: u64 = 0,
+            total: u64 = 0,
+            while i < n {
+                v = case (i + seed) band 1 of
+                    0 -> bad_slice_leaf(ok_pkt);
+                    _ -> bad_slice_leaf(bad_pkt)
+                end,
+                total += v,
+                i += 1
+            },
+            return total
+        .
+    "#,
+    );
+
+    // 1. PackedCallSelect 4x unroll parity + fuel linearity + overflow trap preservation.
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 16, 33, 65] {
+        for seed in [0u64, 7, 42] {
+            assert_matches_mir(&prog, "bin_match_u", &[Value::U64(n), Value::U64(seed)]);
+            assert_matches_mir(&prog, "bf_match_u", &[Value::U64(n), Value::U64(seed)]);
+        }
+    }
+    for fname in ["bin_match_u", "bf_match_u"] {
+        let fuel_of = |n: u64| {
+            let r = prog.run_with_engine(fname, &[Value::U64(n), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+            assert!(r.error.is_none());
+            r.stats.fuel_used
+        };
+        let f1 = fuel_of(1);
+        let step = fuel_of(2) - f1;
+        assert!(step > 0);
+        for n in [3u64, 4, 5, 8, 9, 16, 17] {
+            assert_eq!(fuel_of(n), f1 + (n - 1) * step, "{fname} 4x vs 1x fuel_used mismatch at n={n}");
+        }
+    }
+    let mir_bo = prog.run_with_engine("bin_match_u", &[Value::U64(16), Value::U64(u64::MAX)], Options::default(), Engine::Mir);
+    let jit_bo = prog.run_with_engine("bin_match_u", &[Value::U64(16), Value::U64(u64::MAX)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_bo.error, mir_bo.error);
+    assert!(jit_bo.error.is_some());
+
+    // Unguarded dynamic Op::Slice in a packed leaf must trap identically to MIR.
+    let mir_bs = prog.run_with_engine("bad_slice_u", &[Value::U64(8), Value::U64(0)], Options::default(), Engine::Mir);
+    let jit_bs = prog.run_with_engine("bad_slice_u", &[Value::U64(8), Value::U64(0)], Options::default(), Engine::CraneliftJit);
+    assert!(matches!(mir_bs.error, Some(Error::InvalidValue(_))), "expected MIR InvalidValue, got {:?}", mir_bs.error);
+    assert!(matches!(jit_bs.error, Some(Error::InvalidValue(_))), "expected JIT InvalidValue, got {:?}", jit_bs.error);
+
+    // 2. TextConcatLoop 4x unroll parity across reallocs, short (<8B) literals, CoW aliasing, even divisors, fuel linearity, OOM & overflow.
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 16, 33, 65, 130] {
+        for seed in [0u64, 7] {
+            assert_matches_mir(&prog, "text_search_u", &[Value::U64(n), Value::U64(seed)]);
+            assert_matches_mir(&prog, "text_short_lit_u", &[Value::U64(n), Value::U64(seed)]);
+            assert_matches_mir(&prog, "text_cow_alias_u", &[Value::U64(n), Value::U64(seed)]);
+        }
+        assert_matches_mir(&prog, "text_const_lit_u", &[Value::U64(n)]);
+    }
+    let fuel_ts = |n: u64| {
+        let r = prog.run_with_engine("text_search_u", &[Value::U64(n), Value::U64(7)], Options::default(), Engine::CraneliftJit);
+        assert!(r.error.is_none());
+        r.stats.fuel_used
+    };
+    let tf1 = fuel_ts(1);
+    let tstep = fuel_ts(2) - tf1;
+    assert!(tstep > 0);
+    for n in [3u64, 4, 5, 8, 9, 16, 33] {
+        assert_eq!(fuel_ts(n), tf1 + (n - 1) * tstep, "text_search_u fuel_used mismatch at n={n}");
+    }
+    let tight_mem = Options { max_memory_bytes: 512, ..Options::default() };
+    let jit_oom = prog.run_with_engine("text_search_u", &[Value::U64(200), Value::U64(7)], tight_mem.clone(), Engine::CraneliftJit);
+    assert_eq!(jit_oom.error, Some(Error::MemoryExceeded));
+    // Mutable heap text entering TextConcatLoop under explicit memory limit must succeed when under budget and OOM cleanly when over.
+    let jit_mut_ok = prog.run_with_engine("text_mutable_oom_u", &[Value::U64(8)], Options { max_memory_bytes: 4096, ..Options::default() }, Engine::CraneliftJit);
+    let mir_mut_ok = prog.run_with_engine("text_mutable_oom_u", &[Value::U64(8)], Options::default(), Engine::Mir);
+    assert!(jit_mut_ok.error.is_none());
+    assert_eq!(jit_mut_ok.reply, mir_mut_ok.reply);
+    let jit_mut_oom = prog.run_with_engine("text_mutable_oom_u", &[Value::U64(200)], tight_mem, Engine::CraneliftJit);
+    assert_eq!(jit_mut_oom.error, Some(Error::MemoryExceeded));
+    let mir_to = prog.run_with_engine("text_search_u", &[Value::U64(16), Value::U64(u64::MAX)], Options::default(), Engine::Mir);
+    let jit_to = prog.run_with_engine("text_search_u", &[Value::U64(16), Value::U64(u64::MAX)], Options::default(), Engine::CraneliftJit);
+    assert_eq!(jit_to.error, mir_to.error);
+    assert!(jit_to.error.is_some());
+}
+
+
+
+

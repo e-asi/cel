@@ -1,5 +1,5 @@
 //! Actor-boundary shadow-state migration. No suspended continuation is migrated.
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use cel_code_lifetime::{CodeImage, CodeRegistry, RegistryError, PublicationPermit};
@@ -12,6 +12,25 @@ pub use actor_route::{
     NativeWorkLease,verify_paused_routes,
 };
 use cel_schema::{decode, encode, Error as SchemaError, Schema, Value};
+
+const DEFAULT_MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hardware-adaptive batch migration limit (`cores * 256`, clamped `1024..=16_384`),
+/// overridable via `CEL_MAX_UPGRADE_BATCH`.
+pub fn max_upgrade_batch() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .max(1);
+        let default = cores.saturating_mul(256).clamp(1024, 16_384);
+        std::env::var("CEL_MAX_UPGRADE_BATCH")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map_or(default, |v| v.clamp(1, 1_048_576))
+    })
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|err| err.into_inner())
@@ -674,8 +693,7 @@ fn restore_batch_checked_release(
     entries:&[(&VersionedCell,&StateCheckpoint)],
     upgraded_version:u64,required_release:Option<[u8;32]>,
 )->Result<usize,UpgradeError>{
-    const MAX_BATCH:usize=1024;
-    if entries.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
+    if entries.len()>max_upgrade_batch(){return Err(UpgradeError::MigrationRejected);}
     if entries.is_empty(){return Ok(0);}
     let mut seen=HashSet::with_capacity(entries.len());
     let mut candidates=Vec::with_capacity(entries.len());
@@ -822,7 +840,7 @@ pub fn migrate_additive_batch(
     cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
 )->Result<usize,UpgradeError>{
     // Bound temporary candidate serialization across many Actors.
-    migrate_additive_batch_bounded(cells,target,schema,64*1024*1024)
+    migrate_additive_batch_bounded(cells,target,schema,DEFAULT_MAX_PREPARED_BYTES)
 }
 
 /// Require explicit, live quiescence capabilities before migrating
@@ -845,8 +863,7 @@ pub fn migrate_additive_paused_batch_bounded<M:Send+'static>(
     entries:&[(&ActorPause<M>,&VersionedCell)],
     target:Arc<CodeImage>,schema:Schema,max_prepared_bytes:usize,
 )->Result<BatchMigrationReceipt,UpgradeError>{
-    const MAX_BATCH:usize=1024;
-    if entries.len()>MAX_BATCH{
+    if entries.len()>max_upgrade_batch(){
         return Err(UpgradeError::MigrationRejected);
     }
     if entries.iter().any(|(pause,_)|!pause.is_quiescent()){
@@ -873,7 +890,7 @@ pub fn migrate_additive_paused_batch<M:Send+'static>(
     target:Arc<CodeImage>,schema:Schema,
 )->Result<BatchMigrationReceipt,UpgradeError>{
     migrate_additive_paused_batch_bounded(
-        entries,target,schema,64*1024*1024
+        entries,target,schema,DEFAULT_MAX_PREPARED_BYTES
     )
 }
 /// Convenient default-bounded migration returning its exact old
@@ -883,7 +900,7 @@ pub fn migrate_additive_batch_checkpointed(
     cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
 )->Result<BatchMigrationReceipt,UpgradeError>{
     migrate_additive_batch_checkpointed_bounded(
-        cells,target,schema,64*1024*1024
+        cells,target,schema,DEFAULT_MAX_PREPARED_BYTES
     )
 }
 /// Like migrate_additive_batch, with a caller-specified upper bound on
@@ -906,8 +923,7 @@ pub fn migrate_additive_batch_checkpointed_bounded(
     cells:&[&VersionedCell],target:Arc<CodeImage>,schema:Schema,
     max_prepared_bytes:usize,
 )->Result<BatchMigrationReceipt,UpgradeError>{
-    const MAX_BATCH:usize=1024;
-    if cells.len()>MAX_BATCH{return Err(UpgradeError::MigrationRejected);}
+    if cells.len()>max_upgrade_batch(){return Err(UpgradeError::MigrationRejected);}
     if cells.is_empty(){
         return Ok(BatchMigrationReceipt{
             previous:Vec::new(),target_version:target.version,

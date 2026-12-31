@@ -13,13 +13,118 @@ use crate::sum_layout::Value;
 type Result<T> = std::result::Result<T, String>;
 
 const MAX_PATTERN_BYTES: usize = 4096;
-const TLS_CACHE_CAP: usize = 2048;
-const GLOBAL_TOTAL_CAP: usize = 4096;
-const GLOBAL_TOTAL_BYTE_BUDGET: usize = 16 * 1024 * 1024; // 16 MiB total across all shards
 const MIN_SHARDS: usize = 16;
 const MAX_SHARDS: usize = 64;
 const MIN_SHARD_CAP: usize = 64;
 const MIN_SHARD_BYTE_BUDGET: usize = 256 * 1024;
+const MIB: usize = 1024 * 1024;
+const DEFAULT_FALLBACK_MEMORY_BYTES: usize = 8 * 1024 * MIB;
+const UNLIMITED_MEM_SENTINEL: u64 = 1u64 << 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegexCacheLimits {
+    global_cap: usize,
+    global_byte_budget: usize,
+    tls_cap: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn detect_effective_memory_bytes() -> Option<usize> {
+    let mut best: Option<u64> = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|raw| parse_meminfo_str(&raw));
+    for path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        if let Some(limit) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| parse_cgroup_limit_str(&raw))
+        {
+            best = Some(best.map_or(limit, |cur| cur.min(limit)));
+        }
+    }
+    best.and_then(|b| usize::try_from(b).ok()).filter(|&b| b > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_effective_memory_bytes() -> Option<usize> {
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo_str(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_cgroup_limit_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let val = trimmed.parse::<u64>().ok()?;
+    if val == 0 || val >= UNLIMITED_MEM_SENTINEL {
+        return None;
+    }
+    Some(val)
+}
+
+fn read_env_override(name: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map_or(default, |v| v.clamp(min, max))
+}
+
+fn compute_regex_cache_limits(memory_bytes: usize) -> RegexCacheLimits {
+    // Target ~1/256 of effective RAM (8 MiB ..= 128 MiB) for the shared compiled cache.
+    // Keep per-thread TLS cap strictly bounded (1024 ..= 4096) so high-core hosts do not
+    // multiply TLS regex memory linearly with thread count.
+    let global_byte_budget = (memory_bytes / 256).clamp(8 * MIB, 128 * MIB);
+    let global_cap = (global_byte_budget / 4096).clamp(2048, 32_768);
+    let tls_cap = (global_cap / 2).clamp(1024, 4096);
+    RegexCacheLimits {
+        global_cap,
+        global_byte_budget,
+        tls_cap,
+    }
+}
+
+#[inline]
+fn regex_cache_limits() -> RegexCacheLimits {
+    static LIMITS: OnceLock<RegexCacheLimits> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let mem = detect_effective_memory_bytes().unwrap_or(DEFAULT_FALLBACK_MEMORY_BYTES);
+        let base = compute_regex_cache_limits(mem);
+        RegexCacheLimits {
+            global_byte_budget: read_env_override(
+                "CEL_REGEX_CACHE_BYTES",
+                base.global_byte_budget,
+                MIB,
+                512 * MIB,
+            ),
+            global_cap: read_env_override(
+                "CEL_REGEX_CACHE_CAP",
+                base.global_cap,
+                256,
+                131_072,
+            ),
+            tls_cap: read_env_override(
+                "CEL_REGEX_TLS_CACHE_CAP",
+                base.tls_cap,
+                128,
+                16_384,
+            ),
+        }
+    })
+}
 
 struct CacheEntry {
     key: String,
@@ -131,8 +236,9 @@ impl GlobalCache {
     fn new() -> Self {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
         let num_shards = cpus.saturating_mul(4).next_power_of_two().clamp(MIN_SHARDS, MAX_SHARDS);
-        let shard_cap = (GLOBAL_TOTAL_CAP / num_shards).max(MIN_SHARD_CAP);
-        let shard_bytes = (GLOBAL_TOTAL_BYTE_BUDGET / num_shards).max(MIN_SHARD_BYTE_BUDGET);
+        let limits = regex_cache_limits();
+        let shard_cap = (limits.global_cap / num_shards).max(MIN_SHARD_CAP);
+        let shard_bytes = (limits.global_byte_budget / num_shards).max(MIN_SHARD_BYTE_BUDGET);
         let shards = (0..num_shards)
             .map(|_| RwLock::new(ClockCache::new(shard_cap, shard_bytes)))
             .collect::<Vec<_>>()
@@ -166,7 +272,8 @@ fn approx_regex_bytes(pattern: &str) -> usize {
 }
 
 thread_local! {
-    static TLS_CACHE: RefCell<ClockCache> = RefCell::new(ClockCache::new(TLS_CACHE_CAP, usize::MAX));
+    static TLS_CACHE: RefCell<ClockCache> =
+        RefCell::new(ClockCache::new(regex_cache_limits().tls_cap, usize::MAX));
 }
 
 fn with_compiled<T>(pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result<T> {
@@ -234,12 +341,13 @@ thread_local! {
 /// in which case execution falls back seamlessly to `with_compiled(&pattern)`).
 pub fn compile_id(pattern: &str) -> Result<u64> {
     let re = with_compiled(pattern, |r| r.clone())?;
+    let global_cap = regex_cache_limits().global_cap;
     {
         let rguard = id_table().read().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = rguard.by_pat.get(pattern) {
             return Ok(id);
         }
-        if rguard.by_id.len() >= GLOBAL_TOTAL_CAP {
+        if rguard.by_id.len() >= global_cap {
             return Ok(0);
         }
     }
@@ -247,7 +355,7 @@ pub fn compile_id(pattern: &str) -> Result<u64> {
     if let Some(&id) = wguard.by_pat.get(pattern) {
         return Ok(id);
     }
-    if wguard.by_id.len() >= GLOBAL_TOTAL_CAP {
+    if wguard.by_id.len() >= global_cap {
         return Ok(0);
     }
     let id = (wguard.by_id.len() + 1) as u64;
@@ -267,7 +375,7 @@ pub fn compile_id(pattern: &str) -> Result<u64> {
 
 #[inline]
 pub fn with_compiled_id<T>(cache_id: u64, fallback_pattern: &str, f: impl FnOnce(&regex::Regex) -> T) -> Result<T> {
-    if cache_id > 0 && (cache_id as usize) <= GLOBAL_TOTAL_CAP {
+    if cache_id > 0 && (cache_id as usize) <= regex_cache_limits().global_cap {
         let idx = cache_id as usize;
         let mut f_opt = Some(f);
         let tls_hit = TLS_ID_SLOTS.with(|cell| {
@@ -466,5 +574,31 @@ mod sharded_lru_tests {
         let g = global_cache();
         assert!(g.shards.len().is_power_of_two());
         assert!(g.shards.len() >= MIN_SHARDS && g.shards.len() <= MAX_SHARDS);
+    }
+
+    #[test]
+    fn regex_cache_limits_scale_safely_with_ram() {
+        let tiny = compute_regex_cache_limits(512 * MIB);
+        let mid = compute_regex_cache_limits(4 * 1024 * MIB);
+        let big = compute_regex_cache_limits(64 * 1024 * MIB);
+
+        assert_eq!(tiny.global_byte_budget, 8 * MIB);
+        assert_eq!(tiny.global_cap, 2048);
+        assert_eq!(tiny.tls_cap, 1024);
+
+        assert_eq!(mid.global_byte_budget, 16 * MIB);
+        assert_eq!(mid.global_cap, 4096);
+        assert_eq!(mid.tls_cap, 2048);
+
+        assert_eq!(big.global_byte_budget, 128 * MIB);
+        assert_eq!(big.global_cap, 32_768);
+        assert_eq!(big.tls_cap, 4096);
+
+        assert_eq!(
+            parse_meminfo_str("MemTotal:       8388608 kB\n"),
+            Some(8 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(parse_cgroup_limit_str("max\n"), None);
+        assert_eq!(parse_cgroup_limit_str("268435456\n"), Some(268_435_456));
     }
 }

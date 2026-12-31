@@ -1141,7 +1141,11 @@ pub(super) unsafe extern "C" fn jit_text_append_word(
             ctx.fault = FAULT_INVALID_VALUE;
             return 0;
         }
-        let Some(mut text) = try_alloc_string(ctx, len.max(16)) else {
+        let init_cap = len
+            .max(64)
+            .min(available_mem_budget(ctx).max(len))
+            .min(max_heap_bytes());
+        let Some(mut text) = try_alloc_string(ctx, init_cap) else {
             return 0;
         };
         let Some(src) = resolve_str(ctx, left) else {
@@ -1209,6 +1213,77 @@ pub(super) unsafe extern "C" fn jit_text_append_word(
         ctx.text_fast_cap = dst.capacity().min(max_heap_bytes()) as u64;
     } else {
         debug_assert!(false, "jit_text_append_word re-arm expected unique owned text slot");
+    }
+    left
+}
+
+/// Best-effort, never-faulting pre-reservation for `TextConcatLoop`.
+/// Allocates/grows up to `min(extra_bytes, 64 KiB)` once on loop entry when no
+/// explicit memory limit is active, so small/medium loops run 100% in the
+/// register-hoisted fast path without incremental realloc churn. Under an explicit
+/// `max_memory_bytes` cap or shared CoW handles, returns `left` unchanged so
+/// `tc_slow` preserves exact MIR OOM/CoW semantics without ever touching `ctx.fault`.
+pub(super) unsafe extern "C" fn jit_text_reserve_loop(
+    raw: *mut JitContext,
+    left: u64,
+    extra_bytes: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *raw };
+    ctx.sync_text_fast();
+    if ctx.max_memory_bytes != usize::MAX {
+        return left;
+    }
+    let extra = usize::try_from(extra_bytes).unwrap_or(65_536).min(65_536);
+    if extra == 0 {
+        return left;
+    }
+    let max_heap = max_heap_bytes();
+    if left & IMMUTABLE_TEXT_TAGS != 0 {
+        let Some(src_len) = resolve_str(ctx, left).map(str::len) else {
+            return left;
+        };
+        let want_cap = src_len.saturating_add(extra);
+        if want_cap > max_heap {
+            return left;
+        }
+        let mut text = String::new();
+        if text.try_reserve_exact(want_cap).is_err() || text.capacity() > max_heap {
+            return left;
+        }
+        let Some(src) = resolve_str(ctx, left) else {
+            return left;
+        };
+        text.push_str(src);
+        ctx.heap_bytes = ctx.heap_bytes.saturating_add(text.capacity());
+        let handle = ctx.texts.len() as u64;
+        ctx.texts.push(text);
+        if let Some(dst) = ctx.texts.get_mut_unique(handle as usize) {
+            ctx.text_fast_handle = handle;
+            ctx.text_fast_ptr = unsafe { dst.as_mut_vec().as_mut_ptr() };
+            ctx.text_fast_len = dst.len() as u64;
+            ctx.text_fast_cap = dst.capacity().min(max_heap) as u64;
+        }
+        return handle;
+    }
+    let index = left as usize;
+    let Some(dst) = ctx.texts.get_mut_unique(index) else {
+        return left;
+    };
+    let cur_len = dst.len();
+    let cur_cap = dst.capacity();
+    let want_cap = cur_len.saturating_add(extra);
+    if want_cap > cur_cap {
+        if want_cap > max_heap || dst.try_reserve_exact(want_cap - cur_len).is_err() {
+            return left;
+        }
+        let grow_extra = dst.capacity().saturating_sub(cur_cap);
+        ctx.heap_bytes = ctx.heap_bytes.saturating_add(grow_extra);
+    }
+    if let Some(dst) = ctx.texts.get_mut_unique(index) {
+        ctx.text_fast_handle = left;
+        ctx.text_fast_ptr = unsafe { dst.as_mut_vec().as_mut_ptr() };
+        ctx.text_fast_len = dst.len() as u64;
+        ctx.text_fast_cap = dst.capacity().min(max_heap) as u64;
     }
     left
 }

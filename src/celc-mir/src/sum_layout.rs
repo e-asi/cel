@@ -1082,10 +1082,14 @@ use celc_parser::value_limits;
 // General compiler graph budget, independent of aggregate arity.
 const MAX_SHAPE_GRAPH_NODES:usize=celc_parser::ast_budget::MAX_AST_NODES;
 pub const MAX_TEXT_BYTES:usize=240;
-/// Legacy inline Slice snapshot capacity; fixed arrays no longer use these.
+/// Legacy inline Slice snapshot capacity; fixed arrays no longer enforce these.
+#[deprecated(note = "unused legacy constant; fixed arrays no longer enforce a 32-element cap")]
 pub const MAX_ARRAY_LEN:usize=32;
+#[deprecated(note = "unused legacy constant; fixed arrays no longer enforce a 256-byte cap")]
 pub const MAX_ARRAY_BYTES:usize=256;
+/// Historical 16 MiB baseline retained for regression tests; runtime heap limits use `max_heap_bytes()`.
 pub const MAX_HEAP_BYTES:usize=16*1024*1024;
+/// Historical 1M-item baseline retained for regression tests; runtime container limits use `max_container_items()`.
 pub const MAX_VECTOR_ITEMS:usize=1_048_576;
 #[inline]
 pub fn max_heap_bytes()->usize{

@@ -13,7 +13,6 @@ use hashbrown::HashTable;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-const DEFAULT_SHARDS: usize = 64;
 const ROW_HASH_INDEX_THRESHOLD: usize = 8;
 
 struct DupBucket {
@@ -227,7 +226,7 @@ pub struct EtsDuplicateBag {
 
 impl EtsDuplicateBag {
     pub fn new(schema: Arc<RowSchema>) -> Self {
-        Self::with_shards(schema, DEFAULT_SHARDS)
+        Self::with_shards(schema, crate::hw_limits::default_ets_shards())
     }
 
     pub fn with_shards(schema: Arc<RowSchema>, shards: usize) -> Self {

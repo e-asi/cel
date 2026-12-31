@@ -5,6 +5,7 @@ pub mod cache;
 pub mod zset;
 mod bplus_tree;
 mod fast_hash;
+mod hw_limits;
 pub mod ordered_set;
 pub mod small_bytes;
 pub mod snapshots;

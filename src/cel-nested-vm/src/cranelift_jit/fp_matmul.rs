@@ -21,6 +21,10 @@ use cranelift_frontend::FunctionBuilder;
 
 use super::fuel_register::Counter;
 
+type PhiSources = Vec<(MirBlock, Reg)>;
+type BlockPhis = Vec<(Reg, PhiSources)>;
+type ModPhiEntry = (usize, Reg, PhiSources);
+
 pub(super) struct Tile {
     c_slot_idx: usize,
     hits_slot_idx: usize,
@@ -35,17 +39,12 @@ pub(super) struct Tile {
     k_cost: u64,
 }
 
-type PhiSrcs = Vec<(MirBlock, Reg)>;
-type BlockPhiList = Vec<(Reg, PhiSrcs)>;
-type ModCPhi = (usize, Reg, PhiSrcs);
-type CPhiEntry = (usize, Reg, PhiSrcs, Reg);
-
 impl Tile {
     pub(super) fn recognize(
         f: &Function,
         c_h: usize,
         c_loop_set: &HashSet<usize>,
-        block_phis: &[BlockPhiList],
+        block_phis: &[BlockPhis],
         costs: &[u64],
         preds: &[usize],
     ) -> Option<Self> {
@@ -93,7 +92,7 @@ impl Tile {
         };
 
         // Identify the two modified phis on `c_h` (`c` and `hits`) with exact flattened slot offsets.
-        let mut mod_c_phis: Vec<ModCPhi> = Vec::new();
+        let mut mod_c_phis: Vec<ModPhiEntry> = Vec::new();
         let mut slot_cursor = 0usize;
         for &(dest, ref srcs) in c_phis {
             let slot_len = super::ShapeLayout::of(&f.kinds[dest.0])?.slots.len();
@@ -123,7 +122,7 @@ impl Tile {
         if !c_loop_set.contains(&c_yes.0) || c_loop_set.contains(&c_no.0) {
             return None;
         }
-        let mut c_phi_entry: Option<CPhiEntry> = None;
+        let mut c_phi_entry: Option<(ModPhiEntry, Reg)> = None;
         for op in &f.blocks[c_h].operations {
             match op {
                 Op::Phi { .. } | Op::Clone { .. } => {}
@@ -136,7 +135,7 @@ impl Tile {
                     if let Some((pi, pd, srcs)) =
                         mod_c_phis.iter().find(|&&(_, pd, _)| pd == *left).cloned()
                     {
-                        c_phi_entry = Some((pi, pd, srcs, resolve(*right)));
+                        c_phi_entry = Some(((pi, pd, srcs), resolve(*right)));
                     } else {
                         return None;
                     }
@@ -144,7 +143,7 @@ impl Tile {
                 _ => return None,
             }
         }
-        let (c_phi_idx, c_phi_reg, c_phi_srcs, n_reg) = c_phi_entry?;
+        let ((c_phi_idx, c_phi_reg, c_phi_srcs), n_reg) = c_phi_entry?;
         let (hits_phi_idx, hits_phi_reg, hits_phi_srcs) = mod_c_phis
             .into_iter()
             .find(|&(pi, _, _)| pi != c_phi_idx)?;
@@ -253,10 +252,7 @@ impl Tile {
                     op: Binary::Less,
                     left,
                     right,
-                } if *dest == k_cond
-                    && resolve(*left) == k_phi_reg
-                    && resolve(*right) == n_reg =>
-                {
+                } if *dest == k_cond && resolve(*left) == k_phi_reg && resolve(*right) == n_reg => {
                     k_cmp_ok = true;
                 }
                 _ => return None,
@@ -314,8 +310,10 @@ impl Tile {
                 _ => return None,
             }
         }
+        let mut consumed_k_defs: HashSet<Reg> = HashSet::new();
         // Check `k_latch_src = k_phi + 1`.
-        match defs.get(&resolve(k_latch_src))? {
+        let k_latch_r = resolve(k_latch_src);
+        match defs.get(&k_latch_r)? {
             Op::Binary {
                 op: Binary::Add,
                 left,
@@ -329,11 +327,13 @@ impl Tile {
                 {
                     return None;
                 }
+                consumed_k_defs.insert(k_latch_r);
             }
             _ => return None,
         }
         // Check `sum_latch_src = sum_phi + prod`.
-        let prod_reg = match defs.get(&resolve(sum_latch_src))? {
+        let sum_latch_r = resolve(sum_latch_src);
+        let prod_reg = match defs.get(&sum_latch_r)? {
             Op::Binary {
                 op: Binary::Add,
                 left,
@@ -342,6 +342,7 @@ impl Tile {
             } => {
                 let l = resolve(*left);
                 let r = resolve(*right);
+                consumed_k_defs.insert(sum_latch_r);
                 if l == sum_phi_reg {
                     r
                 } else if r == sum_phi_reg {
@@ -358,13 +359,16 @@ impl Tile {
                 left,
                 right,
                 ..
-            } => (resolve(*left), resolve(*right)),
+            } => {
+                consumed_k_defs.insert(prod_reg);
+                (resolve(*left), resolve(*right))
+            }
             _ => return None,
         };
 
         // Helper to match `Index(vec, base_mul + offset)`.
         let vec_f64_shape = ValueShape::Vector(Box::new(ValueShape::Float(FloatKind::F64)));
-        let match_row_a = |idx_dest: Reg| -> Option<(Reg, Reg)> {
+        let match_row_a = |idx_dest: Reg| -> Option<(Reg, Reg, [Option<Reg>; 3])> {
             let Op::Index { source, index, .. } = *defs.get(&idx_dest)? else {
                 return None;
             };
@@ -372,12 +376,13 @@ impl Tile {
             if f.kinds[vec_r.0] != vec_f64_shape {
                 return None;
             }
+            let idx_r = resolve(*index);
             let Op::Binary {
                 op: Binary::Add,
                 left,
                 right,
                 ..
-            } = *defs.get(&resolve(*index))?
+            } = *defs.get(&idx_r)?
             else {
                 return None;
             };
@@ -391,6 +396,7 @@ impl Tile {
                 return None;
             };
             // `mul_r` can be defined inside `k_ops` or before `c_h` (`r * n`).
+            let mul_in_k = defs.contains_key(&mul_r);
             let mul_op = if let Some(&op) = defs.get(&mul_r) {
                 op
             } else {
@@ -417,9 +423,9 @@ impl Tile {
             } else {
                 return None;
             };
-            Some((vec_r, row_r))
+            Some((vec_r, row_r, [Some(idx_dest), Some(idx_r), mul_in_k.then_some(mul_r)]))
         };
-        let match_col_b = |idx_dest: Reg| -> Option<Reg> {
+        let match_col_b = |idx_dest: Reg| -> Option<(Reg, [Reg; 3])> {
             let Op::Index { source, index, .. } = *defs.get(&idx_dest)? else {
                 return None;
             };
@@ -427,12 +433,13 @@ impl Tile {
             if f.kinds[vec_r.0] != vec_f64_shape {
                 return None;
             }
+            let idx_r = resolve(*index);
             let Op::Binary {
                 op: Binary::Add,
                 left,
                 right,
                 ..
-            } = *defs.get(&resolve(*index))?
+            } = *defs.get(&idx_r)?
             else {
                 return None;
             };
@@ -457,21 +464,37 @@ impl Tile {
             let ml_r = resolve(*ml);
             let mr_r = resolve(*mr);
             if (ml_r == k_phi_reg && mr_r == n_reg) || (mr_r == k_phi_reg && ml_r == n_reg) {
-                Some(vec_r)
+                Some((vec_r, [idx_dest, idx_r, mul_r]))
             } else {
                 None
             }
         };
 
-        let ((a_reg, r_reg), b_reg) = if let (Some(a_pair), Some(b_r)) =
-            (match_row_a(f_lhs), match_col_b(f_rhs))
-        {
-            (a_pair, b_r)
-        } else if let (Some(a_pair), Some(b_r)) = (match_row_a(f_rhs), match_col_b(f_lhs)) {
-            (a_pair, b_r)
-        } else {
-            return None;
-        };
+        let ((a_reg, r_reg, a_used), (b_reg, b_used)) =
+            if let (Some(a_tup), Some(b_tup)) = (match_row_a(f_lhs), match_col_b(f_rhs)) {
+                (a_tup, b_tup)
+            } else if let (Some(a_tup), Some(b_tup)) = (match_row_a(f_rhs), match_col_b(f_lhs)) {
+                (a_tup, b_tup)
+            } else {
+                return None;
+            };
+        for r in a_used.into_iter().flatten() {
+            consumed_k_defs.insert(r);
+        }
+        for r in b_used {
+            consumed_k_defs.insert(r);
+        }
+        // Refuse to tile if `k_ops` contains any unconsumed non-pure operation
+        // (e.g. dead checked arithmetic or indexing that could trap).
+        for &op in &k_ops {
+            if matches!(op, Op::Const { .. } | Op::Clone { .. }) {
+                continue;
+            }
+            let d = celc_mir::nested::defined_register_iter(op).next()?;
+            if !consumed_k_defs.contains(&d) {
+                return None;
+            }
+        }
 
         // Ensure `n_reg`, `r_reg`, `a_reg`, `b_reg` are all defined strictly outside `c_loop_set`.
         let mut defined_in_c_loop: HashSet<Reg> = HashSet::new();
@@ -796,12 +819,13 @@ impl Tile {
         let ak_addr = b.ins().iadd(a_row_ptr, k_bytes);
         let ak = b.ins().load(types::F64, MemFlags::trusted(), ak_addr, 0);
         let ak_vec = b.ins().splat(types::F64X2, ak);
+        let unaligned_notrap = MemFlags::new().with_notrap();
         let bv01 = b
             .ins()
-            .load(types::F64X2, MemFlags::trusted(), b_cur_ptr, 0);
+            .load(types::F64X2, unaligned_notrap, b_cur_ptr, 0);
         let bv23 = b
             .ins()
-            .load(types::F64X2, MemFlags::trusted(), b_cur_ptr, 16);
+            .load(types::F64X2, unaligned_notrap, b_cur_ptr, 16);
         let p01 = b.ins().fmul(ak_vec, bv01);
         let p23 = b.ins().fmul(ak_vec, bv23);
         let next_acc01 = b.ins().fadd(acc01, p01);

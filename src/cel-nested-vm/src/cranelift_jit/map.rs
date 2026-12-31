@@ -859,10 +859,112 @@ impl MultiTable {
     }
 }
 
-pub(super) struct OrderedIter<'a, K, V> {
-    entries: &'a [(K, V)],
-    deleted: &'a [u64],
-    pos: usize,
+/// Compact inline-first tombstone bitset:
+/// - `count == 0` is a zero-cost fast path (zero bit checks during iteration/lookup).
+/// - Slots `0..128` live inline in `[u64; 2]` (zero heap allocation on deletes in maps/sets `<= 128`).
+/// - Slots `>= 128` spill to `extra: Vec<u64>`, retaining capacity across compactions.
+#[derive(Clone)]
+pub(super) struct TombstoneBits {
+    inline: [u64; 2],
+    extra: Vec<u64>,
+    count: usize,
+}
+
+impl TombstoneBits {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [0; 2],
+            extra: Vec::new(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        if self.count != 0 {
+            self.inline = [0; 2];
+            self.extra.clear();
+            self.count = 0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_deleted(&self, pos: usize) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let word = pos >> 6;
+        let mask = 1u64 << (pos & 63);
+        if word < 2 {
+            (self.inline[word] & mask) != 0
+        } else {
+            self.extra.get(word - 2).is_some_and(|&w| (w & mask) != 0)
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark(&mut self, pos: usize) {
+        let word = pos >> 6;
+        let mask = 1u64 << (pos & 63);
+        if word < 2 {
+            let slot = &mut self.inline[word];
+            if (*slot & mask) == 0 {
+                *slot |= mask;
+                self.count += 1;
+            }
+        } else {
+            let idx = word - 2;
+            if idx >= self.extra.len() {
+                self.extra.resize(idx + 1, 0);
+            }
+            let slot = &mut self.extra[idx];
+            if (*slot & mask) == 0 {
+                *slot |= mask;
+                self.count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn word_at(&self, word: usize) -> u64 {
+        if word < 2 {
+            self.inline[word]
+        } else {
+            self.extra.get(word - 2).copied().unwrap_or(0)
+        }
+    }
+
+    /// Returns the smallest index `>= pos` and `< len` that is NOT deleted,
+    /// skipping up to 64 consecutive tombstones per iteration via `trailing_zeros`.
+    #[inline]
+    pub(super) fn next_live(&self, mut pos: usize, len: usize) -> Option<usize> {
+        while pos < len {
+            let word = pos >> 6;
+            let bit = pos & 63;
+            let live_bits = (!self.word_at(word)) >> bit;
+            if live_bits != 0 {
+                let found = pos + live_bits.trailing_zeros() as usize;
+                return (found < len).then_some(found);
+            }
+            pos = (word + 1) << 6;
+        }
+        None
+    }
+}
+
+pub(super) enum OrderedIter<'a, K, V> {
+    Dense(std::slice::Iter<'a, (K, V)>),
+    Sparse {
+        entries: &'a [(K, V)],
+        deleted: &'a TombstoneBits,
+        pos: usize,
+    },
 }
 
 impl<'a, K, V> Iterator for OrderedIter<'a, K, V> {
@@ -870,29 +972,20 @@ impl<'a, K, V> Iterator for OrderedIter<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.deleted.is_empty() {
-            let item = self.entries.get(self.pos)?;
-            self.pos += 1;
-            return Some(item);
-        }
-        while self.pos < self.entries.len() {
-            let p = self.pos;
-            self.pos += 1;
-            let is_del = self
-                .deleted
-                .get(p >> 6)
-                .is_some_and(|&w| (w & (1u64 << (p & 63))) != 0);
-            if !is_del {
-                return Some(&self.entries[p]);
+        match self {
+            Self::Dense(it) => it.next(),
+            Self::Sparse { entries, deleted, pos } => {
+                let next = deleted.next_live(*pos, entries.len())?;
+                *pos = next + 1;
+                Some(&entries[next])
             }
         }
-        None
     }
 }
 
 pub(super) struct OrderedIterMut<'a, K, V> {
     iter: std::slice::IterMut<'a, (K, V)>,
-    deleted: &'a [u64],
+    deleted: &'a TombstoneBits,
     pos: usize,
 }
 
@@ -908,11 +1001,7 @@ impl<'a, K, V> Iterator for OrderedIterMut<'a, K, V> {
         for item in self.iter.by_ref() {
             let p = self.pos;
             self.pos += 1;
-            let is_del = self
-                .deleted
-                .get(p >> 6)
-                .is_some_and(|&w| (w & (1u64 << (p & 63))) != 0);
-            if !is_del {
+            if !self.deleted.is_deleted(p) {
                 return Some(item);
             }
         }
@@ -922,29 +1011,25 @@ impl<'a, K, V> Iterator for OrderedIterMut<'a, K, V> {
 
 pub(super) struct OrderedTable<K, V> {
     pub entries: Vec<(K, V)>,
-    /// Lazy tombstone bitset (`1` = deleted slot). Empty (`0` alloc) whenever no deletions are pending.
-    pub deleted: Vec<u64>,
+    /// Inline-first tombstone bitset (`1` = deleted slot). Zero heap allocation for `<= 128` slots.
+    pub deleted: TombstoneBits,
     pub index: HashMap<K, usize, FastBuildHasher>,
     live_len: usize,
     ordinal_cursor: AtomicU64,
     reserved: usize,
 }
 
-#[inline]
-fn bit_is_deleted(deleted: &[u64], pos: usize) -> bool {
-    !deleted.is_empty()
-        && deleted
-            .get(pos >> 6)
-            .is_some_and(|&w| (w & (1u64 << (pos & 63))) != 0)
-}
-
 impl<K, V> OrderedTable<K, V> {
     #[inline]
     pub(super) fn iter(&self) -> OrderedIter<'_, K, V> {
-        OrderedIter {
-            entries: &self.entries,
-            deleted: &self.deleted,
-            pos: 0,
+        if self.deleted.is_empty() {
+            OrderedIter::Dense(self.entries.iter())
+        } else {
+            OrderedIter::Sparse {
+                entries: &self.entries,
+                deleted: &self.deleted,
+                pos: 0,
+            }
         }
     }
 
@@ -961,28 +1046,19 @@ impl<K, V> OrderedTable<K, V> {
         if self.deleted.is_empty() {
             return;
         }
-        let deleted = std::mem::take(&mut self.deleted);
+        if self.live_len == 0 {
+            self.entries.clear();
+            self.deleted.clear();
+            return;
+        }
+        let deleted = &self.deleted;
         let mut pos = 0usize;
         self.entries.retain(|_| {
-            let keep = !bit_is_deleted(&deleted, pos);
+            let keep = !deleted.is_deleted(pos);
             pos += 1;
             keep
         });
-    }
-
-    pub(super) fn take_option_vec(&mut self) -> Vec<Option<(K, V)>> {
-        let deleted = std::mem::take(&mut self.deleted);
-        std::mem::take(&mut self.entries)
-            .into_iter()
-            .enumerate()
-            .map(|(pos, pair)| {
-                if bit_is_deleted(&deleted, pos) {
-                    None
-                } else {
-                    Some(pair)
-                }
-            })
-            .collect()
+        self.deleted.clear();
     }
 }
 
@@ -994,21 +1070,14 @@ impl<K: Default, V: Default> OrderedTable<K, V> {
         live_len: usize,
         reserved: usize,
     ) -> Self {
-        let has_tombstones = live_len < vec.len();
-        let mut deleted = if has_tombstones {
-            vec![0u64; vec.len().div_ceil(64)]
-        } else {
-            Vec::new()
-        };
+        let mut deleted = TombstoneBits::new();
         let entries = vec
             .into_iter()
             .enumerate()
             .map(|(pos, opt)| match opt {
                 Some(pair) => pair,
                 None => {
-                    if has_tombstones {
-                        deleted[pos >> 6] |= 1u64 << (pos & 63);
-                    }
+                    deleted.mark(pos);
                     (K::default(), V::default())
                 }
             })
@@ -1028,7 +1097,7 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
     pub(super) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            deleted: Vec::new(),
+            deleted: TombstoneBits::new(),
             index: HashMap::with_hasher(FastBuildHasher::default()),
             live_len: 0,
             ordinal_cursor: AtomicU64::new(0),
@@ -1046,15 +1115,6 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
         self.reserved = 0;
     }
 
-    #[inline]
-    fn mark_deleted(&mut self, pos: usize) {
-        let word = pos >> 6;
-        if word >= self.deleted.len() {
-            self.deleted.resize(word + 1, 0);
-        }
-        self.deleted[word] |= 1u64 << (pos & 63);
-    }
-
     fn ensure_index(&mut self) {
         if self.index.is_empty() && self.live_len > 0 {
             self.index.reserve(self.live_len);
@@ -1063,10 +1123,10 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
                     self.index.insert(k.clone(), pos);
                 }
             } else {
-                for (pos, (k, _)) in self.entries.iter().enumerate() {
-                    if !bit_is_deleted(&self.deleted, pos) {
-                        self.index.insert(k.clone(), pos);
-                    }
+                let mut pos = 0usize;
+                while let Some(next) = self.deleted.next_live(pos, self.entries.len()) {
+                    self.index.insert(self.entries[next].0.clone(), next);
+                    pos = next + 1;
                 }
             }
         }
@@ -1130,7 +1190,7 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
             return None;
         }
         let &pos = self.index.get(key)?;
-        if bit_is_deleted(&self.deleted, pos) {
+        if self.deleted.is_deleted(pos) {
             return None;
         }
         self.entries.get(pos).map(|(_, v)| v)
@@ -1151,7 +1211,7 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
             return None;
         }
         let &pos = self.index.get(key)?;
-        if bit_is_deleted(&self.deleted, pos) {
+        if self.deleted.is_deleted(pos) {
             return None;
         }
         self.entries.get_mut(pos).map(|(_, value)| value)
@@ -1211,26 +1271,36 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
         if self.index.is_empty() {
             let mut found_pos = None;
             for (pos, (k, _)) in self.entries.iter().enumerate() {
-                if !bit_is_deleted(&self.deleted, pos) && Borrow::<Q>::borrow(k) == key {
+                if !self.deleted.is_deleted(pos) && Borrow::<Q>::borrow(k) == key {
                     found_pos = Some(pos);
                     break;
                 }
             }
             let pos = found_pos?;
             let (_, val) = std::mem::take(&mut self.entries[pos]);
-            self.mark_deleted(pos);
             self.live_len -= 1;
             self.ordinal_cursor.store(0, Ordering::Relaxed);
+            if self.live_len == 0 {
+                self.entries.clear();
+                self.deleted.clear();
+            } else {
+                self.deleted.mark(pos);
+            }
             return Some((val, 0));
         }
         let pos = self.index.remove(key)?;
-        if pos >= self.entries.len() || bit_is_deleted(&self.deleted, pos) {
+        if pos >= self.entries.len() || self.deleted.is_deleted(pos) {
             return None;
         }
         self.live_len -= 1;
         self.ordinal_cursor.store(0, Ordering::Relaxed);
         let (_, val) = std::mem::take(&mut self.entries[pos]);
-        self.mark_deleted(pos);
+        if self.live_len == 0 {
+            self.entries.clear();
+            self.deleted.clear();
+            return Some((val, 0));
+        }
+        self.deleted.mark(pos);
         let compact_work = if self.entries.len() > 64 && self.live_len < self.entries.len().div_ceil(2) {
             let scanned = self.entries.len();
             self.compact();
@@ -1258,14 +1328,14 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
         let cursor = unpack_cursor(self.ordinal_cursor.load(Ordering::Relaxed));
         let (rank, start) = if ordinal >= cursor.0 { cursor } else { (0, 0) };
         let mut need = ordinal - rank;
-        for (offset, entry) in self.entries[start..].iter().enumerate() {
-            if !bit_is_deleted(&self.deleted, start + offset) {
-                if need == 0 {
-                    self.ordinal_cursor.store(pack_cursor(ordinal, start + offset), Ordering::Relaxed);
-                    return Some((entry, offset + 1));
-                }
-                need -= 1;
+        let mut pos = start;
+        while let Some(next) = self.deleted.next_live(pos, self.entries.len()) {
+            if need == 0 {
+                self.ordinal_cursor.store(pack_cursor(ordinal, next), Ordering::Relaxed);
+                return Some((&self.entries[next], next - start + 1));
             }
+            need -= 1;
+            pos = next + 1;
         }
         None
     }
@@ -1273,7 +1343,7 @@ impl<K: Eq + Hash + Clone + Default, V: Default> OrderedTable<K, V> {
 
 impl<K: Clone, V: Clone> Clone for OrderedTable<K, V> {
     fn clone(&self) -> Self {
-        let mut entries = Vec::with_capacity(self.reserved);
+        let mut entries = Vec::with_capacity(self.reserved.max(self.entries.len()));
         entries.extend(self.entries.iter().cloned());
         Self {
             entries,
@@ -1358,22 +1428,41 @@ impl<K, V> EntryTree<K, V> {
         }
     }
 
-    fn from_vec(mut vec: Vec<Option<(K, V)>>) -> Self {
-        let len = vec.len();
+    fn from_ordered(mut entries: Vec<(K, V)>, deleted: &TombstoneBits) -> Self {
+        let len = entries.len();
+        let no_del = deleted.is_empty();
         if len <= RADIX_SIZE {
+            let leaf: Vec<Option<(K, V)>> = if no_del {
+                entries.into_iter().map(Some).collect()
+            } else {
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, pair)| (!deleted.is_deleted(pos)).then_some(pair))
+                    .collect()
+            };
             return Self {
-                root: Arc::new(EntryNode::Leaf(vec)),
+                root: Arc::new(EntryNode::Leaf(leaf)),
                 len,
                 shift: 0,
             };
         }
         let mut nodes: Vec<Arc<EntryNode<K, V>>> = Vec::with_capacity(len.div_ceil(RADIX_SIZE));
-        let mut iter = vec.drain(..);
+        let mut iter = entries.drain(..);
+        let mut pos = 0usize;
         loop {
             let mut chunk = Vec::with_capacity(RADIX_SIZE);
             for _ in 0..RADIX_SIZE {
                 match iter.next() {
-                    Some(slot) => chunk.push(slot),
+                    Some(pair) => {
+                        let slot = if no_del || !deleted.is_deleted(pos) {
+                            Some(pair)
+                        } else {
+                            None
+                        };
+                        pos += 1;
+                        chunk.push(slot);
+                    }
                     None => break,
                 }
             }
@@ -1860,7 +1949,7 @@ impl PersistentScalarTable {
         match st.table {
             Some(mut tbl) => {
                 tbl.ensure_index();
-                let entries = EntryTree::from_vec(tbl.take_option_vec());
+                let entries = EntryTree::from_ordered(tbl.entries, &tbl.deleted);
                 Self {
                     entries,
                     index: PersistentIndex::from_hashmap(&tbl.index),
@@ -3813,9 +3902,7 @@ pub(super) extern "C" fn jit_map_remove1(
     let (removed, compact_work) = match &mut ctx.maps[target_idx] {
         JitMap::Scalar { entries, .. } => {
             let Some(st) = Arc::get_mut(entries) else { ctx.fault = FAULT_INVALID_VALUE; return 0; };
-            let r = st.remove(&key);
-            st.sync_flat();
-            match r {
+            match st.remove(&key) {
                 Some((v, work)) => (Some(v), work),
                 None => (None, 0),
             }
@@ -4563,8 +4650,6 @@ mod table_tests {
     }
 }
 
-const MAX_POOLED_MAPS: usize = 64;
-
 type MapPoolBufs = (
     Vec<JitMap>,
     Vec<ScalarMapHeader>,
@@ -4612,7 +4697,7 @@ pub(super) fn recycle_maps(
     if maps.capacity() == 0 && spare.is_none() {
         return;
     }
-    if maps.capacity() > MAX_POOLED_MAPS {
+    if maps.capacity() > crate::hw_limits::max_pooled_maps() {
         return;
     }
     let taken_m = std::mem::take(maps);

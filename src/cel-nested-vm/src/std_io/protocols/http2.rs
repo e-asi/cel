@@ -81,6 +81,28 @@ impl AsyncWrite for Wire {
             Self::TlsClient(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
+
+    #[inline]
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::TlsServer(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::TlsClient(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::TlsServer(s) => s.is_write_vectored(),
+            Self::TlsClient(s) => s.is_write_vectored(),
+        }
+    }
 }
 
 #[inline]

@@ -105,7 +105,7 @@ impl AsRef<[u8]> for ArcSubSlice {
 
 use super::{JitContext, FAULT_BOUNDS, FAULT_INVALID_VALUE, FAULT_MEMORY};
 
-pub(super) const INLINE_BIN_CAP: usize = 64;
+pub(crate) const INLINE_BIN_CAP: usize = 38;
 
 #[derive(Copy)]
 #[repr(transparent)]
@@ -2388,12 +2388,13 @@ pub(super) extern "C" fn jit_binary_from_u64_concat(
     let r_idx = right as usize;
     sync_binary_len(ctx, r_idx);
     let prefix = packed.to_le_bytes();
-    if let Some(&CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
-        let total = len + rlen as usize;
+    if let Some(CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
+        let rlen = *rlen as usize;
+        let total = len + rlen;
         if total <= INLINE_BIN_CAP {
             let mut combined = InlineBuf::uninit();
             combined.write_at(0, &prefix[..len]);
-            combined.write_at(len, unsafe { rbuf.as_slice(rlen as usize) });
+            combined.write_at(len, unsafe { rbuf.as_slice(rlen) });
             return push_inline_buf(ctx, combined, total).unwrap_or(0);
         }
     }
@@ -2473,8 +2474,17 @@ pub(super) extern "C" fn jit_binary_concat(
     let r_idx = right as usize;
     sync_binary_len(ctx, r_idx);
     if moved != 0 && l_idx != r_idx {
-        if let Some(&CowBinary::Inline { len: rlen, buf: rbuf }) = ctx.binaries.get(r_idx) {
-            if let Some(res) = try_append_bytes_in_place(ctx, l_idx, unsafe { rbuf.as_slice(rlen as usize) }) {
+        let mut inline_tmp = InlineBuf::uninit();
+        let inline_rlen = match ctx.binaries.get(r_idx) {
+            Some(CowBinary::Inline { len: rlen, buf: rbuf }) => {
+                let n = *rlen as usize;
+                inline_tmp.write_at(0, unsafe { rbuf.as_slice(n) });
+                Some(n)
+            }
+            _ => None,
+        };
+        if let Some(rlen) = inline_rlen {
+            if let Some(res) = try_append_bytes_in_place(ctx, l_idx, unsafe { inline_tmp.as_slice(rlen) }) {
                 return res;
             }
         } else if let Some(r_view) = ctx.binaries.get(r_idx).cloned() {
@@ -2634,8 +2644,6 @@ pub(super) extern "C" fn jit_binary_slice_u64_moved(
     jit_binary_slice(ctx, handle, start as u64, 0, end as u64, 0, 1)
 }
 
-const MAX_POOLED_BINARIES: usize = 16_384;
-
 type BinaryPoolBufs = (BinaryPool, Vec<super::vec::VecHeader<u8>>, Vec<u64>);
 
 thread_local! {
@@ -2657,7 +2665,7 @@ pub(super) fn recycle_buffers(
     caps: &mut Vec<u64>,
 ) {
     let cap = binaries.capacity();
-    if cap == 0 || cap > MAX_POOLED_BINARIES {
+    if cap == 0 || cap > crate::hw_limits::max_pooled_binaries() {
         return;
     }
     binaries.clear();
@@ -2683,13 +2691,19 @@ mod tests {
 
     #[test]
     fn cow_binary_clone_slice_and_64kib_append_isolation() {
-        // Exact 64B inline vs 65B heap boundary.
-        let b64 = CowBinary::from_slice(&[b'x'; INLINE_BIN_CAP]);
-        assert!(matches!(b64, CowBinary::Inline { .. }));
-        let b64_clone = b64.clone();
-        assert_eq!(b64.as_slice(), b64_clone.as_slice());
-        let b65 = CowBinary::from_slice(&[b'y'; INLINE_BIN_CAP + 1]);
-        assert!(!matches!(b65, CowBinary::Inline { .. }), "65B binary must spill off inline storage");
+        #[cfg(target_pointer_width = "64")]
+        assert!(
+            std::mem::size_of::<CowBinary>() <= 48,
+            "CowBinary must stay within a single 64B cache line (got {}B)",
+            std::mem::size_of::<CowBinary>()
+        );
+        // Exact inline vs heap spill boundary.
+        let b_inline = CowBinary::from_slice(&[b'x'; INLINE_BIN_CAP]);
+        assert!(matches!(b_inline, CowBinary::Inline { .. }));
+        let b_inline_clone = b_inline.clone();
+        assert_eq!(b_inline.as_slice(), b_inline_clone.as_slice());
+        let b_heap = CowBinary::from_slice(&[b'y'; INLINE_BIN_CAP + 1]);
+        assert!(!matches!(b_heap, CowBinary::Inline { .. }), "binary > INLINE_BIN_CAP must spill off inline storage");
 
         let payload: Vec<u8> = (0..65_536usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
         crate::cranelift_jit::with_test_ctx(|ctx| {

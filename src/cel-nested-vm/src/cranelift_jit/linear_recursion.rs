@@ -18,8 +18,6 @@ use super::{
     OFF_SCALAR_PEAK_BYTES, fuel_register::Counter,
 };
 
-const MAX_FAST_N: u64 = 16_383;
-
 #[derive(Clone)]
 enum TermStep {
     Const { dest: Reg, val: u64 },
@@ -41,6 +39,7 @@ pub(super) struct LinearRecursion {
     param: Reg,
     base_val: u64,
     cost0: u64,
+    max_fast_n: u64,
     frame_bytes: u64,
     steps: Vec<TermStep>,
     term_reg: Reg,
@@ -216,10 +215,16 @@ impl LinearRecursion {
             }
         };
 
-        // Static range analysis for `n in [0, MAX_FAST_N]`.
+        // Derive tightest fast-path upper bound directly from the active slice budget:
+        // runtime requires `(n + 1) * cost0 <= credit <= FUEL_SLICE`.
+        let max_fast_n = (super::FUEL_SLICE as u64 / costs[0]).saturating_sub(1);
+        if max_fast_n == 0 {
+            return None;
+        }
+        // Static range analysis for `n in [0, max_fast_n]`.
         let (safe_ops, range_info) = super::branches::checked_u64_range_ops_with_args(
             f,
-            Some(&[Some((0, MAX_FAST_N))]),
+            Some(&[Some((0, max_fast_n))]),
             None,
             None,
         );
@@ -309,6 +314,18 @@ impl LinearRecursion {
             let op = *def_map.get(&r)?;
             for operand in celc_mir::nested::operand_iter(op) {
                 stack.push(operand);
+            }
+        }
+
+        // Refuse to fold if `rec_ops` contains any unconsumed non-pure operation
+        // (e.g. dead checked arithmetic that could trap with FAULT_ARITHMETIC).
+        for &op in &rec_ops {
+            if matches!(op, Op::Const { .. } | Op::Clone { .. }) {
+                continue;
+            }
+            let d = celc_mir::nested::defined_register_iter(op).next()?;
+            if d != call_dest && d != call_arg_r && d != ret_r && !needed.contains(&d) {
+                return None;
             }
         }
 
@@ -482,15 +499,16 @@ impl LinearRecursion {
             return None;
         }
 
-        // Prove total accumulated sum `base_val + sum_{k=1..=MAX_FAST_N} term(k) <= u64::MAX`.
+        // Prove total accumulated sum `base_val + sum_{k=1..=max_fast_n} term(k) <= u64::MAX`.
         let (_, max_term) = range_info.regs.get(term_reg.0).copied().flatten()?;
-        let max_sum = max_term.checked_mul(MAX_FAST_N)?;
+        let max_sum = max_term.checked_mul(max_fast_n)?;
         let _ = base_val.checked_add(max_sum)?;
 
         Some(Self {
             param,
             base_val,
             cost0: costs[0],
+            max_fast_n,
             frame_bytes: super::logical_frame_bytes(f) as u64,
             steps,
             term_reg,
@@ -590,11 +608,11 @@ impl LinearRecursion {
         b.append_block_param(tail_hdr, types::I64);
         b.append_block_param(tail_hdr, types::I64);
 
-        // 1. Check `1 <= n <= MAX_FAST_N`, `next_rem >= n`, and `credit >= (n + 1) * cost0`.
+        // 1. Check `1 <= n <= max_fast_n`, `next_rem >= n`, and `credit >= (n + 1) * cost0`.
         let nm1 = b.ins().iadd_imm(n_val, -1);
         let in_range = b
             .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, nm1, MAX_FAST_N as i64);
+            .icmp_imm(IntCC::UnsignedLessThan, nm1, self.max_fast_n as i64);
         let has_depth = b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, next_rem, n_val);

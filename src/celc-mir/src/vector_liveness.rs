@@ -131,6 +131,41 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
             }
         }
     }
+    // Canonicalize pure scalar SSA registers (Clone and identical bitwise-with-constant ops)
+    // so guard equalities like `(b0 band 15) == 3` apply when the arm body recomputes `b0 band 15`.
+    let mut scalar_canon: Vec<Reg> = (0..f.kinds.len()).map(Reg).collect();
+    let mut pure_bits_canon: HashMap<(u8, Reg, u64), Reg> = HashMap::new();
+    for (r, def) in definitions.iter().enumerate() {
+        match def {
+            Some(Op::Clone { source, .. })
+                if matches!(f.kinds[r], ValueShape::U64 | ValueShape::I64) =>
+            {
+                scalar_canon[r] = scalar_canon[source.0];
+            }
+            Some(Op::Binary {
+                op: nested::Binary::Bits(bop),
+                left,
+                right,
+                ..
+            }) if matches!(f.kinds[r], ValueShape::U64 | ValueShape::I64) => {
+                if let Some(k) = const_u64[right.0] {
+                    let (tag, shift_ok) = match bop {
+                        celc_parser::bitwise::Bitwise::And => (0u8, true),
+                        celc_parser::bitwise::Bitwise::Or => (1u8, true),
+                        celc_parser::bitwise::Bitwise::Xor => (2u8, true),
+                        celc_parser::bitwise::Bitwise::Left => (3u8, k < 64),
+                        celc_parser::bitwise::Bitwise::Right => (4u8, k < 64),
+                    };
+                    if shift_ok {
+                        let key = (tag, scalar_canon[left.0], k);
+                        let canon = *pure_bits_canon.entry(key).or_insert(Reg(r));
+                        scalar_canon[r] = canon;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     // Minimum proven sequence length on a single-predecessor branch edge: (vroot, min_len, len_reg)
     let mut min_len_facts: Vec<Option<(Reg, u64, Reg)>> = vec![None; f.blocks.len()];
     // Proven register equality to a constant u64 on a single-predecessor branch edge: (reg, k)
@@ -138,7 +173,8 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
     let mut children=vec![Vec::new();f.blocks.len()];
     let mut roots=Vec::new();
     let len_source = |r: Reg| -> Option<(Reg, Reg)> {
-        if let Some(Op::Len { dest, source }) = definitions[r.0] {
+        let root = resolve_root(&alias, r);
+        if let Some(Op::Len { dest, source }) = definitions[root.0] {
             if matches!(f.kinds[source.0], ValueShape::Vector(_) | ValueShape::Binary) {
                 return Some((resolve_root(&alias, *source), *dest));
             }
@@ -161,9 +197,9 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 } else if let (Some(k), Some((vr, lr))) = (const_u64[left.0], len_source(*right)) {
                     min_len_facts[block] = Some((vr, k, lr));
                 } else if let Some(k) = const_u64[right.0] {
-                    eq_const_facts[block] = Some((*left, k));
+                    eq_const_facts[block] = Some((scalar_canon[left.0], k));
                 } else if let Some(k) = const_u64[left.0] {
-                    eq_const_facts[block] = Some((*right, k));
+                    eq_const_facts[block] = Some((scalar_canon[right.0], k));
                 }
             }
             Some(Op::Binary { op: nested::Binary::GreaterEqual, left, right, .. }) if is_yes => {
@@ -201,18 +237,15 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
         if !is_yes { continue; }
         match definitions[condition.0] {
             Some(Op::Binary{op:nested::Binary::Less,left,right,..}) => {
-                if let Some(Op::Len{source:vector,..}) = definitions[right.0] {
-                    if f.kinds[left.0]==ValueShape::U64
-                        && matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary)
-                    {
-                        let vroot = resolve_root(&alias, *vector);
-                        facts[block]=Some(((vroot,*left),*right));
+                if let Some((vroot, len_reg)) = len_source(*right) {
+                    if f.kinds[left.0]==ValueShape::U64 {
+                        facts[block]=Some(((vroot,*left),len_reg));
                         if let Some((base_r, k)) = reg_add_const[left.0] {
-                            extra_facts[block].push(((vroot, base_r), *right));
+                            extra_facts[block].push(((vroot, base_r), len_reg));
                             for j in 1..=k {
                                 if let Some(r_list) = add_const_defs.get(&(base_r, j)) {
                                     for &rj in r_list {
-                                        extra_facts[block].push(((vroot, rj), *right));
+                                        extra_facts[block].push(((vroot, rj), len_reg));
                                     }
                                 }
                             }
@@ -221,17 +254,14 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 }
             }
             Some(Op::Binary{op:nested::Binary::LessEqual,left,right,..}) => {
-                if let Some(Op::Len{source:vector,..}) = definitions[right.0] {
-                    if f.kinds[left.0]==ValueShape::U64
-                        && matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary)
-                    {
+                if let Some((vroot, len_reg)) = len_source(*right) {
+                    if f.kinds[left.0]==ValueShape::U64 {
                         if let Some((base_r, k)) = reg_add_const[left.0].filter(|&(_, k)| k >= 1) {
-                            let vroot = resolve_root(&alias, *vector);
-                            extra_facts[block].push(((vroot, base_r), *right));
+                            extra_facts[block].push(((vroot, base_r), len_reg));
                             for j in 1..k {
                                 if let Some(r_list) = add_const_defs.get(&(base_r, j)) {
                                     for &rj in r_list {
-                                        extra_facts[block].push(((vroot, rj), *right));
+                                        extra_facts[block].push(((vroot, rj), len_reg));
                                     }
                                 }
                             }
@@ -240,14 +270,11 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 }
             }
             Some(Op::Binary{op:nested::Binary::Greater,left,right,..})
-                if matches!(definitions[left.0], Some(Op::Len{..})) =>
+                if len_source(*left).is_some() =>
             {
-                if let Some(Op::Len{source:vector,..}) = definitions[left.0] {
-                    if f.kinds[right.0]==ValueShape::U64
-                        && matches!(f.kinds[vector.0],ValueShape::Vector(_)|ValueShape::Binary)
-                    {
-                        let vroot = resolve_root(&alias, *vector);
-                        facts[block]=Some(((vroot,*right),*left));
+                if let Some((vroot, len_reg)) = len_source(*left) {
+                    if f.kinds[right.0]==ValueShape::U64 {
+                        facts[block]=Some(((vroot,*right),len_reg));
                     }
                 }
             }
@@ -355,9 +382,9 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 if let Some(Op::Binary { op: nested::Binary::Add, left, right, .. }) = definitions[end.0] {
                     let same = |a: Reg, b: Reg| a == b || (const_u64[a.0].is_some() && const_u64[a.0] == const_u64[b.0]);
                     if same(*left, *start) {
-                        slice_len_reg.insert(*dest, *right);
+                        slice_len_reg.insert(*dest, scalar_canon[right.0]);
                     } else if same(*right, *start) {
-                        slice_len_reg.insert(*dest, *left);
+                        slice_len_reg.insert(*dest, scalar_canon[left.0]);
                     }
                 }
             }
@@ -388,11 +415,9 @@ pub fn guarded_indices(f: &Function) -> HashMap<Reg, Reg> {
                 for op in &f.blocks[block].operations {
                     if let Op::Binary { dest, op: nested::Binary::Remainder, right, .. } = op {
                         if f.kinds[dest.0] == ValueShape::U64 {
-                            if let Some(Op::Len { source: vector, .. }) = definitions[right.0] {
-                                if matches!(f.kinds[vector.0], ValueShape::Vector(_) | ValueShape::Binary) {
-                                    let key = (resolve_root(&alias, *vector), *dest);
-                                    undos.push((key, active.insert(key, *right)));
-                                }
+                            if let Some((vroot, len_reg)) = len_source(*right) {
+                                let key = (vroot, *dest);
+                                undos.push((key, active.insert(key, len_reg)));
                             }
                         }
                     }

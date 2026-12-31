@@ -65,6 +65,73 @@ fn read_reactor_shard_count()->usize{
  if cores<=1{1}else{(cores*2).next_power_of_two().clamp(2,64)}
 }
 
+const MIB:usize=1024*1024;
+const DEFAULT_FALLBACK_MEMORY_BYTES:usize=8*1024*MIB;
+const UNLIMITED_MEM_SENTINEL:u64=1u64<<50;
+
+#[cfg(target_os="linux")]
+fn detect_effective_memory_bytes()->Option<usize>{
+ let mut best:Option<u64>=std::fs::read_to_string("/proc/meminfo")
+  .ok()
+  .and_then(|raw|parse_meminfo_str(&raw));
+ for path in ["/sys/fs/cgroup/memory.max","/sys/fs/cgroup/memory/memory.limit_in_bytes"]{
+  if let Some(limit)=std::fs::read_to_string(path).ok().and_then(|raw|parse_cgroup_limit_str(&raw)){
+   best=Some(best.map_or(limit,|cur|cur.min(limit)));
+  }
+ }
+ best.and_then(|b|usize::try_from(b).ok()).filter(|&b|b>0)
+}
+
+#[cfg(not(target_os="linux"))]
+fn detect_effective_memory_bytes()->Option<usize>{None}
+
+#[cfg(any(target_os="linux",test))]
+fn parse_meminfo_str(raw:&str)->Option<u64>{
+ for line in raw.lines(){
+  if let Some(rest)=line.strip_prefix("MemTotal:"){
+   let kb=rest.split_whitespace().next()?.parse::<u64>().ok()?;
+   return kb.checked_mul(1024);
+  }
+ }
+ None
+}
+
+#[cfg(any(target_os="linux",test))]
+fn parse_cgroup_limit_str(raw:&str)->Option<u64>{
+ let trimmed=raw.trim();
+ if trimmed.is_empty()||trimmed.eq_ignore_ascii_case("max"){return None;}
+ let val=trimmed.parse::<u64>().ok()?;
+ if val==0||val>=UNLIMITED_MEM_SENTINEL{return None;}
+ Some(val)
+}
+
+fn read_env_override(name:&str,default:usize,min:usize,max:usize)->usize{
+ std::env::var(name)
+  .ok()
+  .and_then(|raw|raw.trim().parse::<usize>().ok())
+  .map_or(default,|v|v.clamp(min,max))
+}
+
+fn compute_outbound_budgets(memory_bytes:usize)->(usize,usize){
+ // Keep total queued TCP outbound bytes within ~1/16 of effective RAM
+ // (32 MiB on tiny containers, 512 MiB at 8 GiB, up to 2 GiB on large servers),
+ // and cap a single connection to at most 1/8 of the global budget (8 MiB ..= 256 MiB).
+ let max_outbound=(memory_bytes/16).clamp(32*MIB,2048*MIB);
+ let max_per_conn=(max_outbound/8).clamp(8*MIB,256*MIB).min(max_outbound);
+ (max_outbound,max_per_conn)
+}
+
+fn outbound_budgets()->(usize,usize){
+ static BUDGETS:std::sync::OnceLock<(usize,usize)>=std::sync::OnceLock::new();
+ *BUDGETS.get_or_init(||{
+  let mem=detect_effective_memory_bytes().unwrap_or(DEFAULT_FALLBACK_MEMORY_BYTES);
+  let (default_total,default_conn)=compute_outbound_budgets(mem);
+  let max_total=read_env_override("CEL_NET_MAX_OUTBOUND_BYTES",default_total,MIB,2048*MIB);
+  let max_conn=read_env_override("CEL_NET_MAX_CONN_BYTES",default_conn.min(max_total),MIB,max_total);
+  (max_total,max_conn)
+ })
+}
+
 struct SendSlot{
  ready:AtomicBool,
  result:Mutex<Option<Option<Result<usize,WriteFailure>>>>,
@@ -142,6 +209,8 @@ struct Shared{
  wake_pending:AtomicBool,
  waker:Arc<Waker>,
  outbound_bytes:AtomicUsize,
+ max_outbound_bytes:usize,
+ max_per_connection_bytes:usize,
  per_connection_bytes:Box<[ConnBytesShard]>,
  shard_mask:usize,
 }
@@ -158,18 +227,18 @@ impl ReadHandle{
  /// Completion means socket bytes written, not peer delivery.
  pub fn send(&self,connection:u64,bytes:Vec<u8>)->Result<SendReceipt,ReadError>{
   if bytes.is_empty()||bytes.len()>MAX_SEND_BYTES{return Err(ReadError::TooLarge);}
-  const MAX_OUTBOUND_BYTES:usize=512*1024*1024;
-  const MAX_PER_CONNECTION_BYTES:usize=64*1024*1024;
+  let max_outbound_bytes=self.shared.max_outbound_bytes;
+  let max_per_connection_bytes=self.shared.max_per_connection_bytes;
   let size=bytes.len();
   self.shared.outbound_bytes.try_update(
    Ordering::AcqRel,Ordering::Acquire,
-   |used|used.checked_add(size).filter(|total|*total<=MAX_OUTBOUND_BYTES)
+   |used|used.checked_add(size).filter(|total|*total<=max_outbound_bytes)
   ).map_err(|_|ReadError::OutboundBudget)?;
   let per_connection={
    let mut budgets=self.shared.conn_bytes_shard(connection).lock()
     .unwrap_or_else(|error|error.into_inner());
    let current=budgets.get(&connection).copied().unwrap_or(0);
-   match current.checked_add(size).filter(|total|*total<=MAX_PER_CONNECTION_BYTES){
+   match current.checked_add(size).filter(|total|*total<=max_per_connection_bytes){
     Some(total)=>{
      budgets.insert(connection,total);Ok(())
     }
@@ -349,11 +418,14 @@ impl TcpReadReactor{
   let waker=Arc::new(Waker::new(poll.registry(),WAKE)?);
   let (tx,rx)=mpsc::sync_channel(command_capacity);
   let shards=read_reactor_shard_count();
+  let (max_outbound_bytes,max_per_connection_bytes)=outbound_budgets();
   let per_connection_bytes=(0..shards).map(|_|CachePadded(Mutex::new(HashMap::new()))).collect::<Vec<_>>().into_boxed_slice();
   let shared=Arc::new(Shared{
    commands:Mutex::new(Some(tx)),stopped:AtomicBool::new(false),
    wake_pending:AtomicBool::new(false),waker,
    outbound_bytes:AtomicUsize::new(0),
+   max_outbound_bytes,
+   max_per_connection_bytes,
    per_connection_bytes,
    shard_mask:shards-1,
   });
@@ -1181,6 +1253,17 @@ mod tests{
   let receipt=handle.send(id1,b"too-late".to_vec()).unwrap();
   assert_eq!(receipt.wait(Duration::from_secs(2)).unwrap(),Err(WriteFailure::Closed));
   reactor.shutdown();
+ }
+
+ #[test]
+ fn outbound_budgets_scale_with_ram(){
+  assert_eq!(compute_outbound_budgets(256*MIB),(32*MIB,8*MIB));
+  assert_eq!(compute_outbound_budgets(1024*MIB),(64*MIB,8*MIB));
+  assert_eq!(compute_outbound_budgets(8*1024*MIB),(512*MIB,64*MIB));
+  assert_eq!(compute_outbound_budgets(64*1024*MIB),(2048*MIB,256*MIB));
+  assert_eq!(parse_meminfo_str("MemTotal:       8388608 kB\n"),Some(8*1024*1024*1024));
+  assert_eq!(parse_cgroup_limit_str("max\n"),None);
+  assert_eq!(parse_cgroup_limit_str("1073741824\n"),Some(1_073_741_824));
  }
 
 }

@@ -33,6 +33,7 @@ pub mod retained_reply_queue;
 pub mod eval;
 pub mod nif;
 mod cranelift_jit;
+pub(crate) mod hw_limits;
 pub(crate) mod resumable_jit;
 mod jit_fuel;
 mod resumable_values;

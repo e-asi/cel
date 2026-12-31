@@ -3601,14 +3601,24 @@ fn fast_direct_tcp_read(ctx: &mut JitContext<'_>, reuse_slot: Option<u8>) -> u8 
             let slice = &buf[..len as usize];
             if let Some(idx) = reuse_slot {
                 if let Some(slot) = ctx.io_read_bin_slots[idx as usize] {
-                    if let super::binary::CowBinary::Inline { len: ilen, buf: ibuf } = &mut ctx.binaries[slot] {
-                        ibuf.write_at(0, slice);
-                        *ilen = len;
-                        ctx.binary_headers[slot] = super::vec::VecHeader {
-                            ptr: ibuf.as_ptr(),
-                            len: len as u64,
-                        };
-                        ctx.binary_caps[slot] = 0;
+                    if slice.len() <= super::binary::INLINE_BIN_CAP {
+                        if let super::binary::CowBinary::Inline { len: ilen, buf: ibuf } = &mut ctx.binaries[slot] {
+                            ibuf.write_at(0, slice);
+                            *ilen = len;
+                            ctx.binary_headers[slot] = super::vec::VecHeader {
+                                ptr: ibuf.as_ptr(),
+                                len: len as u64,
+                            };
+                            ctx.binary_caps[slot] = 0;
+                        } else {
+                            let old_cap = match &ctx.binaries[slot] {
+                                super::binary::CowBinary::External { data, .. } => data.capacity(),
+                                super::binary::CowBinary::Inline { .. } => 0,
+                                other => other.len(),
+                            };
+                            ctx.heap_bytes = ctx.heap_bytes.saturating_sub(old_cap);
+                            super::binary::replace_view(ctx, slot, super::binary::CowBinary::from_slice(slice));
+                        }
                     } else {
                         let old_cap = match &ctx.binaries[slot] {
                             super::binary::CowBinary::External { data, .. } => data.capacity(),

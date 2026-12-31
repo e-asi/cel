@@ -716,6 +716,7 @@ impl Service{
    if state.closed||state.stopping||!state.ready||state.scheduled
     ||root.env.process.requested()||state.wait.is_some()||state.direct_receive.is_some()||state.direct_tcp_read.is_some()
     ||root.scheduled_atomic.load(Ordering::Acquire)
+    ||!self.owner.directory.matches_sole(root.id,root)
     ||!unsafe{root.direct_inbox.is_empty_consumer()}{
     None
    }else{
@@ -791,8 +792,6 @@ impl DirectRefEntry{
   }
  }
 }
-const DIRECT_REF_MAX_BYTES:usize=64*1024*1024;
-const DIRECT_REF_MAX_ENTRIES:usize=65_536;
 #[derive(Default)]
 struct DirectRefBox{
  entries:HashMap<cel_mailbox::Reference,DirectRefEntry>,
@@ -801,7 +800,7 @@ struct DirectRefBox{
 impl DirectRefBox{
  #[inline]
  fn check_entry_budget(&self)->Result<(),Fault>{
-  if self.entries.len()>=DIRECT_REF_MAX_ENTRIES{
+  if self.entries.len()>=crate::hw_limits::direct_ref_max_entries(){
    return Err(Fault::MemoryExceeded);
   }
   Ok(())
@@ -810,7 +809,7 @@ impl DirectRefBox{
   let Some(entry)=self.entries.get_mut(reference) else{return false;};
   let bytes=direct_reply_bytes(&res);
   let base=self.reply_bytes.saturating_sub(entry.reply_bytes);
-  if base.saturating_add(inline_bytes).saturating_add(bytes)>DIRECT_REF_MAX_BYTES{
+  if base.saturating_add(inline_bytes).saturating_add(bytes)>crate::hw_limits::direct_ref_max_bytes(){
    self.reply_bytes=base;
    entry.reply_bytes=0;
    entry.result=Some((Err(Fault::MemoryExceeded),arrived));
@@ -824,7 +823,7 @@ impl DirectRefBox{
  fn insert_completed(&mut self,old:CompletedDirectRef){
   let prev_bytes=self.entries.get(&old.reference).map_or(0,|e|e.reply_bytes);
   let base=self.reply_bytes.saturating_sub(prev_bytes);
-  let (result,reply_bytes)=if base.saturating_add(old.reply_bytes)>DIRECT_REF_MAX_BYTES{
+  let (result,reply_bytes)=if base.saturating_add(old.reply_bytes)>crate::hw_limits::direct_ref_max_bytes(){
    (Err(Fault::MemoryExceeded),0)
   }else{
    (old.result,old.reply_bytes)
@@ -5341,7 +5340,7 @@ impl crate::owned_async::DirectSendHost for InlineSendCtx<'_>{
     dl
    },
    |slice|{
-    if slice.len()<=64{
+    if slice.len()<=crate::cranelift_jit::binary::INLINE_BIN_CAP{
      let mut buf=[0u8;64];
      buf[..slice.len()].copy_from_slice(slice);
      crate::owned_async::TcpReadInlineOutcome::ImmediateInline{len:slice.len() as u8,buf}
@@ -6837,14 +6836,15 @@ mod direct_ref_budget_and_slot_tests{
   assert_eq!(drained.len(),2);
   assert!(rbox.entries.is_empty());
   assert_eq!(rbox.reply_bytes,0);
-  // Exceeding the 64 MiB backpressure cap stores MemoryExceeded with 0 bytes and wakes waiter.
+  // Exceeding the adaptive backpressure cap stores MemoryExceeded with 0 bytes and wakes waiter.
+  let max_bytes=crate::hw_limits::direct_ref_max_bytes();
   let r_big=cel_mailbox::Reference::fresh().unwrap();
   rbox.entries.insert(r_big,DirectRefEntry{
    actor_type:1,handler:0,result:None,reply_bytes:0,waiting:true,
    cancel:Arc::new(AtomicBool::new(false)),target:Weak::new(),
   });
-  let huge=Value::Bytes(vec![0u8;DIRECT_REF_MAX_BYTES+1].into());
-  assert!(rbox.store_reply(&r_big,Ok(Some(huge)),Instant::now(),0));
+  let payload=Value::Bytes(vec![0u8;64].into());
+  assert!(rbox.store_reply(&r_big,Ok(Some(payload)),Instant::now(),max_bytes));
   assert_eq!(rbox.reply_bytes,0);
   assert!(matches!(rbox.entries.get(&r_big).unwrap().result.as_ref().unwrap().0,Err(Fault::MemoryExceeded)));
  }
@@ -6915,22 +6915,26 @@ mod concurrent_request_tests {
   };
   box_.entries.insert(r1,make_entry());
   box_.entries.insert(r2,make_entry());
-  // Store a 33 MiB reply into r1 -> fits under 64 MiB DIRECT_REF_MAX_BYTES.
-  const CHUNK:usize=33*1024*1024;
+  let max_bytes=crate::hw_limits::direct_ref_max_bytes();
+  // Store a 1 MiB reply into r1 -> fits under adaptive direct_ref_max_bytes().
+  const CHUNK:usize=1024*1024;
   let big1=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;CHUNK]));
   assert!(box_.store_reply(&r1,Ok(Some(big1)),Instant::now(),0));
-  assert!(box_.reply_bytes>=CHUNK);
-  // Second 33 MiB reply into r2 (66 MiB total) exceeds 64 MiB -> Fault::MemoryExceeded & 0 bytes.
+  let b1=box_.reply_bytes;
+  assert!(b1>=CHUNK&&b1<=max_bytes);
+  // With `inline_reserve = max_bytes - b1`, a second 1 MiB reply into r2 exceeds `max_bytes`
+  // while r1 is live -> Fault::MemoryExceeded & 0 bytes.
+  let inline_reserve=max_bytes.saturating_sub(b1);
   let big2=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;CHUNK]));
-  assert!(box_.store_reply(&r2,Ok(Some(big2)),Instant::now(),0));
+  assert!(box_.store_reply(&r2,Ok(Some(big2)),Instant::now(),inline_reserve));
   assert!(matches!(box_.entries.get(&r2).and_then(|e|e.result.as_ref()),Some((Err(Fault::MemoryExceeded),_))));
   assert_eq!(box_.entries.get(&r2).unwrap().reply_bytes,0);
-  // Removing r1 releases its quota so r2 can now hold a 33 MiB reply.
+  // Removing r1 releases its quota so r2 can now fit under the same inline_reserve.
   assert!(box_.remove_entry(&r1).is_some());
   assert_eq!(box_.reply_bytes,0);
   let big3=Value::Bytes(celc_mir::sum_layout::SharedBytes::from_vec(vec![0u8;CHUNK]));
-  assert!(box_.store_reply(&r2,Ok(Some(big3)),Instant::now(),0));
-  assert!(box_.reply_bytes>=CHUNK);
+  assert!(box_.store_reply(&r2,Ok(Some(big3)),Instant::now(),inline_reserve));
+  assert_eq!(box_.reply_bytes,b1);
   // drain_all clears entries and resets reply_bytes to 0.
   let drained=box_.drain_all();
   assert_eq!(drained.len(),1);

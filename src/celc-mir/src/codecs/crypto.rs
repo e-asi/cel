@@ -68,15 +68,15 @@ pub fn hash_equals(a: &[u8], b: &[u8]) -> Result<bool> {
     while i + 8 <= len {
         let wa = unsafe { (a.as_ptr().add(i) as *const u64).read_unaligned() };
         let wb = unsafe { (b.as_ptr().add(i) as *const u64).read_unaligned() };
-        diff64 |= wa ^ wb;
+        diff64 |= std::hint::black_box(wa ^ wb);
         i += 8;
     }
     let mut diff8 = 0u8;
     while i < len {
-        diff8 |= a[i] ^ b[i];
+        diff8 |= std::hint::black_box(a[i] ^ b[i]);
         i += 1;
     }
-    Ok(diff64 == 0 && diff8 == 0)
+    Ok(std::hint::black_box(diff64 | u64::from(diff8)) == 0)
 }
 
 fn aead_algorithm(cipher: &str) -> Result<&'static aead::Algorithm> {

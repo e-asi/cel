@@ -470,12 +470,67 @@ impl SinglePredBoolFacts {
     }
 }
 
+fn complementary_sum_variant(
+    shape: &ValueShape,
+    variant: crate::sum_layout::SumVariant,
+) -> Option<crate::sum_layout::SumVariant> {
+    use crate::sum_layout::SumVariant;
+    match (shape, variant) {
+        (ValueShape::Option(_), SumVariant::Some) => Some(SumVariant::None),
+        (ValueShape::Option(_), SumVariant::None) => Some(SumVariant::Some),
+        (ValueShape::Result(..), SumVariant::Ok) => Some(SumVariant::Err),
+        (ValueShape::Result(..), SumVariant::Err) => Some(SumVariant::Ok),
+        (ValueShape::Enum { variants, .. }, SumVariant::Named(idx))
+            if variants.len() == 2 && idx < 2 =>
+        {
+            Some(SumVariant::Named(1 - idx))
+        }
+        _ => None,
+    }
+}
+
 fn propagate_branch_booleans(func: &mut Function) -> bool {
     let n = func.blocks.len();
     let preds = compute_preds(func);
     let mut children = vec![Vec::new(); n];
     let mut edge_fact: Vec<Option<(Reg, bool)>> = vec![None; n];
+    let mut edge_variant: Vec<Option<(Reg, crate::sum_layout::SumVariant)>> = vec![None; n];
     let mut roots = Vec::new();
+
+    // Collect single-definition `Op::Test` predicates on SSA sum registers so we can
+    // prove complementary variants down the `no` edge of exhaustive 2-variant sums
+    // (eliminating unreachable `Test(Err) -> Trap` blocks in `case` expressions).
+    let mut def_counts = vec![0u32; func.kinds.len()];
+    for &p in &func.parameters {
+        if let Some(c) = def_counts.get_mut(p.0) {
+            *c = c.saturating_add(1);
+        }
+    }
+    let mut has_any_test = false;
+    for blk in &func.blocks {
+        for op in &blk.operations {
+            if matches!(op, Op::Test { .. }) {
+                has_any_test = true;
+            }
+            for r in defined_register_iter(op) {
+                if let Some(c) = def_counts.get_mut(r.0) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut test_defs: HashMap<Reg, (Reg, crate::sum_layout::SumVariant)> = HashMap::new();
+    if has_any_test {
+        for blk in &func.blocks {
+            for op in &blk.operations {
+                if let Op::Test { dest, source, variant } = op {
+                    if def_counts.get(dest.0) == Some(&1) && def_counts.get(source.0) == Some(&1) {
+                        test_defs.insert(*dest, (*source, *variant));
+                    }
+                }
+            }
+        }
+    }
 
     for b in 0..n {
         if b == 0 || preds[b].len() != 1 {
@@ -486,10 +541,22 @@ fn propagate_branch_booleans(func: &mut Function) -> bool {
         children[p].push(b);
         if let Some(Exit::Branch { condition, yes, no }) = func.blocks[p].exit {
             if yes != no {
-                if yes.0 == b {
-                    edge_fact[b] = Some((condition, true));
+                let fact = if yes.0 == b {
+                    Some(true)
                 } else if no.0 == b {
-                    edge_fact[b] = Some((condition, false));
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(val) = fact {
+                    edge_fact[b] = Some((condition, val));
+                    if let Some(&(src, tv)) = test_defs.get(&condition) {
+                        if val {
+                            edge_variant[b] = Some((src, tv));
+                        } else if let Some(ov) = complementary_sum_variant(&func.kinds[src.0], tv) {
+                            edge_variant[b] = Some((src, ov));
+                        }
+                    }
                 }
             }
         }
@@ -497,42 +564,73 @@ fn propagate_branch_booleans(func: &mut Function) -> bool {
 
     enum DfsStep {
         Enter(usize),
-        Exit(Reg, Option<bool>),
+        ExitBool(Reg, Option<bool>),
+        ExitVariant(Reg, Option<crate::sum_layout::SumVariant>),
     }
 
     let mut changed = false;
     let mut branch_rewrites: Vec<(usize, Block, Block)> = Vec::new();
     let mut to_remove_phi: Vec<(usize, usize)> = Vec::new();
     let mut phi_const_updates: Vec<(usize, usize, usize, bool)> = Vec::new(); // (target, op_idx, pred, val)
+    let mut test_rewrites: Vec<(usize, usize, Reg, bool)> = Vec::new(); // (block, op_idx, dest, val)
 
-    // Scoped DFS with a single HashMap and undo stack avoids O(N^2) map cloning
+    // Scoped DFS with single HashMaps and undo stack avoids O(N^2) map cloning
     // along deep single-predecessor branch chains.
     let mut known: HashMap<Reg, bool> = HashMap::new();
+    let mut known_variant: HashMap<Reg, crate::sum_layout::SumVariant> = HashMap::new();
     let mut stack: Vec<DfsStep> = roots.into_iter().map(DfsStep::Enter).collect();
     while let Some(step) = stack.pop() {
         match step {
-            DfsStep::Exit(reg, prev) => {
+            DfsStep::ExitBool(reg, prev) => {
                 if let Some(old) = prev {
                     known.insert(reg, old);
                 } else {
                     known.remove(&reg);
                 }
             }
+            DfsStep::ExitVariant(reg, prev) => {
+                if let Some(old) = prev {
+                    known_variant.insert(reg, old);
+                } else {
+                    known_variant.remove(&reg);
+                }
+            }
             DfsStep::Enter(bi) => {
                 if let Some((reg, val)) = edge_fact[bi] {
                     let prev = known.insert(reg, val);
-                    stack.push(DfsStep::Exit(reg, prev));
+                    stack.push(DfsStep::ExitBool(reg, prev));
                 }
-                if !known.is_empty() {
+                if let Some((src, pv)) = edge_variant[bi] {
+                    let prev = known_variant.insert(src, pv);
+                    stack.push(DfsStep::ExitVariant(src, prev));
+                }
+                let mut local_const_bool: Option<(Reg, bool)> = None;
+                if !known_variant.is_empty() {
+                    for (oi, op) in func.blocks[bi].operations.iter().enumerate() {
+                        if let Op::Test { dest, source, variant } = op {
+                            if let Some(&pv) = known_variant.get(source) {
+                                let matched = pv == *variant;
+                                test_rewrites.push((bi, oi, *dest, matched));
+                                local_const_bool = Some((*dest, matched));
+                            }
+                        }
+                    }
+                }
+                if !known.is_empty() || local_const_bool.is_some() {
                     let mut folded_branch = false;
                     if let Some(Exit::Branch { condition, yes, no }) = func.blocks[bi].exit {
-                        if let Some(&val) = known.get(&condition) {
+                        let known_val = known.get(&condition).copied().or_else(|| {
+                            local_const_bool
+                                .filter(|&(r, _)| r == condition)
+                                .map(|(_, v)| v)
+                        });
+                        if let Some(val) = known_val {
                             let (taken, untaken) = if val { (yes, no) } else { (no, yes) };
                             branch_rewrites.push((bi, taken, untaken));
                             folded_branch = true;
                         }
                     }
-                    if !folded_branch {
+                    if !folded_branch && !known.is_empty() {
                         // If this block jumps to a successor with a Phi that reads a known-constant bool from `bi`,
                         // materialize a Const(Bool(val)) in `bi` and substitute it in the Phi source.
                         if let Some(Exit::Jump(t)) = func.blocks[bi].exit {
@@ -555,6 +653,14 @@ fn propagate_branch_booleans(func: &mut Function) -> bool {
                 }
             }
         }
+    }
+
+    for (bi, oi, dest, val) in test_rewrites {
+        func.blocks[bi].operations[oi] = Op::Const {
+            dest,
+            value: Value::Bool(val),
+        };
+        changed = true;
     }
 
     for (bi, taken, untaken) in branch_rewrites {
@@ -1001,6 +1107,23 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
     if !has_candidate {
         return false;
     }
+    let mut def_counts = vec![0u32; func.kinds.len()];
+    for &p in &func.parameters {
+        if let Some(c) = def_counts.get_mut(p.0) {
+            *c = c.saturating_add(1);
+        }
+    }
+    for blk in &func.blocks {
+        for op in &blk.operations {
+            for r in defined_register_iter(op) {
+                if let Some(c) = def_counts.get_mut(r.0) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+    }
+    let is_ssa_reg = |r: Reg| -> bool { def_counts.get(r.0) == Some(&1) };
+
     let n = func.blocks.len();
     let preds = compute_preds(func);
     let mut children = vec![Vec::new(); n];
@@ -1013,18 +1136,18 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
         }
     }
 
-    type MakeUndoEntry = (Reg, Option<(crate::sum_layout::SumVariant, Option<Reg>)>);
+    type MakeEntry = (crate::sum_layout::SumVariant, Option<Reg>);
     enum Visit {
         Enter(usize),
         Leave {
             rec: Vec<(Reg, Option<Vec<Reg>>)>,
-            make: Vec<MakeUndoEntry>,
+            make: Vec<(Reg, Option<MakeEntry>)>,
             copy_alias: Vec<(Reg, Option<Reg>)>,
         },
     }
 
     let mut active_rec: HashMap<Reg, Vec<Reg>> = HashMap::new();
-    let mut active_make: HashMap<Reg, (crate::sum_layout::SumVariant, Option<Reg>)> = HashMap::new();
+    let mut active_make: HashMap<Reg, MakeEntry> = HashMap::new();
     let mut active_alias: HashMap<Reg, Reg> = HashMap::new();
     let mut changed = false;
     let mut stack: Vec<Visit> = roots.into_iter().rev().map(Visit::Enter).collect();
@@ -1069,42 +1192,54 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
 
                     let mut rewrite: Option<Op> = None;
                     match &func.blocks[b].operations[oi] {
-                        Op::Record { dest, fields } => {
-                            if !func.kinds[dest.0].contains_heap()
-                                && fields.iter().all(|f| !func.kinds[f.0].contains_heap())
-                            {
-                                rec_undo.push((*dest, active_rec.insert(*dest, fields.clone())));
-                            }
+                        Op::Record { dest, fields }
+                            if is_ssa_reg(*dest)
+                                && !func.kinds[dest.0].contains_heap()
+                                && fields.iter().all(|f| {
+                                    is_ssa_reg(*f) && !func.kinds[f.0].contains_heap()
+                                }) =>
+                        {
+                            rec_undo.push((*dest, active_rec.insert(*dest, fields.clone())));
                         }
-                        Op::WithField { dest, source, index, value } => {
+                        Op::WithField { dest, source, index, value }
+                            if is_ssa_reg(*dest)
+                                && is_ssa_reg(*value)
+                                && !func.kinds[dest.0].contains_heap()
+                                && !func.kinds[value.0].contains_heap() =>
+                        {
                             let src = resolve(*source, &active_alias);
-                            if !func.kinds[dest.0].contains_heap() && !func.kinds[value.0].contains_heap() {
-                                if let Some(prev_fields) = active_rec.get(&src) {
-                                    if *index < prev_fields.len() {
-                                        let mut next_fields = prev_fields.clone();
-                                        next_fields[*index] = *value;
-                                        rec_undo.push((*dest, active_rec.insert(*dest, next_fields)));
-                                    }
+                            if let Some(prev_fields) = active_rec.get(&src) {
+                                if *index < prev_fields.len() {
+                                    let mut next_fields = prev_fields.clone();
+                                    next_fields[*index] = *value;
+                                    rec_undo.push((*dest, active_rec.insert(*dest, next_fields)));
                                 }
                             }
                         }
-                        Op::Field { dest, source, index } => {
+                        Op::Field { dest, source, index }
+                            if func.kinds[dest.0].is_copy_value()
+                                && !func.kinds[dest.0].contains_heap() =>
+                        {
                             let src = resolve(*source, &active_alias);
-                            if func.kinds[dest.0].is_copy_value() && !func.kinds[dest.0].contains_heap() {
-                                if let Some(fields) = active_rec.get(&src) {
-                                    if let Some(&f_reg) = fields.get(*index) {
-                                        let resolved_f = resolve(f_reg, &active_alias);
+                            if let Some(fields) = active_rec.get(&src) {
+                                if let Some(&f_reg) = fields.get(*index) {
+                                    let resolved_f = resolve(f_reg, &active_alias);
+                                    if is_ssa_reg(resolved_f) {
                                         rewrite = Some(Op::Clone { dest: *dest, source: resolved_f });
                                     }
                                 }
                             }
                         }
-                        Op::Make { dest, variant, payload } => {
-                            if func.kinds[dest.0].is_copy_value()
+                        Op::Make { dest, variant, payload }
+                            if is_ssa_reg(*dest)
+                                && func.kinds[dest.0].is_copy_value()
                                 && !func.kinds[dest.0].contains_heap()
-                                && payload.is_none_or(|p| !func.kinds[p.0].contains_heap())
-                            {
-                                let p_res = payload.map(|p| resolve(p, &active_alias));
+                                && payload.is_none_or(|p| {
+                                    is_ssa_reg(p) && !func.kinds[p.0].contains_heap()
+                                }) =>
+                        {
+                            let p_res = payload.map(|p| resolve(p, &active_alias));
+                            if p_res.is_none_or(is_ssa_reg) {
                                 make_undo.push((*dest, active_make.insert(*dest, (*variant, p_res))));
                             }
                         }
@@ -1117,31 +1252,40 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
                                 });
                             }
                         }
-                        Op::Extract { dest, source, variant } => {
+                        Op::Extract { dest, source, variant }
+                            if func.kinds[dest.0].is_copy_value()
+                                && !func.kinds[dest.0].contains_heap() =>
+                        {
                             let src = resolve(*source, &active_alias);
-                            if func.kinds[dest.0].is_copy_value() && !func.kinds[dest.0].contains_heap() {
-                                if let Some(&(mv, Some(p_reg))) = active_make.get(&src) {
-                                    if mv == *variant && func.kinds[p_reg.0] == func.kinds[dest.0] {
-                                        let resolved_p = resolve(p_reg, &active_alias);
+                            if let Some(&(mv, Some(p_reg))) = active_make.get(&src) {
+                                if mv == *variant && func.kinds[p_reg.0] == func.kinds[dest.0] {
+                                    let resolved_p = resolve(p_reg, &active_alias);
+                                    if is_ssa_reg(resolved_p) {
                                         rewrite = Some(Op::Clone { dest: *dest, source: resolved_p });
                                     }
                                 }
                             }
                         }
                         Op::Clone { dest, source }
-                            if func.kinds[dest.0].is_copy_value()
+                            if is_ssa_reg(*dest)
+                                && is_ssa_reg(*source)
+                                && func.kinds[dest.0].is_copy_value()
                                 && !func.kinds[dest.0].contains_heap()
                                 && func.kinds[dest.0] == func.kinds[source.0] =>
                         {
                             let resolved_s = resolve(*source, &active_alias);
-                            alias_undo.push((*dest, active_alias.insert(*dest, resolved_s)));
+                            if is_ssa_reg(resolved_s) {
+                                alias_undo.push((*dest, active_alias.insert(*dest, resolved_s)));
+                            }
                         }
                         _ => {}
                     }
 
                     if let Some(new_op) = rewrite {
                         if let Op::Clone { dest, source } = &new_op {
-                            alias_undo.push((*dest, active_alias.insert(*dest, *source)));
+                            if is_ssa_reg(*dest) && is_ssa_reg(*source) {
+                                alias_undo.push((*dest, active_alias.insert(*dest, *source)));
+                            }
                         }
                         func.blocks[b].operations[oi] = new_op;
                         changed = true;
@@ -1151,7 +1295,7 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
                 if !active_alias.is_empty() {
                     match &mut func.blocks[b].exit {
                         Some(Exit::Branch { condition, .. }) => {
-                            if let Some(& next_c) = active_alias.get(condition) {
+                            if let Some(&next_c) = active_alias.get(condition) {
                                 if next_c != *condition {
                                     *condition = next_c;
                                     changed = true;
@@ -1163,6 +1307,24 @@ fn forward_copy_aggregates_and_sums(func: &mut Function) -> bool {
                                 if next_r != *ret {
                                     *ret = next_r;
                                     changed = true;
+                                }
+                            }
+                        }
+                        Some(Exit::ReturnCaptured { reply, values }) => {
+                            if let Some(ret) = reply.as_mut() {
+                                if let Some(&next_r) = active_alias.get(ret) {
+                                    if next_r != *ret {
+                                        *ret = next_r;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            for val in values.iter_mut() {
+                                if let Some(&next_v) = active_alias.get(val) {
+                                    if next_v != *val {
+                                        *val = next_v;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -1218,6 +1380,11 @@ fn thread_make_phi_test_branches(func: &mut Function) -> bool {
     let n = func.blocks.len();
     let mut make_defs: HashMap<Reg, crate::sum_layout::SumVariant> = HashMap::new();
     let mut def_counts = vec![0u32; func.kinds.len()];
+    for &p in &func.parameters {
+        if let Some(c) = def_counts.get_mut(p.0) {
+            *c = c.saturating_add(1);
+        }
+    }
     for blk in &func.blocks {
         for op in &blk.operations {
             for r in defined_register_iter(op) {
@@ -1231,7 +1398,9 @@ fn thread_make_phi_test_branches(func: &mut Function) -> bool {
                 if def_counts[dest.0] == 1
                     && func.kinds[dest.0].is_copy_value()
                     && !func.kinds[dest.0].contains_heap()
-                    && payload.is_none_or(|p| !func.kinds[p.0].contains_heap())
+                    && payload.is_none_or(|p| {
+                        def_counts[p.0] == 1 && !func.kinds[p.0].contains_heap()
+                    })
                 {
                     make_defs.insert(*dest, *variant);
                 }
@@ -2005,6 +2174,13 @@ pub fn fuse_vec_producer_consumer_for_jit(
                         if func.kinds[dest.0].is_copy_value()
                             && sources.iter().all(|(b, _)| c_body_blocks.contains(&b.0)) => {}
                     Op::Const { .. } | Op::Binary { .. } | Op::Unary { .. } | Op::Equal { .. } => {}
+                    Op::Record { dest, .. }
+                    | Op::WithField { dest, .. }
+                    | Op::Field { dest, .. }
+                    | Op::Make { dest, .. }
+                    | Op::Test { dest, .. }
+                    | Op::Extract { dest, .. }
+                        if func.kinds[dest.0].is_copy_value() => {}
                     Op::Clone { source, .. } if func.kinds[source.0].is_copy_value() => {}
                     Op::Call { name, .. } if is_pure_scalar_callee(name) => {}
                     _ => {
@@ -2098,6 +2274,8 @@ pub fn fuse_vec_producer_consumer_for_jit(
                     | Op::Field { .. }
                     | Op::Clone { .. }
                     | Op::Slice { .. } => {}
+                    Op::Record { dest, .. } | Op::WithField { dest, .. }
+                        if func.kinds[dest.0].is_copy_value() => {}
                     Op::Call { name, .. } if is_pure_scalar_callee(name) => {}
                     _ => {
                         p_body_pure = false;

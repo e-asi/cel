@@ -1036,7 +1036,12 @@ pub(super) fn select_diamond(
                             let shift = const_ints[right.0].or_else(|| local_consts.get(right).copied());
                             shift.is_some_and(|v| v < 64)
                         }
-                        Binary::Add | Binary::Subtract => true,
+                        Binary::Add | Binary::Subtract | Binary::Multiply => true,
+                        Binary::Divide | Binary::Remainder if *s == ValueShape::U64 => {
+                            const_ints[right.0]
+                                .or_else(|| local_consts.get(right).copied())
+                                .is_some_and(|v| v > 0)
+                        }
                         _ => false,
                     }
                 } else if matches!(s, ValueShape::Float(_)) {
@@ -1355,6 +1360,7 @@ pub(super) fn select_diamond(
                 }
                 Op::Clone { dest, source } => {
                     regs[dest.0] = regs[source.0].clone();
+                    const_ints[dest.0] = const_ints[source.0];
                 }
                 Op::Equal { dest, left, right } => {
                     let a = regs[left.0][0];
@@ -1441,7 +1447,38 @@ pub(super) fn select_diamond(
                                     res
                                 }
                             }
-                            _ => unreachable!(),
+                            Binary::Multiply => {
+                                if safe_ops.contains(dest) {
+                                    if let Some(c) = const_ints[right.0].filter(|&c| c > 0 && c.is_power_of_two()) {
+                                        builder.ins().ishl_imm(a, c.trailing_zeros() as i64)
+                                    } else if let Some(c) = const_ints[left.0].filter(|&c| c > 0 && c.is_power_of_two()) {
+                                        builder.ins().ishl_imm(b_val, c.trailing_zeros() as i64)
+                                    } else {
+                                        builder.ins().imul(a, b_val)
+                                    }
+                                } else {
+                                    let (res, ov) = if signed {
+                                        builder.ins().smul_overflow(a, b_val)
+                                    } else {
+                                        builder.ins().umul_overflow(a, b_val)
+                                    };
+                                    let bad = builder.ins().band(taken, ov);
+                                    *any_ov = Some(match *any_ov {
+                                        Some(prev) => builder.ins().bor(prev, bad),
+                                        None => bad,
+                                    });
+                                    res
+                                }
+                            }
+                            Binary::Divide | Binary::Remainder => {
+                                super::ops::lower_unchecked_u64_div_rem(
+                                    builder,
+                                    *b_op,
+                                    a,
+                                    b_val,
+                                    const_ints[right.0],
+                                )
+                            }
                         }
                     };
                     regs[dest.0] = vec![out];

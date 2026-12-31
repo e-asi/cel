@@ -3397,6 +3397,49 @@ fn unsigned_div_magic(d: u64) -> UnsignedDivMagic {
     }
 }
 
+/// Exact divisibility test for `u64`: `lhs % d == 0` (or `!= 0` when `negate`).
+/// Uses the modular multiplicative inverse of the odd part of `d`:
+/// for `d = 2^tz * odd`, `lhs % d == 0` iff `(lhs.wrapping_mul(odd_inv)).rotate_right(tz) <= u64::MAX / d`.
+/// Compiles to 2–3 instructions (`imul`, optional `rotr`, `cmp`) without `umulhi` / `RAX:RDX` clobber.
+pub(super) fn lower_const_u64_divisible(
+    builder: &mut FunctionBuilder,
+    lhs: ClifVal,
+    d: u64,
+    negate: bool,
+) -> ClifVal {
+    debug_assert!(d > 0);
+    if d == 1 {
+        return builder.ins().iconst(types::I8, i64::from(!negate));
+    }
+    if d.is_power_of_two() {
+        let masked = builder.ins().band_imm(lhs, (d - 1) as i64);
+        let cc = if negate { IntCC::NotEqual } else { IntCC::Equal };
+        return builder.ins().icmp_imm(cc, masked, 0);
+    }
+    let tz = d.trailing_zeros();
+    let odd = d >> tz;
+    let mut inv = odd;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
+    }
+    debug_assert_eq!(odd.wrapping_mul(inv), 1);
+    let thresh = u64::MAX / d;
+    let inv_v = builder.ins().iconst(types::I64, inv as i64);
+    let prod = builder.ins().imul(lhs, inv_v);
+    let rotated = if tz == 0 {
+        prod
+    } else {
+        builder.ins().rotr_imm(prod, i64::from(tz))
+    };
+    let thresh_v = builder.ins().iconst(types::I64, thresh as i64);
+    let cc = if negate {
+        IntCC::UnsignedGreaterThan
+    } else {
+        IntCC::UnsignedLessThanOrEqual
+    };
+    builder.ins().icmp(cc, rotated, thresh_v)
+}
+
 pub(super) fn lower_unchecked_u64_div_rem(
     builder: &mut FunctionBuilder,
     op: Binary,
@@ -3423,7 +3466,15 @@ pub(super) fn lower_unchecked_u64_div_rem(
         return if op == Binary::Divide {
             q
         } else {
-            let prod = builder.ins().imul_imm(q, d as i64);
+            let prod = if d > 2 && (d - 1).is_power_of_two() && (d - 1).trailing_zeros() <= 16 {
+                let s = builder.ins().ishl_imm(q, (d - 1).trailing_zeros() as i64);
+                builder.ins().iadd(q, s)
+            } else if d > 3 && (d + 1).is_power_of_two() && (d + 1).trailing_zeros() <= 16 {
+                let s = builder.ins().ishl_imm(q, (d + 1).trailing_zeros() as i64);
+                builder.ins().isub(s, q)
+            } else {
+                builder.ins().imul_imm(q, d as i64)
+            };
             builder.ins().isub(lhs, prod)
         };
     }

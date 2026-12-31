@@ -36,7 +36,6 @@ fn error(e: impl Display) -> String {
 
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -156,7 +155,8 @@ pub(crate) struct Session {
     #[cfg(target_os = "linux")]
     raw_fd: std::os::fd::RawFd,
     reader: Mutex<SplitStream<Stream>>,
-    writer: Mutex<SplitSink<Stream, Message>>,
+    writer: Arc<Mutex<SplitSink<Stream, Message>>>,
+    rt: tokio::runtime::Handle,
     handshake: Vec<Vec<u8>>,
     /// O(1) tag of the message queued by `try_send_sync` via `start_send` when `poll_flush`
     /// returned `Pending`, guarded by `has_pending_send` so the common path stays lock-free.
@@ -310,10 +310,11 @@ fn negotiate(request: &Request, protocols: &[&str]) -> Result<Option<HeaderValue
 }
 
 fn config(limit: usize) -> WebSocketConfig {
+    const WRITE_BUF: usize = 16 * 1024;
     WebSocketConfig::default()
         .read_buffer_size(limit.clamp(128, 1024 * 1024))
-        .write_buffer_size(128 * 1024)
-        .max_write_buffer_size(limit.max(128 * 1024).saturating_add(65536))
+        .write_buffer_size(WRITE_BUF)
+        .max_write_buffer_size(limit.saturating_add(WRITE_BUF + 65536))
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit))
 }
@@ -387,7 +388,8 @@ impl Session {
             #[cfg(target_os = "linux")]
             raw_fd,
             reader: Mutex::new(reader),
-            writer: Mutex::new(writer),
+            writer: Arc::new(Mutex::new(writer)),
+            rt: tokio::runtime::Handle::current(),
             handshake,
             has_pending_send: std::sync::atomic::AtomicBool::new(false),
             pending_send: std::sync::Mutex::new(None),
@@ -571,6 +573,25 @@ impl Session {
         writer.send(message).await.map_err(error)
     }
 
+    #[inline]
+    fn flush_protocol_reply_nonblocking(&self, tcx: &mut TaskContext<'_>) -> Result<(), String> {
+        let needs_async_flush = match self.writer.try_lock() {
+            Ok(mut writer) => match Pin::new(&mut *writer).poll_flush(tcx) {
+                Poll::Ready(Ok(())) => false,
+                Poll::Ready(Err(e)) => return Err(error(e)),
+                Poll::Pending => true,
+            },
+            Err(_) => true,
+        };
+        if needs_async_flush {
+            let writer = Arc::clone(&self.writer);
+            self.rt.spawn(async move {
+                let _ = writer.lock().await.flush().await;
+            });
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn try_recv_direct(&self) -> cel_net::sockets::DirectFdTry<Result<(u8, SharedBytes), String>> {
         let Ok(mut reader) = self.reader.try_lock() else {
@@ -587,10 +608,8 @@ impl Session {
             Poll::Ready(Some(Err(e))) => cel_net::sockets::DirectFdTry::Ready(Err(error(e))),
             Poll::Ready(Some(Ok(message))) => {
                 if matches!(message, Message::Ping(_) | Message::Close(_)) {
-                    if let Ok(mut writer) = self.writer.try_lock() {
-                        if let Poll::Ready(Err(e)) = Pin::new(&mut *writer).poll_flush(&mut tcx) {
-                            return cel_net::sockets::DirectFdTry::Ready(Err(error(e)));
-                        }
+                    if let Err(e) = self.flush_protocol_reply_nonblocking(&mut tcx) {
+                        return cel_net::sockets::DirectFdTry::Ready(Err(e));
                     }
                 }
                 cel_net::sockets::DirectFdTry::Ready(match message {
@@ -624,10 +643,8 @@ impl Session {
             Poll::Ready(Some(Err(e))) => Some(Err(error(e))),
             Poll::Ready(Some(Ok(message))) => {
                 if matches!(message, Message::Ping(_) | Message::Close(_)) {
-                    if let Ok(mut writer) = self.writer.try_lock() {
-                        if let Poll::Ready(Err(e)) = Pin::new(&mut *writer).poll_flush(&mut tcx) {
-                            return Some(Err(error(e)));
-                        }
+                    if let Err(e) = self.flush_protocol_reply_nonblocking(&mut tcx) {
+                        return Some(Err(e));
                     }
                 }
                 Some(match message {

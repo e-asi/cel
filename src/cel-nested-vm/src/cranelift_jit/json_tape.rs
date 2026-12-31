@@ -318,10 +318,18 @@ fn validate_json_number(bytes: &[u8]) -> bool {
 #[inline]
 fn find_json_str_special(bytes: &[u8]) -> usize {
     let mut i = 0usize;
+    let short_end = bytes.len().min(8);
+    while i < short_end {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return i;
+        }
+        i += 1;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
-        if bytes.len() >= 16 {
+        if i + 16 <= bytes.len() {
             unsafe {
                 let q = _mm_set1_epi8(b'"' as i8);
                 let bs = _mm_set1_epi8(b'\\' as i8);
@@ -356,10 +364,17 @@ fn find_json_str_special(bytes: &[u8]) -> usize {
 #[inline]
 fn skip_json_ws_tail(bytes: &[u8]) -> usize {
     let mut i = 0usize;
+    let short_end = bytes.len().min(4);
+    while i < short_end {
+        if !matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t') {
+            return i;
+        }
+        i += 1;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
-        if bytes.len() >= 16 {
+        if i + 16 <= bytes.len() {
             unsafe {
                 let sp = _mm_set1_epi8(b' ' as i8);
                 let nl = _mm_set1_epi8(b'\n' as i8);

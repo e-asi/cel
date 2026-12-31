@@ -34,8 +34,8 @@ const FIBER_STACK_BYTES: usize = 1024 * 1024;
 /// 64 KiB headroom for host C-ABI calls / `jit_safepoint` / panic frames).
 pub(super) const FIBER_USABLE_STACK_BYTES: usize = FIBER_STACK_BYTES - 64 * 1024;
 
-const TLS_POOL_CAP: usize = 512;
-const GLOBAL_POOL_CAP: usize = MAX_IO_FIBERS;
+use crate::hw_limits;
+
 /// Top stack bytes kept warm when advising cold pages back to the OS on Linux.
 #[cfg(target_os = "linux")]
 const WARM_STACK_BYTES: usize = 64 * 1024;
@@ -66,23 +66,18 @@ fn release_cold_stack_pages(stack: &DefaultStack) {
 
 #[cfg(not(target_os = "linux"))]
 fn release_cold_stack_pages(_stack: &DefaultStack) {}
-/// Bounded cap on concurrently parked/active direct-I/O fibers so 100K+ idle
-/// connections stay on ~755 B `resumable_jit` frames while hot connections run
-/// natively in Cranelift machine code (2048 * ~16 KiB committed <= 32 MiB).
-const MAX_IO_FIBERS: usize = 2048;
-/// Adaptive hot fiber lease cap for C1M `.cer` processes:
-/// - `live_hint <= 2,560` (100, 256, and 1,000-actor rings even across overlapping trials): `2,560` fibers.
-/// - `live_hint > 2,560` (4K one-shot bursts still only hold `<= workers` active fibers at once;
-///   100K/1M parked sleepers cap resident fibers at `64` -> `<= 1 MiB` total RSS overhead).
-pub(crate) const MAX_PROC_FIBERS_SMALL_SCALE: usize = 2560;
-pub(crate) const MAX_PROC_FIBERS_MASS_SCALE: usize = 64;
-
+/// Hardware-adaptive hot fiber lease cap for C1M `.cer` processes:
+/// - `live_hint <= small_scale`: scales with CPU cores and container/host RAM
+///   (2,560 on a 4-core/16 GiB host; scales up to 16,384 on large servers, shrinks in tiny containers).
+/// - `live_hint > small_scale`: scales with CPU cores (`cores * 8`, clamped `64..=1024`) so
+///   100K/1M parked sleepers keep minimal RSS without starving high-core-count servers.
 #[inline]
 pub(crate) fn adaptive_proc_fiber_cap(live_hint: usize) -> usize {
-    if live_hint <= MAX_PROC_FIBERS_SMALL_SCALE {
-        MAX_PROC_FIBERS_SMALL_SCALE
+    let small = hw_limits::max_proc_fibers_small_scale();
+    if live_hint <= small {
+        small
     } else {
-        MAX_PROC_FIBERS_MASS_SCALE
+        hw_limits::max_proc_fibers_mass_scale()
     }
 }
 
@@ -98,7 +93,7 @@ struct IoFiberPermit;
 impl IoFiberPermit {
     #[inline]
     fn try_acquire() -> Option<Self> {
-        Self::try_acquire_capped(MAX_IO_FIBERS)
+        Self::try_acquire_capped(hw_limits::max_io_fibers())
     }
 
     #[inline]
@@ -176,7 +171,7 @@ impl Drop for PooledStack {
         }
         let _ = TLS_STACK_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.len() < TLS_POOL_CAP {
+            if pool.len() < hw_limits::fiber_tls_pool_cap() {
                 if let Some(stack) = stack_opt.take() {
                     pool.push(stack);
                 }
@@ -185,7 +180,7 @@ impl Drop for PooledStack {
         if let Some(stack) = stack_opt {
             release_cold_stack_pages(&stack);
             let mut global = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-            if global.len() < GLOBAL_POOL_CAP {
+            if global.len() < hw_limits::max_io_fibers() {
                 global.push(stack);
             }
             // Otherwise drop `stack` to release virtual/physical pages back to OS.

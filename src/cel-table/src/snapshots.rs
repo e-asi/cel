@@ -1032,7 +1032,6 @@ impl SnapshotTable {
 }
 
 const POOLED_SHARDS: usize = 32;
-const MAX_POOLED_TABLES: usize = 256;
 const MAX_RETAINED_SHARD_CAP: usize = 4096;
 
 struct PooledShards {
@@ -1055,6 +1054,10 @@ fn single_shard_pool() -> &'static Mutex<Vec<PooledShards>> {
 
 impl Drop for SnapshotTable {
     fn drop(&mut self) {
+        let max_pooled = crate::hw_limits::max_pooled_tables();
+        if max_pooled == 0 {
+            return;
+        }
         let pool_ref = match self.shards.len() {
             POOLED_SHARDS => shard_pool(),
             1 => single_shard_pool(),
@@ -1064,7 +1067,7 @@ impl Drop for SnapshotTable {
         let Ok(pool) = pool_ref.try_lock() else {
             return;
         };
-        if pool.len() >= MAX_POOLED_TABLES {
+        if pool.len() >= max_pooled {
             return;
         }
         drop(pool);
@@ -1090,7 +1093,7 @@ impl Drop for SnapshotTable {
             hot_cache: std::mem::take(&mut self.hot_cache),
         };
         if let Ok(mut pool) = pool_ref.try_lock() {
-            if pool.len() < MAX_POOLED_TABLES {
+            if pool.len() < max_pooled {
                 pool.push(pooled);
             }
         }

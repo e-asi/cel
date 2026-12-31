@@ -576,7 +576,6 @@ pub(crate) struct FlatJitPayload {
     pub(crate) envelope: Option<Box<super::proc_stackless::FlatEnvelope>>,
 }
 
-const FLAT_POOL_CAP: usize = 512;
 const FLAT_RETURN_BATCH: usize = 64;
 const FLAT_RECYCLE_SLOTS: usize = 8;
 
@@ -639,9 +638,10 @@ impl FlatRecycle {
             if rest.is_some() {
                 let _ = FLAT_POOL.try_with(|pool| {
                     let mut pool = pool.borrow_mut();
+                    let pool_cap = crate::hw_limits::flat_msg_pool_cap();
                     while let Some(mut node) = rest.take() {
                         rest = node.next_free.take();
-                        if pool.len() < FLAT_POOL_CAP {
+                        if pool.len() < pool_cap {
                             pool.push(node);
                         }
                     }
@@ -826,7 +826,7 @@ impl FlatJitPayload {
         self.clear_for_reuse();
         let _ = FLAT_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.len() < FLAT_POOL_CAP {
+            if pool.len() < crate::hw_limits::flat_msg_pool_cap() {
                 pool.push(self);
             }
         });

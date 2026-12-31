@@ -13,7 +13,6 @@ pub(super) const META_INLINE_HEAP: u8 = 0;
 pub(super) const META_INLINE_OWNED: u8 = 1;
 const META_WIDE_HEAP: u8 = 2;
 const META_WIDE_OWNED: u8 = 3;
-const MAX_POOLED_CELLS: usize = 65_536;
 /// High bit tagging a compact 16-byte cons-cell byte-offset handle.
 /// `CONS_HANDLE_BIT | 0` represents `Nil` (pointing to `[0, 0]` sentinel slot 0);
 /// `CONS_HANDLE_BIT | byte_off` (`byte_off >= 16`, 16-byte aligned) points to
@@ -37,7 +36,8 @@ impl Drop for Cells {
     fn drop(&mut self) {
         let cap = self.inline_data.capacity();
         let cons_cap = self.cons_data.capacity();
-        if (cap == 0 && cons_cap == 0) || cap > MAX_POOLED_CELLS || cons_cap > MAX_POOLED_CELLS {
+        let max_pooled = crate::hw_limits::max_pooled_cells();
+        if (cap == 0 && cons_cap == 0) || cap > max_pooled || cons_cap > max_pooled {
             return;
         }
         self.inline_data.clear();

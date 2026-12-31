@@ -15,7 +15,6 @@ use hashbrown::HashTable;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-const DEFAULT_SHARDS: usize = 64;
 const DEDUP_PROMOTE_LEN: usize = 8;
 
 struct BagBucket {
@@ -231,7 +230,7 @@ pub struct EtsBag {
 
 impl EtsBag {
     pub fn new(schema: Arc<RowSchema>) -> Self {
-        Self::with_shards(schema, DEFAULT_SHARDS)
+        Self::with_shards(schema, crate::hw_limits::default_ets_shards())
     }
 
     pub fn with_shards(schema: Arc<RowSchema>, shards: usize) -> Self {
