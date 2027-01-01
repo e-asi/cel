@@ -271,3 +271,52 @@ main(): bool ->
         "unexpected error diagnostics: {err:?}"
     );
 }
+
+#[test]
+fn slim_state_actor_retains_uncloned_string_message_in_state_vec() {
+    // Regression gate for `SlimState` / `run_flat_batch` borrowed text lifetime & vec length sync:
+    // Pushing a `String` message parameter directly (`vec:push(v, sql)` without `clone(sql)`)
+    // into an Actor state `Vec<String>` across `send` and `call` turns must materialize owned
+    // strings and preserve every message across turns.
+    let src = r#"
+module slim_state_string_vec_gate.
+import std.vec.
+
+actor SqlRecorder {
+    state {
+        sqls: Vec<String> = vec:new()
+    }
+
+    PushSend(sql: String) ->
+        v = clone(state.sqls),
+        vec:push(v, sql),
+        state.sqls = v.
+
+    PushCall(sql: String): bool ->
+        v = clone(state.sqls),
+        vec:push(v, sql),
+        state.sqls = v,
+        true.
+
+    All(): Vec<String> ->
+        clone(state.sqls).
+}
+
+main(): bool ->
+    rec = spawn(SqlRecorder),
+    defer { stop(rec, SqlRecorder) },
+    send(clone(rec), SqlRecorder::PushSend("SELECT id FROM bag")),
+    _ = call(clone(rec), SqlRecorder::PushCall("UPDATE bag SET gold = $1 WHERE id = $2")),
+    _ = call(clone(rec), SqlRecorder::PushCall("INSERT INTO bag VALUES ($1, $2)")),
+    all = call(clone(rec), SqlRecorder::All()),
+    if len(clone(all)) != 3 -> return false end,
+    clone(all[0]) == "SELECT id FROM bag"
+        andalso clone(all[1]) == "UPDATE bag SET gold = $1 WHERE id = $2"
+        andalso clone(all[2]) == "INSERT INTO bag VALUES ($1, $2)".
+"#;
+
+    let exec = evaluate_with_runtime(src, Mode::Program, Options::default(), Runtime::default())
+        .unwrap_or_else(|errs| panic!("slim_state_string_vec_gate failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
+}

@@ -4699,6 +4699,7 @@ impl CompiledProgram {
         let mut processed = 0u32;
         let mut current = first;
         let mut leftover: Option<Box<flat_msg::FlatJitPayload>> = None;
+        let mut deferred_recycle: Option<Box<flat_msg::FlatJitPayload>> = None;
 
         loop {
             let tlen = current.texts_len as usize;
@@ -4978,18 +4979,18 @@ impl CompiledProgram {
             if can_batch {
                 ctx.arg_slots[..state_slots].copy_from_slice(&ctx.ret_slots[..state_slots]);
             }
+
+            if !can_batch
+                || processed >= max_batch
+                || ctx.fuel_used >= q_limit
+                || (!effective_cancel_ptr.is_null() && unsafe { &*effective_cancel_ptr }.load(Ordering::Acquire))
+                || (ctx.has_deadline && Instant::now() >= ctx.deadline)
+            {
+                deferred_recycle = Some(current);
+                break;
+            }
             ctx.borrowed_texts_len = 0;
             recycle_payload(current);
-
-            if !can_batch || processed >= max_batch || ctx.fuel_used >= q_limit {
-                break;
-            }
-            if !effective_cancel_ptr.is_null() && unsafe { &*effective_cancel_ptr }.load(Ordering::Acquire) {
-                break;
-            }
-            if ctx.has_deadline && Instant::now() >= ctx.deadline {
-                break;
-            }
 
             // Reset any ephemeral containers created during the handler before next message.
             if !ctx.texts.is_empty() {
@@ -5037,6 +5038,7 @@ impl CompiledProgram {
             backend: "cranelift-jit",
             jit_frames: "native-stack",
         };
+        vec::sync_all_vec_lens(&mut ctx);
         if !ctx.binary_caps.is_empty() {
             binary::sync_all_binary_lens(&mut ctx);
         }
@@ -5047,6 +5049,10 @@ impl CompiledProgram {
             let (v, used) = decode_entry_value(&ctx, fs, &src_slots[cursor..]).expect("state decode");
             cursor += used;
             decoded[i] = Some(v);
+        }
+        ctx.borrowed_texts_len = 0;
+        if let Some(cur) = deferred_recycle {
+            recycle_payload(cur);
         }
         for (dst, src) in state.iter_mut().zip(decoded.iter_mut()) {
             *dst = src.take().unwrap();
@@ -5462,7 +5468,7 @@ impl CompiledProgram {
         let head_len = parameters.head_count();
         let in_place_state = parameters.is_in_place();
         let want_slim_reply = matches!(parameters, EntryParams::SlimStateWithReply(_));
-        let can_borrow_texts = fiber_cfg.is_none();
+        let mut can_borrow_texts = fiber_cfg.is_none();
         let param_skip = if is_slim_params { head_len } else { 0 };
         let mut slim_guard = SlimCtxMountGuard {
             slim: std::ptr::null_mut(),
@@ -5470,6 +5476,9 @@ impl CompiledProgram {
             extra_bytes: extra + info.frame_bytes,
         };
         if let EntryParams::SlimState(slim) | EntryParams::SlimStateWithReply(slim) = &mut parameters {
+            if slim.has_text {
+                can_borrow_texts = false;
+            }
             for &w in &slim.slots { encoded.push(w); }
             if let Ok(heap) = slim.heap.get_mut() {
                 heap.mount_into_ctx(&mut ctx);
@@ -5742,6 +5751,10 @@ impl CompiledProgram {
         }
 
         if is_slim_params {
+            vec::sync_all_vec_lens(&mut ctx);
+            if !ctx.binary_caps.is_empty() {
+                binary::sync_all_binary_lens(&mut ctx);
+            }
             let want_reply = want_slim_reply;
             if !slim_guard.slim.is_null() {
                 let slim = unsafe { &mut *slim_guard.slim };
