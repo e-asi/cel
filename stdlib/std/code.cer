@@ -27,6 +27,8 @@ async function_exported(module_name:String,function_name:String,arity:u64):Resul
 async exports(module_name:String):Result<Vec<String>,String> -> return await std::code::exports(module_name).
 /// 用给定的模块名编译内存中的源码，成功后将该版本发布到当前 VM。
 async load_source(module_name:String,source:String):Result<String,String> -> return await std::code::load_source(module_name,source).
+/// 直接加载内存中的预编译 `CCM2` (`.ccm`) 字节码二进制并记录来源标识，校验通过后发布新版本到当前 VM（对标 Erlang `code:load_binary/3`）。
+async load_binary(module_name:String,filename:String,ccm_bytes:Binary):Result<String,String> -> return await std::code::load_binary(module_name,filename,ccm_bytes).
 /// 尝试清理模块的旧代码映像，仍有活动引用时返回 false。
 async soft_purge(module_name:String):Result<bool,String> -> return await std::code::soft_purge(module_name).
 /// 在限额内执行纯同步表达式并返回序列化结果文本，Actor 和异步程序不受此入口支持。

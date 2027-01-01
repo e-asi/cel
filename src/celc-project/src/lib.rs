@@ -71,7 +71,7 @@ macro_rules! standard_modules {
 
 standard_modules! {
     "application", "atomic", "bag_table", "base64", "bigint", "binary", "cache_table",
-    "calendar", "cel", "code", "config", "crypto", "csv", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
+    "calendar", "cel", "code", "compile", "config", "crypto", "csv", "debug", "decimal", "dets", "disk_log", "distributed", "dns", "erpc",
     "duplicate_bag_table", "ets", "exception", "file", "filelib", "filename", "fs", "gb_trees", "gen_server", "gen_statem", "glock", "hex", "http",
     "http1", "http2", "http3", "http_client", "io", "io_lib", "json", "list", "lists", "logger", "maps", "math", "mutex",
     "node_message", "observer", "option", "ordered_set_table", "ordsets", "os", "persistent_term", "pg", "port", "process", "process_dict",

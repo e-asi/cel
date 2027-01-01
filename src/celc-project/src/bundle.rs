@@ -718,6 +718,170 @@ pub fn compile_project_artifacts(
     })
 }
 
+/// Compile a single `.cer` module source into `CCM2` bytecode in-process, resolving
+/// peer module imports and `?mod::MACRO` dependencies against `directories`,
+/// `in_memory_sources`, and `in_memory_ccm`, and running full semantic/MIR verification
+/// via `check` before encoding the `.ccm` artifact.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_single_module_ccm(
+    module_hint: &str,
+    root_hint: &Path,
+    source_path: &Path,
+    source: &str,
+    directories: &[PathBuf],
+    in_memory_sources: Option<&BTreeMap<String, String>>,
+    in_memory_ccm: Option<&BTreeMap<String, Vec<u8>>>,
+    options: &CompileOptions,
+    mut check: impl FnMut(Program, HashSet<String>, Vec<String>) -> Result<(), String>,
+) -> Result<(String, Vec<u8>), String> {
+    let declared = super::discovery::declared_module_header(source);
+    let module_name = if !module_hint.is_empty() {
+        if !super::valid_module(module_hint) {
+            return Err(format!("unsafe or invalid module name: {module_hint}"));
+        }
+        if let Some(decl) = declared {
+            if decl != module_hint {
+                return Err(format!(
+                    "module declaration {decl:?} does not match expected module {module_hint}"
+                ));
+            }
+        }
+        module_hint.to_owned()
+    } else if let Some(decl) = declared {
+        if !super::valid_module(decl) {
+            return Err(format!("unsafe or invalid module declaration: {decl}"));
+        }
+        decl.to_owned()
+    } else if let Some(stem) = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| super::valid_module(s))
+    {
+        stem.to_owned()
+    } else {
+        return Err("cannot determine module name from source header or file path".into());
+    };
+
+    if super::is_standard_module(&module_name) || module_name.starts_with("std.") {
+        return Err(format!("invalid or reserved standard library module name: {module_name}"));
+    }
+
+    let mut overlay_sources = in_memory_sources.cloned().unwrap_or_default();
+    overlay_sources.insert(module_name.clone(), source.to_owned());
+    let overlay_ccm: Option<BTreeMap<String, Vec<u8>>> = in_memory_ccm.map(|m| {
+        let mut c = m.clone();
+        c.remove(&module_name);
+        c
+    });
+
+    let mut loader = super::Loader {
+        root: None,
+        directories: directories.to_vec(),
+        in_memory: Some(&overlay_sources),
+        in_memory_ccm: overlay_ccm.as_ref(),
+        parse_cache: None,
+        visiting: Default::default(),
+        loaded: Default::default(),
+        modules: Vec::new(),
+        exported_macros: Default::default(),
+        needs_module_info: true,
+    };
+    let resolved = loader.resolve(&module_name).map_err(|e| e.0)?.to_owned();
+    loader.visit(&resolved).map_err(|e| e.0)?;
+    loader.finalize_module_info().map_err(|e| e.0)?;
+    let root_prog = &loader
+        .modules
+        .last()
+        .ok_or_else(|| "empty module".to_owned())?
+        .program;
+    let exports: HashSet<String> = root_prog
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            celc_parser::Item::Function(f) if super::public_function(&resolved, f) => {
+                Some(f.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let linked_program =
+        super::link_modules(&loader.modules, &resolved, false, Some(&resolved)).map_err(|e| e.0)?;
+    let exported_macros_ctx = loader.exported_macros;
+    let dependencies: Vec<String> = loader.modules.into_iter().map(|m| m.name).collect();
+    check(linked_program, exports, dependencies)?;
+
+    let parse_path = if options.deterministic || source_path.as_os_str().is_empty() {
+        PathBuf::from(format!("{module_name}.cer"))
+    } else {
+        source_path.to_path_buf()
+    };
+    let (program, mod_macros) =
+        celc_parser::parse_module_file_with_macros(source, &parse_path, &exported_macros_ctx)
+            .map_err(|errors| {
+                format!(
+                    "{module_name}: {}",
+                    errors
+                        .into_iter()
+                        .map(|e| e.message)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            })?;
+    if program
+        .module
+        .as_ref()
+        .is_some_and(|decl| decl != &module_name)
+    {
+        return Err(format!(
+            "module declaration {:?} does not match artifact name {module_name}",
+            program.module
+        ));
+    }
+
+    let strip_private = !options.keep_private_names;
+    let (prepared_prog, _sym_map) = if strip_private {
+        anonymize_private_symbols(&program, &module_name)
+    } else {
+        (program, SymbolMap::default())
+    };
+    let compile_meta = options.metadata(root_hint, &parse_path, source);
+    let src_digest = fnv1a64(source.as_bytes());
+    let mut info = super::module_info::describe(&module_name, &prepared_prog).map_err(|e| e.0)?;
+    info["compile"] = compile_meta;
+    if options.debug_info && !options.strip_debug {
+        info["debug_info"] = super::module_info::debug_info(&prepared_prog);
+    }
+    let info_json = info.to_string();
+    let ref_mods = super::discovery::referenced_modules(&prepared_prog);
+    let macro_refs = super::discovery::scan_macro_module_refs(source);
+    let embedded_source = if options.embed_source {
+        let compressed = celc_mir::zlib_compress(source.as_bytes())
+            .map_err(|e| format!("cannot compress SRCT for {module_name}: {e}"))?;
+        Some((source.len() as u32, compressed))
+    } else {
+        None
+    };
+
+    let ccm_bytes = encode_ccm2_prepared(
+        &Ccm2EncodeInput {
+            module_name: &module_name,
+            program: &prepared_prog,
+            exported_macros: &mod_macros,
+            macro_refs: &macro_refs,
+            referenced_modules: &ref_mods,
+            artifact_info_json: &info_json,
+            source_digest64: src_digest,
+            deterministic: options.deterministic,
+            include_line_table: !options.strip_debug,
+            include_debug_locals: options.debug_info && !options.strip_debug,
+            strip_private_symbols: strip_private,
+            embedded_source,
+        },
+        &prepared_prog,
+    );
+    Ok((module_name, ccm_bytes))
+}
+
 /// Collect any external `<exe_dir>/lib/<feature>/cbin/*.ccm` modules referenced
 /// by `reachable_modules` so standalone `CPL2` / `CELX1` archives are self-contained.
 pub fn collect_referenced_sdk_ccms(

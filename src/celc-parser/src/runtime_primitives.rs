@@ -212,6 +212,8 @@ pub const CODE_OPERATIONS: &[CodeOperation] = &[
  ("std::code::function_exported",&[("module","String"),("function","String"),("arity","u64")],"bool"),
  ("std::code::exports",&[("module","String")],"Vec<String>"),
  ("std::code::load_source",&[("module","String"),("source","String")],"String"),
+ ("std::code::load_binary",&[("module","String"),("filename","String"),("ccm","Binary")],"String"),
+ ("std::code::compile_source",&[("module","String"),("filename","String"),("source","String"),("include_dirs","Vec<String>"),("flags","u64")],"{String,Binary}"),
  ("std::code::soft_purge",&[("module","String")],"bool"),
  ("std::code::eval",&[("source","String")],"String"),
 ];

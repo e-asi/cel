@@ -241,12 +241,15 @@ struct ModuleSlot {
     old: Option<Arc<Image>>,
     generation: u64,
 }
+#[derive(Default)]
 struct Server {
     roots: Vec<PathBuf>,
     dirs: Vec<PathBuf>,
     package: Option<Arc<Sources>>,
     package_ccm: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     dynamic_sources: Sources,
+    dynamic_ccm: BTreeMap<String, Vec<u8>>,
+    dynamic_filenames: BTreeMap<String, String>,
     linked: Arc<[String]>,
     images: BTreeMap<String, ModuleSlot>,
     snapshot: ModuleSnapshot,
@@ -265,16 +268,18 @@ fn strings(iter: impl Iterator<Item = String>) -> Value {
         elements: elements.into(),
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_with_ccm(
     service: &Service,
     path: &CodePath,
     root: Option<PathBuf>,
+    io_root: Option<PathBuf>,
     linked: Arc<[String]>,
     package: Option<Arc<Sources>>,
     package_ccm: Option<Arc<BTreeMap<String, Vec<u8>>>>,
     application: Option<(String, String)>,
 ) -> crate::observer::Registration {
-    attach_live_with_ccm(service, path, root, move || linked.clone(), package, package_ccm, application)
+    attach_live_with_ccm(service, path, root, io_root, move || linked.clone(), package, package_ccm, application)
 }
 pub(crate) fn attach_live(
     service: &Service,
@@ -284,12 +289,14 @@ pub(crate) fn attach_live(
     package: Option<Arc<Sources>>,
     application: Option<(String, String)>,
 ) -> crate::observer::Registration {
-    attach_live_with_ccm(service, path, root, linked, package, None, application)
+    attach_live_with_ccm(service, path, root.clone(), root, linked, package, None, application)
 }
+#[allow(clippy::too_many_arguments)]
 fn attach_live_with_ccm(
     service: &Service,
     path: &CodePath,
     root: Option<PathBuf>,
+    io_root: Option<PathBuf>,
     linked: impl Fn() -> Arc<[String]> + Send + Sync + 'static,
     package: Option<Arc<Sources>>,
     package_ccm: Option<Arc<BTreeMap<String, Vec<u8>>>>,
@@ -425,6 +432,11 @@ fn attach_live_with_ccm(
         if server.is_none() {
             let dirs = path.directories(root.as_deref()).map_err(|e| e.0)?;
             let mut roots = dirs.clone();
+            if let Some(actual_io_root) = io_root.as_ref().and_then(|p| p.canonicalize().ok()) {
+                if actual_io_root.is_dir() && !roots.contains(&actual_io_root) {
+                    roots.push(actual_io_root);
+                }
+            }
             if let Some(sdk_lib) = code_path::sdk_lib_root() {
                 if !roots.contains(&sdk_lib) {
                     roots.push(sdk_lib);
@@ -436,6 +448,8 @@ fn attach_live_with_ccm(
                 package: package.clone(),
                 package_ccm: package_ccm.clone(),
                 dynamic_sources: BTreeMap::new(),
+                dynamic_ccm: BTreeMap::new(),
+                dynamic_filenames: BTreeMap::new(),
                 linked: Default::default(),
                 images: BTreeMap::new(),
                 snapshot: Arc::clone(&snapshot),
@@ -446,8 +460,10 @@ fn attach_live_with_ccm(
         let existing = server.images.len();
         let result = server.request(operation, args, options, result_shape);
         if result.is_ok()
-            && (matches!(operation, "std::code::load_file" | "std::code::load_source")
-                || server.images.len() != existing)
+            && (matches!(
+                operation,
+                "std::code::load_file" | "std::code::load_source" | "std::code::load_binary"
+            ) || server.images.len() != existing)
         {
             inventory.update(
                 server
@@ -464,15 +480,30 @@ fn attach_live_with_ccm(
     registration
 }
 impl Server {
+    fn resolve_allowed_dir(&self, raw: &str) -> Option<PathBuf> {
+        let path = std::path::Path::new(raw);
+        let cand = if path.is_absolute() {
+            path.canonicalize().ok()
+        } else {
+            self.roots
+                .iter()
+                .find_map(|root| root.join(path).canonicalize().ok().filter(|p| p.is_dir()))
+        };
+        cand.filter(|p| p.is_dir() && self.roots.iter().any(|root| p.starts_with(root)))
+    }
     fn module_key<'a>(&self, name: &'a str) -> Result<&'a str> {
         let local = self.dynamic_sources.contains_key(name)
+            || self.dynamic_ccm.contains_key(name)
             || self.package.as_ref().is_some_and(|p| p.contains_key(name))
             || self.package_ccm.as_ref().is_some_and(|p| p.contains_key(name));
-        code_path::resolve(name, &self.dirs, local).map_err(|e|e.0)
+        code_path::resolve(name, &self.dirs, local).map_err(|e| e.0)
     }
     fn location(&self, name: &str) -> Result<String> {
         if code_path::is_bundled_key(name) {
             return Ok(format!("builtin:{}", code_path::source_name(name)));
+        }
+        if let Some(filename) = self.dynamic_filenames.get(name) {
+            return Ok(filename.clone());
         }
         if self.dynamic_sources.contains_key(name) {
             return Ok(format!("dynamic:{name}"));
@@ -616,7 +647,7 @@ impl Server {
             dependencies,
         })
     }
-    fn merged_sources(&self, extra: Option<(&str, &str)>) -> Option<Sources> {
+    fn merged_sources(&self, extra: Option<(&str, &str)>, exclude: Option<&str>) -> Option<Sources> {
         if self.package.is_none() && self.dynamic_sources.is_empty() && extra.is_none() {
             return None;
         }
@@ -625,27 +656,90 @@ impl Server {
             .as_deref()
             .cloned()
             .unwrap_or_default();
+        for k in self.dynamic_ccm.keys() {
+            sources.remove(k);
+        }
         for (k, v) in &self.dynamic_sources {
             sources.insert(k.clone(), v.clone());
+        }
+        if let Some(ex) = exclude {
+            sources.remove(ex);
         }
         if let Some((name, src)) = extra {
             sources.insert(name.to_owned(), src.to_owned());
         }
-        Some(sources)
+        (!sources.is_empty()).then_some(sources)
+    }
+    fn merged_ccms(
+        &self,
+        extra: Option<(&str, &[u8])>,
+        exclude: Option<&str>,
+    ) -> Option<BTreeMap<String, Vec<u8>>> {
+        if self.package_ccm.is_none() && self.dynamic_ccm.is_empty() && extra.is_none() {
+            return None;
+        }
+        let mut ccms = self
+            .package_ccm
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        for k in self.dynamic_sources.keys() {
+            ccms.remove(k);
+        }
+        for (k, v) in &self.dynamic_ccm {
+            ccms.insert(k.clone(), v.clone());
+        }
+        if let Some(ex) = exclude {
+            ccms.remove(ex);
+        }
+        if let Some((name, raw)) = extra {
+            ccms.insert(name.to_owned(), raw.to_vec());
+        }
+        (!ccms.is_empty()).then_some(ccms)
     }
     fn compile(&self, name: &str) -> Result<Image> {
-        let overlay = self.merged_sources(None);
+        let overlay = self.merged_sources(None, None);
+        let ccms = self.merged_ccms(None, None);
         let (ast, exports, dependencies) =
-            code_path::library_with_ccm(&self.dirs, overlay.as_ref(), self.package_ccm.as_deref(), name).map_err(|e| e.0)?;
+            code_path::library_with_ccm(&self.dirs, overlay.as_ref(), ccms.as_ref(), name)
+                .map_err(|e| e.0)?;
         self.build_image(ast, exports, dependencies)
+    }
+    fn compile_for_load_file(&self, name: &str) -> Result<(Image, bool)> {
+        let has_disk = code_path::which(&self.dirs, name)
+            .ok()
+            .flatten()
+            .is_some();
+        let exclude = has_disk.then_some(name);
+        let overlay = self.merged_sources(None, exclude);
+        let ccms = self.merged_ccms(None, exclude);
+        let (ast, exports, dependencies) =
+            code_path::library_with_ccm(&self.dirs, overlay.as_ref(), ccms.as_ref(), name)
+                .map_err(|e| e.0)?;
+        let image = self.build_image(ast, exports, dependencies)?;
+        Ok((image, has_disk))
     }
     fn compile_source(&self, name: &str, source: &str) -> Result<Image> {
         if name.is_empty() || code_path::is_bundled_key(name) {
             return Err(format!("invalid or reserved module name: {name}"));
         }
-        let overlay = self.merged_sources(Some((name, source))).unwrap();
+        let overlay = self.merged_sources(Some((name, source)), None).unwrap();
+        let ccms = self.merged_ccms(None, Some(name));
         let (ast, exports, dependencies) =
-            code_path::library_with_ccm(&self.dirs, Some(&overlay), self.package_ccm.as_deref(), name).map_err(|e| e.0)?;
+            code_path::library_with_ccm(&self.dirs, Some(&overlay), ccms.as_ref(), name)
+                .map_err(|e| e.0)?;
+        self.build_image(ast, exports, dependencies)
+    }
+    fn compile_binary(&self, name: &str, ccm: &[u8]) -> Result<Image> {
+        if name.is_empty() || code_path::is_bundled_key(name) {
+            return Err(format!("invalid or reserved module name: {name}"));
+        }
+        celc_parser::ccm_codec::decode_ccm2(ccm, Some(name))?;
+        let overlay = self.merged_sources(None, Some(name));
+        let ccms = self.merged_ccms(Some((name, ccm)), None);
+        let (ast, exports, dependencies) =
+            code_path::library_with_ccm(&self.dirs, overlay.as_ref(), ccms.as_ref(), name)
+                .map_err(|e| e.0)?;
         self.build_image(ast, exports, dependencies)
     }
     fn publish_image(&mut self, name: &str, image: Image) {
@@ -795,6 +889,90 @@ impl Server {
             };
             return self.eval_snippet(source, options);
         }
+        if op == "std::code::compile_source" {
+            let [
+                Value::Text(module_hint),
+                Value::Text(filename),
+                Value::Text(source),
+                Value::Vector {
+                    elements: include_elems,
+                    ..
+                },
+                Value::U64(flags),
+            ] = args
+            else {
+                return Err(
+                    "compile_source expects (module, filename, source, include_dirs, flags)".into(),
+                );
+            };
+            let mut effective_dirs: Vec<PathBuf> = Vec::new();
+            for item in include_elems.iter() {
+                let Value::Text(inc) = item else {
+                    return Err("include_dirs expects Vec<String>".into());
+                };
+                let resolved = self.resolve_allowed_dir(inc).ok_or_else(|| {
+                    format!("include directory is outside the configured code roots or missing: {inc}")
+                })?;
+                if !effective_dirs.contains(&resolved) {
+                    effective_dirs.push(resolved);
+                }
+            }
+            if !filename.is_empty() {
+                if let Some(parent_str) = std::path::Path::new(filename)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .and_then(|p| p.to_str())
+                {
+                    if let Some(parent_dir) = self.resolve_allowed_dir(parent_str) {
+                        if !effective_dirs.contains(&parent_dir) {
+                            effective_dirs.push(parent_dir);
+                        }
+                    }
+                }
+            }
+            for d in &self.dirs {
+                if !effective_dirs.contains(d) {
+                    effective_dirs.push(d.clone());
+                }
+            }
+            let compile_opts = celc_project::bundle::CompileOptions {
+                force: true,
+                deterministic: (*flags & 1) != 0,
+                debug_info: (*flags & 2) != 0,
+                strip_debug: (*flags & 4) != 0,
+                embed_source: (*flags & 8) != 0,
+                keep_private_names: (*flags & 16) != 0,
+                emit_symbol_map: false,
+            };
+            let root_hint = self
+                .roots
+                .first()
+                .map(PathBuf::as_path)
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let overlay_sources = self.merged_sources(None, None);
+            let overlay_ccms = self.merged_ccms(None, None);
+            let (mod_name, ccm_bytes) = celc_project::bundle::compile_single_module_ccm(
+                module_hint,
+                root_hint,
+                std::path::Path::new(filename),
+                source,
+                &effective_dirs,
+                overlay_sources.as_ref(),
+                overlay_ccms.as_ref(),
+                &compile_opts,
+                |ast, exports, deps| self.build_image(ast, exports, deps).map(|_| ()),
+            )?;
+            if options
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return Err("module compile expired".into());
+            }
+            return Ok(Value::Record(vec![
+                Value::Text(mod_name),
+                Value::Bytes(ccm_bytes.into()),
+            ]));
+        }
         if matches!(
             op,
             "std::code::add_patha" | "std::code::add_pathz" | "std::code::del_path"
@@ -802,16 +980,9 @@ impl Server {
             let [Value::Text(path)] = args else {
                 return Err("expected directory".into());
             };
-            let path = std::path::Path::new(path);
-            let dir = if path.is_absolute() {
-                path.canonicalize().ok()
-            } else {
-                self.roots
-                    .iter()
-                    .find_map(|root| root.join(path).canonicalize().ok().filter(|p| p.is_dir()))
-            }
-            .filter(|p| p.is_dir() && self.roots.iter().any(|root| p.starts_with(root)))
-            .ok_or("directory is outside the configured code roots or missing")?;
+            let dir = self
+                .resolve_allowed_dir(path)
+                .ok_or("directory is outside the configured code roots or missing")?;
             let before = self.dirs.len();
             self.dirs.retain(|p| p != &dir);
             match op {
@@ -842,11 +1013,12 @@ impl Server {
         let Some(Value::Text(module)) = args.first() else {
             return Err("expected module name".into());
         };
-        let name = if op == "std::code::load_source" {
-            code_path::resolve(module, &[], true).map_err(|e| e.0)?
+        let name = if matches!(op, "std::code::load_source" | "std::code::load_binary") {
+            code_path::resolve(module, &[], true).map_err(|e| e.0)?.to_owned()
         } else {
-            self.module_key(module)?
+            self.module_key(module)?.to_owned()
         };
+        let name = name.as_str();
         match op {
             "std::code::which" => return self.location(name).map(Value::Text),
             "std::code::is_loaded" => {
@@ -927,7 +1099,34 @@ impl Server {
                 {
                     return Err("module load expired".into());
                 }
+                self.dynamic_ccm.remove(name);
+                self.dynamic_filenames.remove(name);
                 self.dynamic_sources.insert(name.to_owned(), source.clone());
+                self.publish_image(name, image);
+                return Ok(Value::Text(name.to_owned()));
+            }
+            "std::code::load_binary" => {
+                let [_, Value::Text(filename), Value::Bytes(ccm)] = args else {
+                    return Err(
+                        "load_binary expects (module: String, filename: String, ccm: Binary)"
+                            .into(),
+                    );
+                };
+                let image = self.compile_binary(name, ccm)?;
+                if options
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err("module load expired".into());
+                }
+                self.dynamic_sources.remove(name);
+                self.dynamic_ccm.insert(name.to_owned(), ccm.to_vec());
+                let recorded = if filename.is_empty() {
+                    format!("binary:{name}")
+                } else {
+                    filename.clone()
+                };
+                self.dynamic_filenames.insert(name.to_owned(), recorded);
                 self.publish_image(name, image);
                 return Ok(Value::Text(name.to_owned()));
             }
@@ -943,7 +1142,21 @@ impl Server {
             "std::code::ensure_loaded" | "std::code::load_file" => {}
             _ => return Err("unknown code operation".into()),
         }
-        if op == "std::code::load_file" || !self.images.contains_key(name) {
+        if op == "std::code::load_file" {
+            let (image, from_disk) = self.compile_for_load_file(name)?;
+            if options
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return Err("module load expired".into());
+            }
+            if from_disk {
+                self.dynamic_sources.remove(name);
+                self.dynamic_ccm.remove(name);
+                self.dynamic_filenames.remove(name);
+            }
+            self.publish_image(name, image);
+        } else if !self.images.contains_key(name) {
             let image = self.compile(name)?;
             if options
                 .deadline

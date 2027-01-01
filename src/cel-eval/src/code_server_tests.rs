@@ -83,7 +83,7 @@ fn code_path_precedence_reload_and_private_exports() {
         dirs: path.directories(None).unwrap(),
         package: None,
         package_ccm: None,
-        dynamic_sources: Default::default(),
+        dynamic_sources: Default::default(), dynamic_ccm: Default::default(), dynamic_filenames: Default::default(),
         linked: Default::default(),
         images: Default::default(),
         snapshot: Default::default(),
@@ -181,7 +181,7 @@ fn code_loads_managed_libraries_without_starting_actors() {
 #[test]
 fn mixed_module_keeps_closure_helpers_and_rejects_transitive_driver_calls() {
     let server = Server {
-        roots: vec![], dirs: vec![], package: None, package_ccm: None, dynamic_sources: Default::default(),
+        roots: vec![], dirs: vec![], package: None, package_ccm: None, dynamic_sources: Default::default(), dynamic_ccm: Default::default(), dynamic_filenames: Default::default(),
         linked: Default::default(), images: Default::default(), snapshot: Default::default(),
     };
     let image = server.compile_source("mixed", r#"
@@ -379,7 +379,7 @@ fn load_source_exports_hot_reload_and_soft_purge() {
         dirs: vec![],
         package: None,
         package_ccm: None,
-        dynamic_sources: Default::default(),
+        dynamic_sources: Default::default(), dynamic_ccm: Default::default(), dynamic_filenames: Default::default(),
         linked: Default::default(),
         images: Default::default(),
         snapshot: Default::default(),
@@ -561,7 +561,7 @@ fn eval_runs_sandboxed_expressions_and_enforces_budgets() {
         dirs: vec![],
         package: None,
         package_ccm: None,
-        dynamic_sources: Default::default(),
+        dynamic_sources: Default::default(), dynamic_ccm: Default::default(), dynamic_filenames: Default::default(),
         linked: Default::default(),
         images: Default::default(),
         snapshot: Default::default(),
@@ -907,7 +907,7 @@ fn soft_purge_respects_active_dynamic_module_execution_lease() {
         dirs: vec![],
         package: None,
         package_ccm: None,
-        dynamic_sources: Default::default(),
+        dynamic_sources: Default::default(), dynamic_ccm: Default::default(), dynamic_filenames: Default::default(),
         linked: Default::default(),
         images: Default::default(),
         snapshot: Default::default(),
@@ -959,4 +959,123 @@ fn soft_purge_respects_active_dynamic_module_execution_lease() {
         .unwrap();
     assert_eq!(purged_after_release, Value::Bool(true));
     assert!(s.images.get("lease_mod").unwrap().old.is_none());
+}
+
+#[test]
+fn std_compile_and_load_binary_support_in_memory_and_outdir_ccm_with_macros() {
+    let dir = std::env::temp_dir().join(format!("cel-compile-stdlib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src_dir = dir.join("src");
+    let inc_dir = dir.join("inc");
+    let out_dir = dir.join("cbin");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&inc_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    std::fs::write(
+        inc_dir.join("mac_defs.cer"),
+        "module mac_defs.\nexport [?BASE_OFFSET].\n-define(BASE_OFFSET, 100).\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("calc_peer.cer"),
+        "module calc_peer.\nexport [compute/1].\ncompute(x: i64): i64 -> return x + ?mac_defs::BASE_OFFSET.\n",
+    )
+    .unwrap();
+
+    let runtime = Runtime {
+        code_root: Some(dir.clone()),
+        io: Some(cel_nested_vm::std_io::Config {
+            root: dir.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let driver_src = r#"
+        import std.compile.
+        import std.code.
+        import std.filelib.
+        import std.term.
+        import std.option.
+        import std.vec.
+
+        async main(): Result<{i64, i64, String, bool}, String> ->
+            // 1. In-memory compile (`OptionItem::Binary` + `OptionItem::IncludeDir`) + `code:load_binary/3`
+            art1_res: Result<compile::Artifact, String> = await compile:file(
+                "src/calc_peer.cer",
+                [compile::OptionItem::Binary, compile::OptionItem::IncludeDir("inc")]
+            ),
+            art1 = art1_res?,
+            if art1.module_name != "calc_peer" -> return Err("unexpected module_name") end,
+            if art1.output_path != "" -> return Err("binary compile should not write output_path") end,
+            ld1_res: Result<String, String> = await code:load_binary(
+                clone(art1.module_name),
+                "src/calc_peer.cer",
+                art1.ccm_bytes
+            ),
+            _ = ld1_res?,
+            which1_res: Result<String, String> = await code:which("calc_peer"),
+            which1 = which1_res?,
+            args1: Vec<Term> = vec:from([term:int(23)]),
+            call1_res: Result<Term, String> = code:apply('calc_peer', 'compute', args1),
+            t1 = call1_res?,
+            v1 = option:unwrap_or(term:as_int(t1), -1),
+
+            // 2. `compile:forms/3` writing `.ccm` to `cbin/` + `code:add_patha` + `code:load_file`
+            forms_res: Result<compile::Artifact, String> = await compile:forms(
+                "calc_peer",
+                "module calc_peer. export [compute/1]. compute(x: i64): i64 -> return x * 10.",
+                [compile::OptionItem::Outdir("cbin"), compile::OptionItem::Deterministic]
+            ),
+            art2 = forms_res?,
+            has_ccm_res: Result<bool, String> = await filelib:is_regular("cbin/calc_peer.ccm"),
+            has_ccm = has_ccm_res?,
+            pa_res: Result<bool, String> = await code:add_patha("cbin"),
+            _ = pa_res?,
+            lf_res: Result<String, String> = await code:load_file("calc_peer"),
+            _ = lf_res?,
+            args2: Vec<Term> = vec:from([term:int(23)]),
+            call2_res: Result<Term, String> = code:apply('calc_peer', 'compute', args2),
+            t2 = call2_res?,
+            v2 = option:unwrap_or(term:as_int(t2), -1),
+            return Ok({v1, v2, which1, art2.output_path == "cbin/calc_peer.ccm" andalso has_ccm}).
+    "#;
+
+    let run = evaluate_with_runtime(driver_src, Mode::Program, Options::default(), runtime.clone())
+        .unwrap();
+    assert_eq!(
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::Record(vec![
+            Value::I64(123),
+            Value::I64(230),
+            Value::Text("src/calc_peer.cer".into()),
+            Value::Bool(true),
+        ])))),
+        "{:?}",
+        run.outcome.error
+    );
+
+    // 3. Invalid source fails cleanly with compiler diagnostics without corrupting VM state
+    let bad_src = r#"
+        import std.compile.
+        async main(): Result<bool, String> ->
+            res: Result<compile::Artifact, String> = await compile:forms(
+                "broken_mod",
+                "module broken_mod. export [bad/0]. bad(): i64 -> return false."
+            ),
+            case res of
+                Ok(_) -> return Ok(false);
+                Err(_) -> return Ok(true)
+            end.
+    "#;
+    let bad_run = evaluate_with_runtime(bad_src, Mode::Program, Options::default(), runtime).unwrap();
+    assert_eq!(
+        bad_run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::Bool(true)))),
+        "{:?}",
+        bad_run.outcome.error
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -155,7 +155,8 @@ impl Plan{
     max_output_bytes:self.config.options.max_output_bytes,..Default::default()},..Default::default()};
   let service=Service::attach_local_with_node(&vm,config,Arc::clone(&self.catalog),self.config.runtime.mailbox_capacity,self.config.runtime.io.clone(),node)
    .map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
-  let observer=crate::code_server::attach_with_ccm(&service,&self.config.runtime.code_path,self.config.runtime.code_root.clone(),self.config.runtime.code_modules.clone(),self.config.runtime.package_modules.clone(),self.config.runtime.package_ccm_modules.clone(),self.config.runtime.application.clone());
+  let io_root=self.config.runtime.io.as_ref().map(|io|io.root.clone());
+  let observer=crate::code_server::attach_with_ccm(&service,&self.config.runtime.code_path,self.config.runtime.code_root.clone(),io_root,self.config.runtime.code_modules.clone(),self.config.runtime.package_modules.clone(),self.config.runtime.package_ccm_modules.clone(),self.config.runtime.application.clone());
   observer.start_configured(self.config.runtime.observer)?;
   if self.config.runtime.service_status_interval.is_some(){service.enable_events();}
   let root=service.spawn(Arc::clone(&self.root),Arc::clone(&self.image),self.config.runtime.mailbox_capacity)

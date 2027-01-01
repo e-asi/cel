@@ -37,6 +37,7 @@ fn signature_type(name:&str,term_name:&str)->Type{
  if name=="{u64,u64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("u64")]};}
  if name=="{String,u64,Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("String"),ty("u64"),ty("Binary")]};}
  if name=="{String,u64}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("String"),ty("u64")]};}
+ if name=="{String,Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("String"),ty("Binary")]};}
  if name=="{u64, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Binary")]};}
  if name=="{Binary, Binary}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("Binary"),ty("Binary")]};}
  if name=="{u64, Vec<{Binary, Binary}>}"{return Type{name:celc_parser::TUPLE_TYPE.into(),arguments:vec![ty("u64"),ty("Vec<{Binary, Binary}>")]};}

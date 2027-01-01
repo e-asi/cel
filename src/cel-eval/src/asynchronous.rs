@@ -362,10 +362,11 @@ fn execute_prepared(mut prepared:Prepared,mut options:Options,mut runtime:Runtim
   .then(||Arc::new(owned_async::OutputBudget::new(options.max_output_bytes)));
  let config=Config{service:prepared.service.clone(),process:runtime.process.clone(),max_actors:if prepared.catalog.is_some(){runtime.max_actors}else{1},frame:owned_async::Options{deadline:options.deadline,cancel:None,
   max_depth:options.max_depth,max_memory_bytes:options.max_memory_bytes,max_output_bytes:options.max_output_bytes,shared:shared.clone(),shared_output:shared_output.clone()},..Default::default()};
+ let io_root=runtime.io.as_ref().map(|io|io.root.clone());
  let service=if let Some(catalog)=&prepared.catalog{Service::attach_local_with_node(&vm,config,Arc::clone(catalog),runtime.mailbox_capacity,runtime.io,node)}else{match runtime.io{
   Some(io)=>Service::attach_with_io(&vm,config,io),None=>Service::attach(&vm,config),
  }}.map_err(|e|error("runtime","E_VM",format!("{e:?}")))?;
- let observer=crate::code_server::attach_with_ccm(&service,&runtime.code_path,runtime.code_root.clone(),runtime.code_modules.clone(),runtime.package_modules.clone(),runtime.package_ccm_modules.clone(),runtime.application.clone());
+ let observer=crate::code_server::attach_with_ccm(&service,&runtime.code_path,runtime.code_root.clone(),io_root,runtime.code_modules.clone(),runtime.package_modules.clone(),runtime.package_ccm_modules.clone(),runtime.application.clone());
  observer.start_configured(runtime.observer)?;
  if runtime.service_status_interval.is_some(){service.enable_events();}
  let actor=service.spawn(Arc::clone(&prepared.plan),Arc::clone(&prepared.image),1)

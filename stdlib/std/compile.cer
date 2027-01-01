@@ -1,0 +1,178 @@
+//! 模块字节码编译器标准库（对标 Erlang `compile` 模块）。
+//! 支持在当前 VM 进程内将 `.cer` 源文件或内存源码编译为 `CCM2` (`.ccm`) 预编译字节码产物，
+//! 既可通过 `OptionItem::Binary` 在纯内存中生成字节码并配合 `code:load_binary/3` 实现零落盘热更新，
+//! 也可通过 `OptionItem::Outdir(dir)` 直接落盘写出 `<dir>/<module>.ccm`。
+module compile.
+export [
+    OptionItem,
+    Artifact,
+    file/1,
+    file/2,
+    file_binary/1,
+    source/2,
+    source/3,
+    forms/2,
+    forms/3
+].
+
+import fs.
+import filelib.
+import filename.
+import string.
+import vec.
+
+/// 编译选项（对标 Erlang `compile:option()`）。
+enum OptionItem {
+    /// 仅在内存中生成 `CCM2` 字节码，不落盘写入 `.ccm` 文件（对应 Erlang `binary`）。
+    Binary,
+    /// 指定 `.ccm` 字节码文件输出目录（对应 Erlang `{outdir, Dir}`）。
+    Outdir(String),
+    /// 追加编译期依赖模块与宏查找目录（对应 Erlang `{i, Dir}`，可重复指定）。
+    IncludeDir(String),
+    /// 在产物中生成局部变量调试槽位与反射调试信息（对应 `debug_info`）。
+    DebugInfo,
+    /// 剥离行号映射表与调试符号以最小化产物尺寸（对应 `--strip-debug`）。
+    StripDebug,
+    /// 在 `SRCT` 段内嵌 zlib 压缩源码（对应 `--embed-source`）。
+    EmbedSource,
+    /// 保留私有函数与私有类型的原始符号名（对应 `--keep-private-names`）。
+    KeepPrivateNames,
+    /// 确定性构建，抹除宿主相对路径等非确定性元数据（对应 `deterministic`）。
+    Deterministic
+}
+
+/// 单模块编译结果产物。
+struct Artifact {
+    /// 编译产出的模块名。
+    module_name: String,
+    /// `CCM2` 预编译字节码二进制，可直接传给 `code:load_binary/3`。
+    ccm_bytes: Binary,
+    /// 落盘写入的 `.ccm` 文件路径；纯内存编译模式下为空字符串 `""`。
+    output_path: String
+}
+
+normalize_cer_path(path: String): String ->
+    if string:ends_with(clone(path), ".cer") -> path;
+       _ -> string:concat(path, ".cer")
+    end.
+
+parse_opts(opts: Vec<OptionItem>, default_outdir: String): {bool, bool, String, Vec<String>, u64} ->
+    is_binary = false,
+    has_outdir = false,
+    outdir = default_outdir,
+    include_dirs: Vec<String> = vec:new(),
+    det = false,
+    dbg = false,
+    strip = false,
+    embed = false,
+    keep = false,
+    n = len(opts),
+    i: u64 = 0,
+    while i < n {
+        item = clone(opts[i]),
+        case item of
+            OptionItem::Binary ->
+                is_binary = true;
+            OptionItem::Outdir(dir) ->
+                has_outdir = true,
+                outdir = dir;
+            OptionItem::IncludeDir(dir) ->
+                vec:push(include_dirs, dir);
+            OptionItem::Deterministic ->
+                det = true;
+            OptionItem::DebugInfo ->
+                dbg = true;
+            OptionItem::StripDebug ->
+                strip = true;
+            OptionItem::EmbedSource ->
+                embed = true;
+            OptionItem::KeepPrivateNames ->
+                keep = true
+        end,
+        i += 1
+    },
+    f0: u64 = if det -> 1; _ -> 0 end,
+    f1: u64 = if dbg -> 2; _ -> 0 end,
+    f2: u64 = if strip -> 4; _ -> 0 end,
+    f3: u64 = if embed -> 8; _ -> 0 end,
+    f4: u64 = if keep -> 16; _ -> 0 end,
+    {is_binary, has_outdir, outdir, include_dirs, f0 + f1 + f2 + f3 + f4}.
+
+async emit_if_needed(mod_name: String, ccm_bytes: Binary, should_write: bool, outdir: String): Result<Artifact, String> ->
+    if not should_write ->
+        return Ok(Artifact {
+            module_name: mod_name,
+            ccm_bytes,
+            output_path: ""
+        })
+    end,
+    ccm_file = string:concat(clone(mod_name), ".ccm"),
+    out_path = filename:join(outdir, ccm_file),
+    ens_res: Result<bool, String> = await filelib:ensure_dir(clone(out_path)),
+    _ = ens_res?,
+    wr_res: Result<u64, String> = await fs:write(clone(out_path), clone(ccm_bytes)),
+    _ = wr_res?,
+    Ok(Artifact {
+        module_name: mod_name,
+        ccm_bytes,
+        output_path: out_path
+    }).
+
+/// 读取 `.cer` 文件（可省略 `.cer` 后缀）并在进程内编译为同目录下的 `<module>.ccm` 字节码文件。
+async file(path: String): Result<Artifact, String> ->
+    empty_opts: Vec<OptionItem> = vec:new(),
+    await file(path, empty_opts).
+
+/// 按给定编译选项编译 `.cer` 文件（支持 `OptionItem::Binary` 纯内存字节码返回或 `OptionItem::Outdir(dir)` 指定输出目录）。
+async file(path: String, opts: Vec<OptionItem>): Result<Artifact, String> ->
+    cer_path = normalize_cer_path(path),
+    default_dir = filename:dirname(clone(cer_path)),
+    {is_binary, _has_outdir, outdir, include_dirs, flags} = parse_opts(opts, default_dir),
+    read_res: Result<String, String> = await fs:read_text_limited(clone(cer_path), 4194304),
+    src = read_res?,
+    comp_res: Result<{String, Binary}, String> = await std::code::compile_source(
+        "",
+        cer_path,
+        src,
+        include_dirs,
+        flags
+    ),
+    {mod_name, ccm_bytes} = comp_res?,
+    should_write = not is_binary,
+    await emit_if_needed(mod_name, ccm_bytes, should_write, outdir).
+
+/// 读取 `.cer` 文件并仅在内存中编译为 `{module_name, ccm_bytes}`，不触发任何磁盘写入。
+async file_binary(path: String): Result<{String, Binary}, String> ->
+    art_res: Result<Artifact, String> = await file(path, [OptionItem::Binary]),
+    art = art_res?,
+    Ok({art.module_name, art.ccm_bytes}).
+
+/// 将内存中的 `.cer` 源码编译为 `CCM2` 字节码产物（默认不落盘；若 `module_hint` 非空则同时校验 `module` 头一致）。
+async source(module_hint: String, src: String): Result<Artifact, String> ->
+    empty_opts: Vec<OptionItem> = vec:new(),
+    await source(module_hint, src, empty_opts).
+
+/// 按给定编译选项编译内存中的 `.cer` 源码；仅当显式传入 `OptionItem::Outdir(dir)` 且未设置 `OptionItem::Binary` 时落盘写出 `.ccm`。
+async source(module_hint: String, src: String, opts: Vec<OptionItem>): Result<Artifact, String> ->
+    {is_binary, has_outdir, outdir, include_dirs, flags} = parse_opts(opts, "."),
+    virtual_file = if string:is_empty(clone(module_hint)) -> "";
+                      _ -> string:concat(clone(module_hint), ".cer")
+                   end,
+    comp_res: Result<{String, Binary}, String> = await std::code::compile_source(
+        module_hint,
+        virtual_file,
+        src,
+        include_dirs,
+        flags
+    ),
+    {mod_name, ccm_bytes} = comp_res?,
+    should_write = has_outdir andalso not is_binary,
+    await emit_if_needed(mod_name, ccm_bytes, should_write, outdir).
+
+/// 对标 Erlang `compile:forms/1,2`：在内存中编译动态生成的 `.cer` 模块源码并返回 `Artifact`（纯内存，无磁盘写入）。
+async forms(module_hint: String, src: String): Result<Artifact, String> ->
+    await source(module_hint, src).
+
+/// 对标 Erlang `compile:forms/2`：按给定选项编译动态生成的 `.cer` 模块源码。
+async forms(module_hint: String, src: String, opts: Vec<OptionItem>): Result<Artifact, String> ->
+    await source(module_hint, src, opts).

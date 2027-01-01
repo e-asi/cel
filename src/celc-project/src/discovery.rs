@@ -344,21 +344,53 @@ fn scan_expr(expr: &Expr, record: &mut References<'_>) {
     }
 }
 
-fn declared_module_header(source: &str) -> Option<&str> {
-    for raw in source.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") {
+pub(super) fn declared_module_header(source: &str) -> Option<&str> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("module ") {
-            let name = rest.trim().trim_end_matches('.').trim_end_matches(';').trim();
-            if !name.is_empty() {
-                return Some(name);
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
         }
         break;
     }
-    None
+    let tail = &source[i..];
+    let rest = tail.strip_prefix("module")?;
+    if !rest.as_bytes().first().is_some_and(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| c == '.' || c == ';' || c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    (!name.is_empty()).then_some(name)
 }
 
 const AUTO_CEL_FUNCS: &[&str] = &[
