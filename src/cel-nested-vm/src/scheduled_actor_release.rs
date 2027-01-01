@@ -7,7 +7,11 @@ use crate::state_migration::Migration;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ReleasePhase{Draining,Prepared,Committed,Released,Aborted,Failed(Fault)}
 fn gate_shards_for_workers(workers:usize)->usize{
- if workers<=1{1}else{workers.saturating_mul(2).next_power_of_two().clamp(16,256)}
+ if workers<=1{
+  1
+ }else{
+  cel_memory::topology::shards_for_workers(workers,2,16)
+ }
 }
 #[repr(align(64))]
 #[derive(Default)]

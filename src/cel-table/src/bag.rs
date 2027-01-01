@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 const DEDUP_PROMOTE_THRESHOLD: usize = 16;
 /// Approximate per-entry Arc/Vec pointer metadata overhead for accurate reclamation sizing (P1-04).
 const PER_OBJECT_RECLAIM_BYTES: usize = 32;
-const MAX_POOLED_SHARDS: usize = 32;
-const MAX_POOL_ENTRIES: usize = 4;
+const MAX_FALLBACK_NONPOW2_SHARDS: usize = 32;
+const MAX_FALLBACK_POOL_ENTRIES: usize = 4;
 
 /// Split memory usage breakdown for accurate attribution (`AUD-03`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -414,7 +414,13 @@ struct PooledBagShards {
     hasher: FastBuildHasher,
 }
 
-fn bag_shard_pool() -> &'static Mutex<Vec<PooledBagShards>> {
+fn bag_shard_pools() -> &'static [Mutex<Vec<PooledBagShards>>; crate::hw_limits::POOL_BUCKETS] {
+    static POOLS: OnceLock<[Mutex<Vec<PooledBagShards>>; crate::hw_limits::POOL_BUCKETS]> =
+        OnceLock::new();
+    POOLS.get_or_init(|| std::array::from_fn(|_| Mutex::new(Vec::new())))
+}
+
+fn bag_nonpow2_pool() -> &'static Mutex<Vec<PooledBagShards>> {
     static POOL: OnceLock<Mutex<Vec<PooledBagShards>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -434,9 +440,29 @@ pub struct BagTable {
 
 impl Drop for BagTable {
     fn drop(&mut self) {
-        if self.shards.is_empty() || self.shards.len() > MAX_POOLED_SHARDS {
+        let count = self.shards.len();
+        if count == 0 {
             return;
         }
+        let target = if let Some(bucket_idx) = crate::hw_limits::pool_bucket_index(count) {
+            let cap = crate::hw_limits::max_aux_pooled_for_bucket(count);
+            if cap == 0 {
+                return;
+            }
+            let pool_ref = &bag_shard_pools()[bucket_idx];
+            let Ok(pool) = pool_ref.try_lock() else {
+                return;
+            };
+            if pool.len() >= cap {
+                return;
+            }
+            drop(pool);
+            Some((pool_ref, cap))
+        } else if count <= MAX_FALLBACK_NONPOW2_SHARDS {
+            Some((bag_nonpow2_pool(), MAX_FALLBACK_POOL_ENTRIES))
+        } else {
+            return;
+        };
         let mut shards = std::mem::take(&mut self.shards);
         let mut shard_live = std::mem::take(&mut self.shard_live);
         for (shard, live) in shards.iter_mut().zip(shard_live.iter_mut()) {
@@ -454,13 +480,16 @@ impl Drop for BagTable {
             *live.rows.get_mut() = 0;
             *live.bytes.get_mut() = 0;
         }
-        let mut pool = bag_shard_pool().lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < MAX_POOL_ENTRIES {
-            pool.push(PooledBagShards {
-                shards,
-                shard_live,
-                hasher: self.shard_hash,
-            });
+        if let Some((pool_ref, cap)) = target {
+            if let Ok(mut pool) = pool_ref.try_lock() {
+                if pool.len() < cap {
+                    pool.push(PooledBagShards {
+                        shards,
+                        shard_live,
+                        hasher: self.shard_hash,
+                    });
+                }
+            }
         }
     }
 }
@@ -473,11 +502,20 @@ impl BagTable {
         allow_duplicates: bool,
     ) -> Self {
         assert!(shards > 0);
-        let pooled = if shards <= MAX_POOLED_SHARDS {
-            let mut pool = bag_shard_pool().lock().unwrap_or_else(|e| e.into_inner());
-            pool.iter()
-                .rposition(|entry| entry.shards.len() == shards)
-                .map(|idx| pool.swap_remove(idx))
+        let pooled = if let Some(bucket_idx) = crate::hw_limits::pool_bucket_index(shards) {
+            bag_shard_pools()[bucket_idx]
+                .try_lock()
+                .ok()
+                .and_then(|mut pool| pool.pop())
+        } else if shards <= MAX_FALLBACK_NONPOW2_SHARDS {
+            bag_nonpow2_pool()
+                .try_lock()
+                .ok()
+                .and_then(|mut pool| {
+                    pool.iter()
+                        .rposition(|entry| entry.shards.len() == shards)
+                        .map(|idx| pool.swap_remove(idx))
+                })
         } else {
             None
         };

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cel-memory = { path = "../cel-memory" }
 hashbrown = "0.15"
 indexmap = "2"
 

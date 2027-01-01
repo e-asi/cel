@@ -8,6 +8,7 @@ license.workspace = true
 perf-telemetry = []
 
 [dependencies]
+cel-memory = { path = "../cel-memory" }
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 memchr = "=2.8.3"
 ring = "0.17"

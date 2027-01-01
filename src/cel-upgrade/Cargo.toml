@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cel-memory = { path = "../cel-memory" }
 cel-schema = { path = "../cel-schema" }
 cel-code-lifetime = { path = "../cel-code-lifetime" }
 cel-runtime = { path = "../cel-runtime" }

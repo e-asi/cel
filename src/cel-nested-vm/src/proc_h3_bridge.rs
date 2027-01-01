@@ -47,10 +47,16 @@ use crate::proc_io_bridge::{on_proc_socket_owner_exit, IoPollOutcome, PendingIoO
 
 pub(crate) const H3_HANDLE_BIT: u64 = 1u64 << 61;
 const H3_REQ_BIT: u64 = 1u64 << 60;
-const H3_SHARDS: usize = 16;
-const H3_SHARD_MASK: usize = H3_SHARDS - 1;
-const H3_REQ_SHARDS: usize = 64;
-const H3_REQ_SHARD_MASK: usize = H3_REQ_SHARDS - 1;
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 const MAX_FIELDS: u64 = 256 * 1024;
 const MAX_STREAMS: u32 = 4096;
 const H3_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -62,8 +68,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// GSO drops on both IPv4 and IPv6 while packing ~64 KiB into a single `sendmsg` syscall
 /// and fitting inside 9001 B cloud VPC Jumbo frames.
 const MAX_QUIC_UDP_PAYLOAD: u16 = 6_528;
-const SERVER_UDP_QUEUES: usize = 8;
-const CLIENT_ENDPOINT_STRIPES: usize = 4;
+#[inline]
+fn server_udp_queues() -> usize {
+    h3_worker_count().clamp(8, 64)
+}
+
+#[inline]
+fn client_endpoint_stripes() -> usize {
+    (h3_worker_count() / 2).clamp(4, 32)
+}
 
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type SendHalf = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
@@ -86,9 +99,7 @@ fn error(e: impl Display) -> String {
 }
 
 fn h3_worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(2)
+    cel_memory::topology::scheduler_count().max(2)
 }
 
 fn h3_runtime() -> &'static tokio::runtime::Runtime {
@@ -96,6 +107,7 @@ fn h3_runtime() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(h3_worker_count())
+            .thread_stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES)
             .thread_name("cel-h3-quic")
             .enable_all()
             .build()
@@ -936,6 +948,9 @@ impl PendingH3Op {
     }
 }
 
+type H3Shard = CachePadded<RwLock<HashMap<u64, H3Entry>>>;
+type H3ReqShard = CachePadded<Mutex<HashMap<u64, Arc<H3RequestEntry>>>>;
+
 pub(crate) struct ProcH3BridgeState {
     next_id: AtomicU64,
     next_req_id: AtomicU64,
@@ -944,12 +959,25 @@ pub(crate) struct ProcH3BridgeState {
     bound_addrs: Mutex<HashSet<SocketAddr>>,
     client_endpoints_v4: Mutex<Vec<Endpoint>>,
     client_endpoints_v6: Mutex<Vec<Endpoint>>,
-    shards: [RwLock<HashMap<u64, H3Entry>>; H3_SHARDS],
-    req_shards: [Mutex<HashMap<u64, Arc<H3RequestEntry>>>; H3_REQ_SHARDS],
+    shards: Box<[H3Shard]>,
+    shard_mask: usize,
+    req_shards: Box<[H3ReqShard]>,
+    req_shard_mask: usize,
 }
 
 impl ProcH3BridgeState {
     fn new() -> Arc<Self> {
+        let workers = cel_memory::topology::scheduler_count();
+        let n_shards = cel_memory::topology::shards_for_workers(workers, 2, 16);
+        let n_req_shards = cel_memory::topology::shards_for_workers(workers, 4, 64);
+        let shards = (0..n_shards)
+            .map(|_| CachePadded(RwLock::new(HashMap::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let req_shards = (0..n_req_shards)
+            .map(|_| CachePadded(Mutex::new(HashMap::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             next_req_id: AtomicU64::new(1),
@@ -958,8 +986,10 @@ impl ProcH3BridgeState {
             bound_addrs: Mutex::new(HashSet::new()),
             client_endpoints_v4: Mutex::new(Vec::new()),
             client_endpoints_v6: Mutex::new(Vec::new()),
-            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
-            req_shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            shards,
+            shard_mask: n_shards - 1,
+            req_shards,
+            req_shard_mask: n_req_shards - 1,
         })
     }
 
@@ -978,7 +1008,7 @@ impl ProcH3BridgeState {
             };
             let _enter = h3_runtime().enter();
             let qrt = default_runtime().ok_or_else(|| "no QUIC Tokio runtime".to_owned())?;
-            for _ in 0..CLIENT_ENDPOINT_STRIPES {
+            for _ in 0..client_endpoint_stripes() {
                 let sock = sockets::bind_quic_client_udp_socket(bind_addr).map_err(error)?;
                 let ep = Endpoint::new(endpoint_config(), None, sock, Arc::clone(&qrt))
                     .map_err(error)?;
@@ -1001,12 +1031,12 @@ impl ProcH3BridgeState {
 
     #[inline]
     fn shard(&self, handle: u64) -> &RwLock<HashMap<u64, H3Entry>> {
-        &self.shards[(handle as usize) & H3_SHARD_MASK]
+        &self.shards[(handle as usize) & self.shard_mask].0
     }
 
     #[inline]
     fn req_shard(&self, req_handle: u64) -> &Mutex<HashMap<u64, Arc<H3RequestEntry>>> {
-        &self.req_shards[(req_handle as usize) & H3_REQ_SHARD_MASK]
+        &self.req_shards[(req_handle as usize) & self.req_shard_mask].0
     }
 
     fn insert(&self, handle: u64, entry: H3Entry) {
@@ -1075,7 +1105,7 @@ impl ProcH3BridgeState {
     fn drain_server_requests(&self, srv: &H3ServerEntry, proc_handle: &ProcHandle) {
         srv.session_closed.store(true, Ordering::Release);
         let parent = srv.handle;
-        for shard in &self.req_shards {
+        for shard in self.req_shards.iter() {
             let mut drained: Vec<(u64, u64)> = Vec::new();
             {
                 let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -1138,10 +1168,10 @@ impl ProcH3Bridge {
     }
 
     pub(crate) fn shutdown_all(&self) {
-        for req_shard in &self.state.req_shards {
+        for req_shard in self.state.req_shards.iter() {
             req_shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        for shard in &self.state.shards {
+        for shard in self.state.shards.iter() {
             shard.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.state
@@ -1245,7 +1275,7 @@ impl ProcH3Bridge {
             let _enter = h3_runtime().enter();
             let qrt = default_runtime().ok_or_else(|| "no QUIC Tokio runtime".to_owned())?;
             let udp_socks =
-                sockets::bind_quic_udp_sockets(sock_addr, SERVER_UDP_QUEUES).map_err(error)?;
+                sockets::bind_quic_udp_sockets(sock_addr, server_udp_queues()).map_err(error)?;
             let actual = udp_socks[0].local_addr().unwrap_or(sock_addr);
             let ep_cfg = endpoint_config();
             let mut eps = Vec::with_capacity(udp_socks.len());

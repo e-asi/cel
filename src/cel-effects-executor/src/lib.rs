@@ -200,9 +200,12 @@ impl EffectExecutor {
             counts: Counts::default(),
         });
         let mut workers = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        for idx in 0..worker_count {
             let state = Arc::clone(&inner);
-            workers.push(thread::spawn(move || {
+            let worker = thread::Builder::new()
+                .name(format!("cel-effect-{idx}"))
+                .stack_size(512 * 1024)
+                .spawn(move || {
                 loop {
                     if let Some(task) = state.pop_task() {
                         let result = catch_unwind(AssertUnwindSafe(task));
@@ -255,7 +258,9 @@ impl EffectExecutor {
                         .unwrap_or_else(|p| p.into_inner());
                     state.sleepers.fetch_sub(1, Ordering::SeqCst);
                 }
-            }));
+                })
+                .map_err(|_| "failed to spawn effect executor worker thread")?;
+            workers.push(worker);
         }
         Ok(Self {
             handle: EffectHandle { inner },

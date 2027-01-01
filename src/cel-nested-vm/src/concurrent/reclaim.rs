@@ -218,8 +218,7 @@ impl Reclaimer {
             std::sync::Condvar::new(),
         ));
         let release = Arc::new(Mutex::new(release));
-        let worker_count = std::thread::available_parallelism()
-            .map_or(RECLAIM_WORKERS, |n| (n.get() / 4).clamp(RECLAIM_WORKERS, 4));
+        let worker_count = (cel_memory::topology::scheduler_count() / 4).max(RECLAIM_WORKERS);
         let mut threads = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let shared_w = Arc::clone(&shared);
@@ -228,6 +227,7 @@ impl Reclaimer {
             let rel = Arc::clone(&release);
             let thread = thread::Builder::new()
                 .name(format!("cel-table-reclaim-{idx}"))
+                .stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES)
                 .spawn(move || {
                     loop {
                         let work = {

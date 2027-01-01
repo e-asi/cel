@@ -35,7 +35,9 @@ unsafe extern "C" {
 /// Worker-local FIFO quarantine ring capacity (prevents LIFO hot-slot ABA wraparound).
 const LOCAL_FIFO_CAP: usize = 256;
 const GLOBAL_FREE_BATCH: usize = 64;
-const GLOBAL_FREE_SHARDS: usize = 16;
+const MIN_GLOBAL_FREE_SHARDS: usize = 16;
+const MAX_GLOBAL_FREE_SHARDS: usize = 256;
+const MAX_FREE_PROBES: usize = 8;
 
 #[repr(C, align(64))]
 pub struct ProcessPage {
@@ -133,13 +135,22 @@ pub struct ProcessTable {
     pages: Box<[AtomicPtr<ProcessPage>]>,
     page_in_thp_slab: Box<[AtomicBool]>,
     thp_slabs: Mutex<Vec<ThpSlabAlloc>>,
-    free_shards: [FreeShard; GLOBAL_FREE_SHARDS],
+    free_shards: Box<[FreeShard]>,
+    free_shard_mask: usize,
     free_cursor: AtomicUsize,
 }
 
 impl ProcessTable {
     pub fn new(max_processes: usize) -> Self {
+        Self::new_with_workers(max_processes, MIN_GLOBAL_FREE_SHARDS)
+    }
+
+    pub fn new_with_workers(max_processes: usize, workers: usize) -> Self {
         let clamped = max_processes.clamp(1, MAX_LOCAL_SLOTS - 1);
+        let shard_count = workers
+            .saturating_mul(2)
+            .next_power_of_two()
+            .clamp(MIN_GLOBAL_FREE_SHARDS, MAX_GLOBAL_FREE_SHARDS);
         let pages = (0..MAX_PAGES)
             .map(|_| AtomicPtr::new(ptr::null_mut()))
             .collect::<Vec<_>>()
@@ -148,9 +159,12 @@ impl ProcessTable {
             .map(|_| AtomicBool::new(false))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let free_shards = std::array::from_fn(|_| FreeShard {
-            slots: Mutex::new(Vec::new()),
-        });
+        let free_shards = (0..shard_count)
+            .map(|_| FreeShard {
+                slots: Mutex::new(Vec::new()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             id: NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed),
             max_processes: clamped,
@@ -161,6 +175,7 @@ impl ProcessTable {
             page_in_thp_slab,
             thp_slabs: Mutex::new(Vec::new()),
             free_shards,
+            free_shard_mask: shard_count - 1,
             free_cursor: AtomicUsize::new(0),
         }
     }
@@ -376,9 +391,13 @@ impl ProcessTable {
             return Some(s);
         }
 
-        let base_shard = worker_hint & (GLOBAL_FREE_SHARDS - 1);
-        for off in 0..GLOBAL_FREE_SHARDS {
-            let idx = (base_shard + off) & (GLOBAL_FREE_SHARDS - 1);
+        let mask = self.free_shard_mask;
+        let probes = (mask + 1).min(MAX_FREE_PROBES);
+        let base_shard = (worker_hint
+            .wrapping_add(self.free_cursor.load(Ordering::Relaxed)))
+            & mask;
+        for off in 0..probes {
+            let idx = (base_shard + off) & mask;
             let mut guard = self.free_shards[idx]
                 .slots
                 .lock()
@@ -475,14 +494,14 @@ impl ProcessTable {
         if !overflow_vec.is_empty() {
             let shard_idx = (worker_hint
                 + self.free_cursor.fetch_add(1, Ordering::Relaxed))
-                & (GLOBAL_FREE_SHARDS - 1);
+                & self.free_shard_mask;
             let mut guard = self.free_shards[shard_idx]
                 .slots
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.extend_from_slice(&overflow_vec);
         } else if !pushed_tls {
-            let shard_idx = worker_hint & (GLOBAL_FREE_SHARDS - 1);
+            let shard_idx = worker_hint & self.free_shard_mask;
             let mut guard = self.free_shards[shard_idx]
                 .slots
                 .lock()

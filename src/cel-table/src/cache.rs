@@ -54,8 +54,7 @@ fn monotonic_coarse_ms() -> u64 {
 }
 
 const SAMPLE_K: usize = 8;
-const MAX_POOLED_SHARDS: usize = 32;
-const MAX_POOL_ENTRIES: usize = 4;
+
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -205,10 +204,11 @@ struct PooledCacheShards {
     hasher: FastBuildHasher,
 }
 
-/// W3-05b: O(1) bucketed shard pool indexed by `shard_count.trailing_zeros()`.
-fn cache_shard_pool() -> &'static Mutex<[Vec<PooledCacheShards>; 9]> {
-    static POOL: OnceLock<Mutex<[Vec<PooledCacheShards>; 9]>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(std::array::from_fn(|_| Vec::new())))
+/// W3-05b: Per-bucket O(1) shard pools (`1..=256` shards) eliminating cross-bucket lock contention.
+fn cache_shard_pools() -> &'static [Mutex<Vec<PooledCacheShards>>; crate::hw_limits::POOL_BUCKETS] {
+    static POOLS: OnceLock<[Mutex<Vec<PooledCacheShards>>; crate::hw_limits::POOL_BUCKETS]> =
+        OnceLock::new();
+    POOLS.get_or_init(|| std::array::from_fn(|_| Mutex::new(Vec::new())))
 }
 
 pub struct CacheTable {
@@ -232,19 +232,21 @@ pub struct CacheTable {
 impl Drop for CacheTable {
     fn drop(&mut self) {
         let count = self.shards.len();
-        if count == 0 || count > MAX_POOLED_SHARDS {
-            return;
-        }
-        let bucket_idx = count.trailing_zeros() as usize;
-        if !count.is_power_of_two() || bucket_idx >= 9 {
-            return;
-        }
-        let Ok(mut pool) = cache_shard_pool().try_lock() else {
+        let Some(bucket_idx) = crate::hw_limits::pool_bucket_index(count) else {
             return;
         };
-        if pool[bucket_idx].len() >= MAX_POOL_ENTRIES {
+        let cap = crate::hw_limits::max_aux_pooled_for_bucket(count);
+        if cap == 0 {
             return;
         }
+        let pool_ref = &cache_shard_pools()[bucket_idx];
+        let Ok(pool) = pool_ref.try_lock() else {
+            return;
+        };
+        if pool.len() >= cap {
+            return;
+        }
+        drop(pool);
         for (i, slot) in self.shards.iter_mut().enumerate() {
             let shard = slot.0.lock.get_mut().unwrap_or_else(|e| e.into_inner());
             if shard.entries.capacity() >= 8192 {
@@ -265,10 +267,14 @@ impl Drop for CacheTable {
         }
         let empty: Box<[CachePadded<ShardSlot>]> = Box::new([]);
         let shards = std::mem::replace(&mut self.shards, empty);
-        pool[bucket_idx].push(PooledCacheShards {
-            shards,
-            hasher: self.hasher,
-        });
+        if let Ok(mut pool) = pool_ref.try_lock() {
+            if pool.len() < cap {
+                pool.push(PooledCacheShards {
+                    shards,
+                    hasher: self.hasher,
+                });
+            }
+        }
     }
 }
 
@@ -277,10 +283,9 @@ impl CacheTable {
         let shard_count = shards.max(1).next_power_of_two();
         let max_entries = max_entries.max(1);
         let max_bytes = max_bytes.max(1);
-        let bucket_idx = shard_count.trailing_zeros() as usize;
-        if shard_count <= MAX_POOLED_SHARDS && bucket_idx < 9 {
-            if let Ok(mut pool) = cache_shard_pool().try_lock() {
-                if let Some(pooled) = pool[bucket_idx].pop() {
+        if let Some(bucket_idx) = crate::hw_limits::pool_bucket_index(shard_count) {
+            if let Ok(mut pool) = cache_shard_pools()[bucket_idx].try_lock() {
+                if let Some(pooled) = pool.pop() {
                     return Self {
                         shards: pooled.shards,
                         shard_mask: shard_count - 1,

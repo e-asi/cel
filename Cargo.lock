@@ -316,6 +316,7 @@ dependencies = [
  "arc-swap",
  "cel-allocator",
  "cel-mailbox",
+ "cel-memory",
  "cel-runtime",
  "cel-wire",
  "getrandom 0.3.4",
@@ -470,6 +471,7 @@ dependencies = [
  "cel-lifecycle",
  "cel-loader",
  "cel-mailbox",
+ "cel-memory",
  "cel-net",
  "cel-proc",
  "cel-runtime",
@@ -632,6 +634,7 @@ dependencies = [
 name = "cel-table"
 version = "0.0.1"
 dependencies = [
+ "cel-memory",
  "hashbrown 0.15.5",
  "indexmap",
 ]
@@ -660,6 +663,7 @@ name = "cel-upgrade"
 version = "0.0.1"
 dependencies = [
  "cel-code-lifetime",
+ "cel-memory",
  "cel-runtime",
  "cel-schema",
 ]
@@ -791,6 +795,7 @@ name = "celc-mir"
 version = "0.0.1"
 dependencies = [
  "base64ct",
+ "cel-memory",
  "celc-ownership",
  "celc-parser",
  "chrono",

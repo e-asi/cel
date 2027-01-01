@@ -1093,8 +1093,12 @@ struct DirectTcpReadWait{
 #[allow(clippy::box_collection)]
 struct State{core:Actor,deferred_host:Option<Box<BTreeMap<u64,crate::async_actor::Queued>>>,owns_resources:bool,flat_pending:crate::cranelift_jit::flat_msg::FlatPendingReturn,process_dict:Option<Box<crate::process_dict::Dictionary>>,cached_table:Option<crate::concurrent::TableSlot>,cached_direct_tcp:Option<(u64,Arc<cel_net::sockets::DirectTcp>)>,owned_direct_sockets:Option<Box<Vec<u64>>>,op_cache:Option<Box<InlineOpCache>>,staged_batch:Option<Box<StagedDirectBatch>>,scheduled:bool,wait:Option<Box<Slot>>,direct_receive:Option<Box<DirectReceiveWait>>,direct_tcp_read:Option<Box<DirectTcpReadWait>>,last_direct_ref:Option<Box<CompletedDirectRef>>,effect:Option<Box<AwaitRequest>>,partial_write:Option<Box<cel_net::sockets::PartialWrite>>,closed:bool,stopping:bool,exit:Option<Box<ExitReason>>,ready:bool,exit_context:Option<Box<Options>>}
 fn adaptive_shards() -> usize {
- let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
- if cores <= 1 { 1 } else { cores.saturating_mul(2).next_power_of_two().clamp(2, 256) }
+ let workers = cel_memory::topology::scheduler_count();
+ if workers <= 1 {
+  1
+ } else {
+  cel_memory::topology::shards_for_workers(workers, 2, 8)
+ }
 }
 #[repr(align(64))]
 struct CachePadded<T>(T);

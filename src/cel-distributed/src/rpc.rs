@@ -168,8 +168,8 @@ impl EventLog{
 /// not this bounded journal, and Actor monitor delivery is a separate API.
 pub struct EventBatch{pub events:Vec<NodeEvent>,pub dropped:u64}
 fn adaptive_waiting_shards()->usize{
- let cores=thread::available_parallelism().map(usize::from).unwrap_or(4);
- if cores<=1{1}else{cores.saturating_mul(2).next_power_of_two().clamp(2,256)}
+ let workers=cel_memory::topology::scheduler_count();
+ if workers<=1{1}else{cel_memory::topology::shards_for_workers(workers,2,8)}
 }
 #[derive(Default)]
 struct FastRefHasher(u64);
@@ -461,7 +461,8 @@ impl Endpoint{
   local.validate().map_err(|_|Error::Protocol)?;
   // Stable peer shards preserve per-connection order; share the original
   // endpoint-wide buffer budgets instead of multiplying memory by shard count.
-  let owners=leases.len().div_ceil(2).clamp(1,16).min(thread::available_parallelism().map_or(1,usize::from));
+  let max_owners=cel_memory::topology::scheduler_count().max(1);
+  let owners=leases.len().div_ceil(2).max(1).min(max_owners);
   let first=crate::transport::reactor::Reactor::new().map_err(|_|Error::Thread)?;
   let first_handle=first.handle();let mut reactors=vec![first];
   for _ in 1..owners{reactors.push(crate::transport::reactor::Reactor::new_shared(&first_handle).map_err(|_|Error::Thread)?);}
@@ -493,12 +494,12 @@ impl Endpoint{
   for export in exports{endpoint.handle.publish(&export.name,export.actor_type,export.version,export.directory,export.handlers)?;}
   for (index,driver) in shared.drivers.iter().enumerate(){
    let state=Arc::clone(&shared);let driver=Arc::clone(driver);
-   endpoint.threads.push(thread::Builder::new().name(format!("cel-node-reactor-{index}")).spawn(move||driver.run(state)).map_err(|_|Error::Thread)?);
+   endpoint.threads.push(thread::Builder::new().name(format!("cel-node-reactor-{index}")).stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES).spawn(move||driver.run(state)).map_err(|_|Error::Thread)?);
   }
   for (index,group) in writer_groups.into_iter().enumerate(){
    if group.is_empty(){continue;}
    let state=Arc::clone(&shared);let wake=Arc::clone(&writer_wakes[index]);
-   endpoint.threads.push(thread::Builder::new().name(format!("cel-rpc-write-{index}")).spawn(move||io::writer_shard_loop(state,group,wake)).map_err(|_|Error::Thread)?);
+   endpoint.threads.push(thread::Builder::new().name(format!("cel-rpc-write-{index}")).stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES).spawn(move||io::writer_shard_loop(state,group,wake)).map_err(|_|Error::Thread)?);
   }
   let receivers=receivers.into_iter().map(|incoming|ReceiveShard{handle:endpoint.handle.clone(),incoming}).collect();
   Ok((endpoint,receivers))

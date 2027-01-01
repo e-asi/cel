@@ -640,7 +640,6 @@ fn run_suite(args: TestArgs) -> i32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn run_test_file(
     file: &Path,
     project_modules: Option<&BTreeMap<String, String>>,

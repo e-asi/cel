@@ -3,25 +3,35 @@ use celc_mir::sum_layout::Value;
 
 #[test]
 fn ewsrv_and_ewcli_zero_config_full_stack_zero_c1m_fallback() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let test_file = manifest_dir.join("../../tests/stdlib/ew_srv_cli_test.cer");
-    let src = std::fs::read_to_string(&test_file)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", test_file.display()));
+    // Unoptimized debug builds compile 30+ full-stack stdlib modules via Cranelift;
+    // run on an explicit 8 MiB stack so plain `cargo test` never hits libtest's 2 MiB limit.
+    std::thread::Builder::new()
+        .name("ew-stdlib-gate".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let test_file = manifest_dir.join("../../tests/stdlib/ew_srv_cli_test.cer");
+            let src = std::fs::read_to_string(&test_file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", test_file.display()));
 
-    let rt = Runtime {
-        io: Some(cel_nested_vm::std_io::Config { root: ".".into(), ..Default::default() }),
-        ..Default::default()
-    };
-    let exec = evaluate_with_runtime(&src, Mode::Program, Options::default(), rt)
-        .unwrap_or_else(|errs| panic!("ew_srv_cli_test failed to compile/run: {errs:?}"));
+            let rt = Runtime {
+                io: Some(cel_nested_vm::std_io::Config { root: ".".into(), ..Default::default() }),
+                ..Default::default()
+            };
+            let exec = evaluate_with_runtime(&src, Mode::Program, Options::default(), rt)
+                .unwrap_or_else(|errs| panic!("ew_srv_cli_test failed to compile/run: {errs:?}"));
 
-    assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
-    assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
-    assert_eq!(
-        cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
-        (0, 0),
-        "eWSrv + eWCli (HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + SSE) must execute with zero C1M fallback spawns and zero fallback messages"
-    );
+            assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
+            assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
+            assert_eq!(
+                cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+                (0, 0),
+                "eWSrv + eWCli (HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + SSE) must execute with zero C1M fallback spawns and zero fallback messages"
+            );
+        })
+        .expect("spawn ew-stdlib-gate thread")
+        .join()
+        .expect("ew-stdlib-gate panicked");
 }
 
 #[test]

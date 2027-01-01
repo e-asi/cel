@@ -1,126 +1,47 @@
-//! Hardware-adaptive limits for `cel-table` (ETS default shards & snapshot table pool).
+//! Scheduler-proportional limits for `cel-table` (ETS default shards & 9-bucket 1..=256 table reuse pools).
 //!
-//! Computed once at startup via `OnceLock` with cgroup-aware memory detection and
-//! explicit `CEL_*` environment variable overrides.
+//! Derived deterministically from `cel_memory::topology::scheduler_count()` (`--workers` / `--schedulers`)
+//! with explicit `CEL_*` environment variable overrides and zero host physical-RAM probing.
 
 use std::sync::OnceLock;
 
-const MIB: usize = 1024 * 1024;
-const DEFAULT_FALLBACK_MEMORY_BYTES: usize = 8 * 1024 * MIB;
-const UNLIMITED_MEM_SENTINEL: u64 = 1u64 << 50;
+use cel_memory::topology::{read_env_override, scheduler_count};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HardwareProfile {
-    pub(crate) cores: usize,
-    pub(crate) memory_bytes: usize,
-}
-
-impl HardwareProfile {
-    fn detect() -> Self {
-        let cores = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .max(1);
-        let memory_bytes = detect_effective_memory_bytes().unwrap_or(DEFAULT_FALLBACK_MEMORY_BYTES);
-        Self {
-            cores,
-            memory_bytes,
-        }
-    }
-}
-
-fn hardware_profile() -> HardwareProfile {
-    static PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
-    *PROFILE.get_or_init(HardwareProfile::detect)
-}
-
-#[cfg(target_os = "linux")]
-fn detect_effective_memory_bytes() -> Option<usize> {
-    let mut best: Option<u64> = parse_proc_meminfo_total_bytes();
-    for cgroup_limit in [
-        parse_cgroup_bytes("/sys/fs/cgroup/memory.max"),
-        parse_cgroup_bytes("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        best = Some(best.map_or(cgroup_limit, |cur| cur.min(cgroup_limit)));
-    }
-    best.and_then(|b| usize::try_from(b).ok()).filter(|&b| b > 0)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detect_effective_memory_bytes() -> Option<usize> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn parse_proc_meminfo_total_bytes() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-    parse_meminfo_str(&raw)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_meminfo_str(raw: &str) -> Option<u64> {
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            return kb.checked_mul(1024);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn parse_cgroup_bytes(path: &str) -> Option<u64> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    parse_cgroup_limit_str(&raw)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_cgroup_limit_str(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
-        return None;
-    }
-    let val = trimmed.parse::<u64>().ok()?;
-    if val == 0 || val >= UNLIMITED_MEM_SENTINEL {
-        return None;
-    }
-    Some(val)
-}
-
-fn read_env_override(name: &str, default: usize, min: usize, max: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .map_or(default, |v| v.clamp(min, max))
-}
+pub(crate) const MAX_POOLED_SHARDS: usize = 256;
+pub(crate) const POOL_BUCKETS: usize = 9; // 2^0 (1) ..= 2^8 (256)
 
 #[inline]
-pub(crate) fn compute_default_ets_shards(cores: usize) -> usize {
-    // 1-4 cores -> 16, 5-8 -> 32, 9-16 -> 64, 17-32 -> 128, 33+ -> 256.
-    // Capped at 256 so full-table scans and empty-table memory stay bounded.
-    cores
+pub(crate) fn compute_default_ets_shards(workers: usize) -> usize {
+    // 1-4 workers -> 16, 5-8 -> 32, 9-16 -> 64, 17-32 -> 128, 33+ -> 256.
+    // Capped at 256 per table so full-table scans and empty-table footprint stay bounded,
+    // while all 9 power-of-two sizes (1..=256) are backed by O(1) reuse pools.
+    workers
         .max(1)
         .saturating_mul(4)
-        .clamp(16, 256)
+        .clamp(16, MAX_POOLED_SHARDS)
         .next_power_of_two()
 }
 
 #[inline]
-pub(crate) fn compute_max_pooled_tables(hw: HardwareProfile) -> usize {
-    let mem_mib = hw.memory_bytes / MIB;
-    let ram_cap = (mem_mib / 4).clamp(32, 2048);
-    let core_target = hw.cores.max(1).saturating_mul(16).clamp(64, 2048);
-    core_target.min(ram_cap).clamp(32, 2048)
+pub(crate) const fn compute_max_pooled_tables(workers: usize) -> usize {
+    // Expressed in 32-shard table equivalents so larger shard buckets (64/128/256)
+    // scale entry counts inversely to keep worst-case retained capacity uniform.
+    let w = if workers == 0 { 1 } else { workers };
+    let target = w.saturating_mul(16);
+    if target < 64 {
+        64
+    } else if target > 4096 {
+        4096
+    } else {
+        target
+    }
 }
 
 #[inline]
 pub(crate) fn default_ets_shards() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        let default = compute_default_ets_shards(hardware_profile().cores);
+        let default = compute_default_ets_shards(scheduler_count());
         read_env_override("CEL_ETS_DEFAULT_SHARDS", default, 1, 1024).next_power_of_two()
     })
 }
@@ -129,9 +50,44 @@ pub(crate) fn default_ets_shards() -> usize {
 pub(crate) fn max_pooled_tables() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        let default = compute_max_pooled_tables(hardware_profile());
-        read_env_override("CEL_MAX_POOLED_TABLES", default, 0, 8192)
+        let default = compute_max_pooled_tables(scheduler_count());
+        read_env_override("CEL_MAX_POOLED_TABLES", default, 0, 65_536)
     })
+}
+
+#[inline]
+pub(crate) const fn pool_bucket_index(shards: usize) -> Option<usize> {
+    if shards > 0 && shards <= MAX_POOLED_SHARDS && shards.is_power_of_two() {
+        Some(shards.trailing_zeros() as usize)
+    } else {
+        None
+    }
+}
+
+/// Per-bucket capacity for `SnapshotTable` weighted by 32-shard equivalents.
+#[inline]
+pub(crate) fn max_pooled_for_bucket_with_base(shards: usize, base_32: usize) -> usize {
+    if base_32 == 0 || shards == 0 {
+        return 0;
+    }
+    let scaled = base_32.saturating_mul(32) / shards.max(32);
+    scaled.clamp(1, base_32)
+}
+
+#[inline]
+pub(crate) fn max_pooled_for_bucket(shards: usize) -> usize {
+    max_pooled_for_bucket_with_base(shards, max_pooled_tables())
+}
+
+/// Per-bucket capacity for `BagTable` and `CacheTable` reuse pools.
+#[inline]
+pub(crate) fn max_aux_pooled_for_bucket(shards: usize) -> usize {
+    let snap_cap = max_pooled_for_bucket(shards);
+    if snap_cap == 0 {
+        0
+    } else {
+        (snap_cap / 4).clamp(2, 64)
+    }
 }
 
 #[cfg(test)]
@@ -139,48 +95,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ets_shards_scale_as_powers_of_two() {
+    fn ets_shards_and_9_bucket_weights_scale_deterministically_from_workers() {
         assert_eq!(compute_default_ets_shards(1), 16);
         assert_eq!(compute_default_ets_shards(4), 16);
         assert_eq!(compute_default_ets_shards(8), 32);
         assert_eq!(compute_default_ets_shards(16), 64);
         assert_eq!(compute_default_ets_shards(32), 128);
         assert_eq!(compute_default_ets_shards(64), 256);
-        assert_eq!(compute_default_ets_shards(256), 256);
-        for cores in [1, 2, 3, 5, 12, 24, 48, 96, 128] {
-            let s = compute_default_ets_shards(cores);
-            assert!(s.is_power_of_two());
-            assert!((16..=256).contains(&s));
+        assert_eq!(compute_default_ets_shards(512), 256);
+        for (b, s) in [1usize, 2, 4, 8, 16, 32, 64, 128, 256].into_iter().enumerate() {
+            assert_eq!(pool_bucket_index(s), Some(b));
         }
-    }
+        assert_eq!(pool_bucket_index(0), None);
+        assert_eq!(pool_bucket_index(3), None);
+        assert_eq!(pool_bucket_index(512), None);
 
-    #[test]
-    fn snapshot_pool_scales_across_profiles() {
-        let tiny = HardwareProfile {
-            cores: 2,
-            memory_bytes: 128 * MIB,
-        };
-        let dev = HardwareProfile {
-            cores: 16,
-            memory_bytes: 16 * 1024 * MIB,
-        };
-        let big = HardwareProfile {
-            cores: 128,
-            memory_bytes: 256 * 1024 * MIB,
-        };
-        assert_eq!(compute_max_pooled_tables(tiny), 32);
-        assert_eq!(compute_max_pooled_tables(dev), 256);
-        assert_eq!(compute_max_pooled_tables(big), 2048);
-    }
+        assert_eq!(max_pooled_for_bucket_with_base(16, 64), 64);
+        assert_eq!(max_pooled_for_bucket_with_base(32, 64), 64);
+        assert_eq!(max_pooled_for_bucket_with_base(64, 64), 32);
+        assert_eq!(max_pooled_for_bucket_with_base(128, 64), 16);
+        assert_eq!(max_pooled_for_bucket_with_base(256, 64), 8);
 
-    #[test]
-    fn parses_meminfo_and_cgroup_limits() {
-        assert_eq!(
-            parse_meminfo_str("MemTotal:       16777216 kB\n"),
-            Some(16 * 1024 * 1024 * 1024)
-        );
-        assert_eq!(parse_cgroup_limit_str("max\n"), None);
-        assert_eq!(parse_cgroup_limit_str("9223372036854771712\n"), None);
-        assert_eq!(parse_cgroup_limit_str("536870912\n"), Some(536_870_912));
+        assert_eq!(compute_max_pooled_tables(2), 64);
+        assert_eq!(compute_max_pooled_tables(16), 256);
+        assert_eq!(compute_max_pooled_tables(256), 4096);
     }
 }

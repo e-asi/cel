@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use bumpalo::Bump;
+pub mod topology;
 
 /// Zero-payload-copy shared immutable byte view (`Arc<Vec<u8>>`, aligned with
 /// `celc_mir::sum_layout::ByteStorage::Vector`). Wrapping an owned `Vec<u8>`

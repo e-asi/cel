@@ -274,8 +274,12 @@ impl Resource {
     }
 }
 fn registry_shard_count() -> usize {
-    let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
-    if cores <= 1 { 1 } else { (cores * 2).next_power_of_two().clamp(2, 64) }
+    let workers = cel_memory::topology::scheduler_count();
+    if workers <= 1 {
+        1
+    } else {
+        cel_memory::topology::shards_for_workers(workers, 2, 8)
+    }
 }
 
 #[inline]

@@ -440,6 +440,7 @@ pub fn run(args:&[String])->i32{
    return render(Err(vec![Diagnostic::new("arguments","E_ARGUMENTS",error)]),json_requested);
   }
  };
+ let _sched_guard=celc_mir::atom::enter_scheduler_count(parsed.runtime.schedulers);
  if let Some(limit)=parsed.max_atoms{
   if let Err(error)=celc_mir::atom::configure_limit(limit){
    return render(Err(vec![Diagnostic::new("arguments","E_ATOM_LIMIT",error.to_string())]),json_requested);

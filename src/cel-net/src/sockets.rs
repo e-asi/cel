@@ -365,11 +365,27 @@ pub struct DirectPoller{
  shards:Box<[DirectPollerShard]>,
  shard_mask:usize,
 }
+/// Number of low bits reserved in 64-bit socket handles for `DirectPoller` / `Reactor` shard routing (`4,096` shards max).
+pub const HANDLE_SHARD_BITS:u32=12;
+pub const MAX_DIRECT_POLLER_SHARDS:usize=1<<HANDLE_SHARD_BITS;
+pub const HANDLE_SHARD_MASK:usize=MAX_DIRECT_POLLER_SHARDS-1;
+
+#[inline(always)]
+pub const fn handle_shard_index(handle:u64)->usize{
+ (handle as usize)&HANDLE_SHARD_MASK
+}
+
+/// Single-instruction 32-bit shift extracting the 20-bit per-shard wait-free slot (`bits 12..32`).
+#[inline(always)]
+pub const fn handle_local_slot(handle:u64)->usize{
+ ((handle as u32)>>HANDLE_SHARD_BITS) as usize
+}
+
 #[cfg(target_os="linux")]
 impl DirectPoller{
  pub fn new()->io::Result<Self>{Self::with_shards(1)}
  pub fn with_shards(shards:usize)->io::Result<Self>{
-  let count=shards.next_power_of_two().clamp(1,16);
+  let count=shards.max(1).next_power_of_two().clamp(1,MAX_DIRECT_POLLER_SHARDS);
   let mut list=Vec::with_capacity(count);
   for _ in 0..count{list.push(DirectPollerShard::new()?);}
   Ok(Self{shards:list.into_boxed_slice(),shard_mask:count-1})
@@ -666,7 +682,7 @@ pub struct DirectPoller{
 impl DirectPoller{
  pub fn new()->io::Result<Self>{Self::with_shards(1)}
  pub fn with_shards(shards:usize)->io::Result<Self>{
-  let count=shards.next_power_of_two().clamp(1,16);
+  let count=shards.max(1).next_power_of_two().clamp(1,MAX_DIRECT_POLLER_SHARDS);
   let mut list=Vec::with_capacity(count);
   for _ in 0..count{list.push(DirectPollerShard::new()?);}
   Ok(Self{shards:list.into_boxed_slice(),shard_mask:count-1})
@@ -3960,25 +3976,28 @@ const HANDLE_SLOT_EMPTY:u32=DIRECT_SLOT_OVERFLOW as u32;
 /// pages (zero mutexes, zero per-op heap allocation, ABA-safe).
 #[repr(align(64))]
 pub struct HandleAllocator{
- shard:u8,
+ shard:u16,
  head:AtomicU64,
  next_slot:AtomicU32,
  handle_gen:AtomicU64,
  next_pages:Box<[OnceLock<Box<[AtomicU32]>>]>,
 }
 static NEXT_HANDLE_EPOCH:AtomicU64=AtomicU64::new(0);
-const HANDLE_GEN_MASK_38:u64=0x3F_FFFF_FFFF;
+/// 28-bit generation (`bits 32..60`), keeping bits `60..63` strictly `0` so TCP/TLS handles
+/// never collide with `H3_REQ_BIT` (`bit 60`), `H3_HANDLE_BIT` (`bit 61`), `TRANSIENT_BIT` (`bit 62`),
+/// or `PROTOCOL_BIT` (`bit 63`), while low 32 bits pack `[local_slot:20 | shard:12]`.
+const HANDLE_GEN_MASK_28:u64=0x0FFF_FFFF;
 #[inline]
 fn next_handle_gen_seed()->u64{
- let epoch=NEXT_HANDLE_EPOCH.fetch_add(1,Ordering::Relaxed)&0x3_FFFF;
- ((epoch<<20)|1)&HANDLE_GEN_MASK_38
+ let epoch=NEXT_HANDLE_EPOCH.fetch_add(1,Ordering::Relaxed)&0xFFF;
+ ((epoch<<16)|1)&HANDLE_GEN_MASK_28
 }
 impl HandleAllocator{
- pub fn new(shard:u8)->Arc<Self>{
+ pub fn new(shard:u16)->Arc<Self>{
   let mut pages=Vec::with_capacity(HANDLE_PAGE_COUNT);
   for _ in 0..HANDLE_PAGE_COUNT{pages.push(OnceLock::new());}
   Arc::new(Self{
-   shard:shard&0xF,
+   shard:shard&(HANDLE_SHARD_MASK as u16),
    head:AtomicU64::new(u64::from(HANDLE_SLOT_EMPTY)),
    next_slot:AtomicU32::new(0),
    handle_gen:AtomicU64::new(next_handle_gen_seed()),
@@ -4024,13 +4043,13 @@ impl HandleAllocator{
  pub fn alloc(&self)->u64{
   let local_slot=self.pop_free_slot().unwrap_or_else(||self.alloc_fresh_slot());
   let gen=loop{
-   let g=self.handle_gen.fetch_add(1,Ordering::Relaxed)&HANDLE_GEN_MASK_38;
+   let g=self.handle_gen.fetch_add(1,Ordering::Relaxed)&HANDLE_GEN_MASK_28;
    if g!=0{break g;}
   };
-  (gen<<24)|((local_slot as u64)<<4)|u64::from(self.shard)
+  (gen<<32)|(u64::from(local_slot)<<HANDLE_SHARD_BITS)|u64::from(self.shard)
  }
  pub fn release(&self,handle:u64){
-  let local_slot=((handle>>4)&HANDLE_SLOT_MASK) as u32;
+  let local_slot=handle_local_slot(handle) as u32;
   if (local_slot as usize)<DIRECT_SLOT_OVERFLOW{
    let page=self.page_for(local_slot as usize);
    let cell=&page[(local_slot as usize)&HANDLE_PAGE_MASK];
@@ -4629,7 +4648,7 @@ struct Resource{_slot:SocketSlot,token:Token,mio_registered:bool,socket:Socket,t
 /// one pending write. Listeners can queue several accepts.
 /// Sentinel local slot index indicating per-shard wait-free table overflow (>1,048,575 live sockets on one shard).
 pub const DIRECT_SLOT_OVERFLOW:usize=0xF_FFFF;
-pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u8>,handle_allocator:Option<Arc<HandleAllocator>>,free_slots:Vec<u32>,next_slot:u32,handle_gen:u64,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,ready_scratch:Vec<u64>,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
+pub struct Reactor{poll:Poll,events:Events,waker:Arc<Waker>,slots:SocketSlots,inflight:Option<usize>,max_queued_writes:usize,handshake:Duration,next:usize,handle_shard:Option<u16>,handle_allocator:Option<Arc<HandleAllocator>>,free_slots:Vec<u32>,next_slot:u32,handle_gen:u64,defer_accept:bool,resources:HashMap<u64,Resource>,tokens:HashMap<Token,u64>,ids:HashMap<u64,u64>,active_reads:HashSet<u64>,dirty:VecDeque<u64>,queued:HashSet<u64>,dirty_streak:u8,ready_scratch:Vec<u64>,completed:Vec<Completion>,accepted:Vec<(u64,AcceptedStream)>,
  closed_queue:Arc<DirectClosedQueue>,direct_poller:Option<Arc<DirectPoller>>,pending_drain_ids:HashSet<u64>,handshakes:BTreeSet<(Instant,u64)>,deadlines:BTreeSet<(Instant,u64)>,op_deadlines:HashMap<u64,Instant>,connecting:HashSet<u64>,
  exchanges:Exchanges,exchange_completions:Vec<exchange::Completion>}
 impl Reactor{
@@ -4652,10 +4671,10 @@ impl Reactor{
  pub fn with_max_queued_writes(mut self,limit:usize)->Self{self.max_queued_writes=limit;self}
  /// Share an existing `SocketSlots` tracker across multiple reactor shards.
  pub fn with_shared_slots(mut self,slots:SocketSlots)->Self{self.slots=slots;self}
- /// Encode a 4-bit shard tag in the low bits of handles allocated by this reactor.
- pub fn with_handle_shard(mut self,shard:u8)->Self{self.handle_shard=Some(shard&0xF);self}
+ /// Encode a 12-bit shard tag (`0..4096`) in the low bits of handles allocated by this reactor.
+ pub fn with_handle_shard(mut self,shard:u16)->Self{self.handle_shard=Some(shard&(HANDLE_SHARD_MASK as u16));self}
  /// Share a per-shard `HandleAllocator` with worker direct-accept/direct-connect paths.
- pub fn with_handle_allocator(mut self,shard:u8,allocator:Arc<HandleAllocator>)->Self{self.handle_shard=Some(shard&0xF);self.handle_allocator=Some(allocator);self}
+ pub fn with_handle_allocator(mut self,shard:u16,allocator:Arc<HandleAllocator>)->Self{self.handle_shard=Some(shard&(HANDLE_SHARD_MASK as u16));self.handle_allocator=Some(allocator);self}
  /// Defer registration of accepted streams so the caller can distribute them across shards.
  pub fn with_deferred_accept(mut self,enabled:bool)->Self{self.defer_accept=enabled;self}
  /// Attach a shared `DirectPoller` for worker-inline non-blocking readiness polling.
@@ -4757,9 +4776,9 @@ impl Reactor{
     }else{DIRECT_SLOT_OVERFLOW as u32}
    });
    let gen=self.handle_gen;
-   self.handle_gen=self.handle_gen.wrapping_add(1)&HANDLE_GEN_MASK_38;
+   self.handle_gen=self.handle_gen.wrapping_add(1)&HANDLE_GEN_MASK_28;
    if self.handle_gen==0{self.handle_gen=1;}
-   (gen<<24)|((local_slot as u64)<<4)|u64::from(shard)
+   (gen<<32)|(u64::from(local_slot)<<HANDLE_SHARD_BITS)|u64::from(shard)
   }else{
    NEXT_HANDLE.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|io::Error::other("socket handle exhausted"))?
   };
@@ -5111,7 +5130,7 @@ impl Reactor{
   if let Some(allocator)=&self.handle_allocator{
    allocator.release(handle);
   }else if self.handle_shard.is_some(){
-   let local_slot=((handle>>4)&0xF_FFFF) as u32;
+   let local_slot=handle_local_slot(handle) as u32;
    if (local_slot as usize)<DIRECT_SLOT_OVERFLOW{self.free_slots.push(local_slot);}
   }
   if let Some(at)=resource.handshake.take(){self.handshakes.remove(&(at,handle));}
@@ -5997,8 +6016,9 @@ mod btreeset_deadline_tests {
                 Value::Handle(h) => h,
                 other => panic!("expected Handle, got {other:?}"),
             };
-            assert_eq!(handle & 0xF, 3);
-            let local_slot = (handle >> 4) & 0xF_FFFF;
+            assert_eq!(handle_shard_index(handle), 3);
+            assert_eq!(handle >> 60, 0, "high 4 tag bits must remain zero");
+            let local_slot = handle_local_slot(handle);
             assert_eq!(local_slot, 0, "closed slot 0 must be recycled immediately");
             assert!(seen.insert(handle), "generation must prevent handle collision");
             assert!(reactor.close(handle));
@@ -6368,9 +6388,10 @@ mod btreeset_deadline_tests {
                 for _ in 0..(iters / batch) {
                     for _ in 0..batch {
                         let h = alloc.alloc();
-                        assert_eq!(h & 0xF, 3);
-                        assert_ne!(h >> 24, 0);
-                        let slot = ((h >> 4) & 0xF_FFFF) as u32;
+                        assert_eq!(handle_shard_index(h), 3);
+                        assert_ne!(h >> 32, 0);
+                        assert_eq!(h >> 60, 0);
+                        let slot = handle_local_slot(h) as u32;
                         max_slot = max_slot.max(slot);
                         assert!(active_slots.lock().unwrap().insert(slot), "duplicate live slot {slot}");
                         local.push((h, slot));
@@ -6393,5 +6414,15 @@ mod btreeset_deadline_tests {
             global_max_slot < (threads * batch * 4) as u32,
             "expected lock-free slot reuse, got max_slot={global_max_slot}"
         );
+
+        // Verify 12-bit high-core shard tags (> 16, up to 4095) and >16-shard DirectPoller.
+        let high_alloc = HandleAllocator::new(2047);
+        let h_hi = high_alloc.alloc();
+        assert_eq!(handle_shard_index(h_hi), 2047);
+        assert_eq!(handle_local_slot(h_hi), 0);
+        assert_eq!(h_hi >> 60, 0);
+        high_alloc.release(h_hi);
+        let poller32 = DirectPoller::with_shards(32).unwrap();
+        assert_eq!(poller32.shard_count(), 32);
     }
 }

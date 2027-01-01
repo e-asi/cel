@@ -3242,8 +3242,9 @@ pub struct ProcHandle {
 
 impl ProcRuntime {
     pub fn start(mut config: ProcConfig) -> Self {
-        config.workers = config.workers.clamp(1, 1024);
+        config.workers = config.workers.clamp(1, usize::from(u16::MAX));
         let nw = config.workers;
+        crate::pcb::configure_recycle_shards(nw);
         let biz_wheels = (0..nw)
             .map(|_| {
                 CachePadded(BizWheelShard {
@@ -3271,7 +3272,7 @@ impl ProcRuntime {
             .into_boxed_slice();
 
         let shared = Arc::new(SharedRuntime {
-            table: ProcessTable::new(config.max_processes),
+            table: ProcessTable::new_with_workers(config.max_processes, nw),
             atoms: AtomPidTable::new(),
             groups: ProcessGroups::new(),
             config,

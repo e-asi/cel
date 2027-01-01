@@ -413,8 +413,8 @@ impl SnapshotTable {
     /// Allocate the shard headers. Storage for rows is allocated on demand.
     pub fn new(shards: usize, entries: usize, max_bytes: usize) -> Self {
         assert!(shards > 0);
-        if shards == POOLED_SHARDS || shards == 1 {
-            let pool_ref = if shards == 1 { single_shard_pool() } else { shard_pool() };
+        if let Some(bucket_idx) = crate::hw_limits::pool_bucket_index(shards) {
+            let pool_ref = &snapshot_shard_pools()[bucket_idx];
             if let Some(pooled) = pool_ref.try_lock().ok().and_then(|mut g| g.pop()) {
                 return Self {
                     shards: pooled.shards,
@@ -1031,7 +1031,6 @@ impl SnapshotTable {
     }
 }
 
-const POOLED_SHARDS: usize = 32;
 const MAX_RETAINED_SHARD_CAP: usize = 4096;
 
 struct PooledShards {
@@ -1042,27 +1041,23 @@ struct PooledShards {
     hot_cache: Vec<HotKeyCache>,
 }
 
-fn shard_pool() -> &'static Mutex<Vec<PooledShards>> {
-    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
-}
-
-fn single_shard_pool() -> &'static Mutex<Vec<PooledShards>> {
-    static POOL: OnceLock<Mutex<Vec<PooledShards>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+fn snapshot_shard_pools() -> &'static [Mutex<Vec<PooledShards>>; crate::hw_limits::POOL_BUCKETS] {
+    static POOLS: OnceLock<[Mutex<Vec<PooledShards>>; crate::hw_limits::POOL_BUCKETS]> =
+        OnceLock::new();
+    POOLS.get_or_init(|| std::array::from_fn(|_| Mutex::new(Vec::new())))
 }
 
 impl Drop for SnapshotTable {
     fn drop(&mut self) {
-        let max_pooled = crate::hw_limits::max_pooled_tables();
+        let shard_count = self.shards.len();
+        let Some(bucket_idx) = crate::hw_limits::pool_bucket_index(shard_count) else {
+            return;
+        };
+        let max_pooled = crate::hw_limits::max_pooled_for_bucket(shard_count);
         if max_pooled == 0 {
             return;
         }
-        let pool_ref = match self.shards.len() {
-            POOLED_SHARDS => shard_pool(),
-            1 => single_shard_pool(),
-            _ => return,
-        };
+        let pool_ref = &snapshot_shard_pools()[bucket_idx];
         // Only recycle if pool has room; avoid contending on drop.
         let Ok(pool) = pool_ref.try_lock() else {
             return;
@@ -1340,5 +1335,29 @@ mod tests {
         table.clear();
         assert_eq!(table.len(), 0);
         assert_eq!(table.used_bytes(), 0);
+    }
+
+    #[test]
+    fn all_nine_power_of_two_shard_buckets_recycle_cleanly() {
+        for shards in [1usize, 2, 4, 8, 16, 32, 64, 128, 256] {
+            let t1 = SnapshotTable::new(shards, 1024, 65_536);
+            let ptr1 = t1.shards.as_ptr() as usize;
+            let _ = t1.put(b"k".to_vec().into_boxed_slice(), b"v".to_vec().into_boxed_slice(), Condition::Any);
+            drop(t1);
+            let t2 = SnapshotTable::new(shards, 2048, 131_072);
+            let ptr2 = t2.shards.as_ptr() as usize;
+            assert_eq!(ptr1, ptr2, "expected SnapshotTable {shards}-shard bucket reuse");
+            assert_eq!(t2.len(), 0, "recycled SnapshotTable must be empty");
+
+            let b1 = crate::bag::BagTable::new_bag(shards, 1024, 65_536);
+            drop(b1);
+            let b2 = crate::bag::BagTable::new_bag(shards, 1024, 65_536);
+            assert_eq!(b2.len(), 0);
+
+            let c1 = crate::cache::CacheTable::new(shards, 1024, 65_536);
+            drop(c1);
+            let c2 = crate::cache::CacheTable::new(shards, 1024, 65_536);
+            assert_eq!(c2.len(), 0);
+        }
     }
 }

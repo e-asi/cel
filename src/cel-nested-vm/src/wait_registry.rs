@@ -18,7 +18,7 @@ use cel_io::{ConfirmedCompletion,IoResult,OpToken,OperationTable};
 use cel_scheduler::{Runnable,SchedulerHandle};
 use cel_timer::sharded::{ShardedTimerId,ShardedTimerService};
 
-const SHARD_BITS:u32=8;
+const SHARD_BITS:u32=12;
 const MAX_SHARDS:usize=1<<SHARD_BITS;
 const MAX_LOCAL_SEQ:u64=u64::MAX>>SHARD_BITS;
 
@@ -26,7 +26,7 @@ fn shard_count_for_workers(workers:usize,capacity:usize)->usize{
  if workers<=1{
   1
  }else{
-  let target=workers.saturating_mul(8).next_power_of_two().clamp(16,MAX_SHARDS);
+  let target=cel_memory::topology::shards_for_workers(workers,8,16).min(MAX_SHARDS);
   let cap_bound=capacity.max(workers.saturating_mul(2)).next_power_of_two().clamp(2,MAX_SHARDS);
   target.min(cap_bound)
  }

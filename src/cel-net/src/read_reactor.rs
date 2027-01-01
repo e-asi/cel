@@ -60,73 +60,26 @@ pub enum WriteFailure{Closed,Socket(i32)}
 struct CachePadded<T>(T);
 impl<T> std::ops::Deref for CachePadded<T>{type Target=T;fn deref(&self)->&T{&self.0}}
 
+use cel_memory::topology::{
+ read_env_override, scheduler_count, shards_for_workers, AUX_THREAD_STACK_BYTES, MIB,
+};
+
 fn read_reactor_shard_count()->usize{
- let cores=std::thread::available_parallelism().map(usize::from).unwrap_or(1);
- if cores<=1{1}else{(cores*2).next_power_of_two().clamp(2,64)}
+ let workers=scheduler_count();
+ if workers<=1{1}else{shards_for_workers(workers,2,8)}
 }
 
-const MIB:usize=1024*1024;
-const DEFAULT_FALLBACK_MEMORY_BYTES:usize=8*1024*MIB;
-const UNLIMITED_MEM_SENTINEL:u64=1u64<<50;
-
-#[cfg(target_os="linux")]
-fn detect_effective_memory_bytes()->Option<usize>{
- let mut best:Option<u64>=std::fs::read_to_string("/proc/meminfo")
-  .ok()
-  .and_then(|raw|parse_meminfo_str(&raw));
- for path in ["/sys/fs/cgroup/memory.max","/sys/fs/cgroup/memory/memory.limit_in_bytes"]{
-  if let Some(limit)=std::fs::read_to_string(path).ok().and_then(|raw|parse_cgroup_limit_str(&raw)){
-   best=Some(best.map_or(limit,|cur|cur.min(limit)));
-  }
- }
- best.and_then(|b|usize::try_from(b).ok()).filter(|&b|b>0)
-}
-
-#[cfg(not(target_os="linux"))]
-fn detect_effective_memory_bytes()->Option<usize>{None}
-
-#[cfg(any(target_os="linux",test))]
-fn parse_meminfo_str(raw:&str)->Option<u64>{
- for line in raw.lines(){
-  if let Some(rest)=line.strip_prefix("MemTotal:"){
-   let kb=rest.split_whitespace().next()?.parse::<u64>().ok()?;
-   return kb.checked_mul(1024);
-  }
- }
- None
-}
-
-#[cfg(any(target_os="linux",test))]
-fn parse_cgroup_limit_str(raw:&str)->Option<u64>{
- let trimmed=raw.trim();
- if trimmed.is_empty()||trimmed.eq_ignore_ascii_case("max"){return None;}
- let val=trimmed.parse::<u64>().ok()?;
- if val==0||val>=UNLIMITED_MEM_SENTINEL{return None;}
- Some(val)
-}
-
-fn read_env_override(name:&str,default:usize,min:usize,max:usize)->usize{
- std::env::var(name)
-  .ok()
-  .and_then(|raw|raw.trim().parse::<usize>().ok())
-  .map_or(default,|v|v.clamp(min,max))
-}
-
-fn compute_outbound_budgets(memory_bytes:usize)->(usize,usize){
- // Keep total queued TCP outbound bytes within ~1/16 of effective RAM
- // (32 MiB on tiny containers, 512 MiB at 8 GiB, up to 2 GiB on large servers),
- // and cap a single connection to at most 1/8 of the global budget (8 MiB ..= 256 MiB).
- let max_outbound=(memory_bytes/16).clamp(32*MIB,2048*MIB);
- let max_per_conn=(max_outbound/8).clamp(8*MIB,256*MIB).min(max_outbound);
+fn compute_outbound_budgets(workers:usize)->(usize,usize){
+ let max_outbound=workers.max(1).saturating_mul(64*MIB).clamp(128*MIB,2048*MIB);
+ let max_per_conn=(max_outbound/8).clamp(16*MIB,256*MIB).min(max_outbound);
  (max_outbound,max_per_conn)
 }
 
 fn outbound_budgets()->(usize,usize){
  static BUDGETS:std::sync::OnceLock<(usize,usize)>=std::sync::OnceLock::new();
  *BUDGETS.get_or_init(||{
-  let mem=detect_effective_memory_bytes().unwrap_or(DEFAULT_FALLBACK_MEMORY_BYTES);
-  let (default_total,default_conn)=compute_outbound_budgets(mem);
-  let max_total=read_env_override("CEL_NET_MAX_OUTBOUND_BYTES",default_total,MIB,2048*MIB);
+  let (default_total,default_conn)=compute_outbound_budgets(scheduler_count());
+  let max_total=read_env_override("CEL_NET_MAX_OUTBOUND_BYTES",default_total,MIB,usize::MAX/2);
   let max_conn=read_env_override("CEL_NET_MAX_CONN_BYTES",default_conn.min(max_total),MIB,max_total);
   (max_total,max_conn)
  })
@@ -430,8 +383,11 @@ impl TcpReadReactor{
    shard_mask:shards-1,
   });
   let cloned=Arc::clone(&shared);
-  let worker=thread::spawn(move||run(poll,listener,actor,rx,cloned,
-   max_connections,max_chunk,credit_controlled,start_paused,max_per_ip));
+  let worker=thread::Builder::new()
+   .name("cel-read-reactor".into())
+   .stack_size(AUX_THREAD_STACK_BYTES)
+   .spawn(move||run(poll,listener,actor,rx,cloned,
+    max_connections,max_chunk,credit_controlled,start_paused,max_per_ip))?;
   Ok(Self{local,handle:ReadHandle{shared},worker:Some(worker)})
  }
  pub fn local_addr(&self)->SocketAddr{self.local}
@@ -1256,14 +1212,11 @@ mod tests{
  }
 
  #[test]
- fn outbound_budgets_scale_with_ram(){
-  assert_eq!(compute_outbound_budgets(256*MIB),(32*MIB,8*MIB));
-  assert_eq!(compute_outbound_budgets(1024*MIB),(64*MIB,8*MIB));
-  assert_eq!(compute_outbound_budgets(8*1024*MIB),(512*MIB,64*MIB));
-  assert_eq!(compute_outbound_budgets(64*1024*MIB),(2048*MIB,256*MIB));
-  assert_eq!(parse_meminfo_str("MemTotal:       8388608 kB\n"),Some(8*1024*1024*1024));
-  assert_eq!(parse_cgroup_limit_str("max\n"),None);
-  assert_eq!(parse_cgroup_limit_str("1073741824\n"),Some(1_073_741_824));
+ fn outbound_budgets_scale_deterministically_with_workers(){
+  assert_eq!(compute_outbound_budgets(1),(128*MIB,16*MIB));
+  assert_eq!(compute_outbound_budgets(4),(256*MIB,32*MIB));
+  assert_eq!(compute_outbound_budgets(8),(512*MIB,64*MIB));
+  assert_eq!(compute_outbound_budgets(64),(2048*MIB,256*MIB));
  }
 
 }

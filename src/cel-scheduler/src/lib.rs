@@ -100,10 +100,12 @@ struct ExternalShard{
 }
 
 struct Shared{
- // Power-of-two external admission shards (1..=256) eliminating
- // single-injector and single-admission-atomic contention on 32/64/128-core hosts.
+ // Power-of-two external admission shards (1..=4096) eliminating
+ // single-injector and single-admission-atomic contention from 2 to 2048+ cores.
  external:Box<[ExternalShard]>,
  ext_mask:usize,
+ ext_words:usize,
+ ext_word_mask:usize,
  // Read-mostly shutdown flag for worker loops and worker-local fast enqueue.
  stopped:AtomicBool,
  // Initialized exactly once before Scheduler::new returns.
@@ -112,8 +114,9 @@ struct Shared{
  observer_queues:OnceLock<Vec<Stealer<Job>>>,
  observer_clocks:OnceLock<Vec<observer_clock::Clock>>,
  observer_clock_lock:std::sync::RwLock<bool>,
- // 256-bit bitmask of non-empty external shards (race-free Dekker double-check).
- external_nonempty:CachePadded<[AtomicU64;4]>,
+ // Up to 4096-bit inline bitmask of non-empty external shards (zero pointer chase;
+ // scans only `..self.ext_words`, i.e. 1 single AtomicU64 on 1..=32 workers!).
+ external_nonempty:CachePadded<[AtomicU64;64]>,
  // Rotating cursor for unpreferred idle wakeups so worker 0 is not always targeted.
  wake_cursor:CachePadded<AtomicUsize>,
  // Exact upper-bound count of parked/parking workers (incremented before idle bit set).
@@ -167,7 +170,7 @@ impl Shared{
  }
  #[inline]
  fn has_external_work(&self)->bool{
-  self.external_nonempty.0.iter().any(|w|w.load(Ordering::Acquire)!=0)
+  self.external_nonempty.0[..self.ext_words].iter().any(|w|w.load(Ordering::Acquire)!=0)
  }
  fn wake_idle(&self)->bool{
   if self.parked_count.0.load(Ordering::SeqCst)==0{return false;}
@@ -452,7 +455,8 @@ pub struct Scheduler{
 impl Scheduler{
  pub fn new(worker_count:usize,budget:usize)->Self{
   assert!(worker_count>0&&budget>0);
-  let ext_shards=if worker_count<=1{1}else{worker_count.saturating_mul(2).next_power_of_two().clamp(2,256)};
+  let ext_shards=if worker_count<=1{1}else{worker_count.saturating_mul(2).next_power_of_two().clamp(2,4096)};
+  let ext_words=ext_shards.div_ceil(64);
   let external=(0..ext_shards).map(|_|ExternalShard{
    injector:Injector::new(),
    admission:AtomicUsize::new(0),
@@ -460,10 +464,12 @@ impl Scheduler{
   let shared=Arc::new(Shared{
    external,
    ext_mask:ext_shards-1,
+   ext_words,
+   ext_word_mask:ext_words-1,
    stopped:AtomicBool::new(false),
    threads:OnceLock::new(),observer_clocks:OnceLock::new(),observer_queues:OnceLock::new(),
    observer_clock_lock:std::sync::RwLock::new(true),
-   external_nonempty:CachePadded([AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0),AtomicU64::new(0)]),
+   external_nonempty:CachePadded([const{AtomicU64::new(0)};64]),
    wake_cursor:CachePadded(AtomicUsize::new(0)),
    parked_count:CachePadded(AtomicUsize::new(0)),
    idle:CachePadded((0..worker_count.div_ceil(usize::BITS as usize)).map(|_|AtomicUsize::new(0)).collect()),
@@ -558,9 +564,9 @@ fn try_steal_outcome(
  let home_ext=current&shared.ext_mask;
  let ext_ord=if full_scan{Ordering::SeqCst}else{Ordering::Acquire};
  if poll_external{
-  let start_word=(home_ext>>6)&3;
-  for w_off in 0..4{
-   let w=(start_word+w_off)&3;
+  let start_word=(home_ext>>6)&shared.ext_word_mask;
+  for w_off in 0..shared.ext_words{
+   let w=(start_word+w_off)&shared.ext_word_mask;
    let mut bits=shared.external_nonempty.0[w].load(ext_ord);
    while bits!=0{
     let tz=bits.trailing_zeros() as usize;
@@ -596,9 +602,9 @@ fn try_steal_outcome(
  for round in 0..MAX_RETRY_ROUNDS{
   let mut contested=false;
   {
-   let start_word=((home_ext+round)>>6)&3;
-   for w_off in 0..4{
-    let w=(start_word+w_off)&3;
+   let start_word=((home_ext+round)>>6)&shared.ext_word_mask;
+   for w_off in 0..shared.ext_words{
+    let w=(start_word+w_off)&shared.ext_word_mask;
     let mut bits=shared.external_nonempty.0[w].load(ext_ord);
     while bits!=0{
      let tz=bits.trailing_zeros() as usize;
@@ -718,7 +724,7 @@ fn worker_loop(
   // core affinity and prevents cross-worker stealing & wake storms under
   // multi-connection I/O concurrency while keeping full work-stealing fallback
   // whenever the home shard has no ready events.
-  if donor.is_none()&&runnext.is_none()&&local.is_empty()&&(!poll_external||shared.external_nonempty.0.iter().all(|w|w.load(Ordering::Relaxed)==0)){
+  if donor.is_none()&&runnext.is_none()&&local.is_empty()&&(!poll_external||shared.external_nonempty.0[..shared.ext_words].iter().all(|w|w.load(Ordering::Relaxed)==0)){
    let ver=shared.idle_poll_version.0.load(Ordering::Acquire);
    if ver!=local_poll_version{
     local_poll_version=ver;

@@ -96,10 +96,7 @@ impl WireClientPool{
  fn global()->io::Result<&'static Self>{
   static POOL:OnceLock<Result<WireClientPool,String>>=OnceLock::new();
   let res=POOL.get_or_init(||{
-   let count=thread::available_parallelism()
-    .map(|n|n.get())
-    .unwrap_or(4)
-    .clamp(1,16);
+   let count=cel_memory::topology::scheduler_count().max(1);
    let mut shards=Vec::with_capacity(count);
    for i in 0..count{
     let poll=Poll::new().map_err(|e|e.to_string())?;
@@ -114,6 +111,7 @@ impl WireClientPool{
     let worker_shard=Arc::clone(&shard);
     thread::Builder::new()
      .name(format!("cel-wire-client-{i}"))
+     .stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES)
      .spawn(move||run_shard(poll,control_rx,worker_shard))
      .map_err(|e|e.to_string())?;
     shards.push(shard);

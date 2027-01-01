@@ -33,11 +33,9 @@ pub(crate) struct Trace {
 }
 impl Default for Trace {
     fn default() -> Self {
-        let count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        let count = cel_memory::topology::scheduler_count()
             .next_power_of_two()
-            .clamp(4, 16);
+            .clamp(8, 256);
         let per_shard_cap = CAPACITY / count;
         let shards = (0..count)
             .map(|_| CachePadded(Mutex::new(Ring::default())))

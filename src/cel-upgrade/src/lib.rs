@@ -15,20 +15,14 @@ use cel_schema::{decode, encode, Error as SchemaError, Schema, Value};
 
 const DEFAULT_MAX_PREPARED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Hardware-adaptive batch migration limit (`cores * 256`, clamped `1024..=16_384`),
+/// Scheduler-proportional batch migration limit (`workers * 256`, floor `1024`),
 /// overridable via `CEL_MAX_UPGRADE_BATCH`.
 pub fn max_upgrade_batch() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let cores = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
-            .max(1);
-        let default = cores.saturating_mul(256).clamp(1024, 16_384);
-        std::env::var("CEL_MAX_UPGRADE_BATCH")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .map_or(default, |v| v.clamp(1, 1_048_576))
+        let workers = cel_memory::topology::scheduler_count().max(1);
+        let default = workers.saturating_mul(256).max(1024);
+        cel_memory::topology::read_env_override("CEL_MAX_UPGRADE_BATCH", default, 1, usize::MAX / 2)
     })
 }
 

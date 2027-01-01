@@ -119,7 +119,7 @@ impl Budget{
  }
 }
 pub(super) fn socket_shards_for_workers(workers:usize)->usize{
- if workers<=1{1}else{workers.saturating_mul(4).next_power_of_two().clamp(16,256)}
+ if workers<=1{1}else{cel_memory::topology::shards_for_workers(workers,4,16)}
 }
 #[derive(Default)]
 struct FastU64Hasher(u64);
@@ -164,13 +164,13 @@ struct DirectSocketTable{
 }
 impl DirectSocketTable{
  fn new(shard_count:usize)->Self{
-  let count=shard_count.clamp(1,16);
+  let count=shard_count.clamp(1,sockets::MAX_DIRECT_POLLER_SHARDS);
   let shards=(0..count).map(|_|DirectSocketShard::new()).collect::<Vec<_>>().into_boxed_slice();
   Self{shards,listener_count:AtomicUsize::new(0)}
  }
  fn insert_listener(&self,handle:u64,listener:Arc<sockets::DirectListener>){
-  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let Some(shard)=self.shards.get(sockets::handle_shard_index(handle)) else{return;};
+  let slot=sockets::handle_local_slot(handle);
   let replaced=if slot<sockets::DIRECT_SLOT_OVERFLOW{
    let page=shard.listener_pages[slot>>SOCKET_PAGE_SHIFT].get_or_init(DirectSocketShard::alloc_listener_page);
    page[slot&SOCKET_PAGE_MASK].swap(Some(listener)).is_some()
@@ -182,8 +182,8 @@ impl DirectSocketTable{
  #[inline]
  fn get_listener(&self,handle:u64)->Option<Arc<sockets::DirectListener>>{
   if self.listener_count.load(Ordering::Acquire)==0{return None;}
-  let shard=self.shards.get((handle as usize)&0xF)?;
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let shard=self.shards.get(sockets::handle_shard_index(handle))?;
+  let slot=sockets::handle_local_slot(handle);
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    let page=shard.listener_pages[slot>>SOCKET_PAGE_SHIFT].get()?;
    let guard=page[slot&SOCKET_PAGE_MASK].load();
@@ -195,8 +195,8 @@ impl DirectSocketTable{
  }
  fn remove_listener(&self,handle:u64){
   if self.listener_count.load(Ordering::Acquire)==0{return;}
-  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let Some(shard)=self.shards.get(sockets::handle_shard_index(handle)) else{return;};
+  let slot=sockets::handle_local_slot(handle);
   let mut removed=false;
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    if let Some(page)=shard.listener_pages[slot>>SOCKET_PAGE_SHIFT].get(){
@@ -237,8 +237,8 @@ impl DirectSocketTable{
   }
  }
  fn take(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
-  let shard=self.shards.get((handle as usize)&0xF)?;
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let shard=self.shards.get(sockets::handle_shard_index(handle))?;
+  let slot=sockets::handle_local_slot(handle);
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get()?;
    let cell=&page[slot&SOCKET_PAGE_MASK];
@@ -256,8 +256,8 @@ impl DirectSocketTable{
  }
  #[inline]
  fn get(&self,handle:u64)->Option<Arc<sockets::DirectTcp>>{
-  let shard=self.shards.get((handle as usize)&0xF)?;
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let shard=self.shards.get(sockets::handle_shard_index(handle))?;
+  let slot=sockets::handle_local_slot(handle);
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get()?;
    let guard=page[slot&SOCKET_PAGE_MASK].load();
@@ -269,8 +269,8 @@ impl DirectSocketTable{
  }
  #[inline]
  fn with_direct<R>(&self,handle:u64,f:impl FnOnce(&sockets::DirectTcp)->R)->Option<R>{
-  let shard=self.shards.get((handle as usize)&0xF)?;
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let shard=self.shards.get(sockets::handle_shard_index(handle))?;
+  let slot=sockets::handle_local_slot(handle);
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get()?;
    let guard=page[slot&SOCKET_PAGE_MASK].load();
@@ -337,8 +337,8 @@ impl DirectSocketTable{
   }
  }
  fn insert(&self,handle:u64,direct:Arc<sockets::DirectTcp>){
-  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let Some(shard)=self.shards.get(sockets::handle_shard_index(handle)) else{return;};
+  let slot=sockets::handle_local_slot(handle);
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    let page=shard.pages[slot>>SOCKET_PAGE_SHIFT].get_or_init(DirectSocketShard::alloc_page);
    page[slot&SOCKET_PAGE_MASK].store(Some(direct));
@@ -347,8 +347,8 @@ impl DirectSocketTable{
   }
  }
  fn remove(&self,handle:u64){
-  let Some(shard)=self.shards.get((handle as usize)&0xF) else{return;};
-  let slot=((handle>>4)&0xF_FFFF) as usize;
+  let Some(shard)=self.shards.get(sockets::handle_shard_index(handle)) else{return;};
+  let slot=sockets::handle_local_slot(handle);
   if slot<sockets::DIRECT_SLOT_OVERFLOW{
    if let Some(page)=shard.pages[slot>>SOCKET_PAGE_SHIFT].get(){
     let cell=&page[slot&SOCKET_PAGE_MASK];
@@ -379,12 +379,16 @@ impl DirectSocketTable{
  }
 }
 fn reactor_shards_for_workers(workers:usize)->usize{
- if workers<=1{1}else{(workers/2).clamp(2,16)}
+ if workers<=1{
+  1
+ }else{
+  (workers/2).max(2).next_power_of_two().min(sockets::MAX_DIRECT_POLLER_SHARDS)
+ }
 }
 #[inline]
 fn shard_for_handle(shared:&Shared,handle:u64)->usize{
  let n=shared.shards.len();
- if n<=1{0}else{let idx=(handle as usize)&0xF;if idx<n{idx}else{0}}
+ if n<=1{0}else{let idx=sockets::handle_shard_index(handle);if idx<n{idx}else{0}}
 }
 struct RetireFence{actor_id:u64,remaining:AtomicUsize,done:Arc<AtomicBool>}
 enum ShardMsg{
@@ -1275,11 +1279,11 @@ impl Driver{
   let mut query_receivers=Vec::with_capacity(shard_count);
   let mut shard_handles=Vec::with_capacity(shard_count);
   for shard_idx in 0..shard_count{
-   let allocator=sockets::HandleAllocator::new(shard_idx as u8);
+   let allocator=sockets::HandleAllocator::new(shard_idx as u16);
    let mut reactor=sockets::Reactor::unbounded()?
     .with_shared_slots(slots.clone())
     .with_max_queued_writes(config.max_queued_writes)
-    .with_handle_allocator(shard_idx as u8,Arc::clone(&allocator))
+    .with_handle_allocator(shard_idx as u16,Arc::clone(&allocator))
     .with_direct_poller(Arc::clone(&direct_poller));
    if shard_count>1{
     reactor=reactor.with_deferred_accept(true);
@@ -1305,7 +1309,7 @@ impl Driver{
    let state=Arc::clone(&shared);
    let shard_poller=Arc::clone(&direct_poller);
    let name=if shard_count==1{"cel-standard-io".to_string()}else{format!("cel-standard-io-{shard_idx}")};
-   match thread::Builder::new().name(name).spawn(move||run(state,shard_idx,receiver,reactor,queries,shard_poller)){
+   match thread::Builder::new().name(name).stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES).spawn(move||run(state,shard_idx,receiver,reactor,queries,shard_poller)){
     Ok(thread)=>threads.push(thread),
     Err(err)=>{
      handle.close();
@@ -2630,7 +2634,7 @@ mod tcp_partial_write_tests {
    sockets::Value::Handle(h) => h,
    other => panic!("unexpected listen result: {other:?}"),
   };
-  assert_eq!(listener_handle & 0xF, 0);
+  assert_eq!(sockets::handle_shard_index(listener_handle), 0);
   listener_reactor.submit(2, sockets::Request::LocalAddr(listener_handle), deadline).unwrap();
   let addr: SocketAddr = match listener_reactor.poll(Duration::from_millis(20)).unwrap().pop().unwrap().result.unwrap() {
    sockets::Value::Address(a) => a.parse().unwrap(),
@@ -2645,7 +2649,7 @@ mod tcp_partial_write_tests {
   };
   assert_eq!(accepted.0, 3);
   let accepted_handle = worker_reactor.register_accepted(accepted.1).unwrap();
-  assert_eq!(accepted_handle & 0xF, 1);
+  assert_eq!(sockets::handle_shard_index(accepted_handle), 1);
   assert!(worker_reactor.contains(accepted_handle));
   assert!(!listener_reactor.contains(accepted_handle));
   std::io::Write::write_all(&mut client, b"ping").unwrap();

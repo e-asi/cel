@@ -10,6 +10,7 @@ native-memory-audit = []
 perf-telemetry = ["celc-mir/perf-telemetry"]
 
 [dependencies]
+cel-memory = { path = "../cel-memory" }
 glob = "0.3"
 redb = "3"
 cel-timer = { path = "../cel-timer" }

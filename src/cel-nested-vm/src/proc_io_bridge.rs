@@ -148,7 +148,7 @@ struct ProcSocketShard {
 }
 
 impl ProcSocketShard {
-    fn new(shard_idx: u8) -> Self {
+    fn new(shard_idx: u16) -> Self {
         let mut pages = Vec::with_capacity(SOCKET_PAGE_COUNT);
         let mut listener_pages = Vec::with_capacity(SOCKET_PAGE_COUNT);
         for _ in 0..SOCKET_PAGE_COUNT {
@@ -209,44 +209,96 @@ fn active_bridges() -> &'static RwLock<Vec<Weak<ProcIoBridge>>> {
 
 type DnsJob = Box<dyn FnOnce() + Send + 'static>;
 
+struct ElasticDnsPool {
+    state: Mutex<DnsPoolState>,
+    cvar: std::sync::Condvar,
+    next_worker_id: AtomicUsize,
+}
+
+struct DnsPoolState {
+    queue: std::collections::VecDeque<DnsJob>,
+    live_workers: usize,
+    idle_workers: usize,
+}
+
 fn submit_dns_job(job: DnsJob) -> Result<(), String> {
-    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-    static DNS_TX: OnceLock<Option<SyncSender<DnsJob>>> = OnceLock::new();
-    let tx_opt = DNS_TX.get_or_init(|| {
-        let (tx, rx) = sync_channel::<DnsJob>(1024);
-        let shared_rx = Arc::new(Mutex::new(rx));
-        let mut spawned = 0usize;
-        for idx in 0..8 {
-            let rx_worker = Arc::clone(&shared_rx);
-            if std::thread::Builder::new()
-                .name(format!("cel-dns-{idx}"))
-                .spawn(move || loop {
-                    let next = {
-                        let guard = rx_worker.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.recv()
-                    };
-                    match next {
-                        Ok(task) => task(),
-                        Err(_) => break,
-                    }
-                })
-                .is_ok()
-            {
-                spawned += 1;
-            } else if spawned > 0 {
-                break;
-            }
-        }
-        (spawned > 0).then_some(tx)
+    const DNS_QUEUE_CAP: usize = 1024;
+    const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    static POOL: OnceLock<Arc<ElasticDnsPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        Arc::new(ElasticDnsPool {
+            state: Mutex::new(DnsPoolState {
+                queue: std::collections::VecDeque::new(),
+                live_workers: 0,
+                idle_workers: 0,
+            }),
+            cvar: std::sync::Condvar::new(),
+            next_worker_id: AtomicUsize::new(0),
+        })
     });
-    let Some(tx) = tx_opt else {
-        return Err("DNS resolver worker threads unavailable".into());
+
+    let max_workers = cel_memory::topology::scheduler_count().clamp(4, 64);
+
+    let need_spawn = {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.queue.len() >= DNS_QUEUE_CAP {
+            return Err("DNS resolver queue full".into());
+        }
+        st.queue.push_back(job);
+        if st.idle_workers == 0 && st.live_workers < max_workers {
+            st.live_workers += 1;
+            true
+        } else {
+            pool.cvar.notify_one();
+            false
+        }
     };
-    match tx.try_send(job) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => Err("DNS resolver queue full".into()),
-        Err(TrySendError::Disconnected(_)) => Err("DNS resolver shut down".into()),
+
+    if need_spawn {
+        let pool_worker = Arc::clone(pool);
+        let idx = pool.next_worker_id.fetch_add(1, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name(format!("cel-dns-{idx}"))
+            .stack_size(cel_memory::topology::AUX_THREAD_STACK_BYTES)
+            .spawn(move || loop {
+                let task = {
+                    let mut st = pool_worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = st.queue.pop_front() {
+                            break Some(job);
+                        }
+                        st.idle_workers += 1;
+                        let (guard, timeout_res) = pool_worker
+                            .cvar
+                            .wait_timeout(st, DNS_IDLE_TIMEOUT)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = guard;
+                        st.idle_workers = st.idle_workers.saturating_sub(1);
+                        if timeout_res.timed_out() && st.queue.is_empty() {
+                            st.live_workers = st.live_workers.saturating_sub(1);
+                            break None;
+                        }
+                    }
+                };
+                match task {
+                    Some(job) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                    None => break,
+                }
+            });
+        if spawned.is_err() {
+            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.live_workers = st.live_workers.saturating_sub(1);
+            if st.live_workers == 0 {
+                let _ = st.queue.pop_back();
+                return Err("DNS resolver worker threads unavailable".into());
+            }
+            pool.cvar.notify_one();
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn on_proc_socket_owner_exit(handle: u64, owner: Pid, _reason: &ExitReason) {
@@ -460,14 +512,16 @@ impl ProcIoBridge {
         let shard_count = if workers <= 1 {
             1
         } else {
-            workers.next_power_of_two().clamp(2, 16)
+            workers
+                .next_power_of_two()
+                .clamp(2, sockets::MAX_DIRECT_POLLER_SHARDS)
         };
         let poller = Arc::new(
             DirectPoller::with_shards(shard_count).map_err(|e| format!("DirectPoller init: {e}"))?,
         );
         let mut shards = Vec::with_capacity(shard_count);
         for idx in 0..shard_count {
-            shards.push(ProcSocketShard::new(idx as u8));
+            shards.push(ProcSocketShard::new(idx as u16));
         }
         let bridge = Arc::new(Self {
             proc_handle: proc_handle.clone(),
@@ -560,7 +614,7 @@ impl ProcIoBridge {
     fn insert_stream(&self, entry: Arc<ProcTcpEntry>) {
         let handle = entry.handle;
         let shard = &self.shards[(handle as usize) & self.shard_mask];
-        let slot = ((handle >> 4) & 0xF_FFFF) as usize;
+        let slot = sockets::handle_local_slot(handle);
         if slot < sockets::DIRECT_SLOT_OVERFLOW {
             let page = shard.pages[slot >> SOCKET_PAGE_SHIFT]
                 .get_or_init(ProcSocketShard::alloc_stream_page);
@@ -577,7 +631,7 @@ impl ProcIoBridge {
     #[inline]
     pub(crate) fn get_stream(&self, handle: u64) -> Option<Arc<ProcTcpEntry>> {
         let shard = self.shards.get((handle as usize) & self.shard_mask)?;
-        let slot = ((handle >> 4) & 0xF_FFFF) as usize;
+        let slot = sockets::handle_local_slot(handle);
         if slot < sockets::DIRECT_SLOT_OVERFLOW {
             let page = shard.pages[slot >> SOCKET_PAGE_SHIFT].get()?;
             let guard = page[slot & SOCKET_PAGE_MASK].load();
@@ -597,7 +651,7 @@ impl ProcIoBridge {
 
     fn take_stream(&self, handle: u64) -> Option<Arc<ProcTcpEntry>> {
         let shard = self.shards.get((handle as usize) & self.shard_mask)?;
-        let slot = ((handle >> 4) & 0xF_FFFF) as usize;
+        let slot = sockets::handle_local_slot(handle);
         if slot < sockets::DIRECT_SLOT_OVERFLOW {
             let page = shard.pages[slot >> SOCKET_PAGE_SHIFT].get()?;
             let cell = &page[slot & SOCKET_PAGE_MASK];
@@ -623,7 +677,7 @@ impl ProcIoBridge {
     fn insert_listener(&self, entry: Arc<ProcListenerEntry>) {
         let handle = entry.handle;
         let shard = &self.shards[(handle as usize) & self.shard_mask];
-        let slot = ((handle >> 4) & 0xF_FFFF) as usize;
+        let slot = sockets::handle_local_slot(handle);
         let replaced = if slot < sockets::DIRECT_SLOT_OVERFLOW {
             let page = shard.listener_pages[slot >> SOCKET_PAGE_SHIFT]
                 .get_or_init(ProcSocketShard::alloc_listener_page);
@@ -647,7 +701,7 @@ impl ProcIoBridge {
             return None;
         }
         let shard = self.shards.get((handle as usize) & self.shard_mask)?;
-        let slot = ((handle >> 4) & 0xF_FFFF) as usize;
+        let slot = sockets::handle_local_slot(handle);
         if slot < sockets::DIRECT_SLOT_OVERFLOW {
             let page = shard.listener_pages[slot >> SOCKET_PAGE_SHIFT].get()?;
             let guard = page[slot & SOCKET_PAGE_MASK].load();
@@ -670,7 +724,7 @@ impl ProcIoBridge {
             return None;
         }
         let shard = self.shards.get((handle as usize) & self.shard_mask)?;
-        let slot = ((handle >> 4) & 0xF_FFFF) as usize;
+        let slot = sockets::handle_local_slot(handle);
         let out = if slot < sockets::DIRECT_SLOT_OVERFLOW {
             let page = shard.listener_pages[slot >> SOCKET_PAGE_SHIFT].get()?;
             let cell = &page[slot & SOCKET_PAGE_MASK];

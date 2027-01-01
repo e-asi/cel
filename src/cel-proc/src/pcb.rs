@@ -70,34 +70,35 @@ pub struct MsgNode {
 const _: () = assert!(size_of::<MsgHeader>() == 8);
 const _: () = assert!(size_of::<MsgNode>() == 80 && align_of::<MsgNode>() == 8);
 
-// === Two-tier lock-free `MsgNode` recycling (TLS 512-node cache + 16-shard 64-batch global pool) ===
+// === Two-tier lock-free `MsgNode` recycling (TLS 512-node cache + 256-shard .bss lazy global pool) ===
 const TLS_NODE_POOL_CAP: usize = 512;
 const RECYCLE_BATCH_LEN: usize = 64;
-const GLOBAL_RECYCLE_SHARDS: usize = 16;
+const GLOBAL_RECYCLE_SHARDS: usize = 256;
+const MAX_RECYCLE_PROBES: usize = 8;
 
 #[repr(align(64))]
 struct GlobalRecycleShard {
     head: AtomicPtr<MsgHeader>,
 }
 
-static GLOBAL_MSG_RECYCLE: [GlobalRecycleShard; GLOBAL_RECYCLE_SHARDS] = [
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-    GlobalRecycleShard { head: AtomicPtr::new(ptr::null_mut()) },
-];
+/// Zero-initialized `.bss` static array (`16 KiB` virtual address space; OS faults physical 4 KiB
+/// pages strictly on demand for touched shards, so 2-core VMs touch only 1 page = 0 extra RAM
+/// and 0 pointer indirection while 256-core servers scale across all 256 cache-padded lines).
+static GLOBAL_MSG_RECYCLE: [GlobalRecycleShard; GLOBAL_RECYCLE_SHARDS] = [const {
+    GlobalRecycleShard {
+        head: AtomicPtr::new(ptr::null_mut()),
+    }
+}; GLOBAL_RECYCLE_SHARDS];
+
+static ACTIVE_RECYCLE_MASK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(15);
+
+pub(crate) fn configure_recycle_shards(workers: usize) {
+    let shards = workers
+        .saturating_mul(2)
+        .next_power_of_two()
+        .clamp(4, GLOBAL_RECYCLE_SHARDS);
+    ACTIVE_RECYCLE_MASK.fetch_max(shards - 1, Ordering::Relaxed);
+}
 
 struct LocalNodePool {
     ptrs: Vec<*mut MsgNode>,
@@ -131,14 +132,24 @@ pub fn alloc_msg_node(target_gen: u32, byte_len_kib: u32, env: Envelope) -> *mut
             if let Some(p) = pool.ptrs.pop() {
                 return Some(p);
             }
+            let mask = ACTIVE_RECYCLE_MASK.load(Ordering::Relaxed);
+            let probes = (mask + 1).min(MAX_RECYCLE_PROBES);
             let start = pool.shard_cursor;
-            for off in 0..GLOBAL_RECYCLE_SHARDS {
-                let idx = (start + off) & (GLOBAL_RECYCLE_SHARDS - 1);
+            pool.shard_cursor = (start + 1) & mask;
+            for off in 0..probes {
+                let idx = (start + off) & mask;
+                if GLOBAL_MSG_RECYCLE[idx]
+                    .head
+                    .load(Ordering::Relaxed)
+                    .is_null()
+                {
+                    continue;
+                }
                 let mut chain = GLOBAL_MSG_RECYCLE[idx]
                     .head
                     .swap(ptr::null_mut(), Ordering::AcqRel);
                 if !chain.is_null() {
-                    pool.shard_cursor = (idx + 1) & (GLOBAL_RECYCLE_SHARDS - 1);
+                    pool.shard_cursor = (idx + 1) & mask;
                     let first = chain.cast::<MsgNode>();
                     chain = unsafe { (*chain).next.load(Ordering::Relaxed) };
                     while !chain.is_null() {
@@ -205,14 +216,24 @@ fn alloc_empty_sentinel_node() -> *mut MsgNode {
             if let Some(p) = pool.ptrs.pop() {
                 return Some(p);
             }
+            let mask = ACTIVE_RECYCLE_MASK.load(Ordering::Relaxed);
+            let probes = (mask + 1).min(MAX_RECYCLE_PROBES);
             let start = pool.shard_cursor;
-            for off in 0..GLOBAL_RECYCLE_SHARDS {
-                let idx = (start + off) & (GLOBAL_RECYCLE_SHARDS - 1);
+            pool.shard_cursor = (start + 1) & mask;
+            for off in 0..probes {
+                let idx = (start + off) & mask;
+                if GLOBAL_MSG_RECYCLE[idx]
+                    .head
+                    .load(Ordering::Relaxed)
+                    .is_null()
+                {
+                    continue;
+                }
                 let mut chain = GLOBAL_MSG_RECYCLE[idx]
                     .head
                     .swap(ptr::null_mut(), Ordering::AcqRel);
                 if !chain.is_null() {
-                    pool.shard_cursor = (idx + 1) & (GLOBAL_RECYCLE_SHARDS - 1);
+                    pool.shard_cursor = (idx + 1) & mask;
                     let first = chain.cast::<MsgNode>();
                     chain = unsafe { (*chain).next.load(Ordering::Relaxed) };
                     while !chain.is_null() {
@@ -281,9 +302,11 @@ pub unsafe fn recycle_empty_msg_node(ptr: *mut MsgNode) {
                     break;
                 }
             }
+            let mask = ACTIVE_RECYCLE_MASK.load(Ordering::Relaxed);
+            let probes = (mask + 1).min(MAX_RECYCLE_PROBES);
             let start = pool.shard_cursor;
-            for off in 0..GLOBAL_RECYCLE_SHARDS {
-                let idx = (start + off) & (GLOBAL_RECYCLE_SHARDS - 1);
+            for off in 0..probes {
+                let idx = (start + off) & mask;
                 if GLOBAL_MSG_RECYCLE[idx]
                     .head
                     .load(Ordering::Relaxed)
@@ -298,10 +321,11 @@ pub unsafe fn recycle_empty_msg_node(ptr: *mut MsgNode) {
                         )
                         .is_ok()
                 {
-                    pool.shard_cursor = (idx + 1) & (GLOBAL_RECYCLE_SHARDS - 1);
+                    pool.shard_cursor = (idx + 1) & mask;
                     return true;
                 }
             }
+            pool.shard_cursor = (start + 1) & mask;
             let mut cur = batch_head;
             while !cur.is_null() {
                 let next = unsafe { (*cur).next.load(Ordering::Relaxed) };
