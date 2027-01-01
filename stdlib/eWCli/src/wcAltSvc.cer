@@ -1,5 +1,5 @@
 //! `Alt-Svc` (HTTP/3 `h3=":port"` & HTTP/2 `h2=":port"`) 协议发现缓存与端点 3 次连续失败 5 分钟自动熔断器
-//! （支持预计算 `u64` 哈希直查与 `persistent_term` 零开销短路，热路径零字符串构造与二次哈希）。
+//! （常驻守护进程托管 ETS 生命周期、`ma=` TTL 溢出钳制、`Alt-Svc: clear` 支持与失败探测快速驱逐）。
 module wcAltSvc.
 import wcUrl.
 export_all.
@@ -7,28 +7,12 @@ export_all.
 bin_eq(a: Binary, b: Binary): bool ->
     a.len() == b.len() andalso std::binary::starts_with(a, b).
 
-/// 获取或惰性创建全局共享 `Alt-Svc` 与熔断状态 ETS 表（u64 哈希主键 -> 4 列 u64 寄存器直通）。
+/// 获取或由常驻守护进程创建全局共享 `Alt-Svc` 与熔断状态 ETS 表（短命调用协程退出后表绝不销毁）。
 ensure_breaker_table(): u64 ->
-    tname = "ewcli_circuit_u64_v1",
-    case ets:whereis(clone(tname)) of
-        Ok(Some(tid)) -> return tid;
-        _ -> _ = 0u64
-    end,
-    case ets:new_set("u64,u64,u64,u64", 0u64) of
-        Ok(tid) ->
-            _ = ets:set_access(tid, "public"),
-            case ets:register_name(tid, clone(tname)) of
-                Ok(true) -> tid;
-                _ ->
-                    _ = ets:close(tid),
-                    case ets:whereis(tname) of
-                        Ok(Some(existing)) -> existing;
-                        _ -> 0u64
-                    end
-            end;
-        Err(_) ->
-            0u64
-    end.
+    wcUrl:ensure_public_u64_table("ewcli_circuit_u64_v1", <<"__ewcli_cb_tid_v1">>).
+
+heal_breaker_table(): u64 ->
+    wcUrl:heal_public_u64_table("ewcli_circuit_u64_v1", <<"__ewcli_cb_tid_v1">>).
 
 /// 48-bit 端点键哈希（与 `wcUrl:endpoint_hash_bin` 完全一致）。
 endpoint_hash(key: String): u64 ->
@@ -57,7 +41,12 @@ check_hash_fast(kh: u64): {bool, bool} ->
     if tid == 0u64 -> return {false, false} end,
     strikes = case ets:lookup_element_u64(tid, kh, 1u64) of
         Ok(Some(s)) -> s;
-        _ -> 0u64
+        Ok(None) -> 0u64;
+        Err(_) ->
+            tid2 = heal_breaker_table(),
+            if tid2 == 0u64 -> 0u64;
+               _ -> case ets:lookup_element_u64(tid2, kh, 1u64) of Ok(Some(s2)) -> s2; _ -> 0u64 end
+            end
     end,
     if strikes == 0u64 -> return {false, false} end,
     open_until = case ets:lookup_element_u64(tid, kh, 2u64) of
@@ -117,9 +106,13 @@ record_failure_hash(kh: u64, now_ms: u64): u64 ->
     if tid == 0u64 -> return 0u64 end,
     prev_strikes = case ets:lookup_element_u64(tid, kh, 1u64) of
         Ok(Some(s)) -> s;
-        _ -> 0u64
+        Ok(None) -> 0u64;
+        Err(_) ->
+            tid = heal_breaker_table(),
+            0u64
     end,
-    strikes = prev_strikes + 1u64,
+    if tid == 0u64 -> return 0u64 end,
+    strikes = if prev_strikes >= 1000000u64 -> prev_strikes; _ -> prev_strikes + 1u64 end,
     open_until: u64 = if strikes >= 3u64 -> now_ms + 300000u64; _ -> 0u64 end,
     _ = ets:insert_u64_4(tid, kh, strikes, open_until, now_ms),
     strikes.
@@ -127,6 +120,18 @@ record_failure_hash(kh: u64, now_ms: u64): u64 ->
 /// 记录一次传输失败；置位全局熔断脏标志，连续达到 3 次时立即开启 5 分钟熔断。
 record_failure(endpoint_key: String, now_ms: u64): u64 ->
     record_failure_hash(endpoint_hash(endpoint_key), now_ms).
+
+trim_ascii_ws(b: Binary): Binary ->
+    n = b.len(),
+    s: u64 = 0u64,
+    while s < n andalso (b[s] == 32u64 orelse b[s] == 9u64) {
+        s += 1u64
+    },
+    e = n,
+    while e > s andalso (b[e - 1u64] == 32u64 orelse b[e - 1u64] == 9u64) {
+        e -= 1u64
+    },
+    if s == 0u64 andalso e == n -> b; _ -> binary_slice(b, s, e) end.
 
 parse_alt_proto_entry(alt_val: Binary, tag: Binary): Option<{u64, u64}> ->
     pos = case std::binary::find(clone(alt_val), clone(tag)) of
@@ -152,6 +157,7 @@ parse_alt_proto_entry(alt_val: Binary, tag: Binary): Option<{u64, u64}> ->
     if alt_port == 0u64 orelse alt_port > 65535u64 ->
         return None
     end,
+    max_ttl_sec: u64 = 604800u64,
     ttl_sec: u64 = 3600u64,
     case std::binary::find(clone(rest), <<"ma=">>) of
         Some(mpos) ->
@@ -161,36 +167,66 @@ parse_alt_proto_entry(alt_val: Binary, tag: Binary): Option<{u64, u64}> ->
                 mend += 1u64
             },
             if mend > 0u64 ->
-                ttl_sec = wcUrl:parse_u64_dec(binary_slice(mtail, 0u64, mend)) ?? 3600u64
+                parsed_ttl = case wcUrl:parse_u64_dec(binary_slice(mtail, 0u64, mend)) of
+                    Some(v) -> if v > max_ttl_sec -> max_ttl_sec; _ -> v end;
+                    None -> max_ttl_sec
+                end,
+                ttl_sec = parsed_ttl
             end;
         None ->
             _ = 0u64
     end,
+    if ttl_sec > max_ttl_sec ->
+        ttl_sec = max_ttl_sec
+    end,
     Some({alt_port, ttl_sec}).
 
-/// 按预计算 `origin_hash` 解析并缓存 `Alt-Svc` 中的 `h3=":port"` 与 `h2=":port"` 记录。
+/// 主动驱逐失效的 HTTP/3 `Alt-Svc` 缓存记录（防止 UDP 被防火墙丢弃时每次请求重复卡顿超时）。
+clear_h3_alt_port_hash(origin_hash: u64): void ->
+    tid = ensure_breaker_table(),
+    if tid == 0u64 -> return end,
+    _ = ets:delete_u64(tid, alt_h3_key_hash(origin_hash)).
+
+/// 按预计算 `origin_hash` 解析并缓存 `Alt-Svc` 中的 `h3=":port"`、`h2=":port"` 或 `clear` 指令。
 record_alt_svc_hash(origin_hash: u64, alt_val: Binary, now_ms: u64): void ->
     tid = ensure_breaker_table(),
     if tid == 0u64 -> return end,
+    trimmed = trim_ascii_ws(clone(alt_val)),
+    if wcUrl:ci_eq_range(clone(trimmed), 0u64, trimmed.len(), <<"clear">>) ->
+        _ = ets:delete_u64(tid, alt_h3_key_hash(origin_hash)),
+        _ = ets:delete_u64(tid, alt_h2_key_hash(origin_hash)),
+        return
+    end,
     case parse_alt_proto_entry(clone(alt_val), <<"h3=\"">>) of
         Some({p3, ttl3}) ->
-            _ = persistent_term:put(<<"__ewcli_h3_alt_dirty_v1">>, <<1>>),
-            _ = ets:insert_u64_4(tid, alt_h3_key_hash(origin_hash), p3, now_ms + ttl3 * 1000u64, 3u64);
+            if ttl3 == 0u64 ->
+                _ = ets:delete_u64(tid, alt_h3_key_hash(origin_hash));
+            _ ->
+                _ = persistent_term:put(<<"__ewcli_h3_alt_dirty_v1">>, <<1>>),
+                _ = ets:insert_u64_4(tid, alt_h3_key_hash(origin_hash), p3, now_ms + ttl3 * 1000u64, 3u64)
+            end;
         None ->
             _ = 0u64
     end,
     case parse_alt_proto_entry(alt_val, <<"h2=\"">>) of
         Some({p2, ttl2}) ->
-            _ = ets:insert_u64_4(tid, alt_h2_key_hash(origin_hash), p2, now_ms + ttl2 * 1000u64, 2u64);
+            if ttl2 == 0u64 ->
+                _ = ets:delete_u64(tid, alt_h2_key_hash(origin_hash));
+            _ ->
+                _ = ets:insert_u64_4(tid, alt_h2_key_hash(origin_hash), p2, now_ms + ttl2 * 1000u64, 2u64)
+            end;
         None ->
             _ = 0u64
     end.
 
-/// 解析 `Alt-Svc: h3=":8443"; ma=3600` / `h2=":8443"; ma=3600` 并缓存目标端口与过期时间。
+/// 解析 `Alt-Svc: h3=":8443"; ma=3600` / `h2=":8443"; ma=3600`（仅接受 `https://` 源站）并缓存目标端口与过期时间。
 record_alt_svc(origin_key: String, alt_val: Binary, now_ms: u64): void ->
+    if not string:starts_with(clone(origin_key), "https://") ->
+        return
+    end,
     record_alt_svc_hash(endpoint_hash(origin_key), alt_val, now_ms).
 
-/// 按预计算 `origin_hash` 零字符串快速查询已缓存的 HTTP/3 `Alt-Svc` 端口（无任何 `Alt-Svc` 记录时 1 次 `persistent_term` 短路返回 `None`）。
+/// 按预计算 `origin_hash` 零字符串快速查询已缓存的 HTTP/3 `Alt-Svc` 端口。
 lookup_h3_alt_port_fast(origin_hash: u64): Option<u64> ->
     has_h3_alt = case persistent_term:get(<<"__ewcli_h3_alt_dirty_v1">>) of
         Ok(Some(flag)) -> flag.len() > 0u64;
@@ -204,7 +240,12 @@ lookup_h3_alt_port_fast(origin_hash: u64): Option<u64> ->
     kh = alt_h3_key_hash(origin_hash),
     port_opt: Option<u64> = case ets:lookup_element_u64(tid, kh, 1u64) of
         Ok(Some(p)) -> Some(p);
-        _ -> None
+        Ok(None) -> None;
+        Err(_) ->
+            tid = heal_breaker_table(),
+            if tid == 0u64 -> None;
+               _ -> case ets:lookup_element_u64(tid, kh, 1u64) of Ok(Some(p2)) -> Some(p2); _ -> None end
+            end
     end,
     case port_opt of
         None -> None;

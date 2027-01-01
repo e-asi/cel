@@ -278,9 +278,15 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
             if crate::eval::fixed_scalar(elem) {
                 add(slen.saturating_mul(size_of::<Value>()), slen as u64);
             } else {
-                let s_w = start * vector.elem_slots;
-                let e_w = (start + slen) * vector.elem_slots;
-                let all_words = unsafe { std::slice::from_raw_parts(vector.data.as_ptr(), e_w) };
+                if vector.data.is_packed() || vector.elem_slots == 0 {
+                    return None;
+                }
+                let s_w = start.checked_mul(vector.elem_slots)?;
+                let e_w = (start + slen).checked_mul(vector.elem_slots)?;
+                let all_words = vector.data.as_slice();
+                if e_w > all_words.len() {
+                    return None;
+                }
                 for child in all_words[s_w..e_w].chunks_exact(vector.elem_slots) {
                     let (size, cost) = measure(ctx, elem, child)?;
                     add(size, cost);
@@ -301,8 +307,15 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
             if crate::eval::fixed_scalar(elem) {
                 add(vlen.saturating_mul(size_of::<Value>()), vlen as u64);
             } else {
-                let words = unsafe { std::slice::from_raw_parts(vector.data.as_ptr(), vlen * vector.elem_slots) };
-                for child in words.chunks_exact(vector.elem_slots) {
+                if vector.data.is_packed() || vector.elem_slots == 0 {
+                    return None;
+                }
+                let need_w = vlen.checked_mul(vector.elem_slots)?;
+                let raw = vector.data.as_slice();
+                if need_w > raw.len() {
+                    return None;
+                }
+                for child in raw[..need_w].chunks_exact(vector.elem_slots) {
                     let (size, cost) = measure(ctx, elem, child)?;
                     add(size, cost);
                 }
@@ -1120,22 +1133,27 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let Some(sep_len) = text::resolve_str(ctx, sep_handle).map(str::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
-            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
-                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            super::vec::sync_vec_len(ctx, vec_idx);
+            let Some(handles) = ({
+                let v = ctx.vecs.get(vec_idx);
+                v.and_then(|v| {
+                    if v.elem_slots != 1 || v.data.is_packed() {
+                        return None;
+                    }
+                    let raw = v.data.as_slice();
+                    let vlen = v.len();
+                    (vlen <= raw.len()).then(|| raw[..vlen].to_vec())
+                })
             }) else {
                 return FAULT_INVALID_VALUE as u8;
             };
+            let vlen = handles.len();
             if vlen == 0 {
                 let id = ctx.texts.push_str_slice("");
                 ctx.ret_slots[0] = id;
                 ctx.slice_fuel -= 1;
                 return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
             }
-            let handles: Vec<u64> = {
-                let v = &ctx.vecs[vec_idx];
-                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
-                slice.to_vec()
-            };
             if vlen == 1 {
                 let cloned = text::jit_text_clone(ctx as *mut JitContext, handles[0]);
                 if ctx.fault != super::FAULT_NONE {
@@ -1344,23 +1362,28 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
         }
         ValueBuiltin::BinaryConcatParts => {
             let vec_idx = ctx.arg_slots[0] as usize;
-            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
-                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
-            }) else {
-                return FAULT_INVALID_VALUE as u8;
-            };
+            super::vec::sync_vec_len(ctx, vec_idx);
             let mut stack_h = [0u64; 16];
             let mut heap_h = Vec::new();
-            let handles: &[u64] = if vlen <= 16 {
-                let v = &ctx.vecs[vec_idx];
-                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
-                stack_h[..vlen].copy_from_slice(slice);
-                &stack_h[..vlen]
-            } else {
-                let v = &ctx.vecs[vec_idx];
-                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
-                heap_h.extend_from_slice(slice);
-                &heap_h
+            let handles: &[u64] = {
+                let Some(v) = ctx.vecs.get(vec_idx) else {
+                    return FAULT_INVALID_VALUE as u8;
+                };
+                if v.elem_slots != 1 || v.data.is_packed() {
+                    return FAULT_INVALID_VALUE as u8;
+                }
+                let raw = v.data.as_slice();
+                let vlen = v.len();
+                if vlen > raw.len() {
+                    return FAULT_INVALID_VALUE as u8;
+                }
+                if vlen <= 16 {
+                    stack_h[..vlen].copy_from_slice(&raw[..vlen]);
+                    &stack_h[..vlen]
+                } else {
+                    heap_h.extend_from_slice(&raw[..vlen]);
+                    &heap_h
+                }
             };
             let max_b = celc_mir::codecs::max_codec_bytes();
             let mut total = 0usize;
@@ -1652,15 +1675,16 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
         }
         ValueBuiltin::BinaryCompilePatternId => {
             let vec_idx = ctx.arg_slots[0] as usize;
-            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
-                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            super::vec::sync_vec_len(ctx, vec_idx);
+            let Some(handles) = ctx.vecs.get(vec_idx).and_then(|v| {
+                if v.elem_slots != 1 || v.data.is_packed() {
+                    return None;
+                }
+                let raw = v.data.as_slice();
+                let vlen = v.len();
+                (vlen <= raw.len()).then(|| raw[..vlen].to_vec())
             }) else {
                 return FAULT_INVALID_VALUE as u8;
-            };
-            let handles: Vec<u64> = {
-                let v = &ctx.vecs[vec_idx];
-                let slice = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) };
-                slice.to_vec()
             };
             let mut total_bytes = 0usize;
             for &h in &handles {
@@ -1710,6 +1734,10 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let Some(subj_total_len) = super::binary::binary_slice(ctx, subj_h).map(<[u8]>::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
+            if subj_total_len > celc_mir::codecs::max_codec_bytes() {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
             let (Ok(p), Ok(l)) = (usize::try_from(spos), usize::try_from(slen)) else {
                 ctx.ret_slots[0] = 0;
                 ctx.ret_slots[1] = 0;
@@ -1736,14 +1764,16 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let found = if let Some(hit) = fast_hit {
                 hit
             } else {
-                let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
-                    ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                super::vec::sync_vec_len(ctx, pats_vec_idx);
+                let Some(handles) = ctx.vecs.get(pats_vec_idx).and_then(|v| {
+                    if v.elem_slots != 1 || v.data.is_packed() {
+                        return None;
+                    }
+                    let raw = v.data.as_slice();
+                    let vlen = v.len();
+                    (vlen <= raw.len()).then(|| raw[..vlen].to_vec())
                 }) else {
                     return FAULT_INVALID_VALUE as u8;
-                };
-                let handles: Vec<u64> = {
-                    let v = &ctx.vecs[pats_vec_idx];
-                    unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
                 };
                 for &h in &handles {
                     super::binary::sync_binary_len(ctx, h as usize);
@@ -1792,6 +1822,10 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let Some(subj_total_len) = super::binary::binary_slice(ctx, subj_h).map(<[u8]>::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
+            if subj_total_len > celc_mir::codecs::max_codec_bytes() {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
             let max_items = celc_mir::sum_layout::max_container_items();
             let (Ok(p), Ok(l)) = (usize::try_from(spos), usize::try_from(slen)) else {
                 let data = super::arena::ArenaVec::new_in(super::arena::Arena);
@@ -1841,14 +1875,16 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                     return FAULT_CODEC as u8;
                 }
                 None => {
-                    let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
-                        ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                    super::vec::sync_vec_len(ctx, pats_vec_idx);
+                    let Some(handles) = ctx.vecs.get(pats_vec_idx).and_then(|v| {
+                        if v.elem_slots != 1 || v.data.is_packed() {
+                            return None;
+                        }
+                        let raw = v.data.as_slice();
+                        let vlen = v.len();
+                        (vlen <= raw.len()).then(|| raw[..vlen].to_vec())
                     }) else {
                         return FAULT_INVALID_VALUE as u8;
-                    };
-                    let handles: Vec<u64> = {
-                        let v = &ctx.vecs[pats_vec_idx];
-                        unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
                     };
                     for &h in &handles {
                         super::binary::sync_binary_len(ctx, h as usize);
@@ -1905,6 +1941,10 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let Some(sl) = super::binary::binary_slice(ctx, subj_h as usize).map(<[u8]>::len) else {
                 return FAULT_INVALID_VALUE as u8;
             };
+            if sl > celc_mir::codecs::max_codec_bytes() {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
             if let Err(status) = preflight(ctx, Some(*op), sl, 1 + sl as u64) {
                 return status;
             }
@@ -1924,14 +1964,16 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
                     return FAULT_CODEC as u8;
                 }
                 None => {
-                    let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
-                        ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                    super::vec::sync_vec_len(ctx, pats_vec_idx);
+                    let Some(handles) = ctx.vecs.get(pats_vec_idx).and_then(|v| {
+                        if v.elem_slots != 1 || v.data.is_packed() {
+                            return None;
+                        }
+                        let raw = v.data.as_slice();
+                        let vlen = v.len();
+                        (vlen <= raw.len()).then(|| raw[..vlen].to_vec())
                     }) else {
                         return FAULT_INVALID_VALUE as u8;
-                    };
-                    let handles: Vec<u64> = {
-                        let v = &ctx.vecs[pats_vec_idx];
-                        unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
                     };
                     for &h in &handles {
                         super::binary::sync_binary_len(ctx, h as usize);
@@ -2004,10 +2046,14 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             ) else {
                 return FAULT_INVALID_VALUE as u8;
             };
+            let max_b = celc_mir::codecs::max_codec_bytes();
+            if sl > max_b || rl > max_b {
+                ctx.codec_error = Some("binary exceeds codec byte limit".into());
+                return FAULT_CODEC as u8;
+            }
             if let Err(status) = preflight(ctx, Some(*op), sl + rl, 1 + sl as u64) {
                 return status;
             }
-            let max_b = celc_mir::codecs::max_codec_bytes();
             let fast_res = {
                 let Some(subj) = super::binary::binary_slice(ctx, subj_h) else {
                     return FAULT_INVALID_VALUE as u8;
@@ -2022,14 +2068,16 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
             let res = match fast_res {
                 Some(r) => r,
                 None => {
-                    let Some(vlen) = ctx.vecs.get(pats_vec_idx).map(|v| {
-                        ctx.vec_headers.get(pats_vec_idx).map_or(v.len(), |h| h.len as usize)
+                    super::vec::sync_vec_len(ctx, pats_vec_idx);
+                    let Some(handles) = ctx.vecs.get(pats_vec_idx).and_then(|v| {
+                        if v.elem_slots != 1 || v.data.is_packed() {
+                            return None;
+                        }
+                        let raw = v.data.as_slice();
+                        let vlen = v.len();
+                        (vlen <= raw.len()).then(|| raw[..vlen].to_vec())
                     }) else {
                         return FAULT_INVALID_VALUE as u8;
-                    };
-                    let handles: Vec<u64> = {
-                        let v = &ctx.vecs[pats_vec_idx];
-                        unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen) }.to_vec()
                     };
                     for &h in &handles {
                         super::binary::sync_binary_len(ctx, h as usize);
@@ -2124,24 +2172,34 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
         }
         ValueBuiltin::UriComposeQuery => {
             let vec_idx = ctx.arg_slots[0] as usize;
-            let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
-                ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
+            super::vec::sync_vec_len(ctx, vec_idx);
+            let Some(pairs) = ctx.vecs.get(vec_idx).and_then(|v| {
+                if v.elem_slots != 2 || v.data.is_packed() {
+                    return None;
+                }
+                let vlen = v.len();
+                let need_w = vlen.checked_mul(2)?;
+                let raw = v.data.as_slice();
+                if need_w > raw.len() {
+                    return None;
+                }
+                Some(
+                    raw[..need_w]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[k, val]| (k, val))
+                        .collect::<Vec<(u64, u64)>>(),
+                )
             }) else {
                 return FAULT_INVALID_VALUE as u8;
             };
+            let vlen = pairs.len();
             if vlen == 0 {
                 ctx.ret_slots[0] = ctx.texts.push_str_slice("");
                 ctx.slice_fuel -= 1;
                 return if ctx.slice_fuel <= 0 { jit_safepoint(ctx) } else { 0 };
             }
-            let pairs: Vec<(u64, u64)> = {
-                let v = &ctx.vecs[vec_idx];
-                if v.elem_slots != 2 {
-                    return FAULT_INVALID_VALUE as u8;
-                }
-                let raw = unsafe { std::slice::from_raw_parts(v.data.as_ptr(), vlen * 2) };
-                raw.as_chunks::<2>().0.iter().map(|&[k, val]| (k, val)).collect()
-            };
             let mut approx = vlen * 4;
             for &(kh, vh) in &pairs {
                 let (Some(kl), Some(vl)) = (

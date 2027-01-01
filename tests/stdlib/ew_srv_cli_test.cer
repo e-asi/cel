@@ -1,4 +1,5 @@
-//! `eWSrv` 与 `eWCli` 商业级高并发高可靠全协议（HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + SSE + Static/Range）零 C1M 回退回归测试。
+//! `eWSrv` 与 `eWCli` 商业级高并发高可靠全协议（HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WebSocket + SSE + Static/Range）
+//! 及 21 项对抗性安全/协议合规/网关能力零 C1M 回退门禁测试。
 module ew_srv_cli_test.
 import eWCli.
 import eWSrv.
@@ -7,6 +8,26 @@ struct WorkerDone {
     ok: bool,
     version: u64 = 0u64,
     elapsed_ms: u64
+}
+
+struct EphemeralBootReply {
+    ok: bool
+}
+
+struct DetachedSrvMsg {
+    srv: eWSrv::Server,
+    port: u64
+}
+
+struct MockTcpStat {
+    accepted: u64,
+    ok: bool
+}
+
+struct RawH2FlowResult {
+    first_window_capped: bool,
+    total_data: u64,
+    cont_status_ok: bool
 }
 
 bin_eq(a: Binary, b: Binary): bool ->
@@ -70,7 +91,30 @@ test_key_pem(): String ->
         ""
     ], "\n").
 
+extract_port_from_sockname(sn: String): u64 ->
+    b = binary:from_utf8(sn),
+    i = b.len(),
+    while i > 0u64 {
+        i -= 1u64,
+        if b[i] == 58u64 ->
+            acc: u64 = 0u64,
+            for j in (i + 1u64)..b.len() {
+                c = b[j],
+                if c >= 48u64 andalso c <= 57u64 ->
+                    acc = acc * 10u64 + (c - 48u64)
+                end
+            },
+            return acc
+        end
+    },
+    0u64.
+
 handle_http(req: eWSrv::Req): eWSrv::Resp ->
+    if bin_eq(clone(req.path), <<"/panic">>) ->
+        // 触发显式运行时 trap，验证 eWSrv H1/H2/H3 均自动捕获并返回 500 且零泄漏 active_conns
+        assert(false),
+        return eWSrv:ok(<<"unreachable">>)
+    end,
     if bin_eq(clone(req.path), <<"/hang">>) ->
         time:sleep_ms(1500u64),
         return eWSrv:ok(<<"hung">>)
@@ -81,6 +125,9 @@ handle_http(req: eWSrv::Req): eWSrv::Resp ->
     end,
     if bin_eq(clone(req.path), <<"/one">>) ->
         return eWSrv:ok(<<"one">>)
+    end,
+    if bin_eq(clone(req.path), <<"/big100k">>) ->
+        return eWSrv:ok(binary:from_utf8(string:repeat("0123456789ABCDEF0123456789abcdef0123456789ABCDEF01", 2000u64)))
     end,
     if bin_eq(clone(req.path), <<"/peer">>) ->
         return eWSrv:text(200u64, eWSrv:peer_addr(req))
@@ -94,6 +141,15 @@ handle_http(req: eWSrv::Req): eWSrv::Resp ->
     if bin_eq(clone(req.path), <<"/static_big">>) ->
         return eWSrv:static_file(req, ".", "ewsrv_static_600k_tmp.bin", 2097152u64)
     end,
+    if bin_eq(clone(req.path), <<"/static_escape_double_slash">>) ->
+        return eWSrv:static_file(req, ".", "//etc/hosts", 1048576u64)
+    end,
+    if bin_eq(clone(req.path), <<"/static_escape_dots">>) ->
+        return eWSrv:static_file(req, ".", "../../Cargo.toml", 1048576u64)
+    end,
+    if bin_eq(clone(req.path), <<"/static_escape_pct">>) ->
+        return eWSrv:static_file(req, ".", "%2e%2e/Cargo.toml", 1048576u64)
+    end,
     if bin_eq(clone(req.path), <<"/echo">>) ->
         return eWSrv:json(200u64, req.body)
     end,
@@ -101,16 +157,53 @@ handle_http(req: eWSrv::Req): eWSrv::Resp ->
         body = binary:from_utf8(string:repeat("Cel-eWSrv-Gzip-Payload-0123456789-", 64u64)),
         return eWSrv:ok(body)
     end,
+    if bin_eq(clone(req.path), <<"/gzip_stale_cl">>) ->
+        // 故意附带压缩前的陈旧 Content-Length，验证服务端 auto_gzip 自动剥离并以压缩后长度为准
+        body = binary:from_utf8(string:repeat("StaleContentLengthGzipGuard-0123", 64u64)),
+        return eWSrv:response(200u64, [
+            {<<"content-type">>, <<"text/plain">>},
+            {<<"Content-Length">>, <<"2048">>}
+        ], body)
+    end,
     if bin_eq(clone(req.path), <<"/sse">>) ->
         e1 = eWSrv:sse_event(<<"token">>, <<"{\"delta\":\"Hi\"}">>, <<"1">>),
         e2 = eWSrv:sse_event(<<>>, <<"[DONE]">>, <<"2">>),
         return eWSrv:sse_reply([e1, e2])
+    end,
+    if bin_eq(clone(req.path), <<"/live_sse">>) ->
+        return eWSrv:sse_stream(fn(sink: Pid): void ->
+            if not eWSrv:sse_send(clone(sink), <<"token">>, <<"{\"delta\":\"A\"}">>, <<"1">>) ->
+                return
+            end,
+            time:sleep_ms(5u64),
+            if not eWSrv:sse_send(clone(sink), <<"token">>, <<"{\"delta\":\"B\"}">>, <<"2">>) ->
+                return
+            end,
+            _ = eWSrv:sse_send(sink, <<>>, <<"[DONE]">>, <<"3">>)
+        end)
+    end,
+    if bin_eq(clone(req.path), <<"/check_auth">>) ->
+        has_auth = option:is_some(eWSrv:header(clone(req), <<"authorization">>)),
+        has_cookie = option:is_some(eWSrv:header(req, <<"cookie">>)),
+        if has_auth orelse has_cookie ->
+            return eWSrv:text(200u64, "leaked")
+        end,
+        return eWSrv:text(200u64, "stripped")
     end,
     eWSrv:text(404u64, "not found").
 
 handle_ws(sock: u64, _req: eWSrv::Req, msg: eWSrv::WsMessage): bool ->
     case msg of
         eWSrv::WsMessage::Text(t) ->
+            if clone(t) == "push_from_bg" ->
+                // 派生独立后台 Actor 跨进程调用 ws_send_text 推送多帧，验证网关跨 Actor 异步串行推送
+                _ = process:spawn(fn[sock: u64](): void ->
+                    time:sleep_ms(5u64),
+                    _ = eWSrv:ws_send_text(sock, "bg:1"),
+                    _ = eWSrv:ws_send_text(sock, "bg:2")
+                end),
+                return true
+            end,
             _ = eWSrv:ws_send_text(sock, "ws:${t}"),
             true;
         eWSrv::WsMessage::Binary(b) ->
@@ -122,7 +215,149 @@ handle_ws(sock: u64, _req: eWSrv::Req, msg: eWSrv::WsMessage): bool ->
             true
     end.
 
+/// 用裸 TCP 客户端模拟标准 65,535 初始流控窗口的对端：
+/// 1) 请求 `/big100k` (100,000 B > 65,535 B)，验证服务端严格按 65,535 窗口限流并在收到 WINDOW_UPDATE 后补齐剩余 34,465 B。
+/// 2) 发送 `HEADERS(END_STREAM=1, END_HEADERS=0)` + `CONTINUATION(END_HEADERS=1)` 请求 `/one`，验证服务端立即派发不挂起。
+test_raw_h2_flow_and_continuation(port: u64): RawH2FlowResult ->
+    sock = case tcp:connect_timeout("127.0.0.1:${port}", 3000u64) of
+        Ok(s) -> s;
+        Err(_) -> return RawH2FlowResult { first_window_capped: false, total_data: 0u64, cont_status_ok: false }
+    end,
+    defer { _ = tcp:close(sock) },
+    // 发送连接前言 + 空客户端 SETTINGS（保持 RFC 默认 65,535 流与连接窗口！）
+    init_pkt = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 0:24, 4:8, 0:8, 0:32>>,
+    if result:is_err(tcp:write_timeout(sock, init_pkt, 3000u64)) ->
+        return RawH2FlowResult { first_window_capped: false, total_data: 0u64, cont_status_ok: false }
+    end,
+    // Stream 1: GET /big100k (HPACK: :method GET = 0x82, :scheme http = 0x86, :path /big100k = 0x44, 0x08, "/big100k")
+    s1_hblock = <<130:8, 134:8, 68:8, 8:8, "/big100k">>,
+    s1_len = s1_hblock.len(),
+    s1_frame = <<s1_len:24, 1:8, 5:8, 1:32, s1_hblock/binary>>,
+    if result:is_err(tcp:write_timeout(sock, s1_frame, 3000u64)) ->
+        return RawH2FlowResult { first_window_capped: false, total_data: 0u64, cont_status_ok: false }
+    end,
+
+    buf = <<>>,
+    data_before_wu: u64 = 0u64,
+    total_data: u64 = 0u64,
+    sent_wu = false,
+    s1_done = false,
+    capped_ok = false,
+
+    while not s1_done {
+        wait_ms: u64 = if not sent_wu andalso data_before_wu == 65535u64 -> 40u64; _ -> 3000u64 end,
+        r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, wait_ms),
+        case r_res of
+            Ok(chunk) ->
+                if chunk.len() == 0u64 ->
+                    return RawH2FlowResult { first_window_capped: false, total_data: 0u64, cont_status_ok: false }
+                end,
+                buf = if buf.len() == 0u64 -> chunk;
+                         _ -> case binary:concat(buf, chunk) of Ok(nb) -> nb; Err(_) -> return RawH2FlowResult { first_window_capped: false, total_data: 0u64, cont_status_ok: false } end
+                      end;
+            Err(_) ->
+                if not sent_wu andalso data_before_wu == 65535u64 ->
+                    // 40ms 内服务端因窗口耗尽严格停在 65,535 B，未越界多发 1 字节！现在发送连接+流级 WINDOW_UPDATE(100000)
+                    capped_ok = true,
+                    sent_wu = true,
+                    wu_both = <<4:24, 8:8, 0:8, 0:32, 100000:32, 4:24, 8:8, 0:8, 1:32, 100000:32>>,
+                    if result:is_err(tcp:write_timeout(sock, wu_both, 3000u64)) ->
+                        return RawH2FlowResult { first_window_capped: false, total_data: 0u64, cont_status_ok: false }
+                    end;
+                _ ->
+                    return RawH2FlowResult { first_window_capped: capped_ok, total_data, cont_status_ok: false }
+                end
+        end,
+        parsing = true,
+        while parsing {
+            blen = buf.len(),
+            if blen < 9u64 ->
+                parsing = false;
+            _ ->
+                flen = buf[0u64] * 65536u64 + buf[1u64] * 256u64 + buf[2u64],
+                if blen < 9u64 + flen ->
+                    parsing = false;
+                _ ->
+                    ftype = buf[3u64],
+                    flags = buf[4u64],
+                    sid = ((buf[5u64] band 127u64) * 16777216u64) + buf[6u64] * 65536u64 + buf[7u64] * 256u64 + buf[8u64],
+                    buf = if 9u64 + flen >= blen -> <<>>; _ -> binary_slice(buf, 9u64 + flen, blen) end,
+                    if ftype == 4u64 andalso (flags band 1u64) == 0u64 ->
+                        _ = tcp:write_timeout(sock, <<0:24, 4:8, 1:8, 0:32>>, 3000u64);
+                    ftype == 0u64 andalso sid == 1u64 ->
+                        total_data += flen,
+                        if not sent_wu ->
+                            data_before_wu += flen,
+                            if data_before_wu > 65535u64 ->
+                                return RawH2FlowResult { first_window_capped: false, total_data, cont_status_ok: false }
+                            end
+                        end,
+                        if (flags band 1u64) != 0u64 ->
+                            s1_done = true
+                        end
+                    end
+                end
+            end
+        }
+    },
+
+    // Stream 3: 发送 HEADERS(END_STREAM=1, END_HEADERS=0) + CONTINUATION(END_HEADERS=1) 访问 GET /one
+    p1 = <<130:8, 134:8>>,
+    p2 = <<68:8, 4:8, "/one">>,
+    f_hdr = <<2:24, 1:8, 1:8, 3:32, p1/binary>>,
+    f_cont = <<6:24, 9:8, 4:8, 3:32, p2/binary>>,
+    both_cont = case binary:concat(f_hdr, f_cont) of Ok(b) -> b; Err(_) -> return RawH2FlowResult { first_window_capped: capped_ok, total_data, cont_status_ok: false } end,
+    if result:is_err(tcp:write_timeout(sock, both_cont, 3000u64)) ->
+        return RawH2FlowResult { first_window_capped: capped_ok, total_data, cont_status_ok: false }
+    end,
+
+    s3_body = <<>>,
+    s3_done = false,
+    while not s3_done {
+        parsing2 = true,
+        while parsing2 {
+            blen2 = buf.len(),
+            if blen2 < 9u64 ->
+                parsing2 = false;
+            _ ->
+                flen2 = buf[0u64] * 65536u64 + buf[1u64] * 256u64 + buf[2u64],
+                if blen2 < 9u64 + flen2 ->
+                    parsing2 = false;
+                _ ->
+                    ftype2 = buf[3u64],
+                    flags2 = buf[4u64],
+                    sid2 = ((buf[5u64] band 127u64) * 16777216u64) + buf[6u64] * 65536u64 + buf[7u64] * 256u64 + buf[8u64],
+                    fpay2 = binary_slice(clone(buf), 9u64, 9u64 + flen2),
+                    buf = if 9u64 + flen2 >= blen2 -> <<>>; _ -> binary_slice(buf, 9u64 + flen2, blen2) end,
+                    if ftype2 == 0u64 andalso sid2 == 3u64 ->
+                        s3_body = case binary:concat(s3_body, fpay2) of Ok(nb) -> nb; Err(_) -> <<>> end,
+                        if (flags2 band 1u64) != 0u64 ->
+                            s3_done = true
+                        end
+                    end
+                end
+            end
+        },
+        if not s3_done ->
+            case tcp:recv_timeout(sock, 65536u64, 3000u64) of
+                Ok(c2) ->
+                    if c2.len() == 0u64 -> return RawH2FlowResult { first_window_capped: capped_ok, total_data, cont_status_ok: false } end,
+                    buf = if buf.len() == 0u64 -> c2; _ -> case binary:concat(buf, c2) of Ok(nb) -> nb; Err(_) -> <<>> end end;
+                Err(_) ->
+                    return RawH2FlowResult { first_window_capped: capped_ok, total_data, cont_status_ok: false }
+            end
+        end
+    },
+    RawH2FlowResult {
+        first_window_capped: capped_ok,
+        total_data,
+        cont_status_ok: bin_eq(s3_body, <<"one">>)
+    }.
+
 main(): bool ->
+    cert_pem = test_cert_pem(),
+    key_pem = test_key_pem(),
+
     cfg = eWSrv::ServerConfig {
         acceptors: 8u64,
         auto_gzip: true,
@@ -131,7 +366,7 @@ main(): bool ->
         body_timeout_ms: 5000u64,
         write_timeout_ms: 5000u64,
         max_connections: 1024u64,
-        max_body_bytes: 65536u64,
+        max_body_bytes: 262144u64,
         max_ws_frame_bytes: 1048576u64
     },
     srv = case eWSrv:start_full(
@@ -145,7 +380,64 @@ main(): bool ->
     p = eWSrv:bound_port(clone(srv)),
     base_url = "http://127.0.0.1:${p}",
 
-    // 1. HTTP/1.1 Keep-Alive + 16-shard Pool + Lazy peer_addr + Gzip + 413 Linger Close
+    h3_dual_cfg = eWSrv::ServerConfig {
+        acceptors: 4u64,
+        auto_gzip: true,
+        idle_timeout_ms: 15000u64,
+        body_timeout_ms: 5000u64,
+        write_timeout_ms: 5000u64,
+        max_body_bytes: 524288u64,
+        ..eWSrv:default_tls_h3_config(0u64, clone(cert_pem), clone(key_pem))
+    },
+    h3_srv = case eWSrv:start_full(
+        h3_dual_cfg,
+        fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end,
+        fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage): bool -> handle_ws(s, r, m) end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    tls_p = eWSrv:bound_port(clone(h3_srv)),
+    quic_p = eWSrv:bound_h3_port(clone(h3_srv)),
+    assert(tls_p > 0u64 andalso quic_p > 0u64),
+    h3_direct_base = "https://127.0.0.1:${quic_p}",
+    h3_opts = eWCli:opts_h3(eWCli:opts_insecure(eWCli:default_opts())),
+
+    // 0. [P0-2 对抗测试] 临时短命进程抢先触发 eWCli 全局 H1/H2/H3/熔断/Alt-Svc ETS 表懒初始化后立即退出：
+    // 验证所有全局 ETS 表均由常驻守护进程持有，临时首请求进程退出后表绝不销毁、persistent_term 零中毒！
+    me = process:self(),
+    boot_u1 = "${clone(base_url)}/one",
+    boot_u3 = "${clone(h3_direct_base)}/one",
+    boot_o3 = clone(h3_opts),
+    boot_me = clone(me),
+    {ephem_pid, ephem_mref} = process:spawn_monitor(fn[boot_me: Pid, boot_u1: String, boot_u3: String, boot_o3: eWCli::RequestOpts](): void ->
+        ok1 = case eWCli:http_get(clone(boot_u1)) of
+            Ok(r1) -> r1.status == 200u64;
+            Err(_) -> false
+        end,
+        ok2 = case eWCli:http_get_opts(boot_u1, [], eWCli:opts_h2(eWCli:default_opts(), true)) of
+            Ok(r2) -> r2.status == 200u64 andalso r2.version == 20u64;
+            Err(_) -> false
+        end,
+        ok3 = case eWCli:http_get_opts(boot_u3, [], boot_o3) of
+            Ok(r3) -> r3.status == 200u64 andalso r3.version == 30u64;
+            Err(_) -> false
+        end,
+        process:send(boot_me, EphemeralBootReply { ok: ok1 andalso ok2 andalso ok3 })
+    end),
+    ephem_ok = receive
+        EphemeralBootReply { ok: bok } -> bok
+    after 5000 ->
+        false
+    end,
+    ephem_exited = receive
+        {'DOWN', ^ephem_mref, ^ephem_pid, _reason} -> true
+    after 3000 ->
+        false
+    end,
+    assert(ephem_ok andalso ephem_exited),
+
+    // 1. HTTP/1.1 Keep-Alive + 16-shard Pool + Lazy peer_addr + Gzip + Stale Content-Length Gzip Override + 413 Linger Close
     for _i in 0u64..4u64 {
         r = case eWCli:http_get("${clone(base_url)}/one") of Ok(v) -> v; Err(_) -> return false end,
         assert(r.status == 200u64 andalso bin_eq(r.body, <<"one">>))
@@ -158,13 +450,155 @@ main(): bool ->
     exp_gz: u64 = 34u64 * 64u64,
     assert(rgz.status == 200u64 andalso rgz.body.len() == exp_gz),
 
-    r413 = case eWCli:http_post("${clone(base_url)}/echo", "text/plain", binary:from_utf8(string:repeat("X", 70000u64))) of
+    // [P0-9 对抗测试] 业务头带压缩前 Content-Length: 2048 且开启 auto_gzip 时，Keep-Alive 连接不被错误长度截断或污染
+    rgz_stale = case eWCli:http_get("${clone(base_url)}/gzip_stale_cl") of Ok(v) -> v; Err(_) -> return false end,
+    assert(rgz_stale.status == 200u64 andalso rgz_stale.body.len() == 2048u64),
+    r_after_stale = case eWCli:http_get("${clone(base_url)}/one") of Ok(v) -> v; Err(_) -> return false end,
+    assert(r_after_stale.status == 200u64 andalso bin_eq(r_after_stale.body, <<"one">>)),
+
+    // [P0-9 对抗测试] HEAD 请求命中 Chunked/SSE 响应 (mode == 1 & mode == 3) 绝不输出 "0\r\n\r\n" 污染下一次 Keep-Alive
+    rhead_sse = case eWCli:do_request("HEAD", "${clone(base_url)}/sse", [], <<>>, eWCli:default_opts()) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rhead_sse.status == 200u64 andalso rhead_sse.body.len() == 0u64),
+    rhead_live = case eWCli:do_request("HEAD", "${clone(base_url)}/live_sse", [], <<>>, eWCli:default_opts()) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rhead_live.status == 200u64 andalso rhead_live.body.len() == 0u64),
+    r_after_head = case eWCli:http_get("${clone(base_url)}/one") of Ok(v) -> v; Err(_) -> return false end,
+    assert(r_after_head.status == 200u64 andalso bin_eq(r_after_head.body, <<"one">>)),
+
+    r413 = case eWCli:http_post("${clone(base_url)}/echo", "text/plain", binary:from_utf8(string:repeat("X", 300000u64))) of
         Ok(v) -> v;
         Err(_) -> return false
     end,
     assert(r413.status == 413u64),
 
-    // 2. Large 2 KiB Header over HTTP/1.1 (SIMD find_from >= 512B scanner) & HTTP/2 (Native 4-bit Nibble Huffman + Ring Dynamic Table)
+    // 2. [P0-3 & P0-6 对抗测试] HTTP/1.1 Chunked 块尾 \r 与 \n 跨包切割零下溢 + Chunked Trailer 排空复用 + 16 位十六进制溢出防护
+    chunk_mock_ls = case tcp:listen("127.0.0.1:0") of Ok(l) -> l; Err(_) -> return false end,
+    chunk_mock_p = case tcp:sockname(chunk_mock_ls) of Ok(sn) -> extract_port_from_sockname(sn); Err(_) -> 0u64 end,
+    assert(chunk_mock_p > 0u64),
+    mock_parent = clone(me),
+    _ = process:spawn(fn[chunk_mock_ls: u64, mock_parent: Pid](): void ->
+        defer { _ = tcp:close(chunk_mock_ls) },
+        s1 = case tcp:accept_timeout(chunk_mock_ls, 3000u64) of
+            Ok(s) -> s;
+            Err(_) ->
+                process:send(mock_parent, MockTcpStat { accepted: 0u64, ok: false }),
+                return
+        end,
+        defer { _ = tcp:close(s1) },
+        _ = tcp:recv_timeout(s1, 4096u64, 3000u64),
+        // 第一包故意停在正文 "hello" 后的 '\r'，将 '\n' 与带 Trailer 的末块留到 15ms 后的第二包！
+        part_a = <<"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r">>,
+        _ = tcp:write_timeout(s1, part_a, 2000u64),
+        time:sleep_ms(15u64),
+        part_b = <<"\n0\r\nX-Chunk-Trailer: clean\r\nX-Second: 2\r\n\r\n">>,
+        _ = tcp:write_timeout(s1, part_b, 2000u64),
+        // 验证同一条 Keep-Alive 连接上紧接着收到第二个请求（未被未读完的 Trailer 字节污染！）
+        req2_ok = case tcp:recv_timeout(s1, 4096u64, 3000u64) of
+            Ok(rb2) -> rb2.len() > 0u64;
+            Err(_) -> false
+        end,
+        if req2_ok ->
+            _ = tcp:write_timeout(s1, <<"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld">>, 2000u64)
+        end,
+        process:send(mock_parent, MockTcpStat { accepted: 1u64, ok: req2_ok })
+    end),
+    rc_split1 = case eWCli:http_get("http://127.0.0.1:${chunk_mock_p}/first") of Ok(v) -> v; Err(_) -> return false end,
+    assert(rc_split1.status == 200u64 andalso bin_eq(rc_split1.body, <<"hello">>)),
+    rc_split2 = case eWCli:http_get("http://127.0.0.1:${chunk_mock_p}/second") of Ok(v) -> v; Err(_) -> return false end,
+    assert(rc_split2.status == 200u64 andalso bin_eq(rc_split2.body, <<"world">>)),
+    mock_st = receive
+        MockTcpStat { accepted: acc_n, ok: mok } -> MockTcpStat { accepted: acc_n, ok: mok }
+    after 3000 ->
+        MockTcpStat { accepted: 0u64, ok: false }
+    end,
+    assert(mock_st.accepted == 1u64 andalso mock_st.ok),
+
+    // 向 eWSrv 发送 64-bit 溢出十六进制 chunk 长度，验证返回 400 而非算术溢出崩溃
+    ovf_sock = case tcp:connect_timeout("127.0.0.1:${p}", 3000u64) of Ok(s) -> s; Err(_) -> return false end,
+    _ = tcp:write_timeout(
+        ovf_sock,
+        <<"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nffffffffffffffff\r\n">>,
+        2000u64
+    ),
+    ovf_resp = case tcp:recv_timeout(ovf_sock, 4096u64, 3000u64) of Ok(b) -> b; Err(_) -> <<>> end,
+    _ = tcp:close(ovf_sock),
+    assert(std::binary::starts_with(ovf_resp, <<"HTTP/1.1 400">>)),
+
+    // 3. [P0-4, P0-6, P0-11, P1-6 对抗测试] TLS 池隔离 + 跨源重定向凭据剥离 + URL SSRF/CRLF 拦截 + CONNECT 预缓冲明文走私拦截
+    insec_opts = eWCli:opts_insecure(eWCli:default_opts()),
+    r_tls_insec = case eWCli:http_get_opts("https://127.0.0.1:${tls_p}/one", [], clone(insec_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(r_tls_insec.status == 200u64 andalso bin_eq(r_tls_insec.body, <<"one">>)),
+    // 紧接着用默认严格证书校验请求同一 https 源：严禁复用刚才 verify_none=true 放入连接池的连接！
+    r_tls_strict = eWCli:http_get_opts("https://127.0.0.1:${tls_p}/one", [], eWCli:default_opts()),
+    assert(result:is_err(r_tls_strict)),
+
+    // URL 反斜杠混淆与控制字符注入拦截
+    assert(result:is_err(eWCli:http_get("http://trusted\\@127.0.0.1:${p}/one"))),
+    assert(result:is_err(eWCli:http_get("http://127.0.0.1:${p}/one\r\nX-Injected: 1"))),
+
+    // 跨源 302 重定向自动剥离 Authorization 与 Cookie
+    redir_srv = case eWSrv:start(0u64, fn(r: eWSrv::Req): eWSrv::Resp ->
+        loc = binary:concat_parts([<<"http://127.0.0.1:">>, r.query, <<"/check_auth">>]),
+        loc_b = case loc of Ok(b) -> b; Err(_) -> <<"http://127.0.0.1/check_auth">> end,
+        eWSrv:response(302u64, [{<<"location">>, loc_b}], <<>>)
+    end) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    redir_p = eWSrv:bound_port(clone(redir_srv)),
+    r_redir = case eWCli:http_get_opts(
+        "http://127.0.0.1:${redir_p}/go?${p}",
+        [{<<"Authorization">>, <<"Bearer top-secret">>}, {<<"Cookie">>, <<"sid=secret">>}],
+        eWCli:default_opts()
+    ) of
+        Ok(v) -> v;
+        Err(_) ->
+            eWSrv:shutdown(redir_srv),
+            return false
+    end,
+    eWSrv:shutdown(redir_srv),
+    assert(r_redir.status == 200u64 andalso bin_eq(r_redir.body, <<"stripped">>)),
+
+    // [P0-11 CVE-2021-36159 对抗测试] 恶意代理在 CONNECT 200 响应后夹带预缓冲明文数据时，TLS 升级立即拒绝并断开！
+    smug_ls = case tcp:listen("127.0.0.1:0") of Ok(l) -> l; Err(_) -> return false end,
+    smug_p = case tcp:sockname(smug_ls) of Ok(sn) -> extract_port_from_sockname(sn); Err(_) -> 0u64 end,
+    _ = process:spawn(fn[smug_ls: u64](): void ->
+        defer { _ = tcp:close(smug_ls) },
+        case tcp:accept_timeout(smug_ls, 3000u64) of
+            Ok(cs) ->
+                defer { _ = tcp:close(cs) },
+                _ = tcp:recv_timeout(cs, 4096u64, 2000u64),
+                _ = tcp:write_timeout(cs, <<"HTTP/1.1 200 Connection Established\r\n\r\nSMUGGLED_BEFORE_TLS">>, 2000u64),
+                time:sleep_ms(50u64);
+            Err(_) -> _ = 0u64
+        end
+    end),
+    proxy_opts = eWCli:opts_with_http_proxy(
+        eWCli::RequestOpts { verify_none: true, max_retries: 0u64, ..eWCli:default_opts() },
+        "127.0.0.1",
+        smug_p,
+        "",
+        ""
+    ),
+    assert(result:is_err(eWCli:http_get_opts("https://127.0.0.1:${tls_p}/one", [], proxy_opts))),
+
+    // 4. [P0-7 & P0-10 对抗测试] 静态文件 `//etc/hosts` 双斜杠逃逸、`..`、`%2e%2e` 拦截 + `fs` 根沙箱越界创建拦截
+    r_slash_esc = case eWCli:http_get("${clone(base_url)}/static_escape_double_slash") of Ok(v) -> v; Err(_) -> return false end,
+    r_dot_esc = case eWCli:http_get("${clone(base_url)}/static_escape_dots") of Ok(v) -> v; Err(_) -> return false end,
+    r_pct_esc = case eWCli:http_get("${clone(base_url)}/static_escape_pct") of Ok(v) -> v; Err(_) -> return false end,
+    assert(r_slash_esc.status == 403u64 andalso r_dot_esc.status == 403u64 andalso r_pct_esc.status == 403u64),
+    assert(result:is_err(fs:ensure_dir("../../__cel_sandbox_escape_probe__/sub"))),
+    assert(result:is_err(fs:read_file_info("/etc/hosts"))),
+
+    // 5. Large 2 KiB Header over HTTP/1.1 & HTTP/2 + HTTP/2 > 128 KiB Bidirectional Flow Control + Raw 65,535 Window & CONTINUATION
     big_val = binary:from_utf8(string:repeat("HuffmanSimdHeaderToken-01234567", 64u64)),
     nh_opts = eWCli::RequestOpts {
         read_timeout_ms: 10000u64,
@@ -195,28 +629,133 @@ main(): bool ->
     assert(h2_resps.len() == 16u64 andalso bin_eq((clone(h2_resps[15u64])).body, big_val)),
     eWCli:h2_close(h2s2),
 
-    // 3. SSE Streaming ([DONE] boundary + single-cursor feed_sse)
+    // [P1-1 & P1-2 对抗测试] 160 KiB (> 64 KiB 默认流控窗口) HTTP/2 双向请求+响应流控 + 65,535 裸窗口限流与 CONTINUATION(END_HEADERS)
+    big_160k = binary:from_utf8(string:repeat("H2FlowControlPayload-0123456789A", 5000u64)),
+    assert(clone(big_160k).len() == 160000u64),
+    rh2_160k = case eWCli:http_post_opts(
+        "${clone(base_url)}/echo",
+        [{<<"content-type">>, <<"application/octet-stream">>}],
+        clone(big_160k),
+        eWCli:opts_h2(clone(nh_opts), true)
+    ) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh2_160k.status == 200u64 andalso rh2_160k.version == 20u64 andalso bin_eq(rh2_160k.body, big_160k)),
+
+    raw_h2_res = test_raw_h2_flow_and_continuation(p),
+    assert(raw_h2_res.first_window_capped andalso raw_h2_res.total_data == 100000u64 andalso raw_h2_res.cont_status_ok),
+
+    // 6. Batch SSE & Live Incremental SSE (`sse_stream` / `sse_send`) over HTTP/1.1 & HTTP/2
     {sse_st, sse_evs} = case eWCli:stream_sse_collect("GET", "${clone(base_url)}/sse", [], <<>>, eWCli:default_opts()) of
         Ok(pair) -> pair;
         Err(_) -> return false
     end,
     assert(sse_st == 200u64 andalso sse_evs.len() == 2u64),
 
-    // 4. WebSocket Upgrade + 256 KiB Large Binary Frame SIMD xor_mask4 & O(N) Exact Recv + Clean Close
+    {lsse_st, lsse_evs} = case eWCli:stream_sse_collect("GET", "${clone(base_url)}/live_sse", [], <<>>, eWCli:default_opts()) of
+        Ok(pair) -> pair;
+        Err(_) -> return false
+    end,
+    assert(
+        lsse_st == 200u64
+            andalso lsse_evs.len() == 3u64
+            andalso bin_eq((clone(lsse_evs[0u64])).data, <<"{\"delta\":\"A\"}">>)
+            andalso bin_eq((clone(lsse_evs[1u64])).data, <<"{\"delta\":\"B\"}">>)
+            andalso bin_eq((clone(lsse_evs[2u64])).data, <<"[DONE]">>)
+    ),
+    rh2_lsse = case eWCli:http_get_opts("${clone(base_url)}/live_sse", [], eWCli:opts_h2(clone(nh_opts), true)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh2_lsse.status == 200u64 andalso rh2_lsse.version == 20u64 andalso rh2_lsse.body.len() > 20u64),
+
+    // 7. WebSocket Upgrade + 256 KiB Large Binary Frame + Cross-Actor Async Push + Gateway Pre-Upgrade Auth + Opt-in WS Isolation
     ws_url = "ws://127.0.0.1:${p}/ws",
     wsc = case eWCli:ws_connect(ws_url, [], eWCli:default_opts()) of Ok(c) -> c; Err(_) -> return false end,
     _ = eWCli:ws_send_text(clone(wsc), "ping"),
     {wev, wsc2} = case eWCli:ws_recv(wsc, 3000u64) of Ok(pair) -> pair; Err(_) -> return false end,
     assert(wev.kind == 1u64 andalso wev.text_data == "ws:ping"),
 
+    // 触发服务端后台 Actor 跨进程异步推送两帧
+    _ = eWCli:ws_send_text(clone(wsc2), "push_from_bg"),
+    {wbg1, wsc2b} = case eWCli:ws_recv(wsc2, 3000u64) of Ok(pair) -> pair; Err(_) -> return false end,
+    {wbg2, wsc2c} = case eWCli:ws_recv(wsc2b, 3000u64) of Ok(pair) -> pair; Err(_) -> return false end,
+    assert(wbg1.kind == 1u64 andalso wbg1.text_data == "bg:1" andalso wbg2.kind == 1u64 andalso wbg2.text_data == "bg:2"),
+
     big_ws_bin = binary:from_utf8(string:repeat("0123456789abcdefABCDEF0123456789", 8192u64)),
     assert(clone(big_ws_bin).len() == 262144u64),
-    _ = eWCli:ws_send_binary(clone(wsc2), clone(big_ws_bin)),
-    {wev_bin, wsc3} = case eWCli:ws_recv(wsc2, 5000u64) of Ok(pair) -> pair; Err(_) -> return false end,
+    _ = eWCli:ws_send_binary(clone(wsc2c), clone(big_ws_bin)),
+    {wev_bin, wsc3} = case eWCli:ws_recv(wsc2c, 5000u64) of Ok(pair) -> pair; Err(_) -> return false end,
     assert(wev_bin.kind == 2u64 andalso clone(wev_bin.bin_data).len() == 262144u64 andalso bin_eq(wev_bin.bin_data, big_ws_bin)),
     eWCli:ws_close(wsc3, 1000u64, "ok"),
 
-    // 5. Large 600 KiB Static File Constant-Memory Streaming (Resp.mode == 2) + HTTP Range (206)
+    // [P1-5 + 网关鉴权测试]
+    // a) 纯 HTTP 服务端 (`eWSrv:start`) 绝不盲目升级 WebSocket 101；同时验证临时启动进程退出后监听器依然存活！
+    det_parent = clone(me),
+    {det_creator, det_mref} = process:spawn_monitor(fn[det_parent: Pid](): void ->
+        ds = case eWSrv:start(0u64, fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end) of
+            Ok(s) -> s;
+            Err(_) -> return
+        end,
+        dp = eWSrv:bound_port(clone(ds)),
+        process:send(det_parent, DetachedSrvMsg { srv: ds, port: dp })
+    end),
+    det_msg = receive
+        DetachedSrvMsg { srv: ds, port: dp } -> DetachedSrvMsg { srv: ds, port: dp }
+    after 3000 ->
+        return false
+    end,
+    det_creator_dead = receive
+        {'DOWN', ^det_mref, ^det_creator, _} -> true
+    after 3000 ->
+        false
+    end,
+    assert(det_creator_dead andalso det_msg.port > 0u64),
+    // 创建者进程已退出，服务端依然正常响应 HTTP 请求，且拒绝非预期 WebSocket 101 升级！
+    r_det_http = case eWCli:http_get("http://127.0.0.1:${det_msg.port}/one") of Ok(v) -> v; Err(_) -> return false end,
+    assert(r_det_http.status == 200u64 andalso bin_eq(r_det_http.body, <<"one">>)),
+    assert(result:is_err(eWCli:ws_connect("ws://127.0.0.1:${det_msg.port}/one", [], eWCli:default_opts()))),
+    eWSrv:shutdown(det_msg.srv),
+
+    // b) `eWSrv:start_gateway` 握手前鉴权：无 Token 直接拦截返回 401，带合法 Token 放行 101
+    gw_srv = case eWSrv:start_gateway(
+        eWSrv:default_config(0u64),
+        fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end,
+        fn(r: eWSrv::Req): Option<eWSrv::Resp> ->
+            case eWSrv:header(r, <<"x-gateway-token">>) of
+                Some(tok) ->
+                    if bin_eq(tok, <<"ali-secret">>) -> None;
+                       _ -> Some(eWSrv:text(403u64, "Forbidden"))
+                    end;
+                None ->
+                    Some(eWSrv:text(401u64, "Unauthorized"))
+            end
+        end,
+        fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage): bool -> handle_ws(s, r, m) end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    gw_p = eWSrv:bound_port(clone(gw_srv)),
+    assert(result:is_err(eWCli:ws_connect("ws://127.0.0.1:${gw_p}/ws", [], eWCli:default_opts()))),
+    gw_ws = case eWCli:ws_connect(
+        "ws://127.0.0.1:${gw_p}/ws",
+        [{<<"x-gateway-token">>, <<"ali-secret">>}],
+        eWCli:default_opts()
+    ) of
+        Ok(c) -> c;
+        Err(_) ->
+            eWSrv:shutdown(gw_srv),
+            return false
+    end,
+    _ = eWCli:ws_send_text(clone(gw_ws), "authed"),
+    {gw_ev, gw_ws2} = case eWCli:ws_recv(gw_ws, 3000u64) of Ok(pair) -> pair; Err(_) -> return false end,
+    assert(gw_ev.kind == 1u64 andalso gw_ev.text_data == "ws:authed"),
+    eWCli:ws_close(gw_ws2, 1000u64, "bye"),
+    eWSrv:shutdown(gw_srv),
+
+    // 8. Large 600 KiB Static File Constant-Memory Streaming (Resp.mode == 2) + HTTP Range (206)
     big_file_data = binary:from_utf8(string:repeat("StaticStreamBlock-0123456789ABCD", 19200u64)),
     assert(clone(big_file_data).len() == 614400u64),
     _ = case fs:write("ewsrv_static_600k_tmp.bin", clone(big_file_data)) of Ok(_) -> true; Err(_) -> return false end,
@@ -240,7 +779,7 @@ main(): bool ->
     assert(rst_full.status == 200u64 andalso clone(rst_full.body).len() == 614400u64 andalso bin_eq(rst_full.body, clone(big_file_data))),
     assert(rst_range.status == 206u64 andalso clone(rst_range.body).len() == 64u64 andalso bin_eq(rst_range.body, binary_slice(big_file_data, 32u64, 96u64))),
 
-    // 6. Single-Actor 5-Origin Round-Robin Loop: L1 4-Slot LRU -> L2 DonateIdle Zero-Drop Demotion
+    // 9. Single-Actor 5-Origin Round-Robin Loop: L1 4-Slot LRU -> L2 DonateIdle Zero-Drop Demotion
     ms_urls: Vec<String> = [],
     ms_srvs: Vec<eWSrv::Server> = [],
     for _mi in 0u64..5u64 {
@@ -267,7 +806,7 @@ main(): bool ->
         eWSrv:shutdown(clone(ms_srvs[si]))
     },
 
-    // 7. Full-Duplex Concurrent H2 Server (eWSrv:start_h2_concurrent) + Cross-Actor Shared Client H2 Pool
+    // 10. Full-Duplex Concurrent H2 Server + [P0-8 对抗测试] 回调崩溃 500 隔离零 in_flight/active_conns 泄漏
     h2_srv_cfg = eWSrv::ServerConfig {
         acceptors: 4u64,
         idle_timeout_ms: 15000u64,
@@ -275,7 +814,7 @@ main(): bool ->
         body_timeout_ms: 5000u64,
         write_timeout_ms: 5000u64,
         max_connections: 1024u64,
-        max_body_bytes: 65536u64,
+        max_body_bytes: 262144u64,
         max_ws_frame_bytes: 1048576u64
     },
     h2_srv = case eWSrv:start_h2_concurrent(
@@ -291,12 +830,16 @@ main(): bool ->
     h2_base = "http://127.0.0.1:${h2_port}",
     h2_cli_opts = eWCli:opts_h2(clone(nh_opts), true),
 
-    me = process:self(),
+    // 先在 H1 与 H2 异步并发流上分别触发回调崩溃 (/panic)，验证均安全返回 500 且同连接后续请求正常！
+    rp_h1 = case eWCli:http_get_opts("${clone(h2_base)}/panic", [], clone(nh_opts)) of Ok(v) -> v; Err(_) -> return false end,
+    rp_h2 = case eWCli:http_get_opts("${clone(h2_base)}/panic", [], clone(h2_cli_opts)) of Ok(v) -> v; Err(_) -> return false end,
+    assert(rp_h1.status == 500u64 andalso rp_h2.status == 500u64 andalso rp_h2.version == 20u64),
+
     for _slow_i in 0u64..4u64 {
         p_me = clone(me),
         u_slow = "${clone(h2_base)}/slow180",
         o_slow = clone(h2_cli_opts),
-        _ = process:spawn(fn[p_me: Pid, u_slow: String, o_slow: eWCli::RequestOpts]() ->
+        _ = process:spawn(fn[p_me: Pid, u_slow: String, o_slow: eWCli::RequestOpts](): void ->
             t0 = time:monotonic_ms(),
             {ok, ver} = case eWCli:http_get_opts(u_slow, [], o_slow) of
                 Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"slow_ok">>), r.version};
@@ -310,7 +853,7 @@ main(): bool ->
         p_me = clone(me),
         u_fast = "${clone(h2_base)}/one",
         o_fast = clone(h2_cli_opts),
-        _ = process:spawn(fn[p_me: Pid, u_fast: String, o_fast: eWCli::RequestOpts]() ->
+        _ = process:spawn(fn[p_me: Pid, u_fast: String, o_fast: eWCli::RequestOpts](): void ->
             t0 = time:monotonic_ms(),
             {ok, ver} = case eWCli:http_get_opts(u_fast, [], o_fast) of
                 Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"one">>), r.version};
@@ -333,15 +876,16 @@ main(): bool ->
         end
     },
     assert(fast_under_100ms >= 12u64),
+    // 1 条 H1 (/panic) + 1 条合并共享 H2 连接 == 2 条总连接！
     h2_acc = eWSrv:accepted_total(clone(h2_srv)),
-    assert(h2_acc >= 1u64 andalso h2_acc <= 2u64),
+    assert(h2_acc >= 2u64 andalso h2_acc <= 3u64),
     eWSrv:shutdown(h2_srv),
 
-    // 8. Borrower Crash Monitor Reclamation
+    // 11. Borrower Crash Monitor Reclamation
     tpool = eWCli::Pool { inner: eWCli:new_pool(1u64, 60000u64) },
     tp_c = clone(tpool),
     u_c = clone(base_url),
-    {victim, vmref} = process:spawn_monitor(fn[tp_c: eWCli::Pool, u_c: String]() ->
+    {victim, vmref} = process:spawn_monitor(fn[tp_c: eWCli::Pool, u_c: String](): void ->
         _ = eWCli:request_with_pool(tp_c.inner, "GET", "${u_c}/hang", [], <<>>, eWCli:default_opts())
     end),
     time:sleep_ms(30u64),
@@ -352,49 +896,40 @@ main(): bool ->
     assert(st.crash_reclaimed == 1u64 andalso st.active_leases == 0u64),
     eWCli:stop_pool(tpool.inner),
 
-    // 9. HTTP/3 (QUIC + TLS 1.3) Dual-Stack + Shared Cross-Actor QUIC Pool + Explicit H3 Batch + Alt-Svc Auto-Upgrade
-    cert_pem = test_cert_pem(),
-    key_pem = test_key_pem(),
-    h3_dual_cfg = eWSrv::ServerConfig {
-        acceptors: 4u64,
-        auto_gzip: true,
-        idle_timeout_ms: 15000u64,
-        body_timeout_ms: 5000u64,
-        write_timeout_ms: 5000u64,
-        ..eWSrv:default_tls_h3_config(0u64, clone(cert_pem), clone(key_pem))
-    },
-    h3_srv = case eWSrv:start_full(
-        h3_dual_cfg,
-        fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end,
-        fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage): bool -> handle_ws(s, r, m) end
-    ) of
-        Ok(s) -> s;
-        Err(_) -> return false
-    end,
-    tls_p = eWSrv:bound_port(clone(h3_srv)),
-    quic_p = eWSrv:bound_h3_port(clone(h3_srv)),
-    assert(tls_p > 0u64 andalso quic_p > 0u64),
-
-    h3_direct_base = "https://127.0.0.1:${quic_p}",
-    h3_opts = eWCli:opts_h3(eWCli:opts_insecure(eWCli:default_opts())),
-
-    // 9a. Direct HTTP/3 GET / POST / Auto-Gzip / Lazy QUIC peer_addr
+    // 12. HTTP/3 (QUIC + TLS 1.3) + [P0-1 >= 128 KiB 大请求体] + [P1-3 H3 HEAD 快路径] + [P0-8 H3 回调崩溃 500 隔离]
     rh3_one = case eWCli:http_get_opts("${clone(h3_direct_base)}/one", [], clone(h3_opts)) of
         Ok(v) -> v;
         Err(_) -> return false
     end,
     assert(rh3_one.status == 200u64 andalso rh3_one.version == 30u64 andalso bin_eq(rh3_one.body, <<"one">>)),
 
-    rh3_post = case eWCli:http_post_opts(
+    // [P0-1 对抗测试] HTTP/3 发送 131,072 字节 (> 100,000 十进制 6 位数边界) 请求体！
+    big_h3_128k = binary:from_utf8(string:repeat("QuicLargeBody128KiBCheck01234567", 4096u64)),
+    assert(clone(big_h3_128k).len() == 131072u64),
+    rh3_128k = case eWCli:http_post_opts(
         "${clone(h3_direct_base)}/echo",
-        [{<<"content-type">>, <<"application/json">>}],
-        <<"{\"quic\":3}">>,
+        [{<<"content-type">>, <<"application/octet-stream">>}],
+        clone(big_h3_128k),
         clone(h3_opts)
     ) of
         Ok(v) -> v;
         Err(_) -> return false
     end,
-    assert(rh3_post.status == 200u64 andalso rh3_post.version == 30u64 andalso bin_eq(rh3_post.body, <<"{\"quic\":3}">>)),
+    assert(rh3_128k.status == 200u64 andalso rh3_128k.version == 30u64 andalso bin_eq(rh3_128k.body, big_h3_128k)),
+
+    // [P1-3 对抗测试] HTTP/3 HEAD 请求命中 200 快路径绝不误写正文阻塞流
+    rh3_head = case eWCli:do_request("HEAD", "${clone(h3_direct_base)}/one", [], <<>>, clone(h3_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh3_head.status == 200u64 andalso rh3_head.version == 30u64 andalso rh3_head.body.len() == 0u64),
+
+    // [P0-8 对抗测试] HTTP/3 业务回调崩溃返回 500 且 QUIC 会话继续处理后续请求
+    rh3_panic = case eWCli:http_get_opts("${clone(h3_direct_base)}/panic", [], clone(h3_opts)) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rh3_panic.status == 500u64 andalso rh3_panic.version == 30u64),
 
     rh3_gz = case eWCli:http_get_opts("${clone(h3_direct_base)}/gzip", [], clone(h3_opts)) of
         Ok(v) -> v;
@@ -409,7 +944,7 @@ main(): bool ->
     h3_peer_txt = case binary:to_utf8(rh3_peer.body) of Ok(s) -> s; Err(_) -> "" end,
     assert(rh3_peer.status == 200u64 andalso rh3_peer.version == 30u64 andalso string:starts_with(h3_peer_txt, "127.0.0.1:")),
 
-    // 9b. Explicit Persistent H3Session + 16-Stream Concurrent h3_batch Multiplexing
+    // Explicit Persistent H3Session + 16-Stream Concurrent h3_batch Multiplexing (+ 128 KiB item inside h3_batch!)
     h3_sess = case eWCli:h3_connect(clone(h3_direct_base), clone(h3_opts)) of
         Ok(s) -> s;
         Err(_) -> return false
@@ -422,11 +957,14 @@ main(): bool ->
 
     h3_items: Vec<eWCli::BatchItem> = [],
     for hbi in 0u64..16u64 {
+        item_b = if hbi == 0u64 -> binary:from_utf8(string:repeat("Batch108K-", 11000u64));
+                    _ -> binary:from_utf8("h3-item-${hbi}")
+                 end,
         h3_items.push(eWCli::BatchItem {
             method: "POST",
             path: "/echo",
             headers: [{<<"content-type">>, <<"text/plain">>}],
-            body: binary:from_utf8("h3-item-${hbi}")
+            body: item_b
         })
     },
     {h3_resps, h3_sess3} = case eWCli:h3_batch(h3_sess2, h3_items, clone(h3_opts)) of
@@ -436,17 +974,17 @@ main(): bool ->
     assert(
         h3_resps.len() == 16u64
             andalso (clone(h3_resps[0u64])).version == 30u64
-            andalso bin_eq((clone(h3_resps[0u64])).body, <<"h3-item-0">>)
+            andalso ((clone(h3_resps[0u64])).body).len() == 110000u64
             andalso bin_eq((clone(h3_resps[15u64])).body, <<"h3-item-15">>)
     ),
     eWCli:h3_close(h3_sess3),
 
-    // 9c. 16 Concurrent C1M Actors Sharing Global Zero-Lock ETS QUIC Session Pool (Zero Head-of-Line Blocking)
+    // 16 Concurrent C1M Actors Sharing Global Zero-Lock ETS QUIC Session Pool
     for _hs_i in 0u64..4u64 {
         p_me = clone(me),
         u_slow = "${clone(h3_direct_base)}/slow180",
         o_slow = clone(h3_opts),
-        _ = process:spawn(fn[p_me: Pid, u_slow: String, o_slow: eWCli::RequestOpts]() ->
+        _ = process:spawn(fn[p_me: Pid, u_slow: String, o_slow: eWCli::RequestOpts](): void ->
             t0 = time:monotonic_ms(),
             {ok, ver} = case eWCli:http_get_opts(u_slow, [], o_slow) of
                 Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"slow_ok">>), r.version};
@@ -460,7 +998,7 @@ main(): bool ->
         p_me = clone(me),
         u_fast = "${clone(h3_direct_base)}/one",
         o_fast = clone(h3_opts),
-        _ = process:spawn(fn[p_me: Pid, u_fast: String, o_fast: eWCli::RequestOpts]() ->
+        _ = process:spawn(fn[p_me: Pid, u_fast: String, o_fast: eWCli::RequestOpts](): void ->
             t0 = time:monotonic_ms(),
             {ok, ver} = case eWCli:http_get_opts(u_fast, [], o_fast) of
                 Ok(r) -> {r.status == 200u64 andalso bin_eq(r.body, <<"one">>), r.version};
@@ -483,7 +1021,7 @@ main(): bool ->
     },
     assert(h3_fast_under_100ms >= 12u64),
 
-    // 9d. Alt-Svc: h3=":port" Automatic Discovery & Seamless Protocol Upgrade (HTTPS H1.1 -> HTTP/3 QUIC)
+    // Alt-Svc: h3=":port" Automatic Discovery & Seamless Protocol Upgrade (HTTPS H1.1 -> HTTP/3 QUIC)
     https_dual_url = "https://127.0.0.1:${tls_p}/one",
     auto_h3_opts = eWCli:opts_auto_h3(eWCli:opts_insecure(eWCli:default_opts())),
     r_alt_first = case eWCli:http_get_opts(clone(https_dual_url), [], clone(auto_h3_opts)) of
@@ -501,7 +1039,7 @@ main(): bool ->
     assert(r_alt_upgraded.status == 200u64 andalso r_alt_upgraded.version == 30u64 andalso bin_eq(r_alt_upgraded.body, <<"one">>)),
     eWSrv:shutdown(h3_srv),
 
-    // 9e. Standalone Pure-UDP QUIC Server (eWSrv:start_h3_only)
+    // Standalone Pure-UDP QUIC Server (eWSrv:start_h3_only)
     h3_only_srv = case eWSrv:start_h3_only(
         0u64,
         cert_pem,
@@ -513,7 +1051,6 @@ main(): bool ->
     end,
     only_qp = eWSrv:bound_h3_port(clone(h3_only_srv)),
     assert(h3_only_srv.listener == 0u64 andalso only_qp > 0u64 andalso eWSrv:bound_port(clone(h3_only_srv)) == only_qp),
-    // 等待 300ms 跨越 250ms accept_timeout 轮转窗口，验证新 QUIC 会话零孤儿任务误关
     time:sleep_ms(300u64),
     for _idle_c in 0u64..4u64 {
         s_post_idle = case eWCli:h3_connect("https://localhost:${only_qp}", clone(h3_opts)) of

@@ -1,6 +1,6 @@
 //! RFC 9114 HTTP/3 (QUIC + TLS 1.3) 服务端无栈多路复用引擎：
-//! 支持 Ranch 风格原地晋升 QUIC 会话 Acceptor、会话内持久化自适应流工作协程池（稳态零 `process:spawn`）、
-//! 单连接 4096 并发流无队头阻塞派发、惰性 `peer_addr` 与优雅排空。
+//! - 修复 `HEAD` 请求命中 200 快路径时误写非空正文导致流卡死泄漏的缺陷。
+//! - 业务回调 `try ... catch` 500 兜底与 `defer` 铁律回收 `req_id`、`busy_ctr`、`active_conns` 及会话原子句柄。
 module wsHttp3.
 import wsProto.
 export_all.
@@ -40,7 +40,16 @@ is_forbidden_h3_header(kl: Binary): bool ->
        _ -> false
     end.
 
-/// 处理单条 HTTP/3 QUIC 请求流并回写最终响应。
+safe_call_h3_handler(
+    on_req: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>,
+    wreq: wsProto::WsReq
+): {u64, Vec<{Binary, Binary}>, Binary} ->
+    try on_req(wreq)
+    catch _ ->
+        {500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Internal Server Error">>}
+    end.
+
+/// 处理单条 HTTP/3 QUIC 请求流并回写最终响应（`defer` 确保异常/超时/非法头部均不泄漏 `req_id`）。
 serve_h3_stream(
     sess: u64,
     req_id: u64,
@@ -52,15 +61,13 @@ serve_h3_stream(
     auto_gzip: bool,
     on_req: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
 ): void ->
+    defer { _ = http3:close(req_id) },
     parts: Vec<Binary> = case http3:read_request_timeout(req_id, body_timeout_ms) of
         Ok(v) -> v;
-        Err(_) ->
-            _ = http3:close(req_id),
-            return
+        Err(_) -> return
     end,
     plen = parts.len(),
     if plen < 3u64 ->
-        _ = http3:close(req_id),
         return
     end,
     method = clone(parts[0u64]),
@@ -112,10 +119,10 @@ serve_h3_stream(
         stream_id: req_id,
         keep_alive: true
     },
-    {st_in, resp_hdrs_in, resp_body_in} = on_req(wreq),
+    {st_in, resp_hdrs_in, resp_body_in} = safe_call_h3_handler(on_req, wreq),
 
-    // 单头部常见响应快路径（如 200 text/plain 或 application/json，无 auto_gzip）
-    if not auto_gzip andalso st_in == 200u64 andalso resp_hdrs_in.len() == 1u64 ->
+    // 单头部非 HEAD 常见响应快路径（HEAD 必须走 normalize_final_response 清空 wire_body 并保留 Content-Length）
+    if not auto_gzip andalso st_in == 200u64 andalso resp_hdrs_in.len() == 1u64 andalso not bin_eq(clone(method), <<"HEAD">>) ->
         {rk0, rv0} = clone(resp_hdrs_in[0u64]),
         if bin_eq(clone(rk0), <<"content-type">>) andalso wsProto:header_safe(clone(rv0)) ->
             fast_hdrs: Vec<Binary> = [
@@ -137,7 +144,7 @@ serve_h3_stream(
     has_cl = false,
     for ri in 0u64..nh_len {
         {rk, rv} = clone(norm_hdrs[ri]),
-        if wsProto:header_safe(clone(rk)) andalso wsProto:header_safe(clone(rv)) ->
+        if wsProto:is_valid_tchar_range(clone(rk), 0u64, rk.len()) andalso wsProto:header_safe(clone(rv)) ->
             rkl = wsProto:ascii_lower(rk),
             if not is_forbidden_h3_header(clone(rkl)) ->
                 if bin_eq(clone(rkl), <<"content-length">>) -> has_cl = true end,
@@ -152,9 +159,7 @@ serve_h3_stream(
     end,
     _ = http3:respond_timeout(req_id, status, flat_hdrs, wire_body, write_timeout_ms).
 
-/// 会话级持久化自适应流工作协程循环：
-/// 稳态直接在循环内复用自身消费 `http3:accept_request_timeout`（零每请求 `process:spawn`）；
-/// 仅当在途忙碌工作协程数占满当前池大小时弹性扩容（上限 64 个持久化协程），彻底消除慢流队头阻塞。
+/// 会话级持久化自适应流工作协程循环。
 h3_stream_worker_loop(
     sess: u64,
     stop_flag: u64,
@@ -208,30 +213,35 @@ h3_stream_worker_loop(
                             write_timeout_ms: u64,
                             auto_gzip: bool,
                             cb_sib: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
-                        ]() ->
+                        ](): void ->
+                            defer { _ = atomic:fetch_sub_u64(alive_ctr, 1u64) },
                             h3_stream_worker_loop(
                                 sess, stop_flag, busy_ctr, worker_ctr, alive_ctr,
                                 max_uri_bytes, max_headers, max_body_bytes,
                                 idle_timeout_ms, body_timeout_ms, write_timeout_ms,
                                 auto_gzip, cb_sib
-                            ),
-                            _ = atomic:fetch_sub_u64(alive_ctr, 1u64)
+                            )
                         end);
                     _ ->
                         _ = atomic:fetch_sub_u64(worker_ctr, 1u64)
                     end
                 end,
-                serve_h3_stream(
-                    sess, req_id, max_uri_bytes, max_headers, max_body_bytes,
-                    body_timeout_ms, write_timeout_ms, auto_gzip, clone(on_req)
-                ),
-                _ = atomic:fetch_sub_u64(busy_ctr, 1u64);
+                try
+                    serve_h3_stream(
+                        sess, req_id, max_uri_bytes, max_headers, max_body_bytes,
+                        body_timeout_ms, write_timeout_ms, auto_gzip, clone(on_req)
+                    )
+                catch _ ->
+                    _ = 0u64
+                after
+                    _ = atomic:fetch_sub_u64(busy_ctr, 1u64)
+                end;
             Err(_) ->
                 break
         end
     }.
 
-/// 服务单条已握手的 QUIC + HTTP/3 会话。
+/// 服务单条已握手的 QUIC + HTTP/3 会话（`defer` 保证 `active_conns` 与临时原子句柄 100% 释放）。
 serve_h3_session(
     sess: u64,
     stop_flag: u64,
@@ -258,6 +268,22 @@ serve_h3_session(
     busy_ctr = case atomic:new_u64(0u64) of Ok(c) -> c; Err(_) -> 0u64 end,
     worker_ctr = case atomic:new_u64(1u64) of Ok(c) -> c; Err(_) -> 0u64 end,
     alive_ctr = case atomic:new_u64(0u64) of Ok(c) -> c; Err(_) -> 0u64 end,
+    defer {
+        _ = http3:close(sess),
+        if alive_ctr > 0u64 ->
+            waited_a: u64 = 0u64,
+            while waited_a < 50u64 {
+                rem_a = case atomic:load_u64(alive_ctr) of Ok(v) -> v; Err(_) -> 0u64 end,
+                if rem_a == 0u64 -> break end,
+                time:sleep_ms(1u64),
+                waited_a += 1u64
+            },
+            _ = atomic:close(alive_ctr)
+        end,
+        if worker_ctr > 0u64 -> _ = atomic:close(worker_ctr) end,
+        if busy_ctr > 0u64 -> _ = atomic:close(busy_ctr) end,
+        _ = atomic:fetch_sub_u64(active_conns, 1u64)
+    },
 
     h3_stream_worker_loop(
         sess, stop_flag, busy_ctr, worker_ctr, alive_ctr,
@@ -274,20 +300,9 @@ serve_h3_session(
             time:sleep_ms(1u64),
             waited += 1u64
         }
-    end,
-    _ = http3:close(sess),
-    if alive_ctr > 0u64 ->
-        waited_a: u64 = 0u64,
-        while waited_a < 50u64 {
-            rem_a = case atomic:load_u64(alive_ctr) of Ok(v) -> v; Err(_) -> 0u64 end,
-            if rem_a == 0u64 -> break end,
-            time:sleep_ms(1u64),
-            waited_a += 1u64
-        }
-    end,
-    _ = atomic:fetch_sub_u64(active_conns, 1u64).
+    end.
 
-/// Ranch 风格原地晋升 QUIC 会话 Acceptor：接住新 QUIC 会话后立即派生替补 Acceptor，自身直接服务该会话。
+/// Ranch 风格原地晋升 QUIC 会话 Acceptor。
 h3_acceptor_loop(
     h3_listener: u64,
     stop_flag: u64,
@@ -327,7 +342,7 @@ h3_acceptor_loop(
                     write_timeout_ms: u64,
                     auto_gzip: bool,
                     next_cb: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
-                ]() ->
+                ](): void ->
                     h3_acceptor_loop(
                         h3_listener, stop_flag, active_conns, total_accepted,
                         max_connections, max_uri_bytes, max_headers, max_body_bytes,
@@ -340,7 +355,9 @@ h3_acceptor_loop(
                     idle_timeout_ms, body_timeout_ms, write_timeout_ms, auto_gzip, on_req
                 ),
                 return;
-            Err(_) ->
-                _ = 0u64
+            Err(ae) ->
+                if not string:contains(clone(ae), "timed out") andalso not string:contains(ae, "timeout") ->
+                    time:sleep_ms(5u64)
+                end
         end
     }.

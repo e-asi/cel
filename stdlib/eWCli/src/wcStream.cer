@@ -1,5 +1,6 @@
-//! W3C Server-Sent Events (SSE)、NDJSON 游标式零中间切片流解析器与 `multipart/form-data` 编码器。
+//! W3C Server-Sent Events (SSE)、NDJSON 游标式零中间切片流解析器与 RFC 7578 安全转义 `multipart/form-data` 编码器。
 module wcStream.
+import wcUrl.
 export_all.
 
 /// 单条解析后的 SSE 事件（`is_done == true` 表示命中 `data: [DONE]` 终止哨兵）。
@@ -19,7 +20,7 @@ struct MultipartPart {
 }
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 unwrap_bin(res: Result<Binary, String>): Binary ->
     case res of
@@ -29,89 +30,91 @@ unwrap_bin(res: Result<Binary, String>): Binary ->
 
 /// 从游标 `start` 起扫描下一个 SSE 事件块边界（同时支持 `\n\n` 与 `\r\n\r\n`），全程零中间子切片分配。
 find_sse_boundary_from(buf: Binary, start: u64): Option<{u64, u64}> ->
-    n = len(buf),
-    if start + 2 > n -> return None end,
+    n = buf.len(),
+    if start + 2u64 > n -> return None end,
     i = start,
-    while i + 1 < n {
+    while i + 1u64 < n {
         case binary:find_from(clone(buf), <<10>>, i) of
             None -> return None;
             Some(lf) ->
-                if lf + 1 < n andalso buf[lf + 1] == 10 ->
-                    bend: u64 = if lf > start andalso buf[lf - 1] == 13 -> lf - 1; _ -> lf end,
-                    return Some({bend, lf + 2})
+                if lf + 1u64 < n andalso buf[lf + 1u64] == 10u64 ->
+                    bend: u64 = if lf > start andalso buf[lf - 1u64] == 13u64 -> lf - 1u64; _ -> lf end,
+                    return Some({bend, lf + 2u64})
                 end,
-                if lf + 2 < n andalso buf[lf + 1] == 13 andalso buf[lf + 2] == 10 ->
-                    bend2: u64 = if lf > start andalso buf[lf - 1] == 13 -> lf - 1; _ -> lf end,
-                    return Some({bend2, lf + 3})
+                if lf + 2u64 < n andalso buf[lf + 1u64] == 13u64 andalso buf[lf + 2u64] == 10u64 ->
+                    bend2: u64 = if lf > start andalso buf[lf - 1u64] == 13u64 -> lf - 1u64; _ -> lf end,
+                    return Some({bend2, lf + 3u64})
                 end,
-                i = lf + 1
+                i = lf + 1u64
         end
     },
     None.
 
 find_sse_boundary(buf: Binary): Option<{u64, u64}> ->
-    find_sse_boundary_from(buf, 0).
+    find_sse_boundary_from(buf, 0u64).
 
 /// 解析单个 SSE 事件块文本（单行 `data:` 时直接零拼接返回）。
 parse_single_sse_block(block: Binary): Option<SseEvent> ->
-    blen = len(block),
-    if blen == 0 -> return None end,
+    blen = block.len(),
+    if blen == 0u64 -> return None end,
     ev_type = <<"message">>,
     ev_id = <<>>,
     first_data = <<>>,
     has_first_data = false,
     extra_data: Vec<Binary> = [],
-    pos: u64 = 0,
+    pos: u64 = 0u64,
     while pos < blen {
         lf = case binary:find_from(clone(block), <<10>>, pos) of
             Some(p) -> p;
             None -> blen
         end,
-        le: u64 = if lf > pos andalso block[lf - 1] == 13 -> lf - 1; _ -> lf end,
-        if le > pos andalso block[pos] != 58 ->
+        le: u64 = if lf > pos andalso block[lf - 1u64] == 13u64 -> lf - 1u64; _ -> lf end,
+        if le > pos andalso block[pos] != 58u64 ->
             cpos = le,
             ci = pos,
             while ci < le {
-                if block[ci] == 58 ->
+                if block[ci] == 58u64 ->
                     cpos = ci,
                     break
                 end,
-                ci += 1
+                ci += 1u64
             },
             if cpos < le ->
                 flen = cpos - pos,
-                vs: u64 = if cpos + 1 < le andalso block[cpos + 1] == 32 -> cpos + 2; _ -> cpos + 1 end,
-                val = binary_slice(block, vs, le),
-                if flen == 4 andalso block[pos] == 100 andalso block[pos + 1] == 97 andalso block[pos + 2] == 116 andalso block[pos + 3] == 97 ->
+                vs: u64 = if cpos + 1u64 < le andalso block[cpos + 1u64] == 32u64 -> cpos + 2u64; _ -> cpos + 1u64 end,
+                val = binary_slice(clone(block), vs, le),
+                if flen == 4u64 andalso block[pos] == 100u64 andalso block[pos + 1u64] == 97u64 andalso block[pos + 2u64] == 116u64 andalso block[pos + 3u64] == 97u64 ->
                     if not has_first_data ->
                         first_data = val,
-                        has_first_data = true; _ ->
+                        has_first_data = true;
+                    _ ->
                         extra_data.push(val)
-                    end; flen == 5 andalso block[pos] == 101 andalso block[pos + 1] == 118 andalso block[pos + 2] == 101 andalso block[pos + 3] == 110 andalso block[pos + 4] == 116 ->
-                    ev_type = val; flen == 2 andalso block[pos] == 105 andalso block[pos + 1] == 100 ->
+                    end;
+                flen == 5u64 andalso block[pos] == 101u64 andalso block[pos + 1u64] == 118u64 andalso block[pos + 2u64] == 101u64 andalso block[pos + 3u64] == 110u64 andalso block[pos + 4u64] == 116u64 ->
+                    ev_type = val;
+                flen == 2u64 andalso block[pos] == 105u64 andalso block[pos + 1u64] == 100u64 ->
                     ev_id = val
-                end; _ ->
-                if le - pos == 4 andalso block[pos] == 100 andalso block[pos + 1] == 97 andalso block[pos + 2] == 116 andalso block[pos + 3] == 97 ->
+                end;
+            _ ->
+                if le - pos == 4u64 andalso block[pos] == 100u64 andalso block[pos + 1u64] == 97u64 andalso block[pos + 2u64] == 116u64 andalso block[pos + 3u64] == 97u64 ->
                     if not has_first_data ->
                         first_data = <<>>,
-                        has_first_data = true; _ ->
+                        has_first_data = true;
+                    _ ->
                         extra_data.push(<<>>)
                     end
                 end
             end
         end,
-        pos = lf + 1
+        pos = lf + 1u64
     },
     if not has_first_data -> return None end,
-    data = if len(extra_data) == 0 -> first_data;
+    data = if extra_data.len() == 0u64 -> first_data;
               _ ->
                   joined_parts: Vec<Binary> = [first_data],
-                  en = len(extra_data),
-                  ei: u64 = 0,
-                  while ei < en {
+                  for ei in 0u64..extra_data.len() {
                       joined_parts.push(<<10>>),
-                      joined_parts.push(clone(extra_data[ei])),
-                      ei += 1
+                      joined_parts.push(clone(extra_data[ei]))
                   },
                   unwrap_bin(binary:concat_parts(joined_parts))
            end,
@@ -123,64 +126,136 @@ parse_single_sse_block(block: Binary): Option<SseEvent> ->
         is_done
     }).
 
-/// 从增量字节缓冲中按单游标 O(N) 提取所有完整 SSE 事件，仅在末尾切一次剩余尾巴。
+/// 从增量字节缓冲中按单游标 O(N) 提取所有完整 SSE 事件（若新块不含换行符则仅在新块边界附近做快速判断）。
 feed_sse(buf_in: Binary, new_chunk: Binary): {Vec<SseEvent>, Binary} ->
-    buf = if len(buf_in) == 0 -> new_chunk;
-             len(new_chunk) == 0 -> buf_in;
+    if new_chunk.len() == 0u64 andalso buf_in.len() == 0u64 ->
+        return {[], <<>>}
+    end,
+    if buf_in.len() > 0u64 andalso new_chunk.len() > 0u64 ->
+        // 若新块内无 '\n'，不可能闭合任何 SSE 双换行边界，直接拼接一次返回避免整块重扫
+        if option:is_none(std::binary::find(clone(new_chunk), <<10>>)) ->
+            return {[], unwrap_bin(binary:concat(buf_in, new_chunk))}
+        end
+    end,
+    prev_len = buf_in.len(),
+    buf = if prev_len == 0u64 -> new_chunk;
+             new_chunk.len() == 0u64 -> buf_in;
              _ -> unwrap_bin(binary:concat(buf_in, new_chunk))
           end,
-    blen = len(buf),
+    blen = buf.len(),
     events: Vec<SseEvent> = [],
-    pos: u64 = 0,
+    pos: u64 = 0u64,
+    // 首次搜索可从旧缓冲末尾回退 3 字节起扫，避免长半包事件重复 O(N^2) 全量扫描
+    scan_hint: u64 = if prev_len > 3u64 -> prev_len - 3u64; _ -> 0u64 end,
     scanning = true,
     while scanning {
-        case find_sse_boundary_from(clone(buf), pos) of
+        search_from: u64 = if pos == 0u64 andalso scan_hint > 0u64 -> scan_hint; _ -> pos end,
+        case find_sse_boundary_from(clone(buf), search_from) of
             None -> scanning = false;
             Some({bend, next_pos}) ->
-                block = binary_slice(buf, pos, bend),
+                block = binary_slice(clone(buf), pos, bend),
                 pos = next_pos,
+                scan_hint = 0u64,
                 case parse_single_sse_block(block) of
                     Some(ev) -> events.push(ev);
                     None -> _ = 0u64
                 end
         end
     },
-    rem = if pos == 0 -> buf;
+    rem = if pos == 0u64 -> buf;
              pos >= blen -> <<>>;
              _ -> binary_slice(buf, pos, blen)
           end,
     {events, rem}.
 
-/// 从增量字节缓冲中按单游标 SIMD `find_from` 提取所有完整 NDJSON 行，消除逐行剩余切片重分配。
+/// 从增量字节缓冲中按单游标 SIMD `find_from` 提取所有完整 NDJSON 行（无换行半包增量偏移免重扫）。
 feed_ndjson(buf_in: Binary, new_chunk: Binary): {Vec<Binary>, Binary} ->
-    buf = if len(buf_in) == 0 -> new_chunk;
-             len(new_chunk) == 0 -> buf_in;
+    if new_chunk.len() == 0u64 andalso buf_in.len() == 0u64 ->
+        return {[], <<>>}
+    end,
+    if buf_in.len() > 0u64 andalso new_chunk.len() > 0u64 ->
+        if option:is_none(std::binary::find(clone(new_chunk), <<10>>)) ->
+            return {[], unwrap_bin(binary:concat(buf_in, new_chunk))}
+        end
+    end,
+    prev_len = buf_in.len(),
+    buf = if prev_len == 0u64 -> new_chunk;
+             new_chunk.len() == 0u64 -> buf_in;
              _ -> unwrap_bin(binary:concat(buf_in, new_chunk))
           end,
-    blen = len(buf),
+    blen = buf.len(),
     lines: Vec<Binary> = [],
-    pos: u64 = 0,
+    pos: u64 = 0u64,
+    scan_from: u64 = prev_len,
     scanning = true,
     while scanning {
-        case binary:find_from(clone(buf), <<10>>, pos) of
+        spos: u64 = if pos == 0u64 andalso scan_from > 0u64 -> scan_from; _ -> pos end,
+        case binary:find_from(clone(buf), <<10>>, spos) of
             None -> scanning = false;
             Some(lf) ->
-                le: u64 = if lf > pos andalso buf[lf - 1] == 13 -> lf - 1; _ -> lf end,
+                scan_from = 0u64,
+                le: u64 = if lf > pos andalso buf[lf - 1u64] == 13u64 -> lf - 1u64; _ -> lf end,
                 if le > pos ->
                     lines.push(binary_slice(buf, pos, le))
                 end,
-                pos = lf + 1
+                pos = lf + 1u64
         end
     },
-    rem = if pos == 0 -> buf;
+    rem = if pos == 0u64 -> buf;
              pos >= blen -> <<>>;
              _ -> binary_slice(buf, pos, blen)
           end,
     {lines, rem}.
 
-/// 编码 `multipart/form-data` 请求头值与完整二进制请求体：`Ok({content_type_value, body})`。
+escape_disposition_param(raw: String): Result<Binary, String> ->
+    b = binary:from_utf8(raw),
+    n = b.len(),
+    needs_escape = false,
+    for i in 0u64..n {
+        c = b[i],
+        if c == 13u64 orelse c == 10u64 orelse c == 0u64 ->
+            return Err("multipart parameter contains forbidden CR/LF/NUL")
+        end,
+        if c == 34u64 orelse c == 92u64 ->
+            needs_escape = true
+        end
+    },
+    if not needs_escape ->
+        return Ok(b)
+    end,
+    parts: Vec<Binary> = vec:with_capacity(n + 4u64),
+    for j in 0u64..n {
+        c = b[j],
+        if c == 34u64 ->
+            parts.push(<<"\\\"">>);
+        c == 92u64 ->
+            parts.push(<<"\\\\">>);
+        _ ->
+            parts.push(<<c:8>>)
+        end
+    },
+    binary:concat_parts(parts).
+
+validate_boundary(b_str: String): Result<bool, String> ->
+    b = binary:from_utf8(b_str),
+    n = b.len(),
+    if n > 70u64 ->
+        return Err("multipart boundary exceeds RFC 2046 70-byte limit")
+    end,
+    for i in 0u64..n {
+        c = b[i],
+        if c <= 32u64 orelse c >= 127u64 orelse c == 34u64 orelse c == 59u64 ->
+            return Err("multipart boundary contains invalid character")
+        end
+    },
+    Ok(true).
+
+/// 编码 `multipart/form-data` 请求头值与完整二进制请求体：`Ok({content_type_value, body})`（严格拦截 CRLF 注入并转义引号）。
 encode_multipart(parts: Vec<MultipartPart>, boundary: String): Result<{Binary, Binary}, String> ->
     is_default_b = clone(boundary) == "",
+    if not is_default_b ->
+        _ = validate_boundary(clone(boundary))?
+    end,
     part_prefix = if is_default_b -> <<"------eWCliBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"">>;
                      _ -> binary:from_utf8("--${clone(boundary)}\r\nContent-Disposition: form-data; name=\"")
                   end,
@@ -191,32 +266,39 @@ encode_multipart(parts: Vec<MultipartPart>, boundary: String): Result<{Binary, B
             _ -> binary:from_utf8("multipart/form-data; boundary=${boundary}")
          end,
 
-    n = len(parts),
-    chunks: Vec<Binary> = vec:with_capacity(n * 8 + 2),
-    i: u64 = 0,
-    while i < n {
+    n = parts.len(),
+    chunks: Vec<Binary> = vec:with_capacity(n * 8u64 + 2u64),
+    for i in 0u64..n {
         p = clone(parts[i]),
+        safe_name = escape_disposition_param(p.name)?,
         chunks.push(clone(part_prefix)),
-        chunks.push(binary:from_utf8(p.name)),
+        chunks.push(safe_name),
         has_fn = clone(p.filename) != "",
         has_ct = clone(p.content_type) != "",
+        safe_fn = if has_fn -> escape_disposition_param(clone(p.filename))?; _ -> <<>> end,
+        ct_bin = binary:from_utf8(clone(p.content_type)),
+        if has_ct andalso wcUrl:has_crlf(clone(ct_bin)) ->
+            return Err("multipart part content_type contains CR/LF/NUL")
+        end,
         if not has_fn andalso not has_ct ->
-            chunks.push(<<"\"\r\n\r\n">>); has_fn andalso not has_ct ->
+            chunks.push(<<"\"\r\n\r\n">>);
+        has_fn andalso not has_ct ->
             chunks.push(<<"\"; filename=\"">>),
-            chunks.push(binary:from_utf8(p.filename)),
-            chunks.push(<<"\"\r\n\r\n">>); not has_fn andalso has_ct ->
+            chunks.push(safe_fn),
+            chunks.push(<<"\"\r\n\r\n">>);
+        not has_fn andalso has_ct ->
             chunks.push(<<"\"\r\nContent-Type: ">>),
-            chunks.push(binary:from_utf8(p.content_type)),
-            chunks.push(<<"\r\n\r\n">>); _ ->
+            chunks.push(ct_bin),
+            chunks.push(<<"\r\n\r\n">>);
+        _ ->
             chunks.push(<<"\"; filename=\"">>),
-            chunks.push(binary:from_utf8(p.filename)),
-            chunks.push(<<"\"\r\nContent-Type: ">>),
-            chunks.push(binary:from_utf8(p.content_type)),
+            chunks.push(safe_fn),
+            chunks.push(<<"\r\nContent-Type: ">>),
+            chunks.push(ct_bin),
             chunks.push(<<"\r\n\r\n">>)
         end,
         chunks.push(p.data),
-        chunks.push(<<"\r\n">>),
-        i += 1
+        chunks.push(<<"\r\n">>)
     },
     chunks.push(end_marker),
     body = binary:concat_parts(chunks)?,

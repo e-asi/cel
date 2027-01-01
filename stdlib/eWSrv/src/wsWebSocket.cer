@@ -1,9 +1,10 @@
-//! RFC 6455 WebSocket 服务端原地升级、SHA-1 Accept 计算、64-bit/SIMD 掩码解帧、O(N) 精确大帧接收与 writev 零拷贝发送。
+//! RFC 6455 WebSocket 服务端原地升级、SHA-1 Accept 计算、64-bit/SIMD 掩码解帧、Close 状态码/UTF-8 强校验、
+//! 以及全双工 `tcp:active_n` 跨 Actor 异步推送网关支持（本 Actor 0-hop 直写，外部 Actor 自动经邮箱串行无交错推送）。
 module wsWebSocket.
 export_all.
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 /// 暴露给 `eWSrv` 回调的高层 WebSocket 消息帧。
 enum WsMsg {
@@ -14,7 +15,40 @@ enum WsMsg {
     Close({u64, Binary})
 }
 
-/// 扁平化单帧解码步（status: 0 = NeedMore, 1 = Frame, 2 = Error），零异步包拆分开销。
+/// 跨 Actor 异步推送到 WebSocket 连接进程的命令信封。
+struct WsAsyncPush {
+    caller: Pid,
+    req_id: u64,
+    opcode: u64,
+    payload: Binary,
+    close_after: bool
+}
+
+struct WsAsyncPushAck {
+    req_id: u64,
+    ok: bool,
+    err: String
+}
+
+enum WsConnEv {
+    NetChunk(Binary),
+    NetPassive,
+    NetClosed,
+    Push(WsAsyncPush),
+    IdleTimeout
+}
+
+enum WsRegGuardianCmd {
+    Ensure({Pid, u64}),
+    Stop
+}
+
+struct WsRegGuardianReply {
+    req_id: u64,
+    tid: u64
+}
+
+/// 扁平化单帧解码步（status: 0 = NeedMore, 1 = Frame, 2 = Error）。
 struct WsDecodeStep {
     status: u64,
     fin: bool,
@@ -24,11 +58,143 @@ struct WsDecodeStep {
     exact_need: u64
 }
 
+pack_u64_be(v: u64): Binary ->
+    b0 = (v bsr 56) band 255u64,
+    b1 = (v bsr 48) band 255u64,
+    b2 = (v bsr 40) band 255u64,
+    b3 = (v bsr 32) band 255u64,
+    b4 = (v bsr 24) band 255u64,
+    b5 = (v bsr 16) band 255u64,
+    b6 = (v bsr 8) band 255u64,
+    b7 = v band 255u64,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+unpack_u64_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1u64] bsl 48)
+        bor (b[off + 2u64] bsl 40)
+        bor (b[off + 3u64] bsl 32)
+        bor (b[off + 4u64] bsl 24)
+        bor (b[off + 5u64] bsl 16)
+        bor (b[off + 6u64] bsl 8)
+        bor b[off + 7u64].
+
+next_ws_req_id(): u64 ->
+    key = <<"__ewsrv_ws_seq">>,
+    prev: u64 = case process_dict:get(clone(key)) of
+        Ok(Some(b)) -> if b.len() == 8u64 -> unpack_u64_be(b, 0u64); _ -> 0u64 end;
+        _ -> 0u64
+    end,
+    seq = if prev >= 4294967295u64 -> 1u64; _ -> prev + 1u64 end,
+    _ = process_dict:put(key, pack_u64_be(seq)),
+    me_raw = process:pid_to_u64(process:self()) band 4294967295u64,
+    ((me_raw bsl 32) bor seq).
+
+ws_reg_guardian_loop(): void ->
+    tname = "ewsrv_ws_conns_v1",
+    tid: u64 = case ets:whereis(clone(tname)) of
+        Ok(Some(e)) -> e;
+        _ ->
+            case ets:new_set("u64,u64,u64,u64", 0u64) of
+                Ok(t) ->
+                    _ = ets:set_access(t, "public"),
+                    case ets:register_name(t, clone(tname)) of
+                        Ok(true) -> t;
+                        _ ->
+                            _ = ets:close(t),
+                            case ets:whereis(tname) of Ok(Some(e2)) -> e2; _ -> 0u64 end
+                    end;
+                Err(_) -> 0u64
+            end
+    end,
+    running = true,
+    while running {
+        cmd: WsRegGuardianCmd = receive
+            WsRegGuardianCmd::Ensure(a) -> WsRegGuardianCmd::Ensure(a);
+            WsRegGuardianCmd::Stop -> WsRegGuardianCmd::Stop
+        end,
+        case cmd of
+            WsRegGuardianCmd::Stop -> running = false;
+            WsRegGuardianCmd::Ensure({caller, rid_in}) ->
+                rid: u64 = rid_in,
+                process:send(caller, WsRegGuardianReply { req_id: rid, tid })
+        end
+    }.
+
+ensure_ws_reg_table(): u64 ->
+    pt_key = <<"__ewsrv_ws_reg_tid_v1">>,
+    case persistent_term:get(clone(pt_key)) of
+        Ok(Some(tb)) ->
+            if tb.len() == 8u64 ->
+                t0 = unpack_u64_be(tb, 0u64),
+                if t0 > 0u64 -> return t0 end
+            end;
+        _ -> _ = 0u64
+    end,
+    case ets:whereis("ewsrv_ws_conns_v1") of
+        Ok(Some(t1)) ->
+            _ = persistent_term:put(pt_key, pack_u64_be(t1)),
+            return t1;
+        _ -> _ = 0u64
+    end,
+    gpid_opt: Option<Pid> = case process:whereis('ewsrv_ws_reg_guardian') of
+        Some(p) -> if process:is_alive(clone(p)) -> Some(p); _ -> None end;
+        None -> None
+    end,
+    gpid = case gpid_opt of
+        Some(p) -> p;
+        None ->
+            cand = process:spawn(fn() -> ws_reg_guardian_loop() end),
+            if process:register('ewsrv_ws_reg_guardian', clone(cand)) ->
+                cand;
+            _ ->
+                process:send(cand, WsRegGuardianCmd::Stop),
+                case process:whereis('ewsrv_ws_reg_guardian') of
+                    Some(existing) -> existing;
+                    None -> return 0u64
+                end
+            end
+    end,
+    rid = next_ws_req_id(),
+    process:send(gpid, WsRegGuardianCmd::Ensure({process:self(), rid})),
+    deadline_ms = time:monotonic_ms() + 1000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return 0u64 end,
+        rem_ms = deadline_ms - now_ms,
+        rep_opt: Option<WsRegGuardianReply> = receive
+            WsRegGuardianReply { req_id: r, tid: t } -> Some(WsRegGuardianReply { req_id: r, tid: t })
+        after rem_ms ->
+            None
+        end,
+        case rep_opt of
+            None -> return 0u64;
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    if rep.tid > 0u64 ->
+                        _ = persistent_term:put(pt_key, pack_u64_be(rep.tid))
+                    end,
+                    return rep.tid
+                end
+        end
+    },
+    0u64.
+
 ws_step_need_more(exact_need: u64): WsDecodeStep ->
-    WsDecodeStep { status: 0, fin: false, opcode: 0, payload: <<>>, consumed: 0, exact_need }.
+    WsDecodeStep { status: 0u64, fin: false, opcode: 0u64, payload: <<>>, consumed: 0u64, exact_need }.
 
 ws_step_err(): WsDecodeStep ->
-    WsDecodeStep { status: 2, fin: false, opcode: 0, payload: <<>>, consumed: 0, exact_need: 0 }.
+    WsDecodeStep { status: 2u64, fin: false, opcode: 0u64, payload: <<>>, consumed: 0u64, exact_need: 0u64 }.
+
+is_valid_close_code(code: u64): bool ->
+    if code < 1000u64 orelse code >= 5000u64 -> return false end,
+    if code == 1004u64 orelse code == 1005u64 orelse code == 1006u64 orelse code == 1015u64 ->
+        return false
+    end,
+    if code >= 1016u64 andalso code < 3000u64 ->
+        return false
+    end,
+    true.
 
 /// 计算 RFC 6455 `Sec-WebSocket-Accept = Base64(SHA-1(Key + GUID))`。
 compute_accept_key(sec_ws_key: Binary): Result<Binary, String> ->
@@ -48,98 +214,102 @@ build_upgrade_response(sec_ws_key: Binary, subprotocol: Binary, extra_headers: V
         accept_val,
         <<"\r\n">>
     ],
-    if len(subprotocol) > 0 ->
+    if subprotocol.len() > 0u64 ->
         parts.push(<<"Sec-WebSocket-Protocol: ">>),
         parts.push(subprotocol),
         parts.push(<<"\r\n">>)
     end,
-    n = len(extra_headers),
-    i: u64 = 0,
-    while i < n {
+    for i in 0u64..extra_headers.len() {
         {k, v} = clone(extra_headers[i]),
         parts.push(k),
         parts.push(<<": ">>),
         parts.push(v),
-        parts.push(<<"\r\n">>),
-        i += 1
+        parts.push(<<"\r\n">>)
     },
     parts.push(<<"\r\n">>),
     binary:concat_parts(parts).
 
-/// 按 4 字节掩码对整个负载执行 64-bit / SIMD 批量异或解掩码（单次连续内存分配，零 4B 碎片 Vec）。
+/// 按 4 字节掩码对整个负载执行 64-bit / SIMD 批量异或解掩码。
 unmask_payload(masked: Binary, m0: u64, m1: u64, m2: u64, m3: u64): Result<Binary, String> ->
-    mask32 = ((m0 band 255) bsl 24) bor ((m1 band 255) bsl 16) bor ((m2 band 255) bsl 8) bor (m3 band 255),
+    mask32 = ((m0 band 255u64) bsl 24) bor ((m1 band 255u64) bsl 16) bor ((m2 band 255u64) bsl 8) bor (m3 band 255u64),
     binary:xor_mask4(masked, mask32).
 
-/// 解析客户端发来的 RFC 6455 帧（服务端要求客户端帧 `MASK == 1`；帧头完整但负载未收齐时返回精确 `exact_need` 供单次 `recv_exact` 直读）。
+/// 解析客户端发来的 RFC 6455 帧（服务端要求 `MASK == 1`，64 位帧长先比较 `max_frame_bytes` 再相加防溢出）。
 decode_client_frame(buf: Binary, max_frame_bytes: u64): WsDecodeStep ->
-    blen = len(buf),
-    if blen < 2 -> return ws_step_need_more(0) end,
-    b0 = buf[0],
-    b1 = buf[1],
-    fin = (b0 band 128) != 0,
-    rsv = (b0 band 112),
-    if rsv != 0 -> return ws_step_err() end,
-    opcode = (b0 band 15),
-    masked = (b1 band 128) != 0,
+    blen = buf.len(),
+    if blen < 2u64 -> return ws_step_need_more(0u64) end,
+    b0 = buf[0u64],
+    b1 = buf[1u64],
+    fin = (b0 band 128u64) != 0u64,
+    rsv = b0 band 112u64,
+    if rsv != 0u64 -> return ws_step_err() end,
+    opcode = b0 band 15u64,
+    masked = (b1 band 128u64) != 0u64,
     if not masked -> return ws_step_err() end,
-    len7 = (b1 band 127),
-    if opcode >= 8 andalso (not fin orelse len7 > 125) ->
+    len7 = b1 band 127u64,
+    if opcode >= 8u64 andalso (not fin orelse len7 > 125u64) ->
         return ws_step_err()
     end,
-    hdr_off: u64 = 2,
-    plen: u64 = 0,
-    if len7 <= 125 ->
-        plen = len7; len7 == 126 ->
-        if blen < 4 -> return ws_step_need_more(0) end,
-        plen = buf[2] * 256 + buf[3],
-        hdr_off = 4; _ ->
-        if blen < 10 -> return ws_step_need_more(0) end,
-        hi = buf[2] * 16777216 + buf[3] * 65536 + buf[4] * 256 + buf[5],
-        lo = buf[6] * 16777216 + buf[7] * 65536 + buf[8] * 256 + buf[9],
-        if hi > 1048575 -> return ws_step_err() end,
-        plen = hi * 4294967296 + lo,
-        hdr_off = 10
+    hdr_off: u64 = 2u64,
+    plen: u64 = 0u64,
+    if len7 <= 125u64 ->
+        plen = len7;
+    len7 == 126u64 ->
+        if blen < 4u64 -> return ws_step_need_more(0u64) end,
+        plen = buf[2u64] * 256u64 + buf[3u64],
+        hdr_off = 4u64;
+    _ ->
+        if blen < 10u64 -> return ws_step_need_more(0u64) end,
+        hi = buf[2u64] * 16777216u64 + buf[3u64] * 65536u64 + buf[4u64] * 256u64 + buf[5u64],
+        lo = buf[6u64] * 16777216u64 + buf[7u64] * 65536u64 + buf[8u64] * 256u64 + buf[9u64],
+        if hi > 0u64 orelse lo > max_frame_bytes ->
+            return ws_step_err()
+        end,
+        plen = lo,
+        hdr_off = 10u64
     end,
     if plen > max_frame_bytes ->
         return ws_step_err()
     end,
-    total_need = hdr_off + 4 + plen,
+    total_need = hdr_off + 4u64 + plen,
     if blen < total_need -> return ws_step_need_more(total_need) end,
     m0 = buf[hdr_off],
-    m1 = buf[hdr_off + 1],
-    m2 = buf[hdr_off + 2],
-    m3 = buf[hdr_off + 3],
-    raw_payload = binary_slice(buf, hdr_off + 4, total_need),
+    m1 = buf[hdr_off + 1u64],
+    m2 = buf[hdr_off + 2u64],
+    m3 = buf[hdr_off + 3u64],
+    raw_payload = binary_slice(buf, hdr_off + 4u64, total_need),
     case unmask_payload(raw_payload, m0, m1, m2, m3) of
         Ok(unmasked) -> WsDecodeStep {
-            status: 1,
+            status: 1u64,
             fin,
             opcode,
             payload: unmasked,
             consumed: total_need,
-            exact_need: 0
+            exact_need: 0u64
         };
         Err(_) -> ws_step_err()
     end.
 
 /// 构造服务端无掩码帧头。
 server_frame_header(opcode: u64, plen: u64): Binary ->
-    b0 = 128 + (opcode band 15),
-    if plen <= 125 -> <<b0:8, plen:8>>;
-       plen <= 65535 -> <<b0:8, 126:8, plen:16>>;
+    b0 = 128u64 + (opcode band 15u64),
+    if plen <= 125u64 -> <<b0:8, plen:8>>;
+       plen <= 65535u64 -> <<b0:8, 126:8, plen:16>>;
        _ -> <<b0:8, 127:8, plen:64>>
     end.
 
 /// 编码服务端发出的无掩码 RFC 6455 帧。
 encode_server_frame(opcode: u64, payload: Binary): Result<Binary, String> ->
-    hdr = server_frame_header(opcode, len(payload)),
+    hdr = server_frame_header(opcode, payload.len()),
     binary:concat(hdr, payload).
 
-/// 发送服务端帧（小帧 <= 4 KiB 单段直写，大帧 > 4 KiB 使用 `[hdr, payload]` 零拷贝 `writev`）。
-write_server_frame(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
-    plen = len(payload),
-    if plen <= 4096 ->
+/// 在连接拥有者进程上直接写帧。
+write_server_frame_direct(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    plen = payload.len(),
+    if opcode >= 8u64 andalso plen > 125u64 ->
+        return Err("WebSocket control frame payload exceeds 125 bytes")
+    end,
+    if plen <= 4096u64 ->
         frame = encode_server_frame(opcode, payload)?,
         _ = tcp:write_timeout(sock, frame, write_timeout_ms)?,
         return Ok(true)
@@ -149,34 +319,127 @@ write_server_frame(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: u6
     _ = tcp:write_vectored_timeout(sock, segs, write_timeout_ms)?,
     Ok(true).
 
-/// 在已升级连接上发送文本帧。
-send_text(sock: u64, text: String, write_timeout_ms: u64): Result<bool, String> ->
-    write_server_frame(sock, 1, binary:from_utf8(text), write_timeout_ms).
+/// 支持本 Actor 0-hop 直写与任意跨 Actor 安全串行推送的统一写帧入口。
+write_server_frame_routed(
+    sock: u64,
+    opcode: u64,
+    payload: Binary,
+    close_after: bool,
+    write_timeout_ms: u64
+): Result<bool, String> ->
+    me_u64 = process:pid_to_u64(process:self()),
+    tid = ensure_ws_reg_table(),
+    owner_u64: u64 = if tid > 0u64 ->
+        case ets:lookup_element_u64(tid, sock, 1u64) of
+            Ok(Some(p)) -> p;
+            _ -> 0u64
+        end;
+    _ ->
+        0u64
+    end,
+    if owner_u64 == 0u64 orelse owner_u64 == me_u64 ->
+        return write_server_frame_direct(sock, opcode, payload, write_timeout_ms)
+    end,
+    owner_pid = process:u64_to_pid(owner_u64),
+    if not process:is_alive(clone(owner_pid)) ->
+        return Err("WebSocket connection closed")
+    end,
+    rid = next_ws_req_id(),
+    process:send(owner_pid, WsAsyncPush {
+        caller: process:self(),
+        req_id: rid,
+        opcode,
+        payload,
+        close_after
+    }),
+    eff_wait: u64 = if write_timeout_ms == 0u64 -> 5000u64; _ -> write_timeout_ms end,
+    deadline_ms = time:monotonic_ms() + eff_wait,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms ->
+            return Err("WebSocket async push timed out")
+        end,
+        rem_ms = deadline_ms - now_ms,
+        ack_opt: Option<WsAsyncPushAck> = receive
+            WsAsyncPushAck { req_id: r, ok: o, err: e } -> Some(WsAsyncPushAck { req_id: r, ok: o, err: e })
+        after rem_ms ->
+            None
+        end,
+        case ack_opt of
+            None -> return Err("WebSocket async push timed out");
+            Some(ack) ->
+                if ack.req_id == rid ->
+                    if ack.ok -> return Ok(true); _ -> return Err(ack.err) end
+                end
+        end
+    },
+    Err("WebSocket async push timed out").
 
-/// 在已升级连接上发送二进制帧。
+write_server_frame(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
+    write_server_frame_routed(sock, opcode, payload, false, write_timeout_ms).
+
+/// 在已升级连接上发送文本帧（本 Actor 与跨 Actor 均安全）。
+send_text(sock: u64, text: String, write_timeout_ms: u64): Result<bool, String> ->
+    write_server_frame_routed(sock, 1u64, binary:from_utf8(text), false, write_timeout_ms).
+
+/// 在已升级连接上发送二进制帧（本 Actor 与跨 Actor 均安全）。
 send_binary(sock: u64, data: Binary, write_timeout_ms: u64): Result<bool, String> ->
-    write_server_frame(sock, 2, data, write_timeout_ms).
+    write_server_frame_routed(sock, 2u64, data, false, write_timeout_ms).
 
 /// 在已升级连接上发送 Pong 帧。
 send_pong(sock: u64, payload: Binary, write_timeout_ms: u64): Result<bool, String> ->
-    write_server_frame(sock, 10, payload, write_timeout_ms).
+    write_server_frame_routed(sock, 10u64, payload, false, write_timeout_ms).
 
-/// 在已升级连接上发送 Close 帧（如 `1000` 正常关闭）。
+/// 在已升级连接上发送 Close 帧（跨 Actor 调用时同时通知连接循环优雅退出）。
 send_close(sock: u64, code: u64, reason: Binary, write_timeout_ms: u64): Result<bool, String> ->
     payload = binary:concat(<<code:16>>, reason)?,
-    write_server_frame(sock, 8, payload, write_timeout_ms).
+    write_server_frame_routed(sock, 8u64, payload, true, write_timeout_ms).
 
-/// 同步校验并分派一条文本或二进制消息（将 UTF-8 解码与 async send_close 解耦，保持 SSA 零包拆分）。
+/// 异常隔离执行业务回调（回调抛异常时安全关闭会话而不导致连接计数泄漏）。
 dispatch_data_msg(is_text: bool, data: Binary, sock: u64, on_msg: Fn<u64, WsMsg, bool>): {bool, bool} ->
     if is_text ->
         case binary:to_utf8(data) of
-            Ok(txt) -> {true, on_msg(sock, WsMsg::Text(txt))};
+            Ok(txt) ->
+                keep = try on_msg(sock, WsMsg::Text(txt)) catch _ -> false end,
+                {true, keep};
             Err(_) -> {false, false}
-        end; _ ->
-        {true, on_msg(sock, WsMsg::Binary(data))}
+        end;
+    _ ->
+        keep = try on_msg(sock, WsMsg::Binary(data)) catch _ -> false end,
+        {true, keep}
     end.
 
-/// 运行服务端 WebSocket 会话主循环（带空缓冲直读、大帧单次 `recv_exact` 消除 O(K^2) 重拷、分片重组与 Ping/Close 自动握手）。
+safe_call_ws_cb(sock: u64, msg: WsMsg, on_msg: Fn<u64, WsMsg, bool>): bool ->
+    try on_msg(sock, msg) catch _ -> false end.
+
+/// O(1) 预读当前缓冲区首帧所需的完整字节数（首部不足时返回 `0` 触发小首部合并，非法/超限帧头立即返回当前长度交由解码器报错）。
+peek_client_frame_need(buf: Binary, max_frame_bytes: u64): u64 ->
+    blen = buf.len(),
+    if blen < 2u64 -> return 0u64 end,
+    b0 = buf[0u64],
+    b1 = buf[1u64],
+    if (b0 band 112u64) != 0u64 orelse (b1 band 128u64) == 0u64 ->
+        return blen
+    end,
+    len7 = b1 band 127u64,
+    if len7 <= 125u64 ->
+        return 6u64 + len7
+    end,
+    if len7 == 126u64 ->
+        if blen < 4u64 -> return 0u64 end,
+        p16 = buf[2u64] * 256u64 + buf[3u64],
+        if p16 > max_frame_bytes -> return blen end,
+        return 8u64 + p16
+    end,
+    if blen < 10u64 -> return 0u64 end,
+    hi = buf[2u64] * 16777216u64 + buf[3u64] * 65536u64 + buf[4u64] * 256u64 + buf[5u64],
+    lo = buf[6u64] * 16777216u64 + buf[7u64] * 65536u64 + buf[8u64] * 256u64 + buf[9u64],
+    if hi > 0u64 orelse lo > max_frame_bytes ->
+        return blen
+    end,
+    14u64 + lo.
+
+/// 运行全双工 `tcp:active_n` 服务端 WebSocket 会话主循环（支持任意其他 Actor 并发 `ws_send_*` 实时唤醒推送）。
 serve_ws_loop(
     sock: u64,
     initial_rest: Binary,
@@ -185,107 +448,258 @@ serve_ws_loop(
     max_frame_bytes: u64,
     on_msg: Fn<u64, WsMsg, bool>
 ): void ->
+    tid = ensure_ws_reg_table(),
+    me_u64 = process:pid_to_u64(process:self()),
+    if tid > 0u64 ->
+        _ = ets:insert_u64_4(tid, sock, me_u64, time:monotonic_ms(), 0u64)
+    end,
+    defer {
+        if tid > 0u64 ->
+            _ = ets:delete_u64(tid, sock)
+        end,
+        _ = tcp:close(sock)
+    },
+
+    case tcp:active_n(sock, 256u64, tcp::ActivePacket::Raw, 65536u64) of
+        Ok(true) -> _ = 0u64;
+        _ -> return
+    end,
+
     buf = initial_rest,
-    frag_opcode: u64 = 0,
+    rx_chunks: Vec<Binary> = [],
+    rx_extra_bytes: u64 = 0u64,
+    frag_opcode: u64 = 0u64,
     frag_parts: Vec<Binary> = [],
-    frag_bytes: u64 = 0,
+    frag_bytes: u64 = 0u64,
     running = true,
+
     while running {
-        if len(buf) == 0 ->
-            r0: Result<Binary, String> = tcp:recv_timeout(sock, 65536, idle_timeout_ms),
-            case r0 of
-                Ok(chunk) ->
-                    if len(chunk) == 0 -> running = false;
-                       _ -> buf = chunk
+        // 1. O(1) 队头非阻塞批量排空已就绪的网络分片与跨 Actor 主动推送帧（零选择性邮箱扫描）
+        drain_cnt: u64 = 0u64,
+        draining_ready = true,
+        while running andalso draining_ready andalso drain_cnt < 64u64 {
+            r_opt: Option<WsConnEv> = receive
+                {'tcp', s, chunk} ->
+                    if s == sock -> Some(WsConnEv::NetChunk(chunk)); _ -> Some(WsConnEv::NetPassive) end;
+                {'tcp_passive', s} ->
+                    if s == sock -> Some(WsConnEv::NetPassive); _ -> Some(WsConnEv::NetPassive) end;
+                {'tcp_closed', s} ->
+                    if s == sock -> Some(WsConnEv::NetClosed); _ -> Some(WsConnEv::NetPassive) end;
+                {'tcp_error', s, _err} ->
+                    if s == sock -> Some(WsConnEv::NetClosed); _ -> Some(WsConnEv::NetPassive) end;
+                WsAsyncPush {
+                    caller: pc,
+                    req_id: prid,
+                    opcode: pop,
+                    payload: pp,
+                    close_after: pca
+                } -> Some(WsConnEv::Push(WsAsyncPush {
+                    caller: pc,
+                    req_id: prid,
+                    opcode: pop,
+                    payload: pp,
+                    close_after: pca
+                }))
+            after 0 ->
+                None
+            end,
+            case r_opt of
+                None -> draining_ready = false;
+                Some(WsConnEv::NetChunk(chunk)) ->
+                    drain_cnt += 1u64,
+                    if chunk.len() == 0u64 ->
+                        running = false;
+                    buf.len() == 0u64 andalso rx_extra_bytes == 0u64 ->
+                        buf = chunk;
+                    _ ->
+                        rx_extra_bytes += chunk.len(),
+                        rx_chunks.push(chunk)
                     end;
-                Err(_) -> running = false
+                Some(WsConnEv::NetPassive) ->
+                    drain_cnt += 1u64,
+                    case tcp:active_n(sock, 256u64, tcp::ActivePacket::Raw, 65536u64) of
+                        Ok(true) -> _ = 0u64;
+                        _ -> running = false
+                    end;
+                Some(WsConnEv::NetClosed) ->
+                    running = false;
+                Some(WsConnEv::IdleTimeout) ->
+                    running = false;
+                Some(WsConnEv::Push(psh)) ->
+                    drain_cnt += 1u64,
+                    case write_server_frame_direct(sock, psh.opcode, psh.payload, write_timeout_ms) of
+                        Ok(_) ->
+                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
+                            if psh.close_after -> running = false end;
+                        Err(we) ->
+                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: false, err: we }),
+                            running = false
+                    end
+            end
+        },
+
+        // 2. O(N) 延迟合并大帧接收块：仅当累计字节达到当前帧总长度（或首部不足 14 字节）时单次 concat_parts
+        if running andalso rx_extra_bytes > 0u64 ->
+            cur_bl = buf.len(),
+            need_total = peek_client_frame_need(clone(buf), max_frame_bytes),
+            if need_total == 0u64 orelse (cur_bl + rx_extra_bytes >= need_total) ->
+                mp: Vec<Binary> = vec:with_capacity(rx_chunks.len() + 1u64),
+                if cur_bl > 0u64 -> mp.push(buf) end,
+                for mi in 0u64..rx_chunks.len() {
+                    mp.push(clone(rx_chunks[mi]))
+                },
+                rx_chunks = [],
+                rx_extra_bytes = 0u64,
+                buf = case binary:concat_parts(mp) of Ok(nb) -> nb; Err(_) -> <<>> end
             end
         end,
-        if running ->
+
+        decoding = running andalso rx_extra_bytes == 0u64 andalso buf.len() > 0u64,
+        while running andalso decoding {
             step = decode_client_frame(clone(buf), max_frame_bytes),
-            if step.status == 0 ->
-                cur_len = len(buf),
-                if step.exact_need > cur_len ->
-                    missing = step.exact_need - cur_len,
-                    ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, missing, idle_timeout_ms),
-                    case ex_res of
-                        Ok(tail) ->
-                            case binary:concat(buf, tail) of
-                                Ok(joined) -> buf = joined;
-                                Err(_) -> running = false
-                            end;
-                        Err(_) -> running = false
-                    end; _ ->
-                    recv_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536, idle_timeout_ms),
-                    case recv_res of
-                        Ok(chunk) ->
-                            if len(chunk) == 0 ->
-                                running = false; _ ->
-                                case binary:concat(buf, chunk) of
-                                    Ok(joined) -> buf = joined;
-                                    Err(_) -> running = false
-                                end
-                            end;
-                        Err(_) -> running = false
-                    end
-                end; step.status == 2 ->
-                _ = send_close(sock, 1002, <<"protocol error">>, write_timeout_ms),
-                running = false; _ ->
-                blen_now = len(buf),
+            if step.status == 0u64 ->
+                decoding = false;
+            step.status == 2u64 ->
+                _ = write_server_frame_direct(sock, 8u64, <<1002:16, "protocol error">>, write_timeout_ms),
+                running = false;
+            _ ->
+                blen_now = buf.len(),
                 buf = if step.consumed >= blen_now -> <<>>; _ -> binary_slice(buf, step.consumed, blen_now) end,
                 opcode = step.opcode,
                 fin = step.fin,
                 payload = step.payload,
-                if opcode == 9 ->
-                    _ = send_pong(sock, clone(payload), write_timeout_ms),
-                    running = on_msg(sock, WsMsg::Ping(payload)); opcode == 10 ->
-                    running = on_msg(sock, WsMsg::Pong(payload)); opcode == 8 ->
-                    code: u64 = if len(payload) >= 2 -> payload[0] * 256 + payload[1]; _ -> 1000 end,
-                    reason = if len(payload) > 2 -> binary_slice(payload, 2, len(payload)); _ -> <<>> end,
-                    _ = on_msg(sock, WsMsg::Close({code, clone(reason)})),
-                    _ = send_close(sock, code, reason, write_timeout_ms),
-                    running = false; opcode == 0 ->
-                    if frag_opcode == 0 ->
-                        _ = send_close(sock, 1002, <<"unexpected continuation">>, write_timeout_ms),
-                        running = false; _ ->
-                        frag_bytes += len(payload),
-                        if frag_bytes > max_frame_bytes ->
-                            _ = send_close(sock, 1009, <<"message too big">>, write_timeout_ms),
-                            running = false; _ ->
-                            frag_parts.push(payload),
-                            if fin ->
-                                full_op = frag_opcode,
-                                frag_opcode = 0,
-                                frag_bytes = 0,
-                                parts_res: Result<Binary, String> = binary:concat_parts(frag_parts),
-                                assembled = case parts_res of Ok(b) -> b; Err(_) -> <<>> end,
-                                frag_parts = [],
-                                {utf8_ok, keep} = dispatch_data_msg(full_op == 1, assembled, sock, clone(on_msg)),
-                                if not utf8_ok ->
-                                    _ = send_close(sock, 1007, <<"invalid utf8">>, write_timeout_ms),
-                                    running = false; _ ->
-                                    running = keep
-                                end
+                if opcode == 9u64 ->
+                    _ = write_server_frame_direct(sock, 10u64, clone(payload), write_timeout_ms),
+                    running = safe_call_ws_cb(sock, WsMsg::Ping(payload), clone(on_msg));
+                opcode == 10u64 ->
+                    running = safe_call_ws_cb(sock, WsMsg::Pong(payload), clone(on_msg));
+                opcode == 8u64 ->
+                    plen = payload.len(),
+                    if plen == 1u64 ->
+                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "invalid 1-byte close">>, write_timeout_ms);
+                    plen == 0u64 ->
+                        _ = safe_call_ws_cb(sock, WsMsg::Close({1000u64, <<>>}), clone(on_msg)),
+                        _ = write_server_frame_direct(sock, 8u64, <<1000:16>>, write_timeout_ms);
+                    _ ->
+                        code = payload[0u64] * 256u64 + payload[1u64],
+                        reason = if plen > 2u64 -> binary_slice(clone(payload), 2u64, plen); _ -> <<>> end,
+                        if not is_valid_close_code(code) ->
+                            _ = write_server_frame_direct(sock, 8u64, <<1002:16, "invalid close code">>, write_timeout_ms);
+                        plen > 2u64 andalso result:is_err(binary:to_utf8(clone(reason))) ->
+                            _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid close utf8">>, write_timeout_ms);
+                        _ ->
+                            _ = safe_call_ws_cb(sock, WsMsg::Close({code, clone(reason)}), clone(on_msg)),
+                            _ = write_server_frame_direct(sock, 8u64, payload, write_timeout_ms)
+                        end
+                    end,
+                    running = false;
+                opcode == 0u64 ->
+                    if frag_opcode == 0u64 ->
+                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "unexpected continuation">>, write_timeout_ms),
+                        running = false;
+                    payload.len() > max_frame_bytes - frag_bytes ->
+                        _ = write_server_frame_direct(sock, 8u64, <<1009:16, "message too big">>, write_timeout_ms),
+                        running = false;
+                    _ ->
+                        frag_bytes += payload.len(),
+                        frag_parts.push(payload),
+                        if fin ->
+                            full_op = frag_opcode,
+                            frag_opcode = 0u64,
+                            frag_bytes = 0u64,
+                            assembled = case binary:concat_parts(frag_parts) of Ok(b) -> b; Err(_) -> <<>> end,
+                            frag_parts = [],
+                            {utf8_ok, keep} = dispatch_data_msg(full_op == 1u64, assembled, sock, clone(on_msg)),
+                            if not utf8_ok ->
+                                _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms),
+                                running = false;
+                            _ ->
+                                running = keep
                             end
                         end
-                    end; opcode == 1 orelse opcode == 2 ->
-                    if frag_opcode != 0 ->
-                        _ = send_close(sock, 1002, <<"interleaved data frame">>, write_timeout_ms),
-                        running = false; fin ->
-                        {utf8_ok, keep} = dispatch_data_msg(opcode == 1, payload, sock, clone(on_msg)),
+                    end;
+                opcode == 1u64 orelse opcode == 2u64 ->
+                    if frag_opcode != 0u64 ->
+                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "interleaved data frame">>, write_timeout_ms),
+                        running = false;
+                    fin ->
+                        {utf8_ok, keep} = dispatch_data_msg(opcode == 1u64, payload, sock, clone(on_msg)),
                         if not utf8_ok ->
-                            _ = send_close(sock, 1007, <<"invalid utf8">>, write_timeout_ms),
-                            running = false; _ ->
+                            _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms),
+                            running = false;
+                        _ ->
                             running = keep
-                        end; _ ->
+                        end;
+                    _ ->
                         frag_opcode = opcode,
-                        frag_bytes = len(payload),
+                        frag_bytes = payload.len(),
                         frag_parts = [payload]
-                    end; _ ->
-                    _ = send_close(sock, 1003, <<"unsupported opcode">>, write_timeout_ms),
+                    end;
+                _ ->
+                    _ = write_server_frame_direct(sock, 8u64, <<1002:16, "unsupported opcode">>, write_timeout_ms),
                     running = false
+                end,
+                if buf.len() == 0u64 ->
+                    decoding = false
                 end
             end
+        },
+
+        // 3. 等待下一网络块或跨 Actor 推送请求
+        if running ->
+            ev: WsConnEv = receive
+                {'tcp', s, chunk} ->
+                    if s == sock -> WsConnEv::NetChunk(chunk); _ -> WsConnEv::NetPassive end;
+                {'tcp_passive', s} ->
+                    if s == sock -> WsConnEv::NetPassive; _ -> WsConnEv::NetPassive end;
+                {'tcp_closed', s} ->
+                    if s == sock -> WsConnEv::NetClosed; _ -> WsConnEv::NetPassive end;
+                {'tcp_error', s, _err} ->
+                    if s == sock -> WsConnEv::NetClosed; _ -> WsConnEv::NetPassive end;
+                WsAsyncPush {
+                    caller: pc,
+                    req_id: prid,
+                    opcode: pop,
+                    payload: pp,
+                    close_after: pca
+                } -> WsConnEv::Push(WsAsyncPush {
+                    caller: pc,
+                    req_id: prid,
+                    opcode: pop,
+                    payload: pp,
+                    close_after: pca
+                })
+            after idle_timeout_ms ->
+                WsConnEv::IdleTimeout
+            end,
+            case ev of
+                WsConnEv::NetChunk(chunk) ->
+                    if chunk.len() == 0u64 ->
+                        running = false;
+                    buf.len() == 0u64 andalso rx_extra_bytes == 0u64 ->
+                        buf = chunk;
+                    _ ->
+                        rx_extra_bytes += chunk.len(),
+                        rx_chunks.push(chunk)
+                    end;
+                WsConnEv::NetPassive ->
+                    case tcp:active_n(sock, 256u64, tcp::ActivePacket::Raw, 65536u64) of
+                        Ok(true) -> _ = 0u64;
+                        _ -> running = false
+                    end;
+                WsConnEv::NetClosed ->
+                    running = false;
+                WsConnEv::IdleTimeout ->
+                    running = false;
+                WsConnEv::Push(psh) ->
+                    case write_server_frame_direct(sock, psh.opcode, psh.payload, write_timeout_ms) of
+                        Ok(_) ->
+                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
+                            if psh.close_after -> running = false end;
+                        Err(we) ->
+                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: false, err: we }),
+                            running = false
+                    end
+            end
         end
-    },
-    _ = tcp:close(sock).
+    }.

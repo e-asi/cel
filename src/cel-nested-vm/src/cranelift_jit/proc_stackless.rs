@@ -5262,6 +5262,7 @@ impl ProcJitWordCodec for JitContext<'_> {
             arenas_unmounted: false,
         };
         let runner = guard.runner.as_mut().unwrap();
+        runner.unbind_table();
         runner.ctx.const_texts = self.const_texts;
         runner.ctx.const_text_arcs = self.const_text_arcs;
         runner.ctx.const_static_strs = self.const_static_strs;
@@ -5274,16 +5275,20 @@ impl ProcJitWordCodec for JitContext<'_> {
         let comp_ref = comp_handle.get();
         for shape in param_shapes {
             let w = slot_count(shape).unwrap();
-            unpack_composite_slots(
+            let unpack_res = unpack_composite_slots(
                 &mut runner.ctx,
                 shape,
                 comp_ref,
                 &packed_roots[u_cursor..u_cursor + w],
                 &mut child_words[u_cursor..u_cursor + w],
-            )
-            .ok_or_else(|| Fault::InvalidValue("failed to unpack child spawn heap".into()))?;
+            );
+            if unpack_res.is_none() {
+                runner.unbind_table();
+                return Err(Fault::InvalidValue("failed to unpack child spawn heap".into()));
+            }
             u_cursor += w;
         }
+        runner.unbind_table();
         let heap = if SlimActorHeap::ctx_has_any_heap(&runner.ctx) {
             let mut h = Box::new(SlimActorHeap::new_empty());
             h.unmount_from_ctx(&mut runner.ctx);
@@ -5658,6 +5663,8 @@ pub(crate) struct StacklessProcEntry {
 
 static NEXT_CONST_POOL_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1);
+static NEXT_STACKLESS_TABLE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 static GLOBAL_CONST_STR_INTERNER: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<&'static str>>,
 > = std::sync::OnceLock::new();
@@ -5911,6 +5918,7 @@ impl SharedConstTextPool {
 }
 
 pub(crate) struct StacklessProcTable {
+    table_id: u64,
     _module: CodeMemory,
     scratch: slots::ScratchLayout,
     const_pool: Arc<SharedConstTextPool>,
@@ -6626,7 +6634,10 @@ impl StacklessProcTable {
                 });
         let const_pool = SharedConstTextPool::from_texts(const_texts.clone());
 
+        let table_id =
+            NEXT_STACKLESS_TABLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Some(Self {
+            table_id,
             _module: memory,
             scratch,
             const_pool,
@@ -9953,7 +9964,7 @@ struct ProcJitRunner {
     scratch_storage: Box<[u64]>,
     ckpt_storage: Box<[u64]>,
     pushed_ckpt: PushedCkptArena,
-    bound_table_ptr: usize,
+    bound_table_id: u64,
     ctx: JitContext<'static>,
 }
 
@@ -10140,11 +10151,26 @@ impl ProcJitRunner {
             scratch_storage,
             ckpt_storage,
             pushed_ckpt: PushedCkptArena::with_default_capacity(),
-            bound_table_ptr: 0,
+            bound_table_id: 0,
             ctx,
         });
         boxed.ctx.proc_ckpt_frames = &mut boxed.pushed_ckpt as *mut PushedCkptArena;
         boxed
+    }
+
+    #[inline(always)]
+    fn unbind_table(&mut self) {
+        self.bound_table_id = 0;
+        self.ctx.host_heap_ops = std::ptr::null();
+        self.ctx.host_calls = std::ptr::null();
+        self.ctx.const_texts = std::ptr::null();
+        self.ctx.const_text_arcs = std::ptr::null();
+        self.ctx.const_static_strs = std::ptr::null();
+        self.ctx.const_text_index = std::ptr::null();
+        self.ctx.const_text_len_mask = 0;
+        self.ctx.const_pool_id = 0;
+        self.ctx.const_bytes = std::ptr::null();
+        self.ctx.clone_plans = std::ptr::null();
     }
 
     #[inline]
@@ -10154,8 +10180,8 @@ impl ProcJitRunner {
             self.ctx.proc_ckpt_ptr = self.ckpt_storage.as_mut_ptr();
         }
         self.ctx.proc_ckpt_frames = &mut self.pushed_ckpt as *mut PushedCkptArena;
-        let t_ptr = (table as *const StacklessProcTable) as usize;
-        if self.bound_table_ptr == t_ptr {
+        let t_id = table.table_id;
+        if self.bound_table_id == t_id {
             return;
         }
         let needed_scratch = table.scratch.words();
@@ -10184,7 +10210,7 @@ impl ProcJitRunner {
         self.ctx.const_pool_id = table.const_pool.pool_id;
         self.ctx.const_bytes = &table.const_bytes;
         self.ctx.clone_plans = &table.clone_plans;
-        self.bound_table_ptr = t_ptr;
+        self.bound_table_id = t_id;
     }
 
     #[inline(always)]
@@ -10371,7 +10397,7 @@ thread_local! {
     static TLS_PROC_JIT_RUNNERS: RefCell<Vec<Box<ProcJitRunner>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct TlsFastRunners([std::cell::Cell<(usize, *mut ProcJitRunner)>; 4]);
+struct TlsFastRunners([std::cell::Cell<(u64, *mut ProcJitRunner)>; 4]);
 
 impl TlsFastRunners {
     const fn new() -> Self {
@@ -10400,12 +10426,12 @@ thread_local! {
 }
 
 #[inline(always)]
-fn checkout_tls_runner(t_ptr: usize, scratch_words: usize, max_ckpt_words: usize) -> Box<ProcJitRunner> {
+fn checkout_tls_runner(t_id: u64, scratch_words: usize, max_ckpt_words: usize) -> Box<ProcJitRunner> {
     if let Ok(Some(r)) = TLS_PRIMARY_RUNNER.try_with(|slots| {
-        // 1. Exact `bound_table_ptr` hit (zero RefCell, zero re-bind even when main & spawn ping-pong!).
+        // 1. Exact `bound_table_id` hit (zero RefCell, zero re-bind even when main & spawn ping-pong!).
         for cell in &slots.0 {
             let (bt, p) = cell.get();
-            if !p.is_null() && (bt == t_ptr || t_ptr == 0) {
+            if !p.is_null() && ((t_id != 0 && bt == t_id) || t_id == 0) {
                 cell.set((0, std::ptr::null_mut()));
                 return Some(unsafe { Box::from_raw(p) });
             }
@@ -10414,13 +10440,15 @@ fn checkout_tls_runner(t_ptr: usize, scratch_words: usize, max_ckpt_words: usize
     }) {
         return r;
     }
-    if let Ok(Some(r)) = TLS_PROC_JIT_RUNNERS.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        pool.iter()
-            .rposition(|r| r.bound_table_ptr == t_ptr)
-            .map(|pos| pool.swap_remove(pos))
-    }) {
-        return r;
+    if t_id != 0 {
+        if let Ok(Some(r)) = TLS_PROC_JIT_RUNNERS.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.iter()
+                .rposition(|r| r.bound_table_id == t_id)
+                .map(|pos| pool.swap_remove(pos))
+        }) {
+            return r;
+        }
     }
     if let Ok(Some(r)) = TLS_PRIMARY_RUNNER.try_with(|slots| {
         // Only pull an unbound slot (or full 4-slot eviction) so existing bound tables stay warm!
@@ -10454,7 +10482,10 @@ impl Drop for RunnerCheckoutGuard {
             } else {
                 runner.scrub_turn();
             }
-            let bt = runner.bound_table_ptr;
+            if runner.bound_table_id == 0 {
+                runner.unbind_table();
+            }
+            let bt = runner.bound_table_id;
             let leftover = TLS_PRIMARY_RUNNER
                 .try_with(|slots| {
                     for cell in &slots.0 {
@@ -10588,8 +10619,8 @@ pub(crate) fn run_stackless_proc_turn<FOut>(
 where
     FOut: FnOnce(&[u8]),
 {
-    let t_ptr = (table as *const StacklessProcTable) as usize;
-    let runner_box = checkout_tls_runner(t_ptr, table.scratch.words(), entry.max_ckpt_words);
+    let runner_box =
+        checkout_tls_runner(table.table_id, table.scratch.words(), entry.max_ckpt_words);
     let mut guard = RunnerCheckoutGuard { runner: Some(runner_box), arenas_unmounted: false };
     let runner = guard.runner.as_mut().unwrap();
 

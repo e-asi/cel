@@ -1,9 +1,10 @@
-//! HTTP/1.x 零 JSON-DOM 二进制报文解析（短头寄存器直扫 + 长头零切片 SIMD 加速）、流水线分帧、响应编码、Gzip 与定常内存静态文件流处理。
+//! HTTP/1.x 零 JSON-DOM 二进制报文解析（严格 RFC 9112 防走私、RFC 6455 握手头强校验）、
+//! 无溢出十进制/十六进制长度解码、`auto_gzip` 权威长度重算与多斜杠免疫静态文件规划。
 module wsProto.
 export_all.
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 unwrap_bin_or(res: Result<Binary, String>, fallback: Binary): Binary ->
     case res of
@@ -13,31 +14,27 @@ unwrap_bin_or(res: Result<Binary, String>, fallback: Binary): Binary ->
 
 /// 寄存器级大小写不敏感相等判断（零堆分配、零 UTF-8 转换）。
 ci_eq(a: Binary, b_lower: Binary): bool ->
-    n = len(a),
-    if n != len(b_lower) -> return false end,
-    i: u64 = 0,
-    while i < n {
+    n = a.len(),
+    if n != b_lower.len() -> return false end,
+    for i in 0u64..n {
         c = a[i],
-        cl: u64 = if c >= 65 andalso c <= 90 -> c + 32; _ -> c end,
-        if cl != b_lower[i] -> return false end,
-        i += 1
+        cl: u64 = if c >= 65u64 andalso c <= 90u64 -> c + 32u64; _ -> c end,
+        if cl != b_lower[i] -> return false end
     },
     true.
 
 /// 在 `buf[start..stop]` 区间做寄存器级大小写不敏感匹配（零切片分配）。
 ci_eq_range(buf: Binary, start: u64, stop: u64, b_lower: Binary): bool ->
     n = stop - start,
-    if n != len(b_lower) -> return false end,
-    i: u64 = 0,
-    while i < n {
+    if n != b_lower.len() -> return false end,
+    for i in 0u64..n {
         c = buf[start + i],
-        cl: u64 = if c >= 65 andalso c <= 90 -> c + 32; _ -> c end,
-        if cl != b_lower[i] -> return false end,
-        i += 1
+        cl: u64 = if c >= 65u64 andalso c <= 90u64 -> c + 32u64; _ -> c end,
+        if cl != b_lower[i] -> return false end
     },
     true.
 
-/// HTTP 请求结构（供 HTTP/1.1 与 HTTP/2 统一使用，全部字段为零拷贝 Binary 切片或轻量元数据）。
+/// HTTP 请求结构（供 HTTP/1.1、HTTP/2 与 HTTP/3 统一使用）。
 struct WsReq {
     method: Binary,
     raw_path: Binary,
@@ -54,7 +51,7 @@ struct WsReq {
     keep_alive: bool
 }
 
-/// 已解析的 HTTP/1.x 请求首部元数据。
+/// 已解析的 HTTP/1.x 请求首部元数据（`ws_bad_status`: `0` = 正常，`400` = 非法 WS 握手，`426` = WS 版本非 13）。
 struct ParsedHead {
     method: Binary,
     raw_path: Binary,
@@ -70,6 +67,7 @@ struct ParsedHead {
     expect_100: bool,
     expect_other: bool,
     is_ws_upgrade: bool,
+    ws_bad_status: u64,
     ws_key: Binary,
     head_end: u64
 }
@@ -109,47 +107,58 @@ h2_preface(): Binary ->
 
 /// ASCII 字节串转小写（常见标准头名直接映射静态常量，已全小写则零拷贝返回）。
 ascii_lower(b: Binary): Binary ->
-    n = len(b),
-    if n == 4 ->
+    n = b.len(),
+    if n == 4u64 ->
         if ci_eq(clone(b), <<"host">>) -> return <<"host">> end,
         if ci_eq(clone(b), <<"date">>) -> return <<"date">> end,
         if ci_eq(clone(b), <<"vary">>) -> return <<"vary">> end,
-        if ci_eq(clone(b), <<"etag">>) -> return <<"etag">> end; n == 5 ->
+        if ci_eq(clone(b), <<"etag">>) -> return <<"etag">> end;
+    n == 5u64 ->
         if ci_eq(clone(b), <<"range">>) -> return <<"range">> end,
-        if ci_eq(clone(b), <<"close">>) -> return <<"close">> end; n == 6 ->
+        if ci_eq(clone(b), <<"close">>) -> return <<"close">> end;
+    n == 6u64 ->
         if ci_eq(clone(b), <<"accept">>) -> return <<"accept">> end,
         if ci_eq(clone(b), <<"server">>) -> return <<"server">> end,
         if ci_eq(clone(b), <<"expect">>) -> return <<"expect">> end,
         if ci_eq(clone(b), <<"origin">>) -> return <<"origin">> end,
-        if ci_eq(clone(b), <<"cookie">>) -> return <<"cookie">> end; n == 7 ->
+        if ci_eq(clone(b), <<"cookie">>) -> return <<"cookie">> end;
+    n == 7u64 ->
         if ci_eq(clone(b), <<"upgrade">>) -> return <<"upgrade">> end,
-        if ci_eq(clone(b), <<"alt-svc">>) -> return <<"alt-svc">> end; n == 8 ->
-        if ci_eq(clone(b), <<"location">>) -> return <<"location">> end; n == 10 ->
+        if ci_eq(clone(b), <<"alt-svc">>) -> return <<"alt-svc">> end;
+    n == 8u64 ->
+        if ci_eq(clone(b), <<"location">>) -> return <<"location">> end;
+    n == 10u64 ->
         if ci_eq(clone(b), <<"connection">>) -> return <<"connection">> end,
         if ci_eq(clone(b), <<"user-agent">>) -> return <<"user-agent">> end,
         if ci_eq(clone(b), <<"keep-alive">>) -> return <<"keep-alive">> end,
-        if ci_eq(clone(b), <<"set-cookie">>) -> return <<"set-cookie">> end; n == 12 ->
-        if ci_eq(clone(b), <<"content-type">>) -> return <<"content-type">> end; n == 13 ->
+        if ci_eq(clone(b), <<"set-cookie">>) -> return <<"set-cookie">> end;
+    n == 12u64 ->
+        if ci_eq(clone(b), <<"content-type">>) -> return <<"content-type">> end;
+    n == 13u64 ->
         if ci_eq(clone(b), <<"authorization">>) -> return <<"authorization">> end,
         if ci_eq(clone(b), <<"cache-control">>) -> return <<"cache-control">> end,
         if ci_eq(clone(b), <<"accept-ranges">>) -> return <<"accept-ranges">> end,
-        if ci_eq(clone(b), <<"content-range">>) -> return <<"content-range">> end; n == 14 ->
-        if ci_eq(clone(b), <<"content-length">>) -> return <<"content-length">> end; n == 15 ->
-        if ci_eq(clone(b), <<"accept-encoding">>) -> return <<"accept-encoding">> end; n == 16 ->
+        if ci_eq(clone(b), <<"content-range">>) -> return <<"content-range">> end;
+    n == 14u64 ->
+        if ci_eq(clone(b), <<"content-length">>) -> return <<"content-length">> end;
+    n == 15u64 ->
+        if ci_eq(clone(b), <<"accept-encoding">>) -> return <<"accept-encoding">> end;
+    n == 16u64 ->
         if ci_eq(clone(b), <<"content-encoding">>) -> return <<"content-encoding">> end,
-        if ci_eq(clone(b), <<"x-forwarded-for">>) -> return <<"x-forwarded-for">> end; n == 17 ->
+        if ci_eq(clone(b), <<"x-forwarded-for">>) -> return <<"x-forwarded-for">> end;
+    n == 17u64 ->
         if ci_eq(clone(b), <<"transfer-encoding">>) -> return <<"transfer-encoding">> end,
-        if ci_eq(clone(b), <<"sec-websocket-key">>) -> return <<"sec-websocket-key">> end
+        if ci_eq(clone(b), <<"sec-websocket-key">>) -> return <<"sec-websocket-key">> end;
+    n == 21u64 ->
+        if ci_eq(clone(b), <<"sec-websocket-version">>) -> return <<"sec-websocket-version">> end
     end,
-    i: u64 = 0,
     has_up = false,
-    while i < n {
+    for i in 0u64..n {
         c = b[i],
-        if c >= 65 andalso c <= 90 ->
+        if c >= 65u64 andalso c <= 90u64 ->
             has_up = true,
             break
-        end,
-        i += 1
+        end
     },
     if not has_up -> return b end,
     case binary:to_utf8(clone(b)) of
@@ -157,278 +166,357 @@ ascii_lower(b: Binary): Binary ->
         Err(_) -> b
     end.
 
-/// 直接从 `buf[start..stop]` 解析规范化小写请求头名（标准 HTTP 头零切片、零堆分配）。
+/// 直接从 `buf[start..stop]` 解析规范化小写请求头名。
 canonical_header_key_range(buf: Binary, start: u64, stop: u64): Binary ->
     n = stop - start,
-    if n == 4 ->
+    if n == 4u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"host">>) -> return <<"host">> end,
         if ci_eq_range(clone(buf), start, stop, <<"date">>) -> return <<"date">> end,
         if ci_eq_range(clone(buf), start, stop, <<"vary">>) -> return <<"vary">> end,
-        if ci_eq_range(clone(buf), start, stop, <<"etag">>) -> return <<"etag">> end; n == 5 ->
-        if ci_eq_range(clone(buf), start, stop, <<"range">>) -> return <<"range">> end; n == 6 ->
+        if ci_eq_range(clone(buf), start, stop, <<"etag">>) -> return <<"etag">> end;
+    n == 5u64 ->
+        if ci_eq_range(clone(buf), start, stop, <<"range">>) -> return <<"range">> end;
+    n == 6u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"accept">>) -> return <<"accept">> end,
         if ci_eq_range(clone(buf), start, stop, <<"expect">>) -> return <<"expect">> end,
         if ci_eq_range(clone(buf), start, stop, <<"origin">>) -> return <<"origin">> end,
-        if ci_eq_range(clone(buf), start, stop, <<"cookie">>) -> return <<"cookie">> end; n == 7 ->
-        if ci_eq_range(clone(buf), start, stop, <<"upgrade">>) -> return <<"upgrade">> end; n == 10 ->
+        if ci_eq_range(clone(buf), start, stop, <<"cookie">>) -> return <<"cookie">> end;
+    n == 7u64 ->
+        if ci_eq_range(clone(buf), start, stop, <<"upgrade">>) -> return <<"upgrade">> end;
+    n == 10u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"connection">>) -> return <<"connection">> end,
-        if ci_eq_range(clone(buf), start, stop, <<"user-agent">>) -> return <<"user-agent">> end; n == 12 ->
-        if ci_eq_range(clone(buf), start, stop, <<"content-type">>) -> return <<"content-type">> end; n == 13 ->
+        if ci_eq_range(clone(buf), start, stop, <<"user-agent">>) -> return <<"user-agent">> end;
+    n == 12u64 ->
+        if ci_eq_range(clone(buf), start, stop, <<"content-type">>) -> return <<"content-type">> end;
+    n == 13u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"authorization">>) -> return <<"authorization">> end,
-        if ci_eq_range(clone(buf), start, stop, <<"cache-control">>) -> return <<"cache-control">> end; n == 14 ->
-        if ci_eq_range(clone(buf), start, stop, <<"content-length">>) -> return <<"content-length">> end; n == 15 ->
-        if ci_eq_range(clone(buf), start, stop, <<"accept-encoding">>) -> return <<"accept-encoding">> end; n == 16 ->
+        if ci_eq_range(clone(buf), start, stop, <<"cache-control">>) -> return <<"cache-control">> end;
+    n == 14u64 ->
+        if ci_eq_range(clone(buf), start, stop, <<"content-length">>) -> return <<"content-length">> end;
+    n == 15u64 ->
+        if ci_eq_range(clone(buf), start, stop, <<"accept-encoding">>) -> return <<"accept-encoding">> end;
+    n == 16u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"content-encoding">>) -> return <<"content-encoding">> end,
-        if ci_eq_range(clone(buf), start, stop, <<"x-forwarded-for">>) -> return <<"x-forwarded-for">> end; n == 17 ->
+        if ci_eq_range(clone(buf), start, stop, <<"x-forwarded-for">>) -> return <<"x-forwarded-for">> end;
+    n == 17u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"transfer-encoding">>) -> return <<"transfer-encoding">> end,
-        if ci_eq_range(clone(buf), start, stop, <<"sec-websocket-key">>) -> return <<"sec-websocket-key">> end
+        if ci_eq_range(clone(buf), start, stop, <<"sec-websocket-key">>) -> return <<"sec-websocket-key">> end;
+    n == 21u64 ->
+        if ci_eq_range(clone(buf), start, stop, <<"sec-websocket-version">>) -> return <<"sec-websocket-version">> end
     end,
     ascii_lower(binary_slice(buf, start, stop)).
 
 /// 去除首尾 OWS（SP = 32, HTAB = 9）。
 trim_ows(b: Binary): Binary ->
-    n = len(b),
-    start: u64 = 0,
-    while start < n andalso (b[start] == 32 orelse b[start] == 9) {
-        start += 1
+    n = b.len(),
+    start: u64 = 0u64,
+    while start < n andalso (b[start] == 32u64 orelse b[start] == 9u64) {
+        start += 1u64
     },
     stop: u64 = n,
-    while stop > start andalso (b[stop - 1] == 32 orelse b[stop - 1] == 9) {
-        stop -= 1
+    while stop > start andalso (b[stop - 1u64] == 32u64 orelse b[stop - 1u64] == 9u64) {
+        stop -= 1u64
     },
-    if start == 0 andalso stop == n -> b;
+    if start == 0u64 andalso stop == n -> b;
        _ -> binary_slice(b, start, stop)
     end.
 
-/// 十进制无符号整数解析（严格拒绝非数字或溢出）。
+/// 全 64 位无溢出十进制无符号整数解析（严格拒绝非数字或超出 `u64::MAX`）。
 parse_u64_dec(b: Binary): Option<u64> ->
     trimmed = trim_ows(b),
-    n = len(trimmed),
-    if n == 0 orelse n > 19 -> return None end,
-    acc: u64 = 0,
-    i: u64 = 0,
-    while i < n {
+    n = trimmed.len(),
+    if n == 0u64 -> return None end,
+    max_u64: u64 = 18446744073709551615u64,
+    acc: u64 = 0u64,
+    for i in 0u64..n {
         c = trimmed[i],
-        if c < 48 orelse c > 57 -> return None end,
-        acc = acc * 10 + (c - 48),
-        i += 1
+        if c < 48u64 orelse c > 57u64 -> return None end,
+        d = c - 48u64,
+        if acc > (max_u64 - d) / 10u64 -> return None end,
+        acc = acc * 10u64 + d
     },
     Some(acc).
 
-/// 十六进制无符号整数解析（支持 chunk extension `;...` 截断）。
+/// 无溢出十六进制 chunk 长度解析（支持 `;...` chunk extension，剥离前导 0 后限制 15 位有效十六进制防 `chunk_sz + 2` 溢出）。
 parse_u64_hex_chunk(line: Binary): Option<u64> ->
-    llen = len(line),
+    llen = line.len(),
     end_pos = llen,
-    si: u64 = 0,
-    while si < llen {
-        if line[si] == 59 ->
+    for si in 0u64..llen {
+        if line[si] == 59u64 ->
             end_pos = si,
             break
-        end,
-        si += 1
+        end
     },
-    semi = if end_pos == llen -> line; _ -> binary_slice(line, 0, end_pos) end,
+    semi = if end_pos == llen -> line; _ -> binary_slice(line, 0u64, end_pos) end,
     trimmed = trim_ows(semi),
-    n = len(trimmed),
-    if n == 0 orelse n > 16 -> return None end,
-    acc: u64 = 0,
-    i: u64 = 0,
-    while i < n {
+    n = trimmed.len(),
+    if n == 0u64 -> return None end,
+    lz: u64 = 0u64,
+    while lz < n andalso trimmed[lz] == 48u64 {
+        lz += 1u64
+    },
+    if n - lz > 15u64 ->
+        return None
+    end,
+    acc: u64 = 0u64,
+    for i in 0u64..n {
         c = trimmed[i],
-        d: u64 = if c >= 48 andalso c <= 57 -> c - 48;
-                    c >= 97 andalso c <= 102 -> c - 97 + 10;
-                    c >= 65 andalso c <= 70 -> c - 65 + 10;
-                    _ -> 99
+        d: u64 = if c >= 48u64 andalso c <= 57u64 -> c - 48u64;
+                    c >= 97u64 andalso c <= 102u64 -> c - 97u64 + 10u64;
+                    c >= 65u64 andalso c <= 70u64 -> c - 65u64 + 10u64;
+                    _ -> 99u64
                  end,
-        if d > 15 -> return None end,
-        acc = acc * 16 + d,
-        i += 1
+        if d > 15u64 -> return None end,
+        if i >= lz ->
+            acc = (acc bsl 4) + d
+        end
     },
     Some(acc).
 
-/// 无符号整数转十进制 ASCII Binary（0..9,999,999 全走栈字节内联打包，零 String 堆分配）。
+/// 全 64 位无符号整数转十进制 ASCII Binary。
 u64_to_bin(val: u64): Binary ->
-    if val < 10 ->
-        d0 = 48 + val,
+    if val < 10u64 ->
+        d0 = 48u64 + val,
         return <<d0:8>>
     end,
-    if val < 100 ->
-        d1 = 48 + (val / 10),
-        d0 = 48 + (val % 10),
+    if val < 100u64 ->
+        d1 = 48u64 + (val / 10u64),
+        d0 = 48u64 + (val % 10u64),
         return <<d1:8, d0:8>>
     end,
-    if val < 1000 ->
-        d2 = 48 + (val / 100),
-        r1 = val % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 1000u64 ->
+        d2 = 48u64 + (val / 100u64),
+        r1 = val % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d2:8, d1:8, d0:8>>
     end,
-    if val < 10000 ->
-        d3 = 48 + (val / 1000),
-        r2 = val % 1000,
-        d2 = 48 + (r2 / 100),
-        r1 = r2 % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 10000u64 ->
+        d3 = 48u64 + (val / 1000u64),
+        r2 = val % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d3:8, d2:8, d1:8, d0:8>>
     end,
-    if val < 100000 ->
-        d4 = 48 + (val / 10000),
-        r3 = val % 10000,
-        d3 = 48 + (r3 / 1000),
-        r2 = r3 % 1000,
-        d2 = 48 + (r2 / 100),
-        r1 = r2 % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 100000u64 ->
+        d4 = 48u64 + (val / 10000u64),
+        r3 = val % 10000u64,
+        d3 = 48u64 + (r3 / 1000u64),
+        r2 = r3 % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d4:8, d3:8, d2:8, d1:8, d0:8>>
     end,
-    if val < 1000000 ->
-        d5 = 48 + (val / 100000),
-        r4 = val % 100000,
-        d4 = 48 + (r4 / 10000),
-        r3 = r4 % 10000,
-        d3 = 48 + (r3 / 1000),
-        r2 = r3 % 1000,
-        d2 = 48 + (r2 / 100),
-        r1 = r2 % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 1000000u64 ->
+        d5 = 48u64 + (val / 100000u64),
+        r4 = val % 100000u64,
+        d4 = 48u64 + (r4 / 10000u64),
+        r3 = r4 % 10000u64,
+        d3 = 48u64 + (r3 / 1000u64),
+        r2 = r3 % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d5:8, d4:8, d3:8, d2:8, d1:8, d0:8>>
     end,
-    if val < 10000000 ->
-        d6 = 48 + (val / 1000000),
-        r5 = val % 1000000,
-        d5 = 48 + (r5 / 100000),
-        r4 = r5 % 100000,
-        d4 = 48 + (r4 / 10000),
-        r3 = r4 % 10000,
-        d3 = 48 + (r3 / 1000),
-        r2 = r3 % 1000,
-        d2 = 48 + (r2 / 100),
-        r1 = r2 % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 10000000u64 ->
+        d6 = 48u64 + (val / 1000000u64),
+        r5 = val % 1000000u64,
+        d5 = 48u64 + (r5 / 100000u64),
+        r4 = r5 % 100000u64,
+        d4 = 48u64 + (r4 / 10000u64),
+        r3 = r4 % 10000u64,
+        d3 = 48u64 + (r3 / 1000u64),
+        r2 = r3 % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d6:8, d5:8, d4:8, d3:8, d2:8, d1:8, d0:8>>
     end,
-    binary:from_utf8(to_string(val)).
+    rev: Vec<u64> = vec:with_capacity(20u64),
+    rem = val,
+    while rem > 0u64 {
+        rev.push(48u64 + (rem % 10u64)),
+        rem = rem / 10u64
+    },
+    dn = rev.len(),
+    parts: Vec<Binary> = vec:with_capacity(dn),
+    k = dn,
+    while k > 0u64 {
+        k -= 1u64,
+        ch = rev[k],
+        parts.push(<<ch:8>>)
+    },
+    unwrap_bin_or(binary:concat_parts(parts), <<"0">>).
 
 hex_nibble_byte(d: u64): u64 ->
-    if d < 10 -> 48 + d; _ -> 87 + d end.
+    if d < 10u64 -> 48u64 + d; _ -> 87u64 + d end.
 
-/// 无符号整数转十六进制 chunk 头 `<hex>\r\n`（零 Vec 翻转分配）。
+/// 无符号整数转十六进制 chunk 头 `<hex>\r\n`。
 u64_to_hex_crlf(n: u64): Binary ->
-    if n < 16 ->
+    if n < 16u64 ->
         h0 = hex_nibble_byte(n),
         return <<h0:8, 13, 10>>
     end,
-    if n < 256 ->
+    if n < 256u64 ->
         h1 = hex_nibble_byte(n bsr 4),
-        h0 = hex_nibble_byte(n band 15),
+        h0 = hex_nibble_byte(n band 15u64),
         return <<h1:8, h0:8, 13, 10>>
     end,
-    if n < 4096 ->
+    if n < 4096u64 ->
         h2 = hex_nibble_byte(n bsr 8),
-        h1 = hex_nibble_byte((n bsr 4) band 15),
-        h0 = hex_nibble_byte(n band 15),
+        h1 = hex_nibble_byte((n bsr 4) band 15u64),
+        h0 = hex_nibble_byte(n band 15u64),
         return <<h2:8, h1:8, h0:8, 13, 10>>
     end,
-    if n < 65536 ->
+    if n < 65536u64 ->
         h3 = hex_nibble_byte(n bsr 12),
-        h2 = hex_nibble_byte((n bsr 8) band 15),
-        h1 = hex_nibble_byte((n bsr 4) band 15),
-        h0 = hex_nibble_byte(n band 15),
+        h2 = hex_nibble_byte((n bsr 8) band 15u64),
+        h1 = hex_nibble_byte((n bsr 4) band 15u64),
+        h0 = hex_nibble_byte(n band 15u64),
         return <<h3:8, h2:8, h1:8, h0:8, 13, 10>>
     end,
-    if n < 1048576 ->
+    if n < 1048576u64 ->
         h4 = hex_nibble_byte(n bsr 16),
-        h3 = hex_nibble_byte((n bsr 12) band 15),
-        h2 = hex_nibble_byte((n bsr 8) band 15),
-        h1 = hex_nibble_byte((n bsr 4) band 15),
-        h0 = hex_nibble_byte(n band 15),
+        h3 = hex_nibble_byte((n bsr 12) band 15u64),
+        h2 = hex_nibble_byte((n bsr 8) band 15u64),
+        h1 = hex_nibble_byte((n bsr 4) band 15u64),
+        h0 = hex_nibble_byte(n band 15u64),
         return <<h4:8, h3:8, h2:8, h1:8, h0:8, 13, 10>>
     end,
-    if n < 16777216 ->
+    if n < 16777216u64 ->
         h5 = hex_nibble_byte(n bsr 20),
-        h4 = hex_nibble_byte((n bsr 16) band 15),
-        h3 = hex_nibble_byte((n bsr 12) band 15),
-        h2 = hex_nibble_byte((n bsr 8) band 15),
-        h1 = hex_nibble_byte((n bsr 4) band 15),
-        h0 = hex_nibble_byte(n band 15),
+        h4 = hex_nibble_byte((n bsr 16) band 15u64),
+        h3 = hex_nibble_byte((n bsr 12) band 15u64),
+        h2 = hex_nibble_byte((n bsr 8) band 15u64),
+        h1 = hex_nibble_byte((n bsr 4) band 15u64),
+        h0 = hex_nibble_byte(n band 15u64),
         return <<h5:8, h4:8, h3:8, h2:8, h1:8, h0:8, 13, 10>>
     end,
     hex_digits = <<"0123456789abcdef">>,
     rev: Vec<Binary> = [],
     rem = n,
-    while rem > 0 {
-        d = rem band 15,
-        rev.push(binary_slice(hex_digits, d, d + 1)),
+    while rem > 0u64 {
+        d = rem band 15u64,
+        rev.push(binary_slice(hex_digits, d, d + 1u64)),
         rem = rem bsr 4
     },
     parts: Vec<Binary> = [],
-    idx = len(rev),
-    while idx > 0 {
-        idx -= 1,
+    idx = rev.len(),
+    while idx > 0u64 {
+        idx -= 1u64,
         parts.push(clone(rev[idx]))
     },
     parts.push(<<"\r\n">>),
     unwrap_bin_or(binary:concat_parts(parts), <<"0\r\n">>).
 
-/// 寄存器级大小写不敏感子串检查（零堆分配、零 FFI 调用）。
+/// 寄存器级大小写不敏感子串检查。
 ci_contains(hay: Binary, needle_lower: Binary): bool ->
-    hn = len(hay),
-    nn = len(needle_lower),
-    if nn == 0 -> return true end,
+    hn = hay.len(),
+    nn = needle_lower.len(),
+    if nn == 0u64 -> return true end,
     if hn < nn -> return false end,
     limit = hn - nn,
-    first_n = needle_lower[0],
-    i: u64 = 0,
+    first_n = needle_lower[0u64],
+    i: u64 = 0u64,
     while i <= limit {
         c0 = hay[i],
-        cl0: u64 = if c0 >= 65 andalso c0 <= 90 -> c0 + 32; _ -> c0 end,
+        cl0: u64 = if c0 >= 65u64 andalso c0 <= 90u64 -> c0 + 32u64; _ -> c0 end,
         if cl0 == first_n ->
-            j: u64 = 1,
+            j: u64 = 1u64,
             matched = true,
             while j < nn {
                 cj = hay[i + j],
-                clj: u64 = if cj >= 65 andalso cj <= 90 -> cj + 32; _ -> cj end,
+                clj: u64 = if cj >= 65u64 andalso cj <= 90u64 -> cj + 32u64; _ -> cj end,
                 if clj != needle_lower[j] ->
                     matched = false,
                     break
                 end,
-                j += 1
+                j += 1u64
             },
             if matched -> return true end
         end,
-        i += 1
+        i += 1u64
     },
     false.
 
+/// 按逗号分割 HTTP token 列表并精确大小写不敏感匹配某个 token（避免 `xchunked` 伪命中 `chunked`）。
+ci_has_csv_token(hay: Binary, token_lower: Binary): bool ->
+    n = hay.len(),
+    pos: u64 = 0u64,
+    while pos < n {
+        comma = pos,
+        while comma < n andalso hay[comma] != 44u64 {
+            comma += 1u64
+        },
+        s = pos,
+        while s < comma andalso (hay[s] == 32u64 orelse hay[s] == 9u64) {
+            s += 1u64
+        },
+        e = comma,
+        while e > s andalso (hay[e - 1u64] == 32u64 orelse hay[e - 1u64] == 9u64) {
+            e -= 1u64
+        },
+        if e > s andalso ci_eq_range(clone(hay), s, e, clone(token_lower)) ->
+            return true
+        end,
+        pos = comma + 1u64
+    },
+    false.
+
+/// RFC 6455 §4.1 校验 `Sec-WebSocket-Key` 必须为 16 字节随机数的标准 24 字符 Base64（末尾 `==`）。
+is_valid_sec_ws_key(k: Binary): bool ->
+    if k.len() != 24u64 -> return false end,
+    if k[22u64] != 61u64 orelse k[23u64] != 61u64 -> return false end,
+    for i in 0u64..22u64 {
+        c = k[i],
+        is_b64 = (c >= 65u64 andalso c <= 90u64)
+            orelse (c >= 97u64 andalso c <= 122u64)
+            orelse (c >= 48u64 andalso c <= 57u64)
+            orelse c == 43u64 orelse c == 47u64,
+        if not is_b64 -> return false end
+    },
+    // 第 22 个字符（索引 21）编码 16 字节末尾 4 bit，低 2 bit 必须为 0（仅 A/Q/g/w）
+    c21 = k[21u64],
+    c21 == 65u64 orelse c21 == 81u64 orelse c21 == 103u64 orelse c21 == 119u64.
+
+is_valid_tchar_range(buf: Binary, start: u64, stop: u64): bool ->
+    if stop <= start -> return false end,
+    i = start,
+    while i < stop {
+        c = buf[i],
+        if c <= 32u64 orelse c >= 127u64 orelse c == 58u64 ->
+            return false
+        end,
+        i += 1u64
+    },
+    true.
+
 /// 按小写键名查询首个请求头。
 find_header(headers: Vec<{Binary, Binary}>, key_lower: Binary): Option<Binary> ->
-    n = len(headers),
-    i: u64 = 0,
-    while i < n {
+    for i in 0u64..headers.len() {
         {k, v} = clone(headers[i]),
-        if bin_eq(k, clone(key_lower)) -> return Some(v) end,
-        i += 1
+        if bin_eq(k, clone(key_lower)) -> return Some(v) end
     },
     None.
 
-/// 拆分 `raw_path` 为 `{path, query}`（纯寄存器扫描 `?`，无查询串时零克隆开销）。
+/// 拆分 `raw_path` 为 `{path, query}`。
 split_path_query(raw: Binary): {Binary, Binary} ->
-    n = len(raw),
-    i: u64 = 0,
-    while i < n {
-        if raw[i] == 63 ->
-            return {binary_slice(clone(raw), 0, i), binary_slice(raw, i + 1, n)}
-        end,
-        i += 1
+    n = raw.len(),
+    for i in 0u64..n {
+        if raw[i] == 63u64 ->
+            return {binary_slice(clone(raw), 0u64, i), binary_slice(raw, i + 1u64, n)}
+        end
     },
     {raw, <<>>}.
 
-/// 单趟前向解析 HTTP/1.x 请求头（短包 < 512B 纯寄存器扫描，长头 >= 512B 自动切至零切片 SIMD `find_from` 跃进扫描长 Cookie/JWT 值）。
+/// 单趟前向解析 HTTP/1.x 请求头（严格执行 RFC 9112 §6 `Transfer-Encoding` 与 `Content-Length` 防请求走私，强校验 RFC 6455 WS 升级头）。
 parse_h1_head(
     buf: Binary,
     enable_h2c: bool,
@@ -436,15 +524,15 @@ parse_h1_head(
     max_header_bytes: u64,
     max_headers: u64
 ): ParseHeadResult ->
-    blen = len(buf),
-    if blen == 0 -> return ParseHeadResult::NeedMore end,
-    if enable_h2c andalso buf[0] == 80 ->
-        if blen < 2 orelse buf[1] == 82 ->
+    blen = buf.len(),
+    if blen == 0u64 -> return ParseHeadResult::NeedMore end,
+    if enable_h2c andalso buf[0u64] == 80u64 ->
+        if blen < 2u64 orelse buf[1u64] == 82u64 ->
             pref = h2_preface(),
-            if blen >= 24 andalso std::binary::starts_with(clone(buf), clone(pref)) ->
+            if blen >= 24u64 andalso std::binary::starts_with(clone(buf), clone(pref)) ->
                 return ParseHeadResult::H2Preface
             end,
-            if blen < 24 andalso std::binary::starts_with(pref, clone(buf)) ->
+            if blen < 24u64 andalso std::binary::starts_with(pref, clone(buf)) ->
                 return ParseHeadResult::NeedMore
             end
         end
@@ -453,68 +541,73 @@ parse_h1_head(
     first_crlf: u64 = blen,
     sp1: u64 = blen,
     sp2: u64 = blen,
+    extra_sp = false,
     qpos: u64 = blen,
-    ri: u64 = 0,
-    while ri + 1 < scan_lim {
+    ri: u64 = 0u64,
+    while ri + 1u64 < scan_lim {
         ch = buf[ri],
-        if ch == 13 andalso buf[ri + 1] == 10 ->
+        if ch == 13u64 andalso buf[ri + 1u64] == 10u64 ->
             first_crlf = ri,
             break
         end,
-        if ch == 32 ->
+        if ch == 32u64 ->
             if sp1 == blen -> sp1 = ri;
-               sp2 == blen -> sp2 = ri
-            end; ch == 63 ->
+               sp2 == blen -> sp2 = ri;
+               _ -> extra_sp = true
+            end;
+        ch < 32u64 orelse ch == 127u64 ->
+            return ParseHeadResult::Error({400u64, <<"Control Character In Request-Line">>});
+        ch == 63u64 ->
             if sp1 < blen andalso sp2 == blen andalso qpos == blen ->
                 qpos = ri
             end
         end,
-        ri += 1
+        ri += 1u64
     },
     if first_crlf == blen ->
         if blen > max_header_bytes ->
-            return ParseHeadResult::Error({431, <<"Request Header Fields Too Large">>})
+            return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
         end,
         return ParseHeadResult::NeedMore
     end,
-    if sp1 == blen orelse sp2 == blen ->
-        return ParseHeadResult::Error({400, <<"Malformed Request-Line">>})
+    if sp1 == blen orelse sp2 == blen orelse extra_sp ->
+        return ParseHeadResult::Error({400u64, <<"Malformed Request-Line">>})
     end,
-    if sp1 == 0 ->
-        return ParseHeadResult::Error({400, <<"Empty HTTP Method">>})
+    if not is_valid_tchar_range(clone(buf), 0u64, sp1) ->
+        return ParseHeadResult::Error({400u64, <<"Invalid HTTP Method">>})
     end,
-    method = if sp1 == 3 andalso buf[0] == 71 andalso buf[1] == 69 andalso buf[2] == 84 -> <<"GET">>;
-                sp1 == 4 andalso buf[0] == 80 andalso buf[1] == 79 andalso buf[2] == 83 andalso buf[3] == 84 -> <<"POST">>;
-                sp1 == 4 andalso buf[0] == 72 andalso buf[1] == 69 andalso buf[2] == 65 andalso buf[3] == 68 -> <<"HEAD">>;
-                sp1 == 3 andalso buf[0] == 80 andalso buf[1] == 85 andalso buf[2] == 84 -> <<"PUT">>;
-                _ -> binary_slice(buf, 0, sp1)
+    method = if sp1 == 3u64 andalso buf[0u64] == 71u64 andalso buf[1u64] == 69u64 andalso buf[2u64] == 84u64 -> <<"GET">>;
+                sp1 == 4u64 andalso buf[0u64] == 80u64 andalso buf[1u64] == 79u64 andalso buf[2u64] == 83u64 andalso buf[3u64] == 84u64 -> <<"POST">>;
+                sp1 == 4u64 andalso buf[0u64] == 72u64 andalso buf[1u64] == 69u64 andalso buf[2u64] == 65u64 andalso buf[3u64] == 68u64 -> <<"HEAD">>;
+                sp1 == 3u64 andalso buf[0u64] == 80u64 andalso buf[1u64] == 85u64 andalso buf[2u64] == 84u64 -> <<"PUT">>;
+                _ -> binary_slice(buf, 0u64, sp1)
              end,
-    target_start = sp1 + 1,
+    target_start = sp1 + 1u64,
     uri_len = sp2 - target_start,
-    if uri_len == 0 ->
-        return ParseHeadResult::Error({400, <<"Empty Request-Target">>})
+    if uri_len == 0u64 ->
+        return ParseHeadResult::Error({400u64, <<"Empty Request-Target">>})
     end,
     if uri_len > max_uri_bytes ->
-        return ParseHeadResult::Error({414, <<"URI Too Long">>})
+        return ParseHeadResult::Error({414u64, <<"URI Too Long">>})
     end,
-    vstart = sp2 + 1,
+    vstart = sp2 + 1u64,
     vlen = first_crlf - vstart,
-    if vlen != 8 orelse buf[vstart] != 72 orelse buf[vstart + 1] != 84 orelse buf[vstart + 2] != 84
-        orelse buf[vstart + 3] != 80 orelse buf[vstart + 4] != 47 orelse buf[vstart + 5] != 49
-        orelse buf[vstart + 6] != 46 ->
-        return ParseHeadResult::Error({400, <<"Unsupported HTTP Version">>})
+    if vlen != 8u64 orelse buf[vstart] != 72u64 orelse buf[vstart + 1u64] != 84u64 orelse buf[vstart + 2u64] != 84u64
+        orelse buf[vstart + 3u64] != 80u64 orelse buf[vstart + 4u64] != 47u64 orelse buf[vstart + 5u64] != 49u64
+        orelse buf[vstart + 6u64] != 46u64 ->
+        return ParseHeadResult::Error({400u64, <<"Unsupported HTTP Version">>})
     end,
-    vminor = buf[vstart + 7],
-    version: u64 = if vminor == 49 -> 11;
-                      vminor == 48 -> 10;
-                      _ -> return ParseHeadResult::Error({400, <<"Unsupported HTTP Version">>})
+    vminor = buf[vstart + 7u64],
+    version: u64 = if vminor == 49u64 -> 11u64;
+                      vminor == 48u64 -> 10u64;
+                      _ -> return ParseHeadResult::Error({400u64, <<"Unsupported HTTP Version">>})
                    end,
 
-    use_simd_lines = blen >= 512,
-    headers: Vec<{Binary, Binary}> = vec:with_capacity(if use_simd_lines -> 12; _ -> 4 end),
+    use_simd_lines = blen >= 512u64,
+    headers: Vec<{Binary, Binary}> = vec:with_capacity(if use_simd_lines -> 12u64; _ -> 4u64 end),
     authority = <<>>,
     has_host = false,
-    content_length: u64 = 0,
+    content_length: u64 = 0u64,
     has_cl = false,
     is_chunked = false,
     has_te = false,
@@ -523,23 +616,24 @@ parse_h1_head(
     conn_upgrade = false,
     upgrade_ws = false,
     ws_key = <<>>,
+    ws_ver = <<>>,
     expect_100 = false,
     expect_other = false,
 
-    pos = first_crlf + 2,
-    head_end: u64 = 0,
-    hdr_count: u64 = 0,
+    pos = first_crlf + 2u64,
+    head_end: u64 = 0u64,
+    hdr_count: u64 = 0u64,
     while true {
-        if pos + 1 >= scan_lim ->
+        if pos + 1u64 >= scan_lim ->
             if blen > max_header_bytes ->
-                return ParseHeadResult::Error({431, <<"Request Header Fields Too Large">>})
+                return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
             end,
             return ParseHeadResult::NeedMore
         end,
-        if buf[pos] == 13 andalso buf[pos + 1] == 10 ->
-            head_end = pos + 2,
+        if buf[pos] == 13u64 andalso buf[pos + 1u64] == 10u64 ->
+            head_end = pos + 2u64,
             if head_end > max_header_bytes ->
-                return ParseHeadResult::Error({431, <<"Request Header Fields Too Large">>})
+                return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
             end,
             break
         end,
@@ -552,115 +646,147 @@ parse_h1_head(
                         line_end = le_hit,
                         ci = pos,
                         while ci < line_end {
-                            if buf[ci] == 58 ->
+                            if buf[ci] == 58u64 ->
                                 colon_pos = ci,
                                 break
                             end,
-                            ci += 1
+                            ci += 1u64
                         }
                     end;
                 None -> _ = 0u64
-            end; _ ->
+            end;
+        _ ->
             li = pos,
-            while li + 1 < scan_lim {
+            while li + 1u64 < scan_lim {
                 bch = buf[li],
-                if bch == 58 andalso colon_pos == blen ->
+                if bch == 58u64 andalso colon_pos == blen ->
                     colon_pos = li
                 end,
-                if bch == 13 andalso buf[li + 1] == 10 ->
+                if bch == 13u64 andalso buf[li + 1u64] == 10u64 ->
                     line_end = li,
                     break
                 end,
-                li += 1
+                li += 1u64
             }
         end,
         if line_end == blen ->
             if blen > max_header_bytes ->
-                return ParseHeadResult::Error({431, <<"Request Header Fields Too Large">>})
+                return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
             end,
             return ParseHeadResult::NeedMore
         end,
-        hdr_count += 1,
+        hdr_count += 1u64,
         if hdr_count > max_headers ->
-            return ParseHeadResult::Error({431, <<"Too Many Header Fields">>})
+            return ParseHeadResult::Error({431u64, <<"Too Many Header Fields">>})
         end,
         c0 = buf[pos],
-        if c0 == 32 orelse c0 == 9 ->
-            return ParseHeadResult::Error({400, <<"Obs-Fold Rejected">>})
+        if c0 == 32u64 orelse c0 == 9u64 ->
+            return ParseHeadResult::Error({400u64, <<"Obs-Fold Rejected">>})
         end,
-        if colon_pos >= line_end ->
-            return ParseHeadResult::Error({400, <<"Malformed Header Line">>})
+        if colon_pos >= line_end orelse colon_pos == pos ->
+            return ParseHeadResult::Error({400u64, <<"Malformed Header Line">>})
         end,
-        if colon_pos == pos ->
-            return ParseHeadResult::Error({400, <<"Empty Header Name">>})
-        end,
-        before_c = buf[colon_pos - 1],
-        if before_c == 32 orelse before_c == 9 ->
-            return ParseHeadResult::Error({400, <<"Whitespace Before Colon">>})
+        if not is_valid_tchar_range(clone(buf), pos, colon_pos) ->
+            return ParseHeadResult::Error({400u64, <<"Invalid Header Field Name">>})
         end,
         k = canonical_header_key_range(clone(buf), pos, colon_pos),
-        vs = colon_pos + 1,
-        while vs < line_end andalso (buf[vs] == 32 orelse buf[vs] == 9) {
-            vs += 1
+        vs = colon_pos + 1u64,
+        while vs < line_end andalso (buf[vs] == 32u64 orelse buf[vs] == 9u64) {
+            vs += 1u64
         },
         ve = line_end,
-        while ve > vs andalso (buf[ve - 1] == 32 orelse buf[ve - 1] == 9) {
-            ve -= 1
+        while ve > vs andalso (buf[ve - 1u64] == 32u64 orelse buf[ve - 1u64] == 9u64) {
+            ve -= 1u64
+        },
+        for vi in vs..ve {
+            vc = buf[vi],
+            if vc == 0u64 orelse vc == 13u64 orelse vc == 10u64 ->
+                return ParseHeadResult::Error({400u64, <<"Control Character In Header Value">>})
+            end
         },
         v = binary_slice(buf, vs, ve),
-        klen = len(k),
-        if klen == 4 andalso bin_eq(clone(k), <<"host">>) ->
-            if has_host ->
-                return ParseHeadResult::Error({400, <<"Duplicate Host Header">>})
+        klen = k.len(),
+        if klen == 4u64 andalso bin_eq(clone(k), <<"host">>) ->
+            if has_host orelse wcUrl_bad_host(clone(v)) ->
+                return ParseHeadResult::Error({400u64, <<"Invalid Or Duplicate Host Header">>})
             end,
             has_host = true,
-            authority = clone(v); klen == 14 andalso bin_eq(clone(k), <<"content-length">>) ->
+            authority = clone(v);
+        klen == 14u64 andalso bin_eq(clone(k), <<"content-length">>) ->
             case parse_u64_dec(clone(v)) of
-                None -> return ParseHeadResult::Error({400, <<"Invalid Content-Length">>});
+                None -> return ParseHeadResult::Error({400u64, <<"Invalid Content-Length">>});
                 Some(n) ->
                     if has_cl andalso content_length != n ->
-                        return ParseHeadResult::Error({400, <<"Conflicting Content-Length">>})
+                        return ParseHeadResult::Error({400u64, <<"Conflicting Content-Length">>})
                     end,
                     has_cl = true,
                     content_length = n
-            end; klen == 10 andalso bin_eq(clone(k), <<"connection">>) ->
+            end;
+        klen == 10u64 andalso bin_eq(clone(k), <<"connection">>) ->
             if ci_eq(clone(v), <<"keep-alive">>) -> conn_keepalive = true;
                ci_eq(clone(v), <<"close">>) -> conn_close = true;
                _ ->
-                   if ci_contains(clone(v), <<"close">>) -> conn_close = true end,
-                   if ci_contains(clone(v), <<"keep-alive">>) -> conn_keepalive = true end,
-                   if ci_contains(clone(v), <<"upgrade">>) -> conn_upgrade = true end
-            end; klen == 17 andalso bin_eq(clone(k), <<"transfer-encoding">>) ->
+                   if ci_has_csv_token(clone(v), <<"close">>) -> conn_close = true end,
+                   if ci_has_csv_token(clone(v), <<"keep-alive">>) -> conn_keepalive = true end,
+                   if ci_has_csv_token(clone(v), <<"upgrade">>) -> conn_upgrade = true end
+            end;
+        klen == 17u64 andalso bin_eq(clone(k), <<"transfer-encoding">>) ->
+            if has_te ->
+                // 拒绝重复或多层混淆的 Transfer-Encoding（RFC 9112 §6.1 防请求走私）
+                return ParseHeadResult::Error({400u64, <<"Duplicate Transfer-Encoding Rejected">>})
+            end,
             has_te = true,
-            if ci_contains(clone(v), <<"chunked">>) ->
-                is_chunked = true; _ ->
-                if not ci_eq(clone(v), <<"identity">>) ->
-                    return ParseHeadResult::Error({400, <<"Unsupported Transfer-Encoding">>})
-                end
-            end; klen == 7 andalso bin_eq(clone(k), <<"upgrade">>) ->
-            if ci_contains(clone(v), <<"websocket">>) -> upgrade_ws = true end; klen == 17 andalso bin_eq(clone(k), <<"sec-websocket-key">>) ->
-            ws_key = clone(v); klen == 6 andalso bin_eq(clone(k), <<"expect">>) ->
+            if version == 10u64 ->
+                return ParseHeadResult::Error({400u64, <<"Transfer-Encoding Forbidden In HTTP/1.0">>})
+            end,
+            if ci_eq(clone(v), <<"chunked">>) ->
+                is_chunked = true;
+            _ ->
+                return ParseHeadResult::Error({400u64, <<"Unsupported Transfer-Encoding">>})
+            end;
+        klen == 7u64 andalso bin_eq(clone(k), <<"upgrade">>) ->
+            if ci_has_csv_token(clone(v), <<"websocket">>) -> upgrade_ws = true end;
+        klen == 17u64 andalso bin_eq(clone(k), <<"sec-websocket-key">>) ->
+            ws_key = clone(v);
+        klen == 21u64 andalso bin_eq(clone(k), <<"sec-websocket-version">>) ->
+            ws_ver = clone(v);
+        klen == 6u64 andalso bin_eq(clone(k), <<"expect">>) ->
             if ci_eq(clone(v), <<"100-continue">>) -> expect_100 = true;
                _ -> expect_other = true
             end
         end,
         headers.push({k, v}),
-        pos = line_end + 2
+        pos = line_end + 2u64
     },
-    if version == 11 andalso not has_host ->
-        return ParseHeadResult::Error({400, <<"Missing Host Header">>})
+    if version == 11u64 andalso not has_host ->
+        return ParseHeadResult::Error({400u64, <<"Missing Host Header">>})
     end,
     if has_te andalso has_cl ->
-        return ParseHeadResult::Error({400, <<"Transfer-Encoding With Content-Length Rejected">>})
+        return ParseHeadResult::Error({400u64, <<"Transfer-Encoding With Content-Length Rejected">>})
     end,
-    raw_path = binary_slice(buf, target_start, sp2),
+    raw_path = binary_slice(clone(buf), target_start, sp2),
     path = if qpos < sp2 -> binary_slice(buf, target_start, qpos); _ -> clone(raw_path) end,
-    query = if qpos < sp2 -> binary_slice(buf, qpos + 1, sp2); _ -> <<>> end,
+    query = if qpos < sp2 -> binary_slice(buf, qpos + 1u64, sp2); _ -> <<>> end,
     keep_alive = if conn_close -> false;
-                    version == 11 -> true;
+                    version == 11u64 -> true;
                     _ -> conn_keepalive
                  end,
-    is_ws = version == 11 andalso conn_upgrade andalso upgrade_ws andalso len(ws_key) > 0,
+    wants_ws = conn_upgrade andalso upgrade_ws,
+    is_ws = false,
+    ws_bad_status: u64 = 0u64,
+    if wants_ws ->
+        if version != 11u64
+            orelse not bin_eq(clone(method), <<"GET">>)
+            orelse is_chunked
+            orelse (has_cl andalso content_length > 0u64)
+            orelse not is_valid_sec_ws_key(clone(ws_key)) ->
+            ws_bad_status = 400u64;
+        not bin_eq(ws_ver, <<"13">>) ->
+            ws_bad_status = 426u64;
+        _ ->
+            is_ws = true
+        end
+    end,
     ParseHeadResult::Parsed(ParsedHead {
         method,
         raw_path,
@@ -676,114 +802,133 @@ parse_h1_head(
         expect_100,
         expect_other,
         is_ws_upgrade: is_ws,
+        ws_bad_status,
         ws_key,
         head_end
     }).
 
-/// 在已有缓冲区上尝试完整解码一个 Chunked 请求体（全程零中间切片 `find_from`，支持 trailers）。
+wcUrl_bad_host(h: Binary): bool ->
+    for i in 0u64..h.len() {
+        c = h[i],
+        if c <= 32u64 orelse c >= 127u64 orelse c == 47u64 orelse c == 92u64 orelse c == 64u64 ->
+            return true
+        end
+    },
+    false.
+
+/// 在已有缓冲区上尝试完整解码一个 Chunked 请求体（采用减法防 `total + chunk_sz` 算术溢出 trap）。
 try_decode_chunked(buf: Binary, max_body_bytes: u64): ParseChunkResult ->
-    blen = len(buf),
-    pos: u64 = 0,
-    total: u64 = 0,
+    blen = buf.len(),
+    pos: u64 = 0u64,
+    total: u64 = 0u64,
     parts: Vec<Binary> = [],
     while true {
         if pos >= blen -> return ParseChunkResult::NeedMore end,
         crlf_abs = case binary:find_from(clone(buf), <<13, 10>>, pos) of
             Some(p) -> p;
             None ->
-                if blen - pos > 4096 -> return ParseChunkResult::Error("chunk size line too long") end,
+                if blen - pos > 4096u64 -> return ParseChunkResult::Error("chunk size line too long") end,
                 return ParseChunkResult::NeedMore
         end,
-        size_line = binary_slice(buf, pos, crlf_abs),
+        size_line = binary_slice(clone(buf), pos, crlf_abs),
         chunk_sz = case parse_u64_hex_chunk(size_line) of
             Some(n) -> n;
             None -> return ParseChunkResult::Error("invalid chunk size hex")
         end,
-        pos = crlf_abs + 2,
-        if chunk_sz == 0 ->
-            if pos + 2 <= blen andalso buf[pos] == 13 andalso buf[pos + 1] == 10 ->
-                pos += 2,
-                case binary:concat_parts(parts) of
-                    Ok(body) -> return ParseChunkResult::Complete({body, pos});
-                    Err(e) -> return ParseChunkResult::Error(e)
+        pos = crlf_abs + 2u64,
+        if chunk_sz == 0u64 ->
+            if pos + 2u64 <= blen andalso buf[pos] == 13u64 andalso buf[pos + 1u64] == 10u64 ->
+                pos += 2u64,
+                return case binary:concat_parts(parts) of
+                    Ok(body) -> ParseChunkResult::Complete({body, pos});
+                    Err(e) -> ParseChunkResult::Error(e)
                 end
             end,
-            case binary:find_from(clone(buf), <<13, 10, 13, 10>>, pos) of
+            return case binary:find_from(clone(buf), <<13, 10, 13, 10>>, pos) of
                 Some(tend_abs) ->
-                    pos = tend_abs + 4,
+                    pos = tend_abs + 4u64,
                     case binary:concat_parts(parts) of
-                        Ok(body) -> return ParseChunkResult::Complete({body, pos});
-                        Err(e) -> return ParseChunkResult::Error(e)
+                        Ok(body) -> ParseChunkResult::Complete({body, pos});
+                        Err(e) -> ParseChunkResult::Error(e)
                     end;
                 None ->
-                    if blen - pos > 32768 -> return ParseChunkResult::Error("chunk trailers too large") end,
-                    return ParseChunkResult::NeedMore
+                    if blen - pos > 32768u64 -> ParseChunkResult::Error("chunk trailers too large");
+                       _ -> ParseChunkResult::NeedMore
+                    end
             end
         end,
-        if total + chunk_sz > max_body_bytes ->
+        if chunk_sz > max_body_bytes - total ->
             return ParseChunkResult::Error("PAYLOAD_TOO_LARGE")
         end,
-        if pos + chunk_sz + 2 > blen ->
+        if blen - pos < chunk_sz + 2u64 ->
             return ParseChunkResult::NeedMore
         end,
-        if buf[pos + chunk_sz] != 13 orelse buf[pos + chunk_sz + 1] != 10 ->
+        if buf[pos + chunk_sz] != 13u64 orelse buf[pos + chunk_sz + 1u64] != 10u64 ->
             return ParseChunkResult::Error("missing CRLF after chunk payload")
         end,
         parts.push(binary_slice(buf, pos, pos + chunk_sz)),
         total += chunk_sz,
-        pos += chunk_sz + 2
+        pos += chunk_sz + 2u64
     },
     ParseChunkResult::NeedMore.
 
 /// 状态码标准短语行。
 status_line_h1(status: u64): Binary ->
     case status of
-        100 -> <<"HTTP/1.1 100 Continue\r\n">>;
-        101 -> <<"HTTP/1.1 101 Switching Protocols\r\n">>;
-        200 -> <<"HTTP/1.1 200 OK\r\n">>;
-        201 -> <<"HTTP/1.1 201 Created\r\n">>;
-        202 -> <<"HTTP/1.1 202 Accepted\r\n">>;
-        204 -> <<"HTTP/1.1 204 No Content\r\n">>;
-        205 -> <<"HTTP/1.1 205 Reset Content\r\n">>;
-        206 -> <<"HTTP/1.1 206 Partial Content\r\n">>;
-        301 -> <<"HTTP/1.1 301 Moved Permanently\r\n">>;
-        302 -> <<"HTTP/1.1 302 Found\r\n">>;
-        304 -> <<"HTTP/1.1 304 Not Modified\r\n">>;
-        307 -> <<"HTTP/1.1 307 Temporary Redirect\r\n">>;
-        308 -> <<"HTTP/1.1 308 Permanent Redirect\r\n">>;
-        400 -> <<"HTTP/1.1 400 Bad Request\r\n">>;
-        401 -> <<"HTTP/1.1 401 Unauthorized\r\n">>;
-        403 -> <<"HTTP/1.1 403 Forbidden\r\n">>;
-        404 -> <<"HTTP/1.1 404 Not Found\r\n">>;
-        405 -> <<"HTTP/1.1 405 Method Not Allowed\r\n">>;
-        408 -> <<"HTTP/1.1 408 Request Timeout\r\n">>;
-        413 -> <<"HTTP/1.1 413 Payload Too Large\r\n">>;
-        414 -> <<"HTTP/1.1 414 URI Too Long\r\n">>;
-        416 -> <<"HTTP/1.1 416 Range Not Satisfiable\r\n">>;
-        417 -> <<"HTTP/1.1 417 Expectation Failed\r\n">>;
-        429 -> <<"HTTP/1.1 429 Too Many Requests\r\n">>;
-        431 -> <<"HTTP/1.1 431 Request Header Fields Too Large\r\n">>;
-        500 -> <<"HTTP/1.1 500 Internal Server Error\r\n">>;
-        502 -> <<"HTTP/1.1 502 Bad Gateway\r\n">>;
-        503 -> <<"HTTP/1.1 503 Service Unavailable\r\n">>;
-        504 -> <<"HTTP/1.1 504 Gateway Timeout\r\n">>;
+        100u64 -> <<"HTTP/1.1 100 Continue\r\n">>;
+        101u64 -> <<"HTTP/1.1 101 Switching Protocols\r\n">>;
+        200u64 -> <<"HTTP/1.1 200 OK\r\n">>;
+        201u64 -> <<"HTTP/1.1 201 Created\r\n">>;
+        202u64 -> <<"HTTP/1.1 202 Accepted\r\n">>;
+        204u64 -> <<"HTTP/1.1 204 No Content\r\n">>;
+        205u64 -> <<"HTTP/1.1 205 Reset Content\r\n">>;
+        206u64 -> <<"HTTP/1.1 206 Partial Content\r\n">>;
+        301u64 -> <<"HTTP/1.1 301 Moved Permanently\r\n">>;
+        302u64 -> <<"HTTP/1.1 302 Found\r\n">>;
+        304u64 -> <<"HTTP/1.1 304 Not Modified\r\n">>;
+        307u64 -> <<"HTTP/1.1 307 Temporary Redirect\r\n">>;
+        308u64 -> <<"HTTP/1.1 308 Permanent Redirect\r\n">>;
+        400u64 -> <<"HTTP/1.1 400 Bad Request\r\n">>;
+        401u64 -> <<"HTTP/1.1 401 Unauthorized\r\n">>;
+        403u64 -> <<"HTTP/1.1 403 Forbidden\r\n">>;
+        404u64 -> <<"HTTP/1.1 404 Not Found\r\n">>;
+        405u64 -> <<"HTTP/1.1 405 Method Not Allowed\r\n">>;
+        408u64 -> <<"HTTP/1.1 408 Request Timeout\r\n">>;
+        413u64 -> <<"HTTP/1.1 413 Payload Too Large\r\n">>;
+        414u64 -> <<"HTTP/1.1 414 URI Too Long\r\n">>;
+        416u64 -> <<"HTTP/1.1 416 Range Not Satisfiable\r\n">>;
+        417u64 -> <<"HTTP/1.1 417 Expectation Failed\r\n">>;
+        426u64 -> <<"HTTP/1.1 426 Upgrade Required\r\n">>;
+        429u64 -> <<"HTTP/1.1 429 Too Many Requests\r\n">>;
+        431u64 -> <<"HTTP/1.1 431 Request Header Fields Too Large\r\n">>;
+        500u64 -> <<"HTTP/1.1 500 Internal Server Error\r\n">>;
+        502u64 -> <<"HTTP/1.1 502 Bad Gateway\r\n">>;
+        503u64 -> <<"HTTP/1.1 503 Service Unavailable\r\n">>;
+        504u64 -> <<"HTTP/1.1 504 Gateway Timeout\r\n">>;
         _ ->
             parts: Vec<Binary> = [<<"HTTP/1.1 ">>, u64_to_bin(status), <<" Response\r\n">>],
             unwrap_bin_or(binary:concat_parts(parts), <<"HTTP/1.1 200 OK\r\n">>)
     end.
 
-/// 防止 CRLF 响应头注入（寄存器级扫描，零 FFI 调用）。
+/// 防止 CRLF/NUL 响应头注入。
 header_safe(b: Binary): bool ->
-    n = len(b),
-    i: u64 = 0,
-    while i < n {
+    for i in 0u64..b.len() {
         c = b[i],
-        if c == 13 orelse c == 10 -> return false end,
-        i += 1
+        if c == 13u64 orelse c == 10u64 orelse c == 0u64 -> return false end
     },
     true.
 
-/// 根据 RFC 9110 规范归一化最终状态码及响应体：禁止将 1xx 作为最终响应（转为 500），204/205/304/HEAD 不携带响应体。
+strip_header_key_ci(headers_in: Vec<{Binary, Binary}>, target_lower: Binary): Vec<{Binary, Binary}> ->
+    out: Vec<{Binary, Binary}> = vec:with_capacity(headers_in.len()),
+    for i in 0u64..headers_in.len() {
+        {k, v} = clone(headers_in[i]),
+        if not ci_eq(clone(k), clone(target_lower)) ->
+            out.push({k, v})
+        end
+    },
+    out.
+
+/// 根据 RFC 9110 规范归一化最终状态码及响应体：当 `auto_gzip` 压缩生效或正文非空时，自动剥离调用方旧 `content-length` 防走私错位。
 normalize_final_response(
     req_method: Binary,
     status_in: u64,
@@ -792,13 +937,14 @@ normalize_final_response(
     auto_gzip: bool,
     req_headers: Vec<{Binary, Binary}>
 ): {u64, Vec<{Binary, Binary}>, Binary, u64} ->
-    if status_in < 200 ->
-        return {500, [{<<"content-type">>, <<"text/plain">>}], <<"Invalid informational final status">>, 34}
+    if status_in < 200u64 ->
+        return {500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Invalid informational final status">>, 34u64}
     end,
     status = status_in,
     headers = headers_in,
     body = body_in,
-    if auto_gzip andalso len(body) >= 1024 andalso status != 204 andalso status != 205 andalso status != 304 ->
+    gzipped = false,
+    if auto_gzip andalso body.len() >= 1024u64 andalso status != 204u64 andalso status != 205u64 andalso status != 304u64 ->
         already_enc = option:is_some(find_header(clone(headers), <<"content-encoding">>)),
         if not already_enc ->
             case find_header(req_headers, <<"accept-encoding">>) of
@@ -806,10 +952,9 @@ normalize_final_response(
                     if ci_contains(ae, <<"gzip">>) ->
                         case zlib:gzip(clone(body)) of
                             Ok(gz) ->
-                                if len(gz) < len(body) ->
+                                if gz.len() < body.len() ->
                                     body = gz,
-                                    headers.push({<<"content-encoding">>, <<"gzip">>}),
-                                    headers.push({<<"vary">>, <<"Accept-Encoding">>})
+                                    gzipped = true
                                 end;
                             Err(_) -> _ = 0u64
                         end
@@ -818,14 +963,22 @@ normalize_final_response(
             end
         end
     end,
-    declared_len = len(body),
     is_head = bin_eq(req_method, <<"HEAD">>),
-    no_body = status == 204 orelse status == 205 orelse status == 304,
+    if gzipped ->
+        headers = strip_header_key_ci(headers, <<"content-length">>),
+        headers.push({<<"content-encoding">>, <<"gzip">>}),
+        headers.push({<<"vary">>, <<"Accept-Encoding">>});
+    not is_head ->
+        // 非 HEAD 请求一律以真实 wire_body 长度为准，剥离业务回调手填的错误 Content-Length 防响应走私！
+        headers = strip_header_key_ci(headers, <<"content-length">>)
+    end,
+    declared_len = body.len(),
+    no_body = status == 204u64 orelse status == 205u64 orelse status == 304u64,
     wire_body = if is_head orelse no_body -> <<>>; _ -> body end,
-    final_cl: u64 = if status == 204 orelse status == 205 -> 0; _ -> declared_len end,
+    final_cl: u64 = if status == 204u64 orelse status == 205u64 -> 0u64; _ -> declared_len end,
     {status, headers, wire_body, final_cl}.
 
-/// 零外层 Vec 包装编码 HTTP/1.1 响应：小包（<= 8 KiB）返回 `Single(Binary)` 直写，大包返回 `Two({head, body})` 零拷贝 `writev`！
+/// 零外层 Vec 包装编码 HTTP/1.1 响应。
 encode_h1_response_direct(
     req_method: Binary,
     status_in: u64,
@@ -835,32 +988,32 @@ encode_h1_response_direct(
     auto_gzip: bool,
     req_headers: Vec<{Binary, Binary}>
 ): EncodedH1Resp ->
-    blen_in = len(body_in),
-    if status_in >= 200 andalso status_in != 204 andalso status_in != 205 andalso status_in != 304
-        andalso len(headers_in) == 1
-        andalso not (auto_gzip andalso blen_in >= 1024)
+    blen_in = body_in.len(),
+    if status_in >= 200u64 andalso status_in != 204u64 andalso status_in != 205u64 andalso status_in != 304u64
+        andalso headers_in.len() == 1u64
+        andalso not (auto_gzip andalso blen_in >= 1024u64)
         andalso not bin_eq(clone(req_method), <<"HEAD">>) ->
-        {hk, hv} = clone(headers_in[0]),
+        {hk, hv} = clone(headers_in[0u64]),
         conn_tail = if keep_alive -> <<"\r\nconnection: keep-alive\r\n\r\n">>;
                        _ -> <<"\r\nconnection: close\r\n\r\n">>
                     end,
         cl_bin = u64_to_bin(blen_in),
-        if status_in == 200 andalso bin_eq(clone(hk), <<"content-type">>) ->
+        if status_in == 200u64 andalso bin_eq(clone(hk), <<"content-type">>) ->
             std_pref = if bin_eq(clone(hv), <<"text/plain">>) -> <<"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: ">>;
                           bin_eq(clone(hv), <<"application/json">>) -> <<"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ">>;
                           bin_eq(clone(hv), <<"text/plain; charset=utf-8">>) -> <<"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: ">>;
                           bin_eq(clone(hv), <<"application/octet-stream">>) -> <<"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: ">>;
                           _ -> <<>>
                        end,
-            if len(std_pref) > 0 ->
-                if blen_in == 0 ->
+            if std_pref.len() > 0u64 ->
+                if blen_in == 0u64 ->
                     p0: Vec<Binary> = [std_pref, cl_bin, conn_tail],
                     return case binary:concat_parts(p0) of
                         Ok(h0) -> EncodedH1Resp::Single(h0);
                         Err(e) -> EncodedH1Resp::Err(e)
                     end
                 end,
-                if blen_in <= 8192 ->
+                if blen_in <= 8192u64 ->
                     p1: Vec<Binary> = [std_pref, cl_bin, conn_tail, body_in],
                     return case binary:concat_parts(p1) of
                         Ok(m1) -> EncodedH1Resp::Single(m1);
@@ -874,18 +1027,18 @@ encode_h1_response_direct(
                 end
             end
         end,
-        if header_safe(clone(hk)) andalso header_safe(clone(hv)) ->
+        if is_valid_tchar_range(clone(hk), 0u64, hk.len()) andalso header_safe(clone(hv)) ->
             hkl = ascii_lower(clone(hk)),
             if not bin_eq(clone(hkl), <<"connection">>) andalso not bin_eq(clone(hkl), <<"content-length">>) andalso not bin_eq(hkl, <<"transfer-encoding">>) ->
                 sline = status_line_h1(status_in),
-                if blen_in == 0 ->
+                if blen_in == 0u64 ->
                     fast_p0: Vec<Binary> = [sline, hk, <<": ">>, hv, <<"\r\ncontent-length: ">>, cl_bin, conn_tail],
                     return case binary:concat_parts(fast_p0) of
                         Ok(h0) -> EncodedH1Resp::Single(h0);
                         Err(e) -> EncodedH1Resp::Err(e)
                     end
                 end,
-                if blen_in <= 8192 ->
+                if blen_in <= 8192u64 ->
                     fast_p1: Vec<Binary> = [sline, hk, <<": ">>, hv, <<"\r\ncontent-length: ">>, cl_bin, conn_tail, body_in],
                     return case binary:concat_parts(fast_p1) of
                         Ok(m1) -> EncodedH1Resp::Single(m1);
@@ -904,15 +1057,13 @@ encode_h1_response_direct(
     {status, headers, wire_body, cl_num} = normalize_final_response(
         req_method, status_in, headers_in, body_in, auto_gzip, req_headers
     ),
-    parts: Vec<Binary> = vec:with_capacity(len(headers) * 4 + 8),
+    parts: Vec<Binary> = vec:with_capacity(headers.len() * 4u64 + 8u64),
     parts.push(status_line_h1(status)),
     has_conn = false,
     has_cl = false,
-    n = len(headers),
-    i: u64 = 0,
-    while i < n {
+    for i in 0u64..headers.len() {
         {k, v} = clone(headers[i]),
-        if header_safe(clone(k)) andalso header_safe(clone(v)) ->
+        if is_valid_tchar_range(clone(k), 0u64, k.len()) andalso header_safe(clone(v)) ->
             kl = ascii_lower(clone(k)),
             if not bin_eq(clone(kl), <<"transfer-encoding">>) ->
                 if bin_eq(clone(kl), <<"connection">>) -> has_conn = true end,
@@ -922,10 +1073,9 @@ encode_h1_response_direct(
                 parts.push(v),
                 parts.push(<<"\r\n">>)
             end
-        end,
-        i += 1
+        end
     },
-    if not has_cl andalso status != 204 andalso status != 304 ->
+    if not has_cl andalso status != 204u64 andalso status != 304u64 ->
         parts.push(<<"content-length: ">>),
         parts.push(u64_to_bin(cl_num)),
         parts.push(<<"\r\n">>)
@@ -936,13 +1086,13 @@ encode_h1_response_direct(
         end
     end,
     parts.push(<<"\r\n">>),
-    if len(wire_body) == 0 ->
+    if wire_body.len() == 0u64 ->
         return case binary:concat_parts(parts) of
             Ok(head_bin) -> EncodedH1Resp::Single(head_bin);
             Err(e) -> EncodedH1Resp::Err(e)
         end
     end,
-    if len(wire_body) <= 8192 ->
+    if wire_body.len() <= 8192u64 ->
         parts.push(wire_body),
         return case binary:concat_parts(parts) of
             Ok(merged) -> EncodedH1Resp::Single(merged);
@@ -954,35 +1104,30 @@ encode_h1_response_direct(
         Err(e) -> EncodedH1Resp::Err(e)
     end.
 
-/// 编码仅含指定 `Content-Length` 的 HTTP/1.1 响应头（供定常内存静态大文件流式发送使用）。
+/// 编码仅含指定 `Content-Length` 的 HTTP/1.1 响应头。
 encode_h1_fixed_length_head(
     status: u64,
     headers: Vec<{Binary, Binary}>,
     declared_len: u64,
     keep_alive: bool
 ): Result<Binary, String> ->
-    parts: Vec<Binary> = vec:with_capacity(len(headers) * 4 + 8),
+    parts: Vec<Binary> = vec:with_capacity(headers.len() * 4u64 + 8u64),
     parts.push(status_line_h1(status)),
     has_conn = false,
-    has_cl = false,
-    n = len(headers),
-    i: u64 = 0,
-    while i < n {
+    for i in 0u64..headers.len() {
         {k, v} = clone(headers[i]),
-        if header_safe(clone(k)) andalso header_safe(clone(v)) ->
+        if is_valid_tchar_range(clone(k), 0u64, k.len()) andalso header_safe(clone(v)) ->
             kl = ascii_lower(clone(k)),
-            if not bin_eq(clone(kl), <<"transfer-encoding">>) ->
-                if bin_eq(clone(kl), <<"connection">>) -> has_conn = true end,
-                if bin_eq(kl, <<"content-length">>) -> has_cl = true end,
+            if not bin_eq(clone(kl), <<"transfer-encoding">>) andalso not bin_eq(clone(kl), <<"content-length">>) ->
+                if bin_eq(kl, <<"connection">>) -> has_conn = true end,
                 parts.push(k),
                 parts.push(<<": ">>),
                 parts.push(v),
                 parts.push(<<"\r\n">>)
             end
-        end,
-        i += 1
+        end
     },
-    if not has_cl ->
+    if status != 204u64 andalso status != 304u64 ->
         parts.push(<<"content-length: ">>),
         parts.push(u64_to_bin(declared_len)),
         parts.push(<<"\r\n">>)
@@ -995,7 +1140,7 @@ encode_h1_fixed_length_head(
     parts.push(<<"\r\n">>),
     binary:concat_parts(parts).
 
-/// 构建 HTTP/1.1 响应分段列表（兼容导出接口）：小包合并为单段，大包（> 8 KiB）保持 `[head, body]` 零拷贝 `writev`。
+/// 构建 HTTP/1.1 响应分段列表（兼容导出接口）。
 encode_h1_response_chunks(
     req_method: Binary,
     status_in: u64,
@@ -1006,30 +1151,25 @@ encode_h1_response_chunks(
     req_headers: Vec<{Binary, Binary}>
 ): Result<Vec<Binary>, String> ->
     case encode_h1_response_direct(req_method, status_in, headers_in, body_in, keep_alive, auto_gzip, req_headers) of
-        EncodedH1Resp::Single(b) ->
-            out1: Vec<Binary> = [b],
-            Ok(out1);
-        EncodedH1Resp::Two({h, b}) ->
-            out2: Vec<Binary> = [h, b],
-            Ok(out2);
+        EncodedH1Resp::Single(b) -> Ok([b]);
+        EncodedH1Resp::Two({h, b}) -> Ok([h, b]);
         EncodedH1Resp::Vectored(v) -> Ok(v);
         EncodedH1Resp::Err(e) -> Err(e)
     end.
 
-/// 构建 HTTP/1.1 Chunked 流式响应首部。
+/// 构建 HTTP/1.1 Chunked 流式响应首部（针对 `204`/`205`/`304` 严禁附带 `Transfer-Encoding: chunked`）。
 encode_h1_stream_head(status: u64, headers: Vec<{Binary, Binary}>, keep_alive: bool): Result<Binary, String> ->
-    eff_status: u64 = if status < 200 -> 200; _ -> status end,
-    parts: Vec<Binary> = vec:with_capacity(len(headers) * 4 + 6),
+    eff_status: u64 = if status < 200u64 -> 200u64; _ -> status end,
+    no_body_status = eff_status == 204u64 orelse eff_status == 205u64 orelse eff_status == 304u64,
+    parts: Vec<Binary> = vec:with_capacity(headers.len() * 4u64 + 6u64),
     parts.push(status_line_h1(eff_status)),
-    n = len(headers),
-    i: u64 = 0,
     has_conn = false,
-    while i < n {
+    for i in 0u64..headers.len() {
         {k, v} = clone(headers[i]),
-        if not header_safe(clone(k)) orelse not header_safe(clone(v)) ->
-            return Err("invalid CRLF in response header")
+        if not is_valid_tchar_range(clone(k), 0u64, k.len()) orelse not header_safe(clone(v)) ->
+            return Err("invalid token or CRLF in response header")
         end,
-        if len(k) + len(v) > 65536 ->
+        if k.len() + v.len() > 65536u64 ->
             return Err("response header field exceeds 64 KiB limit")
         end,
         kl = ascii_lower(clone(k)),
@@ -1039,10 +1179,11 @@ encode_h1_stream_head(status: u64, headers: Vec<{Binary, Binary}>, keep_alive: b
             parts.push(<<": ">>),
             parts.push(v),
             parts.push(<<"\r\n">>)
-        end,
-        i += 1
+        end
     },
-    parts.push(<<"transfer-encoding: chunked\r\n">>),
+    if not no_body_status ->
+        parts.push(<<"transfer-encoding: chunked\r\n">>)
+    end,
     if not has_conn ->
         if keep_alive -> parts.push(<<"connection: keep-alive\r\n">>);
            _ -> parts.push(<<"connection: close\r\n">>)
@@ -1053,8 +1194,8 @@ encode_h1_stream_head(status: u64, headers: Vec<{Binary, Binary}>, keep_alive: b
 
 /// 将一段正文字节编码为 HTTP/1.1 chunk（`<hex>\r\n<data>\r\n`）。
 encode_h1_chunk(data: Binary): Result<Binary, String> ->
-    n = len(data),
-    if n == 0 -> return Ok(<<>>) end,
+    n = data.len(),
+    if n == 0u64 -> return Ok(<<>>) end,
     parts: Vec<Binary> = [u64_to_hex_crlf(n), data, <<"\r\n">>],
     binary:concat_parts(parts).
 
@@ -1075,75 +1216,135 @@ guess_mime(path: String): Binary ->
 
 /// 解析单区间 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`。
 parse_byte_range(range_hdr: Binary, file_size: u64): {u64, u64, u64} ->
-    if file_size == 0 -> return {2, 0, 0} end,
+    if file_size == 0u64 -> return {2u64, 0u64, 0u64} end,
     trimmed = trim_ows(range_hdr),
-    if len(trimmed) < 6 orelse not ci_eq_range(clone(trimmed), 0, 6, <<"bytes=">>) ->
-        return {0, 0, 0}
+    if trimmed.len() < 6u64 orelse not ci_eq_range(clone(trimmed), 0u64, 6u64, <<"bytes=">>) ->
+        return {0u64, 0u64, 0u64}
     end,
-    spec = trim_ows(binary_slice(trimmed, 6, len(trimmed))),
+    spec = trim_ows(binary_slice(trimmed, 6u64, trimmed.len())),
     if option:is_some(std::binary::find(clone(spec), <<44>>)) ->
-        return {0, 0, 0}
+        return {0u64, 0u64, 0u64}
     end,
     dash = case std::binary::find(clone(spec), <<45>>) of
         Some(p) -> p;
-        None -> return {2, 0, 0}
+        None -> return {2u64, 0u64, 0u64}
     end,
-    left = trim_ows(binary_slice(spec, 0, dash)),
-    right = trim_ows(binary_slice(spec, dash + 1, len(spec))),
-    if len(left) == 0 ->
+    left = trim_ows(binary_slice(clone(spec), 0u64, dash)),
+    right = trim_ows(binary_slice(spec, dash + 1u64, spec.len())),
+    if left.len() == 0u64 ->
         case parse_u64_dec(right) of
-            None -> return {2, 0, 0};
+            None -> return {2u64, 0u64, 0u64};
             Some(suf) ->
-                if suf == 0 -> return {2, 0, 0} end,
-                start: u64 = if suf >= file_size -> 0; _ -> file_size - suf end,
-                return {1, start, file_size - 1}
+                if suf == 0u64 -> return {2u64, 0u64, 0u64} end,
+                start: u64 = if suf >= file_size -> 0u64; _ -> file_size - suf end,
+                return {1u64, start, file_size - 1u64}
         end
     end,
     start = case parse_u64_dec(left) of
         Some(s) -> s;
-        None -> return {2, 0, 0}
+        None -> return {2u64, 0u64, 0u64}
     end,
-    if start >= file_size -> return {2, 0, 0} end,
-    if len(right) == 0 ->
-        return {1, start, file_size - 1}
+    if start >= file_size -> return {2u64, 0u64, 0u64} end,
+    if right.len() == 0u64 ->
+        return {1u64, start, file_size - 1u64}
     end,
     end_raw = case parse_u64_dec(right) of
         Some(e) -> e;
-        None -> return {2, 0, 0}
+        None -> return {2u64, 0u64, 0u64}
     end,
-    if end_raw < start -> return {2, 0, 0} end,
-    end_clamped: u64 = if end_raw >= file_size -> file_size - 1; _ -> end_raw end,
-    {1, start, end_clamped}.
+    if end_raw < start -> return {2u64, 0u64, 0u64} end,
+    end_clamped: u64 = if end_raw >= file_size -> file_size - 1u64; _ -> end_raw end,
+    {1u64, start, end_clamped}.
+
+/// 严格归一化静态文件相对路径：拒绝 `//` 多斜杠绝对逃逸、`..`/`.` 段、`\`、`:`、`%2e`/`%2f`/`%5c`/`%00` 与控制字符。
+sanitize_static_rel_path(rel_path: String): Option<String> ->
+    b = binary:from_utf8(rel_path),
+    n = b.len(),
+    // 拦截任意双斜杠 `//`（如 `GET //etc/hosts` 绝对路径逃逸企图）与非法字节
+    for i in 0u64..n {
+        c = b[i],
+        if c < 32u64 orelse c == 127u64 orelse c == 92u64 orelse c == 58u64 ->
+            return None
+        end,
+        if c == 47u64 andalso i + 1u64 < n andalso b[i + 1u64] == 47u64 ->
+            return None
+        end,
+        // 拦截百分号编码的路径分隔或点号逃逸（%2e / %2f / %5c / %00）
+        if c == 37u64 ->
+            if i + 2u64 >= n -> return None end,
+            h1 = b[i + 1u64],
+            h2 = b[i + 2u64],
+            l1: u64 = if h1 >= 65u64 andalso h1 <= 90u64 -> h1 + 32u64; _ -> h1 end,
+            l2: u64 = if h2 >= 65u64 andalso h2 <= 90u64 -> h2 + 32u64; _ -> h2 end,
+            if (l1 == 50u64 andalso (l2 == 101u64 orelse l2 == 102u64))
+                orelse (l1 == 53u64 andalso l2 == 99u64)
+                orelse (l1 == 48u64 andalso l2 == 48u64) ->
+                return None
+            end
+        end
+    },
+    s: u64 = 0u64,
+    while s < n andalso b[s] == 47u64 {
+        s += 1u64
+    },
+    e = n,
+    while e > s andalso b[e - 1u64] == 47u64 {
+        e -= 1u64
+    },
+    if s >= e ->
+        return Some("index.html")
+    end,
+    seg_start = s,
+    cur = s,
+    while cur <= e {
+        if cur == e orelse b[cur] == 47u64 ->
+            slen = cur - seg_start,
+            if slen == 0u64 -> return None end,
+            if slen == 1u64 andalso b[seg_start] == 46u64 -> return None end,
+            if slen == 2u64 andalso b[seg_start] == 46u64 andalso b[seg_start + 1u64] == 46u64 -> return None end,
+            seg_start = cur + 1u64
+        end,
+        cur += 1u64
+    },
+    case binary:to_utf8(binary_slice(b, s, e)) of
+        Ok(clean) -> Some(clean);
+        Err(_) -> None
+    end.
 
 /// 规划静态文件响应：小文件（<= 256 KiB）单次入内存返回，大文件（> 256 KiB）返回 `StreamFile` 定常内存按块流式输出。
 plan_static_file(req: WsReq, root_dir: String, rel_path: String, max_read_bytes: u64): StaticFilePlan ->
-    if string:contains(clone(rel_path), "..") orelse string:contains(clone(rel_path), "\\") ->
-        return StaticFilePlan::InMemory({403, [{<<"content-type">>, <<"text/plain">>}], <<"Forbidden">>})
+    target_rel = case sanitize_static_rel_path(rel_path) of
+        Some(r) -> r;
+        None ->
+            return StaticFilePlan::InMemory({403u64, [{<<"content-type">>, <<"text/plain">>}], <<"Forbidden">>})
     end,
-    clean_rel = if string:starts_with(clone(rel_path), "/") -> string:slice(clone(rel_path), 1, string:length(rel_path));
-                   _ -> rel_path
-                end,
-    target_rel = if clean_rel == "" -> "index.html"; _ -> clean_rel end,
-    full_path = if root_dir == "" orelse root_dir == "." -> target_rel;
-                   string:ends_with(clone(root_dir), "/") -> root_dir + target_rel;
+    full_path = if clone(root_dir) == "" orelse clone(root_dir) == "." -> "./${target_rel}";
+                   string:ends_with(clone(root_dir), "/") -> "${root_dir}${target_rel}";
                    _ -> "${root_dir}/${target_rel}"
                 end,
+    info_ok = case fs:read_file_info(clone(full_path)) of
+        Ok(fi) -> fi.kind == "file";
+        Err(_) -> false
+    end,
+    if not info_ok ->
+        return StaticFilePlan::InMemory({404u64, [{<<"content-type">>, <<"text/plain">>}], <<"Not Found">>})
+    end,
     fsize = case fs:size(clone(full_path)) of
         Ok(sz) -> sz;
-        Err(_) -> return StaticFilePlan::InMemory({404, [{<<"content-type">>, <<"text/plain">>}], <<"Not Found">>})
+        Err(_) -> return StaticFilePlan::InMemory({404u64, [{<<"content-type">>, <<"text/plain">>}], <<"Not Found">>})
     end,
     mime = guess_mime(clone(full_path)),
     case find_header(clone(req.headers), <<"range">>) of
         Some(rh) ->
             {rmode, rstart, rend} = parse_byte_range(rh, fsize),
-            if rmode == 2 ->
+            if rmode == 2u64 ->
                 cr = unwrap_bin_or(binary:concat_parts([<<"bytes */">>, u64_to_bin(fsize)]), <<"bytes */0">>),
-                return StaticFilePlan::InMemory({416, [{<<"content-range">>, cr}, {<<"accept-ranges">>, <<"bytes">>}], <<>>})
+                return StaticFilePlan::InMemory({416u64, [{<<"content-range">>, cr}, {<<"accept-ranges">>, <<"bytes">>}], <<>>})
             end,
-            if rmode == 1 ->
-                span = rend - rstart + 1,
+            if rmode == 1u64 ->
+                span = rend - rstart + 1u64,
                 if span > max_read_bytes ->
-                    return StaticFilePlan::InMemory({413, [{<<"content-type">>, <<"text/plain">>}], <<"Range Too Large">>})
+                    return StaticFilePlan::InMemory({413u64, [{<<"content-type">>, <<"text/plain">>}], <<"Range Too Large">>})
                 end,
                 cr = unwrap_bin_or(binary:concat_parts([
                     <<"bytes ">>, u64_to_bin(rstart), <<"-">>, u64_to_bin(rend), <<"/">>, u64_to_bin(fsize)
@@ -1153,29 +1354,29 @@ plan_static_file(req: WsReq, root_dir: String, rel_path: String, max_read_bytes:
                     {<<"accept-ranges">>, <<"bytes">>},
                     {<<"content-range">>, cr}
                 ],
-                if span > 262144 ->
-                    return StaticFilePlan::StreamFile({206, hdrs206, full_path, rstart, span})
+                if span > 262144u64 ->
+                    return StaticFilePlan::StreamFile({206u64, hdrs206, full_path, rstart, span})
                 end,
-                case fs:read_range(full_path, rstart, span) of
-                    Ok(chunk) -> return StaticFilePlan::InMemory({206, hdrs206, chunk});
-                    Err(_) -> return StaticFilePlan::InMemory({500, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>})
+                return case fs:read_range(full_path, rstart, span) of
+                    Ok(chunk) -> StaticFilePlan::InMemory({206u64, hdrs206, chunk});
+                    Err(_) -> StaticFilePlan::InMemory({500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>})
                 end
             end;
         None -> _ = 0u64
     end,
-    if fsize == 0 ->
-        return StaticFilePlan::InMemory({200, [{<<"content-type">>, mime}, {<<"accept-ranges">>, <<"bytes">>}], <<>>})
+    if fsize == 0u64 ->
+        return StaticFilePlan::InMemory({200u64, [{<<"content-type">>, mime}, {<<"accept-ranges">>, <<"bytes">>}], <<>>})
     end,
     if fsize > max_read_bytes ->
-        return StaticFilePlan::InMemory({413, [{<<"content-type">>, <<"text/plain">>}], <<"File Exceeds Limit">>})
+        return StaticFilePlan::InMemory({413u64, [{<<"content-type">>, <<"text/plain">>}], <<"File Exceeds Limit">>})
     end,
     hdrs200: Vec<{Binary, Binary}> = [{<<"content-type">>, mime}, {<<"accept-ranges">>, <<"bytes">>}],
-    if fsize > 262144 ->
-        return StaticFilePlan::StreamFile({200, hdrs200, full_path, 0, fsize})
+    if fsize > 262144u64 ->
+        return StaticFilePlan::StreamFile({200u64, hdrs200, full_path, 0u64, fsize})
     end,
-    case fs:read_timeout(full_path, max_read_bytes, 10000) of
-        Ok(data) -> StaticFilePlan::InMemory({200, hdrs200, data});
-        Err(_) -> StaticFilePlan::InMemory({404, [{<<"content-type">>, <<"text/plain">>}], <<"Not Found">>})
+    case fs:read_timeout(full_path, max_read_bytes, 10000u64) of
+        Ok(data) -> StaticFilePlan::InMemory({200u64, hdrs200, data});
+        Err(_) -> StaticFilePlan::InMemory({404u64, [{<<"content-type">>, <<"text/plain">>}], <<"Not Found">>})
     end.
 
 /// 兼容导出接口：安全读取静态文件并处理 HTTP `Range`。
@@ -1185,6 +1386,6 @@ serve_static_file(req: WsReq, root_dir: String, rel_path: String, max_read_bytes
         StaticFilePlan::StreamFile({st, hdrs, fpath, off, flen}) ->
             case fs:read_range(fpath, off, flen) of
                 Ok(data) -> {st, hdrs, data};
-                Err(_) -> {500, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>}
+                Err(_) -> {500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>}
             end
     end.

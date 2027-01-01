@@ -53,6 +53,10 @@ const H3_REQ_SHARDS: usize = 64;
 const H3_REQ_SHARD_MASK: usize = H3_REQ_SHARDS - 1;
 const MAX_FIELDS: u64 = 256 * 1024;
 const MAX_STREAMS: u32 = 4096;
+const H3_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const H3_PREREAD_CAP: usize = 256 * 1024;
+const MAX_CONCURRENT_HANDSHAKES: usize = 512;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `quinn` batches up to `MAX_TRANSMIT_SEGMENTS = 10` datagrams per GSO `sendmsg`.
 /// Keeping `10 * 6_528 = 65_280 <= 65_487` (`IPV6_MAXPLEN - 8`) guarantees zero `EMSGSIZE`
 /// GSO drops on both IPv4 and IPv6 while packing ~64 KiB into a single `sendmsg` syscall
@@ -572,20 +576,35 @@ impl H3Incoming {
         head: Request<()>,
         stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     ) -> Self {
-        let limit = sockets::MAX_BYTES;
+        let limit = H3_MAX_BODY_BYTES;
         let (send, mut recv) = stream.split();
         let method = head.method().clone();
-        let prealloc = content_length_hint(head.headers())
-            .unwrap_or(0)
-            .min(limit)
-            .min(4 * 1024 * 1024);
+        let hinted = content_length_hint(head.headers());
+        if hinted.is_some_and(|cl| cl > limit) {
+            recv.stop_sending(Code::H3_EXCESSIVE_LOAD);
+            return Self {
+                method,
+                reader: Mutex::new(ReaderState::PreRead(Err(
+                    "HTTP/3 body exceeds byte limit".into(),
+                ))),
+                writer: Mutex::new(WriterState::Ready(SendGuard::new(
+                    send,
+                    SendHalf::stop_stream,
+                ))),
+            };
+        }
+        let prealloc = hinted.unwrap_or(0).min(H3_PREREAD_CAP);
         let mut body = H3BodyBuf::with_hint(prealloc);
 
-        // Non-blocking harvest right on the QUIC session task: if the entire body + FIN
-        // arrived in the initial GSO flight, pack it now without blocking early-respond streams.
+        // Non-blocking harvest right on the QUIC session task up to `H3_PREREAD_CAP`:
+        // small/medium requests complete with zero context switches while large uploads remain
+        // bounded until a worker reads them.
         let waker = Waker::noop();
         let mut tcx = TaskContext::from_waker(waker);
         let pre_state = loop {
+            if body.len() >= H3_PREREAD_CAP {
+                break ReaderState::Streaming { head, recv, body };
+            }
             match recv.poll_recv_data(&mut tcx) {
                 Poll::Ready(Ok(Some(chunk))) => {
                     if let Err(err) = body.append(chunk, limit) {
@@ -731,6 +750,7 @@ pub(crate) struct H3ClientEntry {
 
 pub(crate) struct H3RequestEntry {
     parent_session: u64,
+    owner_pid: AtomicU64,
     session_closed: Arc<AtomicBool>,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
@@ -764,6 +784,7 @@ impl H3Entry {
 pub(crate) struct H3AsyncSlot<T> {
     result: Mutex<Option<H3Result<T>>>,
     cancelled: AtomicBool,
+    cancel_notify: Notify,
     abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
     owner: Pid,
     proc_handle: ProcHandle,
@@ -781,6 +802,7 @@ impl<T> H3AsyncSlot<T> {
         Arc::new(Self {
             result: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
             abort_handle: Mutex::new(None),
             owner,
             proc_handle,
@@ -863,6 +885,7 @@ impl<T: Send + 'static> H3AsyncSlot<T> {
 
     fn cancel_val(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
         if let Some(h) = self.abort_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.abort();
         }
@@ -1049,20 +1072,41 @@ impl ProcH3BridgeState {
             .remove(&req_handle)
     }
 
-    fn drain_server_requests(&self, srv: &H3ServerEntry) {
+    fn drain_server_requests(&self, srv: &H3ServerEntry, proc_handle: &ProcHandle) {
         srv.session_closed.store(true, Ordering::Release);
         let parent = srv.handle;
         for shard in &self.req_shards {
-            let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.is_empty() {
-                g.retain(|_, v| v.parent_session != parent);
+            let mut drained: Vec<(u64, u64)> = Vec::new();
+            {
+                let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.is_empty() {
+                    g.retain(|&rh, v| {
+                        if v.parent_session == parent {
+                            drained.push((rh, v.owner_pid.load(Ordering::Acquire)));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            for (rh, owner_raw) in drained {
+                if owner_raw != 0 {
+                    let _ = proc_handle.detach_owned_resource(Pid::from_raw(owner_raw), rh);
+                }
             }
         }
     }
 
     fn force_close_handle(&self, handle: u64, proc_handle: &ProcHandle) {
         if is_h3_req_handle(handle) {
-            let _ = self.retire_request(handle);
+            if let Some(req) = self.retire_request(handle) {
+                req.incoming.stop_unread_body();
+                let owner_raw = req.owner_pid.load(Ordering::Acquire);
+                if owner_raw != 0 {
+                    let _ = proc_handle.detach_owned_resource(Pid::from_raw(owner_raw), handle);
+                }
+            }
             return;
         }
         let removed = self
@@ -1074,7 +1118,7 @@ impl ProcH3BridgeState {
             let owner_raw = entry.owner_raw();
             let _ = proc_handle.detach_owned_resource(Pid::from_raw(owner_raw), handle);
             if let H3Entry::Server(srv) = entry {
-                self.drain_server_requests(&srv);
+                self.drain_server_requests(&srv, proc_handle);
             }
         }
     }
@@ -1118,32 +1162,53 @@ impl ProcH3Bridge {
     }
 
     pub(crate) fn close_if_owned_by(&self, handle: u64, owner: Pid) -> bool {
-        if is_h3_req_handle(handle) {
-            return false;
-        }
         let owner_raw = owner.raw();
-        let removed = {
-            let mut g = self
-                .state
-                .shard(handle)
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let matches_owner = g
-                .get(&handle)
-                .is_some_and(|e| e.owner_raw() == owner_raw);
-            if matches_owner {
-                g.remove(&handle)
+        if is_h3_req_handle(handle) {
+            let removed = {
+                let mut g = self
+                    .state
+                    .req_shard(handle)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let matches_owner = g
+                    .get(&handle)
+                    .is_some_and(|e| e.owner_pid.load(Ordering::Acquire) == owner_raw);
+                if matches_owner {
+                    g.remove(&handle)
+                } else {
+                    None
+                }
+            };
+            if let Some(req) = removed {
+                req.incoming.stop_unread_body();
+                true
             } else {
-                None
+                false
             }
-        };
-        if let Some(entry) = removed {
-            if let H3Entry::Server(srv) = entry {
-                self.state.drain_server_requests(&srv);
-            }
-            true
         } else {
-            false
+            let removed = {
+                let mut g = self
+                    .state
+                    .shard(handle)
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let matches_owner = g
+                    .get(&handle)
+                    .is_some_and(|e| e.owner_raw() == owner_raw);
+                if matches_owner {
+                    g.remove(&handle)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = removed {
+                if let H3Entry::Server(srv) = entry {
+                    self.state.drain_server_requests(&srv, &self.proc_handle);
+                }
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -1336,7 +1401,17 @@ impl ProcH3Bridge {
 
     pub(crate) fn close(&self, caller: Pid, handle: u64) -> H3Result<bool> {
         if is_h3_req_handle(handle) {
-            return Ok(self.state.retire_request(handle).is_some());
+            if let Some(req) = self.state.retire_request(handle) {
+                req.incoming.stop_unread_body();
+                let prev_owner = req.owner_pid.load(Ordering::Acquire);
+                if prev_owner != 0 {
+                    let _ = self
+                        .proc_handle
+                        .detach_owned_resource(Pid::from_raw(prev_owner), handle);
+                }
+                return Ok(true);
+            }
+            return Ok(false);
         }
         let caller_raw = caller.raw();
         let removed = {
@@ -1346,6 +1421,7 @@ impl ProcH3Bridge {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             match g.get(&handle) {
+                Some(H3Entry::Listener(_)) => g.remove(&handle),
                 Some(other) => {
                     if other.owner_raw() != caller_raw {
                         return Err("not current HTTP/3 handle controller".into());
@@ -1356,9 +1432,14 @@ impl ProcH3Bridge {
             }
         };
         if let Some(entry) = removed {
-            let _ = self.proc_handle.detach_owned_resource(caller, handle);
+            let prev_owner = entry.owner_raw();
+            if prev_owner != 0 {
+                let _ = self
+                    .proc_handle
+                    .detach_owned_resource(Pid::from_raw(prev_owner), handle);
+            }
             if let H3Entry::Server(srv) = entry {
-                self.state.drain_server_requests(&srv);
+                self.state.drain_server_requests(&srv, &self.proc_handle);
             }
             Ok(true)
         } else {
@@ -1498,10 +1579,23 @@ impl ProcH3Bridge {
                                     continue;
                                 }
                                 let s = sender_drv.clone();
+                                let slot_fut = qreq.slot;
+                                let head = qreq.head;
+                                let payload = qreq.payload;
+                                let limit = qreq.limit;
                                 in_flight.push(Box::pin(async move {
-                                    let r = exchange_owned(s, qreq.head, qreq.payload, qreq.limit)
-                                        .await;
-                                    qreq.slot.complete_val(r);
+                                    let cancel_fut = slot_fut.cancel_notify.notified();
+                                    tokio::pin!(cancel_fut);
+                                    if slot_fut.cancelled.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        () = &mut cancel_fut => {}
+                                        r = exchange_owned(s, head, payload, limit) => {
+                                            slot_fut.complete_val(r);
+                                        }
+                                    }
                                 }));
                             }
                         }
@@ -1622,10 +1716,16 @@ impl ProcH3Bridge {
         }))
     }
 
-    fn register_incoming_request(&self, srv: &H3ServerEntry, incoming: H3Incoming) -> u64 {
+    fn register_incoming_request(
+        &self,
+        owner: Pid,
+        srv: &H3ServerEntry,
+        incoming: H3Incoming,
+    ) -> H3Result<u64> {
         let req_handle = self.state.alloc_req_handle();
         let entry = Arc::new(H3RequestEntry {
             parent_session: srv.handle,
+            owner_pid: AtomicU64::new(owner.raw()),
             session_closed: Arc::clone(&srv.session_closed),
             local_addr: srv.local_addr,
             peer_addr: srv.peer_addr,
@@ -1636,7 +1736,45 @@ impl ProcH3Bridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(req_handle, entry);
-        req_handle
+        if !self
+            .proc_handle
+            .attach_owned_resource(owner, req_handle, on_proc_socket_owner_exit)
+        {
+            let _ = self.state.retire_request(req_handle);
+            return Err("owning process exiting".into());
+        }
+        Ok(req_handle)
+    }
+
+    fn adopt_request_owner(&self, req_handle: u64, req_entry: &H3RequestEntry, new_owner: Pid) {
+        let new_raw = new_owner.raw();
+        let prev_raw = req_entry.owner_pid.load(Ordering::Acquire);
+        if prev_raw == new_raw {
+            return;
+        }
+        if req_entry
+            .owner_pid
+            .compare_exchange(prev_raw, new_raw, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if self
+                .proc_handle
+                .attach_owned_resource(new_owner, req_handle, on_proc_socket_owner_exit)
+            {
+                if prev_raw != 0 {
+                    let _ = self
+                        .proc_handle
+                        .detach_owned_resource(Pid::from_raw(prev_raw), req_handle);
+                }
+            } else {
+                let _ = self.state.retire_request(req_handle);
+                if prev_raw != 0 {
+                    let _ = self
+                        .proc_handle
+                        .detach_owned_resource(Pid::from_raw(prev_raw), req_handle);
+                }
+            }
+        }
     }
 
     pub(crate) fn accept_request_start(
@@ -1655,7 +1793,7 @@ impl ProcH3Bridge {
             drop(g);
             return match item {
                 Ok(incoming) => {
-                    IoPollOutcome::ReadyU64(Ok(self.register_incoming_request(&srv, incoming)))
+                    IoPollOutcome::ReadyU64(self.register_incoming_request(owner, &srv, incoming))
                 }
                 Err(e) => IoPollOutcome::ReadyU64(Err(e)),
             };
@@ -1689,6 +1827,7 @@ impl ProcH3Bridge {
                 "unknown or closed HTTP/3 request handle".into(),
             ));
         };
+        self.adopt_request_owner(req_handle, &req_entry, owner);
         // Fast check for pre-read requests without even entering Tokio TLS context.
         {
             let mut rg = req_entry
@@ -1706,7 +1845,7 @@ impl ProcH3Bridge {
                 }
             }
         }
-        let limit = sockets::MAX_BYTES;
+        let limit = H3_MAX_BODY_BYTES;
         {
             let _enter = h3_runtime().enter();
             if let Some(sync_res) = try_read_request_sync(&req_entry.incoming, limit) {
@@ -1746,7 +1885,7 @@ impl ProcH3Bridge {
                 "unknown or closed HTTP/3 request handle".into(),
             ));
         };
-        let limit = sockets::MAX_BYTES;
+        let limit = H3_MAX_BODY_BYTES;
         let prep = (|| -> H3Result<Response<()>> {
             let status_u16 = u16::try_from(status).map_err(error)?;
             let mut head = Response::builder()
@@ -1772,7 +1911,14 @@ impl ProcH3Bridge {
             Err(e) => return IoPollOutcome::ReadyBool(Err(e)),
         };
         let payload = shared_to_bytes(body);
-        let _ = self.state.retire_request(req_handle);
+        if let Some(retired) = self.state.retire_request(req_handle) {
+            let prev_owner = retired.owner_pid.load(Ordering::Acquire);
+            if prev_owner != 0 {
+                let _ = self
+                    .proc_handle
+                    .detach_owned_resource(Pid::from_raw(prev_owner), req_handle);
+            }
+        }
         {
             let _enter = h3_runtime().enter();
             if let Some(sync_res) = try_respond_sync(&req_entry.incoming, head, payload) {
@@ -1817,7 +1963,7 @@ impl ProcH3Bridge {
             return IoPollOutcome::ReadyBinVec(Err("timed out".into()));
         }
 
-        let limit = sockets::MAX_BYTES;
+        let limit = H3_MAX_BODY_BYTES;
         let prep = (|| -> H3Result<(Request<()>, Bytes)> {
             let uri: Uri = if uri_str.starts_with('/') {
                 let auth = client.default_authority.clone().ok_or_else(|| {
@@ -1927,9 +2073,9 @@ impl ProcH3Bridge {
                 if let Some(item) = g.queue.pop_front() {
                     drop(g);
                     return match item {
-                        Ok(incoming) => IoPollOutcome::ReadyU64(Ok(
-                            self.register_incoming_request(&session, incoming),
-                        )),
+                        Ok(incoming) => IoPollOutcome::ReadyU64(
+                            self.register_incoming_request(owner, &session, incoming),
+                        ),
                         Err(e) => IoPollOutcome::ReadyU64(Err(e)),
                     };
                 }
@@ -2324,8 +2470,26 @@ fn spawn_listener_accept_loop(
                 inc_opt = endpoint.accept(), if !endpoint_closed => {
                     match inc_opt {
                         Some(incoming) => {
-                            let ph = proc_handle.clone();
-                            handshaking.push(Box::pin(handshake_incoming_h3(incoming, local_addr, ph)));
+                            let overloaded = {
+                                let g = listener_inbox.lock().unwrap_or_else(|e| e.into_inner());
+                                g.closed || (g.queue.len() + handshaking.len() >= MAX_CONCURRENT_HANDSHAKES)
+                            };
+                            if overloaded {
+                                incoming.refuse();
+                            } else {
+                                let ph = proc_handle.clone();
+                                handshaking.push(Box::pin(async move {
+                                    match tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        handshake_incoming_h3(incoming, local_addr, ph),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(_) => Err("HTTP/3 handshake timed out".into()),
+                                    }
+                                }));
+                            }
                         }
                         None => {
                             endpoint_closed = true;

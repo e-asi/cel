@@ -3087,6 +3087,17 @@ impl DirectTcp{
   self.direct_enabled.store(false,Ordering::Release);
   {
    let mut state=lock_direct(&self.inner);
+   if !state.buffer.is_empty(){
+    let blen=state.buffer.len();
+    state.buffer.consume(blen);
+    state.stream=None;
+    self.closed.store(true,Ordering::Release);
+    self.sync_flags(&state);
+    return Err(io::Error::new(
+     io::ErrorKind::InvalidData,
+     "unexpected plaintext bytes buffered before client TLS upgrade",
+    ));
+   }
    let Some(prev)=state.stream.take() else{return Err(closed());};
    let tcp=match prev{
     DirectStream::Plain(t)=>t,
@@ -3095,24 +3106,7 @@ impl DirectTcp{
      return Err(invalid("socket is already TLS"));
     }
    };
-   let mut session=cel_tls::connect(&config,server_name,tcp).map_err(io::Error::other)?;
-   if !state.buffer.is_empty(){
-    let mut slice=state.buffer.as_slice();
-    while !slice.is_empty(){
-     let c=match &mut session{
-      cel_tls::TlsStream::Client(inner)=>inner.conn.read_tls(&mut slice)?,
-      cel_tls::TlsStream::Server(inner)=>inner.conn.read_tls(&mut slice)?,
-     };
-     if c==0{break;}
-     match &mut session{
-      cel_tls::TlsStream::Client(inner)=>{inner.conn.process_new_packets().map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))?;}
-      cel_tls::TlsStream::Server(inner)=>{inner.conn.process_new_packets().map_err(|e|io::Error::new(io::ErrorKind::InvalidData,e))?;}
-     }
-    }
-    let rem_len=slice.len();
-    let consumed=state.buffer.len()-rem_len;
-    state.buffer.consume(consumed);
-   }
+   let session=cel_tls::connect(&config,server_name,tcp).map_err(io::Error::other)?;
    state.stream=Some(DirectStream::Tls(Box::new(session)));
    self.sync_flags(&state);
   }

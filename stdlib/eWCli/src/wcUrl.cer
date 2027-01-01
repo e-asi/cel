@@ -1,4 +1,5 @@
-//! RFC 3986 URL 零 String 堆分配快速线级解析器（`WireUrl` L1/L2 热路径零 UTF-8 物化）、IPv4/IPv6 Host 规范化与 Basic Auth 首部构造。
+//! RFC 3986 URL 零 String 堆分配快速线级解析器（`WireUrl` L1/L2 热路径零 UTF-8 物化）、
+//! 全范围 `u64` 十进制无溢出编解码、常驻 ETS 守护进程与 Basic Auth 首部构造。
 module wcUrl.
 export_all.
 
@@ -36,249 +37,601 @@ struct WireUrl {
     endpoint_hash: u64
 }
 
+enum GuardianCmd {
+    EnsureU64({Pid, u64, String}),
+    ClaimInit({Pid, u64, u64}),
+    ClaimShards({Pid, u64, Binary, Binary}),
+    Stop
+}
+
+struct GuardianReply {
+    req_id: u64,
+    tid: u64,
+    shards_bin: Binary = <<>>
+}
+
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
+
+has_crlf(b: Binary): bool ->
+    n = b.len(),
+    for i in 0u64..n {
+        c = b[i],
+        if c == 13u64 orelse c == 10u64 orelse c == 0u64 ->
+            return true
+        end
+    },
+    false.
 
 ci_eq_range(buf: Binary, start: u64, stop: u64, b_lower: Binary): bool ->
     n = stop - start,
-    if n != len(b_lower) -> return false end,
-    i: u64 = 0,
-    while i < n {
+    if n != b_lower.len() -> return false end,
+    for i in 0u64..n {
         c = buf[start + i],
-        cl: u64 = if c >= 65 andalso c <= 90 -> c + 32; _ -> c end,
-        if cl != b_lower[i] -> return false end,
-        i += 1
+        cl: u64 = if c >= 65u64 andalso c <= 90u64 -> c + 32u64; _ -> c end,
+        if cl != b_lower[i] -> return false end
     },
     true.
 
+pack_u64_be(v: u64): Binary ->
+    b0 = (v bsr 56) band 255u64,
+    b1 = (v bsr 48) band 255u64,
+    b2 = (v bsr 40) band 255u64,
+    b3 = (v bsr 32) band 255u64,
+    b4 = (v bsr 24) band 255u64,
+    b5 = (v bsr 16) band 255u64,
+    b6 = (v bsr 8) band 255u64,
+    b7 = v band 255u64,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+unpack_u64_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1u64] bsl 48)
+        bor (b[off + 2u64] bsl 40)
+        bor (b[off + 3u64] bsl 32)
+        bor (b[off + 4u64] bsl 24)
+        bor (b[off + 5u64] bsl 16)
+        bor (b[off + 6u64] bsl 8)
+        bor b[off + 7u64].
+
+/// 生成当前 Actor 内严格单调递增的请求唯一关联 ID（杜绝迟到超时邮箱消息跨请求串包）。
+next_req_id(): u64 ->
+    key = <<"__ewcli_seq">>,
+    prev: u64 = case process_dict:get(clone(key)) of
+        Ok(Some(b)) -> if b.len() == 8u64 -> unpack_u64_be(b, 0u64); _ -> 0u64 end;
+        _ -> 0u64
+    end,
+    seq = if prev >= 4294967295u64 -> 1u64; _ -> prev + 1u64 end,
+    _ = process_dict:put(key, pack_u64_be(seq)),
+    me_raw = process:pid_to_u64(process:self()) band 4294967295u64,
+    ((me_raw bsl 32) bor seq).
+
+guardian_create_or_find_u64(tname: String): u64 ->
+    case ets:whereis(clone(tname)) of
+        Ok(Some(existing)) -> return existing;
+        _ -> _ = 0u64
+    end,
+    case ets:new_set("u64,u64,u64,u64", 0u64) of
+        Ok(tid) ->
+            _ = ets:set_access(tid, "public"),
+            case ets:register_name(tid, clone(tname)) of
+                Ok(true) -> tid;
+                _ ->
+                    _ = ets:close(tid),
+                    case ets:whereis(tname) of
+                        Ok(Some(existing2)) -> existing2;
+                        _ -> 0u64
+                    end
+            end;
+        Err(_) ->
+            0u64
+    end.
+
+ets_guardian_loop(): void ->
+    shard_sets: Vec<{Binary, Binary}> = [],
+    running = true,
+    while running {
+        cmd: GuardianCmd = receive
+            GuardianCmd::EnsureU64(a) -> GuardianCmd::EnsureU64(a);
+            GuardianCmd::ClaimInit(c) -> GuardianCmd::ClaimInit(c);
+            GuardianCmd::ClaimShards(s) -> GuardianCmd::ClaimShards(s);
+            GuardianCmd::Stop -> GuardianCmd::Stop
+        end,
+        case cmd of
+            GuardianCmd::Stop ->
+                running = false;
+            GuardianCmd::EnsureU64({caller, rid_in, tname}) ->
+                rid: u64 = rid_in,
+                tid_out = guardian_create_or_find_u64(tname),
+                process:send(caller, GuardianReply { req_id: rid, tid: tid_out });
+            GuardianCmd::ClaimInit({caller, rid_in, tid_in}) ->
+                rid: u64 = rid_in,
+                tid_c: u64 = tid_in,
+                already = case ets:member_u64(tid_c, 0u64) of
+                    Ok(b) -> b;
+                    Err(_) -> true
+                end,
+                won_val: u64 = if already -> 0u64;
+                                  _ ->
+                                      _ = ets:insert_u64_4(tid_c, 0u64, 1u64, 0u64, 0u64),
+                                      1u64
+                               end,
+                process:send(caller, GuardianReply { req_id: rid, tid: won_val });
+            GuardianCmd::ClaimShards({caller, rid_in, pt_key, cand_bin}) ->
+                rid: u64 = rid_in,
+                existing_bin = <<>>,
+                found_idx: u64 = 999999u64,
+                for si in 0u64..shard_sets.len() {
+                    {sk, sb} = clone(shard_sets[si]),
+                    if bin_eq(sk, clone(pt_key)) ->
+                        found_idx = si,
+                        if sb.len() == 128u64 ->
+                            p0 = process:u64_to_pid(unpack_u64_be(clone(sb), 0u64)),
+                            if process:is_alive(p0) ->
+                                existing_bin = sb
+                            end
+                        end
+                    end
+                },
+                if existing_bin.len() == 128u64 ->
+                    process:send(caller, GuardianReply { req_id: rid, tid: 0u64, shards_bin: existing_bin });
+                _ ->
+                    if found_idx < shard_sets.len() ->
+                        last_s = shard_sets.len(),
+                        shard_sets.push({clone(pt_key), clone(cand_bin)}),
+                        vec:swap(shard_sets, found_idx, last_s),
+                        _ = vec:pop(shard_sets);
+                    _ ->
+                        shard_sets.push({clone(pt_key), clone(cand_bin)})
+                    end,
+                    if cand_bin.len() == 128u64 ->
+                        _ = persistent_term:put(pt_key, clone(cand_bin))
+                    end,
+                    process:send(caller, GuardianReply { req_id: rid, tid: 1u64, shards_bin: cand_bin })
+                end
+        end
+    }.
+
+ensure_ets_guardian(): Option<Pid> ->
+    case process:whereis('ewcli_ets_guardian') of
+        Some(p) ->
+            if process:is_alive(clone(p)) -> return Some(p) end;
+        None ->
+            _ = 0u64
+    end,
+    cand = process:spawn(fn() -> ets_guardian_loop() end),
+    if process:register('ewcli_ets_guardian', clone(cand)) ->
+        return Some(cand)
+    end,
+    process:send(cand, GuardianCmd::Stop),
+    process:whereis('ewcli_ets_guardian').
+
+/// 由常驻守护进程统一托管全局公共 `u64,u64,u64,u64` ETS 表（防止短命首请求协程退出后表被连带销毁）。
+ensure_public_u64_table(tname: String, pt_key: Binary): u64 ->
+    if pt_key.len() > 0u64 ->
+        case persistent_term:get(clone(pt_key)) of
+            Ok(Some(tb)) ->
+                if tb.len() == 8u64 ->
+                    cached_tid = unpack_u64_be(tb, 0u64),
+                    if cached_tid > 0u64 ->
+                        return cached_tid
+                    end
+                end;
+            _ -> _ = 0u64
+        end
+    end,
+    case ets:whereis(clone(tname)) of
+        Ok(Some(tid0)) ->
+            if pt_key.len() > 0u64 andalso tid0 > 0u64 ->
+                _ = persistent_term:put(pt_key, pack_u64_be(tid0))
+            end,
+            return tid0;
+        _ -> _ = 0u64
+    end,
+    gpid = case ensure_ets_guardian() of
+        Some(p) -> p;
+        None -> return 0u64
+    end,
+    rid = next_req_id(),
+    process:send(gpid, GuardianCmd::EnsureU64({process:self(), rid, clone(tname)})),
+    deadline_ms = time:monotonic_ms() + 2000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return 0u64 end,
+        wait_ms = deadline_ms - now_ms,
+        rep_opt: Option<GuardianReply> = receive
+            GuardianReply { req_id: r, tid: t, shards_bin: sb } -> Some(GuardianReply { req_id: r, tid: t, shards_bin: sb })
+        after wait_ms ->
+            None
+        end,
+        case rep_opt of
+            None -> return 0u64;
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    if pt_key.len() > 0u64 andalso rep.tid > 0u64 ->
+                        _ = persistent_term:put(pt_key, pack_u64_be(rep.tid))
+                    end,
+                    return rep.tid
+                end
+        end
+    },
+    0u64.
+
+/// 通过常驻守护进程串行抢占表初始化权（返回 true 表示当前调用方赢得一次性写入权，零 Term 装箱）。
+claim_table_init(tid: u64): bool ->
+    if tid == 0u64 -> return false end,
+    gpid = case ensure_ets_guardian() of
+        Some(p) -> p;
+        None -> return false
+    end,
+    rid = next_req_id(),
+    process:send(gpid, GuardianCmd::ClaimInit({process:self(), rid, tid})),
+    deadline_ms = time:monotonic_ms() + 2000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return false end,
+        wait_ms = deadline_ms - now_ms,
+        rep_opt: Option<GuardianReply> = receive
+            GuardianReply { req_id: r, tid: t, shards_bin: sb } -> Some(GuardianReply { req_id: r, tid: t, shards_bin: sb })
+        after wait_ms ->
+            None
+        end,
+        case rep_opt of
+            None -> return false;
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    return rep.tid == 1u64
+                end
+        end
+    },
+    false.
+
+heal_public_u64_table(tname: String, pt_key: Binary): u64 ->
+    if pt_key.len() > 0u64 ->
+        _ = persistent_term:erase(clone(pt_key))
+    end,
+    ensure_public_u64_table(tname, pt_key).
+
 /// 48-bit 非零端点哈希（供 `wcPool` 分片/L1 槽位与 `wcAltSvc` ETS 寄存器键统一共享）。
 endpoint_hash_bin(b: Binary): u64 ->
-    n = len(b),
-    h: u64 = 5381,
-    mask48: u64 = 281474976710655,
-    i: u64 = 0,
-    while i < n {
-        h = (((h bsl 5) + h) bxor b[i]) band mask48,
-        i += 1
+    n = b.len(),
+    h: u64 = 5381u64,
+    mask48: u64 = 281474976710655u64,
+    for i in 0u64..n {
+        h = (((h bsl 5) + h) bxor b[i]) band mask48
     },
-    out_h: u64 = if h == 0 -> 1; _ -> h end,
-    out_h.
+    if h == 0u64 -> 1u64; _ -> h end.
+
+/// 独立多项式第二校验哈希（供 ETS 4 列 `u64` 表做 96-bit 双哈希零分配校验）。
+secondary_hash_bin(b: Binary): u64 ->
+    n = b.len(),
+    h: u64 = 146959810393465u64,
+    mask48: u64 = 281474976710655u64,
+    for i in 0u64..n {
+        step = (h bsl 7) + (h bsl 1) + h + (i + 17u64),
+        h = (step bxor (b[i] * 257u64)) band mask48
+    },
+    if h == 0u64 -> 7u64; _ -> h end.
 
 /// 直接在 `buf[start..stop]` 上零切片计算 48-bit 非零哈希。
 endpoint_hash_range(buf: Binary, start: u64, stop: u64): u64 ->
-    h: u64 = 5381,
-    mask48: u64 = 281474976710655,
+    h: u64 = 5381u64,
+    mask48: u64 = 281474976710655u64,
     i = start,
     while i < stop {
         h = (((h bsl 5) + h) bxor buf[i]) band mask48,
-        i += 1
+        i += 1u64
     },
-    if h == 0 -> 1; _ -> h end.
+    if h == 0u64 -> 1u64; _ -> h end.
 
-/// 零 String 分配端口号转 ASCII Binary（1..65535 全走内联栈字节）。
+/// 零 String 分配端口号转 ASCII Binary（1..65535 全走内联栈字节；>= 65536 自动安全委托 `u64_to_bin`）。
 port_to_bin(val: u64): Binary ->
-    if val < 10 ->
-        d0 = 48 + val,
+    if val < 10u64 ->
+        d0 = 48u64 + val,
         return <<d0:8>>
     end,
-    if val < 100 ->
-        d1 = 48 + (val / 10),
-        d0 = 48 + (val % 10),
+    if val < 100u64 ->
+        d1 = 48u64 + (val / 10u64),
+        d0 = 48u64 + (val % 10u64),
         return <<d1:8, d0:8>>
     end,
-    if val < 1000 ->
-        d2 = 48 + (val / 100),
-        r1 = val % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 1000u64 ->
+        d2 = 48u64 + (val / 100u64),
+        r1 = val % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d2:8, d1:8, d0:8>>
     end,
-    if val < 10000 ->
-        d3 = 48 + (val / 1000),
-        r2 = val % 1000,
-        d2 = 48 + (r2 / 100),
-        r1 = r2 % 100,
-        d1 = 48 + (r1 / 10),
-        d0 = 48 + (r1 % 10),
+    if val < 10000u64 ->
+        d3 = 48u64 + (val / 1000u64),
+        r2 = val % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
         return <<d3:8, d2:8, d1:8, d0:8>>
     end,
-    d4 = 48 + (val / 10000),
-    r3 = val % 10000,
-    d3 = 48 + (r3 / 1000),
-    r2 = r3 % 1000,
-    d2 = 48 + (r2 / 100),
-    r1 = r2 % 100,
-    d1 = 48 + (r1 / 10),
-    d0 = 48 + (r1 % 10),
-    <<d4:8, d3:8, d2:8, d1:8, d0:8>>.
+    if val < 100000u64 ->
+        d4 = 48u64 + (val / 10000u64),
+        r3 = val % 10000u64,
+        d3 = 48u64 + (r3 / 1000u64),
+        r2 = r3 % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
+        return <<d4:8, d3:8, d2:8, d1:8, d0:8>>
+    end,
+    u64_to_bin(val).
 
+/// 全 64 位无符号整数（`0 .. 18446744073709551615`）安全十进制编码（零截断、零溢出）。
+u64_to_bin(val: u64): Binary ->
+    if val < 100000u64 ->
+        return port_to_bin(val)
+    end,
+    if val < 1000000u64 ->
+        d5 = 48u64 + (val / 100000u64),
+        r4 = val % 100000u64,
+        d4 = 48u64 + (r4 / 10000u64),
+        r3 = r4 % 10000u64,
+        d3 = 48u64 + (r3 / 1000u64),
+        r2 = r3 % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
+        return <<d5:8, d4:8, d3:8, d2:8, d1:8, d0:8>>
+    end,
+    if val < 10000000u64 ->
+        d6 = 48u64 + (val / 1000000u64),
+        r5 = val % 1000000u64,
+        d5 = 48u64 + (r5 / 100000u64),
+        r4 = r5 % 100000u64,
+        d4 = 48u64 + (r4 / 10000u64),
+        r3 = r4 % 10000u64,
+        d3 = 48u64 + (r3 / 1000u64),
+        r2 = r3 % 1000u64,
+        d2 = 48u64 + (r2 / 100u64),
+        r1 = r2 % 100u64,
+        d1 = 48u64 + (r1 / 10u64),
+        d0 = 48u64 + (r1 % 10u64),
+        return <<d6:8, d5:8, d4:8, d3:8, d2:8, d1:8, d0:8>>
+    end,
+    rev: Vec<u64> = vec:with_capacity(20u64),
+    rem = val,
+    while rem > 0u64 {
+        rev.push(48u64 + (rem % 10u64)),
+        rem = rem / 10u64
+    },
+    dn = rev.len(),
+    parts: Vec<Binary> = vec:with_capacity(dn),
+    k = dn,
+    while k > 0u64 {
+        k -= 1u64,
+        ch = rev[k],
+        parts.push(<<ch:8>>)
+    },
+    case binary:concat_parts(parts) of
+        Ok(out) -> out;
+        Err(_) -> binary:from_utf8(to_string(val))
+    end.
+
+/// 严格无溢出 `u64` 十进制解析（支持前导 0，超出 `u64::MAX` 精确返回 `None` 绝不触发算术溢出 trap）。
 parse_u64_dec(b: Binary): Option<u64> ->
-    n = len(b),
-    s: u64 = 0,
-    while s < n andalso (b[s] == 32 orelse b[s] == 9) {
-        s += 1
+    n = b.len(),
+    s: u64 = 0u64,
+    while s < n andalso (b[s] == 32u64 orelse b[s] == 9u64) {
+        s += 1u64
     },
     e = n,
-    while e > s andalso (b[e - 1] == 32 orelse b[e - 1] == 9) {
-        e -= 1
+    while e > s andalso (b[e - 1u64] == 32u64 orelse b[e - 1u64] == 9u64) {
+        e -= 1u64
     },
-    tlen = e - s,
-    if tlen == 0 orelse tlen > 19 -> return None end,
-    acc: u64 = 0,
+    if e <= s -> return None end,
+    max_u64: u64 = 18446744073709551615u64,
+    acc: u64 = 0u64,
     i = s,
     while i < e {
         c = b[i],
-        if c < 48 orelse c > 57 -> return None end,
-        acc = acc * 10 + (c - 48),
-        i += 1
+        if c < 48u64 orelse c > 57u64 -> return None end,
+        d = c - 48u64,
+        if acc > (max_u64 - d) / 10u64 -> return None end,
+        acc = acc * 10u64 + d,
+        i += 1u64
     },
     Some(acc).
 
-/// 零 String 堆分配解析 HTTP / HTTPS / WS / WSS URL（热路径 L1/L2 复用全程零 `binary:to_utf8`）。
+lower_host_ascii(hb: Binary): {Binary, bool} ->
+    n = hb.len(),
+    has_upper = false,
+    for i in 0u64..n {
+        c = hb[i],
+        if c >= 65u64 andalso c <= 90u64 ->
+            has_upper = true
+        end
+    },
+    if not has_upper ->
+        return {hb, false}
+    end,
+    parts: Vec<Binary> = vec:with_capacity(n),
+    for j in 0u64..n {
+        c = hb[j],
+        cl: u64 = if c >= 65u64 andalso c <= 90u64 -> c + 32u64; _ -> c end,
+        parts.push(<<cl:8>>)
+    },
+    case binary:concat_parts(parts) of
+        Ok(out) -> {out, true};
+        Err(_) -> {hb, false}
+    end.
+
+/// 零 String 堆分配解析 HTTP / HTTPS / WS / WSS URL（热路径 L1/L2 复用全程零 `binary:to_utf8`，拦截 CRLF/空格与 `\` 主机混淆）。
 parse_wire(url: String): Result<WireUrl, String> ->
     raw_b = binary:from_utf8(url),
-    raw_n = len(raw_b),
-    bs: u64 = 0,
-    while bs < raw_n andalso raw_b[bs] <= 32 {
-        bs += 1
+    raw_n = raw_b.len(),
+    bs: u64 = 0u64,
+    while bs < raw_n andalso (raw_b[bs] == 32u64 orelse raw_b[bs] == 9u64) {
+        bs += 1u64
     },
     be = raw_n,
-    while be > bs andalso raw_b[be - 1] <= 32 {
-        be -= 1
+    while be > bs andalso (raw_b[be - 1u64] == 32u64 orelse raw_b[be - 1u64] == 9u64) {
+        be -= 1u64
     },
-    b = if bs == 0 andalso be == raw_n -> raw_b; _ -> binary_slice(raw_b, bs, be) end,
-    blen = len(b),
-    if blen < 5 -> return Err("URL missing scheme://") end,
+    b = if bs == 0u64 andalso be == raw_n -> raw_b; _ -> binary_slice(raw_b, bs, be) end,
+    blen = b.len(),
+    if blen < 5u64 -> return Err("URL missing scheme://") end,
+
+    for vi in 0u64..blen {
+        vc = b[vi],
+        if vc <= 32u64 orelse vc == 127u64 ->
+            return Err("URL contains invalid control or whitespace character")
+        end
+    },
 
     sep_pos: u64 = blen,
-    si0: u64 = 0,
-    while si0 + 2 < blen andalso si0 <= 8 {
-        if b[si0] == 58 andalso b[si0 + 1] == 47 andalso b[si0 + 2] == 47 ->
+    si0: u64 = 0u64,
+    while si0 + 2u64 < blen andalso si0 <= 8u64 {
+        if b[si0] == 58u64 andalso b[si0 + 1u64] == 47u64 andalso b[si0 + 2u64] == 47u64 ->
             sep_pos = si0,
             break
         end,
-        si0 += 1
+        si0 += 1u64
     },
     if sep_pos == blen ->
         return Err("URL missing scheme://")
     end,
-    if sep_pos == 0 ->
+    if sep_pos == 0u64 ->
         return Err("empty URL scheme")
     end,
 
     scheme = <<>>,
     is_tls = false,
     is_ws = false,
-    if sep_pos == 4 andalso ci_eq_range(clone(b), 0, 4, <<"http">>) ->
+    if sep_pos == 4u64 andalso ci_eq_range(clone(b), 0u64, 4u64, <<"http">>) ->
         scheme = <<"http">>,
         is_tls = false,
-        is_ws = false; sep_pos == 5 andalso ci_eq_range(clone(b), 0, 5, <<"https">>) ->
+        is_ws = false;
+    sep_pos == 5u64 andalso ci_eq_range(clone(b), 0u64, 5u64, <<"https">>) ->
         scheme = <<"https">>,
         is_tls = true,
-        is_ws = false; sep_pos == 2 andalso ci_eq_range(clone(b), 0, 2, <<"ws">>) ->
+        is_ws = false;
+    sep_pos == 2u64 andalso ci_eq_range(clone(b), 0u64, 2u64, <<"ws">>) ->
         scheme = <<"ws">>,
         is_tls = false,
-        is_ws = true; sep_pos == 3 andalso ci_eq_range(clone(b), 0, 3, <<"wss">>) ->
+        is_ws = true;
+    sep_pos == 3u64 andalso ci_eq_range(clone(b), 0u64, 3u64, <<"wss">>) ->
         scheme = <<"wss">>,
         is_tls = true,
-        is_ws = true; _ ->
+        is_ws = true;
+    _ ->
         return Err("unsupported URL scheme")
     end,
 
-    default_port: u64 = if is_tls -> 443; _ -> 80 end,
-    auth_start = sep_pos + 3,
+    default_port: u64 = if is_tls -> 443u64; _ -> 80u64 end,
+    auth_start = sep_pos + 3u64,
     slash_pos = blen,
     at_pos = blen,
     si = auth_start,
     while si < blen {
         ch = b[si],
-        if ch == 47 orelse ch == 63 orelse ch == 35 ->
+        if ch == 92u64 ->
+            return Err("URL authority contains invalid backslash")
+        end,
+        if ch == 47u64 orelse ch == 63u64 orelse ch == 35u64 ->
             slash_pos = si,
             break
         end,
-        if ch == 64 ->
+        if ch == 64u64 ->
             at_pos = si
         end,
-        si += 1
+        si += 1u64
     },
     if slash_pos == auth_start ->
         return Err("URL missing host")
     end,
-    hp_start: u64 = if at_pos < slash_pos -> at_pos + 1; _ -> auth_start end,
+    hp_start: u64 = if at_pos < slash_pos -> at_pos + 1u64; _ -> auth_start end,
     if hp_start >= slash_pos ->
         return Err("URL empty host after userinfo")
     end,
 
-    host_bin = <<>>,
+    raw_host_bin = <<>>,
     port_num = default_port,
     has_explicit_port = false,
     is_ipv6 = false,
-    if b[hp_start] == 91 ->
+    if b[hp_start] == 91u64 ->
         is_ipv6 = true,
         close_br = slash_pos,
-        bi = hp_start + 1,
+        bi = hp_start + 1u64,
         while bi < slash_pos {
-            if b[bi] == 93 ->
+            if b[bi] == 93u64 ->
                 close_br = bi,
                 break
             end,
-            bi += 1
+            bi += 1u64
         },
         if close_br == slash_pos ->
             return Err("unclosed IPv6 bracket in URL")
         end,
-        host_bin = binary_slice(b, hp_start + 1, close_br),
-        if close_br + 1 < slash_pos ->
-            if b[close_br + 1] != 58 ->
+        raw_host_bin = binary_slice(clone(b), hp_start + 1u64, close_br),
+        if close_br + 1u64 < slash_pos ->
+            if b[close_br + 1u64] != 58u64 ->
                 return Err("unexpected token after IPv6 literal")
             end,
-            pbin = binary_slice(b, close_br + 2, slash_pos),
+            pbin = binary_slice(b, close_br + 2u64, slash_pos),
             case parse_u64_dec(pbin) of
                 Some(pn) ->
-                    if pn == 0 orelse pn > 65535 -> return Err("URL port out of range") end,
+                    if pn == 0u64 orelse pn > 65535u64 -> return Err("URL port out of range") end,
                     port_num = pn,
                     has_explicit_port = true;
                 None -> return Err("invalid URL port")
             end
-        end; _ ->
+        end;
+    _ ->
         cpos = slash_pos,
         ci = hp_start,
         while ci < slash_pos {
-            if b[ci] == 58 ->
+            if b[ci] == 58u64 ->
                 cpos = ci,
                 break
             end,
-            ci += 1
+            ci += 1u64
         },
         if cpos < slash_pos ->
-            host_bin = binary_slice(b, hp_start, cpos),
-            pbin = binary_slice(b, cpos + 1, slash_pos),
+            raw_host_bin = binary_slice(clone(b), hp_start, cpos),
+            pbin = binary_slice(clone(b), cpos + 1u64, slash_pos),
             case parse_u64_dec(pbin) of
                 Some(pn) ->
-                    if pn == 0 orelse pn > 65535 -> return Err("URL port out of range") end,
+                    if pn == 0u64 orelse pn > 65535u64 -> return Err("URL port out of range") end,
                     port_num = pn,
                     has_explicit_port = true;
                 None -> return Err("invalid URL port")
-            end; _ ->
-            host_bin = binary_slice(b, hp_start, slash_pos)
+            end;
+        _ ->
+            raw_host_bin = binary_slice(b, hp_start, slash_pos)
         end
     end,
 
-    if len(host_bin) == 0 -> return Err("empty host") end,
+    if raw_host_bin.len() == 0u64 -> return Err("empty host") end,
+    for hi in 0u64..raw_host_bin.len() {
+        hc = raw_host_bin[hi],
+        if hc == 91u64 orelse hc == 93u64 orelse (not is_ipv6 andalso hc == 58u64) ->
+            return Err("invalid character in URL host")
+        end
+    },
+    {host_bin, host_had_upper} = lower_host_ascii(raw_host_bin),
 
     frag_pos = blen,
     qpos_abs = blen,
     ti = slash_pos,
     while ti < blen {
         tch = b[ti],
-        if tch == 35 ->
+        if tch == 35u64 ->
             frag_pos = ti,
             break
         end,
-        if tch == 63 andalso qpos_abs == blen ->
+        if tch == 63u64 andalso qpos_abs == blen ->
             qpos_abs = ti
         end,
-        ti += 1
+        ti += 1u64
     },
 
     raw_path = <<"/">>,
@@ -287,29 +640,38 @@ parse_wire(url: String): Result<WireUrl, String> ->
     if frag_pos == slash_pos ->
         raw_path = <<"/">>,
         path = <<"/">>,
-        query = <<>>; b[slash_pos] == 63 ->
-        no_frag = binary_slice(b, slash_pos, frag_pos),
+        query = <<>>;
+    b[slash_pos] == 63u64 ->
+        no_frag = binary_slice(clone(b), slash_pos, frag_pos),
         raw_path = case binary:concat(<<"/">>, clone(no_frag)) of
             Ok(joined) -> joined;
             Err(_) -> <<"/">>
         end,
         path = <<"/">>,
-        query = binary_slice(b, slash_pos + 1, frag_pos); _ ->
-        raw_path = binary_slice(b, slash_pos, frag_pos),
+        query = binary_slice(clone(b), slash_pos + 1u64, frag_pos);
+    _ ->
+        raw_path = binary_slice(clone(b), slash_pos, frag_pos),
         if qpos_abs < frag_pos ->
-            path = binary_slice(b, slash_pos, qpos_abs),
-            query = binary_slice(b, qpos_abs + 1, frag_pos); _ ->
+            path = binary_slice(clone(b), slash_pos, qpos_abs),
+            query = binary_slice(clone(b), qpos_abs + 1u64, frag_pos);
+        _ ->
             path = clone(raw_path),
             query = <<>>
         end
     end,
 
-    // 超快零拼接路径：常见无 userinfo 的显式端口小写 http/https URL（如 http://127.0.0.1:8080/api）直接原位切片哈希！
-    if not is_ipv6 andalso at_pos == blen andalso has_explicit_port andalso not is_ws andalso b[0] >= 97 ->
-        ep_slice = binary_slice(b, hp_start, slash_pos),
-        orig_slice = binary_slice(b, 0, slash_pos),
+    scheme_all_lower = (sep_pos == 4u64 andalso bin_eq(binary_slice(clone(b), 0u64, 4u64), <<"http">>))
+        orelse (sep_pos == 5u64 andalso bin_eq(binary_slice(clone(b), 0u64, 5u64), <<"https">>)),
+    canonical_port_digits = has_explicit_port andalso not (b[slash_pos - 1u64] < 48u64)
+        andalso (port_num >= 10u64 orelse (slash_pos - hp_start) == host_bin.len() + 2u64),
+    no_leading_zero_port = has_explicit_port andalso (b[hp_start + host_bin.len() + 1u64] != 48u64),
+
+    if not is_ipv6 andalso at_pos == blen andalso no_leading_zero_port andalso canonical_port_digits
+        andalso not is_ws andalso scheme_all_lower andalso not host_had_upper ->
+        ep_slice = binary_slice(clone(b), hp_start, slash_pos),
+        orig_slice = binary_slice(clone(b), 0u64, slash_pos),
         authority = if port_num == default_port -> clone(host_bin); _ -> clone(ep_slice) end,
-        oh = endpoint_hash_range(clone(b), 0, slash_pos),
+        oh = endpoint_hash_range(clone(b), 0u64, slash_pos),
         eh = endpoint_hash_range(b, hp_start, slash_pos),
         return Ok(WireUrl {
             scheme,
@@ -331,11 +693,12 @@ parse_wire(url: String): Result<WireUrl, String> ->
 
     p_bin = port_to_bin(port_num),
     ep_bin = if is_ipv6 ->
-                 ep_p: Vec<Binary> = [<<"[">>, clone(host_bin), <<"]:">>, p_bin],
-                 binary:concat_parts(ep_p)?; _ ->
-                 ep_p2: Vec<Binary> = [clone(host_bin), <<":">>, p_bin],
-                 binary:concat_parts(ep_p2)?
-             end,
+        ep_p: Vec<Binary> = [<<"[">>, clone(host_bin), <<"]:">>, p_bin],
+        binary:concat_parts(ep_p)?;
+    _ ->
+        ep_p2: Vec<Binary> = [clone(host_bin), <<":">>, p_bin],
+        binary:concat_parts(ep_p2)?
+    end,
     authority = if port_num != default_port -> clone(ep_bin);
                    is_ipv6 ->
                        ap: Vec<Binary> = [<<"[">>, clone(host_bin), <<"]">>],
@@ -403,3 +766,47 @@ basic_auth_value(username: String, password: String): Binary ->
         Ok(v) -> v;
         Err(_) -> <<"Basic ">>
     end.
+
+/// 经由常驻守护进程原子注册全局单例 16 分片进程组（若并发竞争落败则自动终止多余候选协程并返回胜出分片二进制）。
+claim_singleton_shards_128(pt_key: Binary, cand_pids: Vec<Pid>): Binary ->
+    parts: Vec<Binary> = vec:with_capacity(16u64),
+    for i in 0u64..cand_pids.len() {
+        parts.push(pack_u64_be(process:pid_to_u64(clone(cand_pids[i]))))
+    },
+    cand_bin = case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end,
+    if cand_bin.len() != 128u64 -> return cand_bin end,
+    gpid = case ensure_ets_guardian() of
+        Some(p) -> p;
+        None ->
+            _ = persistent_term:put(pt_key, clone(cand_bin)),
+            return cand_bin
+    end,
+    rid = next_req_id(),
+    process:send(gpid, GuardianCmd::ClaimShards({process:self(), rid, clone(pt_key), clone(cand_bin)})),
+    deadline_ms = time:monotonic_ms() + 2000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return cand_bin end,
+        wait_ms = deadline_ms - now_ms,
+        rep_opt: Option<GuardianReply> = receive
+            GuardianReply { req_id: r, tid: t, shards_bin: sb } -> Some(GuardianReply { req_id: r, tid: t, shards_bin: sb })
+        after wait_ms ->
+            None
+        end,
+        case rep_opt of
+            None -> return cand_bin;
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    if rep.tid == 0u64 ->
+                        for ki in 0u64..cand_pids.len() {
+                            _ = process:exit(clone(cand_pids[ki]), 'kill')
+                        }
+                    end,
+                    return rep.shards_bin
+                end
+        end
+    },
+    cand_bin.

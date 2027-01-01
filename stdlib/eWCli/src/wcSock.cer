@@ -4,8 +4,7 @@ import wcUrl.
 export_all.
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
-
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 /// 代理类型：`0 = 直连`, `1 = HTTP CONNECT`, `2 = SOCKS5`。
 struct ProxyConfig {
@@ -38,16 +37,16 @@ struct DialedConn {
 
 no_proxy(): ProxyConfig ->
     ProxyConfig {
-        kind: 0,
+        kind: 0u64,
         host: "",
-        port_num: 0,
+        port_num: 0u64,
         username: "",
         password: ""
     }.
 
 http_connect_proxy(host: String, port_num: u64, username: String, password: String): ProxyConfig ->
     ProxyConfig {
-        kind: 1,
+        kind: 1u64,
         host,
         port_num,
         username,
@@ -56,7 +55,7 @@ http_connect_proxy(host: String, port_num: u64, username: String, password: Stri
 
 socks5_proxy(host: String, port_num: u64, username: String, password: String): ProxyConfig ->
     ProxyConfig {
-        kind: 2,
+        kind: 2u64,
         host,
         port_num,
         username,
@@ -71,57 +70,57 @@ is_ipv6_addr(addr: String): bool ->
 interleave_happy_eyeballs(addrs: Vec<String>): Vec<String> ->
     v6: Vec<String> = [],
     v4: Vec<String> = [],
-    n = len(addrs),
-    i: u64 = 0,
-    while i < n {
+    n = addrs.len(),
+    for i in 0u64..n {
         a = clone(addrs[i]),
         if is_ipv6_addr(clone(a)) -> v6.push(a);
            _ -> v4.push(a)
-        end,
-        i += 1
+        end
     },
-    if len(v6) == 0 -> return v4 end,
-    if len(v4) == 0 -> return v6 end,
+    if v6.len() == 0u64 -> return v4 end,
+    if v4.len() == 0u64 -> return v6 end,
     out: Vec<String> = [],
-    max_len: u64 = if len(v6) > len(v4) -> len(v6); _ -> len(v4) end,
-    idx: u64 = 0,
-    while idx < max_len {
-        if idx < len(v6) -> out.push(clone(v6[idx])) end,
-        if idx < len(v4) -> out.push(clone(v4[idx])) end,
-        idx += 1
+    max_len: u64 = if v6.len() > v4.len() -> v6.len(); _ -> v4.len() end,
+    for idx in 0u64..max_len {
+        if idx < v6.len() -> out.push(clone(v6[idx])) end,
+        if idx < v4.len() -> out.push(clone(v4[idx])) end
     },
     out.
 
 /// 判断字符串是否已是纯数值 IPv4 字面量（免去 `127.0.0.1` 的多余 DNS 往返）。
 is_ipv4_literal(host: String): bool ->
     b = binary:from_utf8(host),
-    n = len(b),
-    if n < 7 orelse n > 15 -> return false end,
-    dots: u64 = 0,
-    i: u64 = 0,
-    while i < n {
+    n = b.len(),
+    if n < 7u64 orelse n > 15u64 -> return false end,
+    dots: u64 = 0u64,
+    for i in 0u64..n {
         c = b[i],
-        if c == 46 -> dots += 1;
-           c < 48 orelse c > 57 -> return false
-        end,
-        i += 1
+        if c == 46u64 -> dots += 1u64;
+           c < 48u64 orelse c > 57u64 -> return false
+        end
     },
-    dots == 3.
+    dots == 3u64.
+
+host_needs_ipv6_brackets(host: String): bool ->
+    if string:starts_with(clone(host), "[") -> return false end,
+    b = binary:from_utf8(host),
+    for i in 0u64..b.len() {
+        if b[i] == 58u64 -> return true end
+    },
+    false.
 
 /// 解析主机与端口并输出 Happy Eyeballs 排序候选列表。
 resolve_candidates(host: String, port_num: u64, timeout_ms: u64): Result<Vec<String>, String> ->
     if is_ipv4_literal(clone(host)) ->
         direct = "${host}:${port_num}",
-        out: Vec<String> = [direct],
-        return Ok(out)
+        return Ok([direct])
     end,
-    if host == "::1" ->
+    if clone(host) == "::1" ->
         direct = "[::1]:${port_num}",
-        out: Vec<String> = [direct],
-        return Ok(out)
+        return Ok([direct])
     end,
     raw = dns:resolve_timeout(host, port_num, timeout_ms)?,
-    if len(raw) == 0 ->
+    if raw.len() == 0u64 ->
         return Err("DNS resolution returned zero addresses")
     end,
     Ok(interleave_happy_eyeballs(raw)).
@@ -129,12 +128,11 @@ resolve_candidates(host: String, port_num: u64, timeout_ms: u64): Result<Vec<Str
 /// 使用 Happy Eyeballs 阶梯超时（首候选 250ms 快速回退）建立明文 TCP 连接。
 dial_tcp_happy_eyeballs(host: String, port_num: u64, timeout_ms: u64, nodelay: bool): Result<u64, String> ->
     cands = resolve_candidates(host, port_num, timeout_ms)?,
-    nc = len(cands),
+    nc = cands.len(),
     last_err = "connect failed",
-    i: u64 = 0,
-    while i < nc {
+    for i in 0u64..nc {
         addr = clone(cands[i]),
-        step_ms: u64 = if i + 1 < nc andalso timeout_ms > 250 -> 250; _ -> timeout_ms end,
+        step_ms: u64 = if i + 1u64 < nc andalso timeout_ms > 250u64 -> 250u64; _ -> timeout_ms end,
         c_res: Result<u64, String> = tcp:connect_timeout(addr, step_ms),
         case c_res of
             Ok(sock) ->
@@ -143,12 +141,11 @@ dial_tcp_happy_eyeballs(host: String, port_num: u64, timeout_ms: u64, nodelay: b
                 end,
                 return Ok(sock);
             Err(e) -> last_err = e
-        end,
-        i += 1
+        end
     },
     Err(last_err).
 
-/// 在已连接的代理 TCP 套接字上执行 HTTP CONNECT 隧道握手。
+/// 在已连接的代理 TCP 套接字上执行 HTTP CONNECT 隧道握手（支持 IPv6 `[host]:port`，拦截 CRLF 与 200 后注入明文）。
 establish_http_connect_tunnel(
     sock: u64,
     target_host: String,
@@ -156,7 +153,16 @@ establish_http_connect_tunnel(
     proxy: ProxyConfig,
     timeout_ms: u64
 ): Result<bool, String> ->
-    authority = "${target_host}:${target_port}",
+    if wcUrl:has_crlf(binary:from_utf8(clone(target_host)))
+        orelse wcUrl:has_crlf(binary:from_utf8(clone(proxy.username)))
+        orelse wcUrl:has_crlf(binary:from_utf8(clone(proxy.password))) ->
+        return Err("HTTP CONNECT parameters contain invalid control characters")
+    end,
+    authority = if host_needs_ipv6_brackets(clone(target_host)) ->
+        "[${target_host}]:${target_port}";
+    _ ->
+        "${target_host}:${target_port}"
+    end,
     auth_bin = binary:from_utf8(authority),
     parts: Vec<Binary> = [
         <<"CONNECT ">>, clone(auth_bin), <<" HTTP/1.1\r\nHost: ">>, auth_bin, <<"\r\n">>
@@ -172,17 +178,22 @@ establish_http_connect_tunnel(
     req_bin = binary:concat_parts(parts)?,
     _ = tcp:write_timeout(sock, req_bin, timeout_ms)?,
     buf = <<>>,
-    while len(buf) < 16384 {
-        chunk = tcp:recv_timeout(sock, 4096, timeout_ms)?,
-        if len(chunk) == 0 ->
+    while buf.len() < 16384u64 {
+        chunk = tcp:recv_timeout(sock, 4096u64, timeout_ms)?,
+        if chunk.len() == 0u64 ->
             return Err("HTTP CONNECT proxy closed connection unexpectedly")
         end,
         buf = binary:concat(buf, chunk)?,
         case std::binary::find(clone(buf), <<13, 10, 13, 10>>) of
             Some(hend) ->
-                head = binary_slice(buf, 0, hend),
-                if std::binary::starts_with(clone(head), <<"HTTP/1.1 200">>)
-                    orelse std::binary::starts_with(head, <<"HTTP/1.0 200">>) ->
+                if hend + 4u64 < buf.len() ->
+                    return Err("HTTP CONNECT proxy sent unexpected trailing bytes after 200 response")
+                end,
+                head = binary_slice(buf, 0u64, hend),
+                ok200 = (std::binary::starts_with(clone(head), <<"HTTP/1.1 200">>)
+                    orelse std::binary::starts_with(clone(head), <<"HTTP/1.0 200">>))
+                    andalso (head.len() == 12u64 orelse head[12u64] == 32u64),
+                if ok200 ->
                     return Ok(true)
                 end,
                 return Err("HTTP CONNECT proxy rejected tunnel");
@@ -202,61 +213,64 @@ establish_socks5_tunnel(
     want_auth = clone(proxy.username) != "",
     greet = if want_auth -> <<5:8, 2:8, 0:8, 2:8>>; _ -> <<5:8, 1:8, 0:8>> end,
     _ = tcp:write_timeout(sock, greet, timeout_ms)?,
-    choice = tcp:recv_exact_timeout(sock, 2, timeout_ms)?,
-    if choice[0] != 5 -> return Err("invalid SOCKS5 version") end,
-    method = choice[1],
-    if method == 2 ->
+    choice = tcp:recv_exact_timeout(sock, 2u64, timeout_ms)?,
+    if choice[0u64] != 5u64 -> return Err("invalid SOCKS5 version") end,
+    method = choice[1u64],
+    if method == 2u64 ->
         ub = binary:from_utf8(clone(proxy.username)),
         pb = binary:from_utf8(clone(proxy.password)),
-        ulen = len(ub),
-        plen = len(pb),
-        if ulen > 255 orelse plen > 255 ->
+        ulen = ub.len(),
+        plen = pb.len(),
+        if ulen > 255u64 orelse plen > 255u64 ->
             return Err("SOCKS5 credentials exceed 255 bytes")
         end,
         aparts: Vec<Binary> = [<<1:8, ulen:8>>, ub, <<plen:8>>, pb],
         amsg = binary:concat_parts(aparts)?,
         _ = tcp:write_timeout(sock, amsg, timeout_ms)?,
-        aresp = tcp:recv_exact_timeout(sock, 2, timeout_ms)?,
-        if aresp[1] != 0 -> return Err("SOCKS5 authentication failed") end; method != 0 ->
+        aresp = tcp:recv_exact_timeout(sock, 2u64, timeout_ms)?,
+        if aresp[1u64] != 0u64 -> return Err("SOCKS5 authentication failed") end;
+    method != 0u64 ->
         return Err("SOCKS5 proxy rejected auth methods")
     end,
 
     hb = binary:from_utf8(target_host),
-    hlen = len(hb),
-    if hlen == 0 orelse hlen > 255 -> return Err("SOCKS5 target host length invalid") end,
-    p_hi = (target_port bsr 8) band 255,
-    p_lo = target_port band 255,
+    hlen = hb.len(),
+    if hlen == 0u64 orelse hlen > 255u64 -> return Err("SOCKS5 target host length invalid") end,
+    p_hi = (target_port bsr 8) band 255u64,
+    p_lo = target_port band 255u64,
     cparts: Vec<Binary> = [<<5:8, 1:8, 0:8, 3:8, hlen:8>>, hb, <<p_hi:8, p_lo:8>>],
     cmsg = binary:concat_parts(cparts)?,
     _ = tcp:write_timeout(sock, cmsg, timeout_ms)?,
-    rhdr = tcp:recv_exact_timeout(sock, 4, timeout_ms)?,
-    if rhdr[0] != 5 orelse rhdr[1] != 0 ->
+    rhdr = tcp:recv_exact_timeout(sock, 4u64, timeout_ms)?,
+    if rhdr[0u64] != 5u64 orelse rhdr[1u64] != 0u64 ->
         return Err("SOCKS5 CONNECT command failed")
     end,
-    atyp = rhdr[3],
-    if atyp == 1 ->
-        _ = tcp:recv_exact_timeout(sock, 6, timeout_ms)?; atyp == 4 ->
-        _ = tcp:recv_exact_timeout(sock, 18, timeout_ms)?; atyp == 3 ->
-        dl = tcp:recv_exact_timeout(sock, 1, timeout_ms)?,
-        _ = tcp:recv_exact_timeout(sock, dl[0] + 2, timeout_ms)?; _ ->
+    atyp = rhdr[3u64],
+    if atyp == 1u64 ->
+        _ = tcp:recv_exact_timeout(sock, 6u64, timeout_ms)?;
+    atyp == 4u64 ->
+        _ = tcp:recv_exact_timeout(sock, 18u64, timeout_ms)?;
+    atyp == 3u64 ->
+        dl = tcp:recv_exact_timeout(sock, 1u64, timeout_ms)?,
+        _ = tcp:recv_exact_timeout(sock, dl[0u64] + 2u64, timeout_ms)?;
+    _ ->
         return Err("SOCKS5 unknown ATYP in reply")
     end,
     Ok(true).
 
 /// 统一拨号入口：直连或经代理建立连接，按需完成 TLS 握手与 ALPN 协议探测（失败零句柄泄漏）。
 dial(host: String, port_num: u64, is_tls: bool, opts: DialOpts): Result<DialedConn, String> ->
-    if opts.proxy.kind == 0 ->
+    if opts.proxy.kind == 0u64 ->
         if not is_tls ->
             sock = dial_tcp_happy_eyeballs(host, port_num, opts.connect_timeout_ms, opts.nodelay)?,
             return Ok(DialedConn { sock, is_tls: false, is_h2: false, alpn: <<>> })
         end,
         cands = resolve_candidates(clone(host), port_num, opts.connect_timeout_ms)?,
-        nc = len(cands),
+        nc = cands.len(),
         last_err = "TLS connect failed",
-        i: u64 = 0,
-        while i < nc {
+        for i in 0u64..nc {
             addr = clone(cands[i]),
-            step_ms: u64 = if i + 1 < nc andalso opts.connect_timeout_ms > 300 -> 300; _ -> opts.connect_timeout_ms end,
+            step_ms: u64 = if i + 1u64 < nc andalso opts.connect_timeout_ms > 300u64 -> 300u64; _ -> opts.connect_timeout_ms end,
             t_res: Result<u64, String> = tls:connect_opts_timeout(
                 addr, clone(host), clone(opts.ca_pem), opts.verify_none, clone(opts.alpn_csv), step_ms
             ),
@@ -277,8 +291,7 @@ dial(host: String, port_num: u64, is_tls: bool, opts: DialOpts): Result<DialedCo
                         alpn: alpn_bin
                     });
                 Err(e) -> last_err = e
-            end,
-            i += 1
+            end
         },
         return Err(last_err)
     end,
@@ -286,7 +299,7 @@ dial(host: String, port_num: u64, is_tls: bool, opts: DialOpts): Result<DialedCo
     psock = dial_tcp_happy_eyeballs(
         clone(opts.proxy.host), opts.proxy.port_num, opts.connect_timeout_ms, opts.nodelay
     )?,
-    tun_res: Result<bool, String> = if opts.proxy.kind == 1 ->
+    tun_res: Result<bool, String> = if opts.proxy.kind == 1u64 ->
         establish_http_connect_tunnel(psock, clone(host), port_num, clone(opts.proxy), opts.connect_timeout_ms);
     _ ->
         establish_socks5_tunnel(psock, clone(host), port_num, clone(opts.proxy), opts.connect_timeout_ms)
@@ -305,7 +318,7 @@ dial(host: String, port_num: u64, is_tls: bool, opts: DialOpts): Result<DialedCo
     ),
     case up_res of
         Ok(alpn_bin) ->
-            is_h2 = len(alpn_bin) == 2 andalso std::binary::starts_with(clone(alpn_bin), <<"h2">>),
+            is_h2 = alpn_bin.len() == 2u64 andalso std::binary::starts_with(clone(alpn_bin), <<"h2">>),
             Ok(DialedConn {
                 sock: psock,
                 is_tls: true,

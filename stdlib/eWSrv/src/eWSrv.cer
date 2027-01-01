@@ -27,7 +27,7 @@ struct Req {
     keep_alive: bool
 }
 
-/// 统一暴露给业务层的响应结构（mode: 0 = 常规整包响应, 1 = HTTP/1.1 Chunked/SSE 多段流响应, 2 = 定常内存静态大文件流式响应）。
+/// 统一暴露给业务层的响应结构（mode: 0 = 常规整包响应, 1 = 批式 Chunked/SSE 响应, 2 = 定常内存大文件流式响应, 3 = 实时增量推送流式响应）。
 struct Resp {
     status: u64,
     headers: Vec<{Binary, Binary}>,
@@ -36,7 +36,35 @@ struct Resp {
     mode: u64 = 0u64,
     file_path: String = "",
     file_offset: u64 = 0u64,
-    file_len: u64 = 0u64
+    file_len: u64 = 0u64,
+    stream_pid: u64 = 0u64
+}
+
+/// 实时增量 Chunked / SSE 推送流的启动握手消息。
+struct StreamPumpStart {
+    sink: Pid
+}
+
+/// 实时增量推送流生产者投递给连接 Sink 的数据块或完成信号。
+enum StreamPumpMsg {
+    Chunk({Pid, u64, Binary}),
+    Done
+}
+
+/// 连接 Sink 向生产者返回的带背压写完成确认（客户端断开时 `ok == false`）。
+struct StreamPumpAck {
+    req_id: u64,
+    ok: bool
+}
+
+/// 服务端监听器常驻守护进程停机命令（确保创建者进程退出不会误关监听器）。
+struct ServerGuardianShutdown {
+    caller: Pid,
+    req_id: u64
+}
+
+struct ServerGuardianAck {
+    req_id: u64
 }
 
 /// WebSocket 消息帧统一重导出（避免调用方额外 import 子模块）。
@@ -74,7 +102,7 @@ struct ServerConfig {
     max_ws_frame_bytes: u64 = 16777216u64
 }
 
-/// 运行中服务端实例句柄（同时管理 TCP/TLS 与 UDP/QUIC HTTP/3 监听器）。
+/// 运行中服务端实例句柄（同时管理 TCP/TLS 与 UDP/QUIC HTTP/3 监听器及常驻守护进程）。
 struct Server {
     listener: u64 = 0u64,
     h3_listener: u64 = 0u64,
@@ -83,9 +111,42 @@ struct Server {
     stop_flag: u64 = 0u64,
     active_conns: u64 = 0u64,
     total_accepted: u64 = 0u64,
+    guardian_pid: u64 = 0u64,
     acceptors: Vec<Pid> = [],
     h3_acceptors: Vec<Pid> = []
 }
+
+pack_u64_be(v: u64): Binary ->
+    b0 = (v bsr 56) band 255u64,
+    b1 = (v bsr 48) band 255u64,
+    b2 = (v bsr 40) band 255u64,
+    b3 = (v bsr 32) band 255u64,
+    b4 = (v bsr 24) band 255u64,
+    b5 = (v bsr 16) band 255u64,
+    b6 = (v bsr 8) band 255u64,
+    b7 = v band 255u64,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+unpack_u64_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1u64] bsl 48)
+        bor (b[off + 2u64] bsl 40)
+        bor (b[off + 3u64] bsl 32)
+        bor (b[off + 4u64] bsl 24)
+        bor (b[off + 5u64] bsl 16)
+        bor (b[off + 6u64] bsl 8)
+        bor b[off + 7u64].
+
+next_internal_req_id(): u64 ->
+    key = <<"__ewsrv_seq">>,
+    prev: u64 = case process_dict:get(clone(key)) of
+        Ok(Some(b)) -> if b.len() == 8u64 -> unpack_u64_be(b, 0u64); _ -> 0u64 end;
+        _ -> 0u64
+    end,
+    seq = if prev >= 4294967295u64 -> 1u64; _ -> prev + 1u64 end,
+    _ = process_dict:put(key, pack_u64_be(seq)),
+    me_raw = process:pid_to_u64(process:self()) band 4294967295u64,
+    (me_raw bsl 32) bor seq.
 
 /// 默认明文 HTTP/1.1 + H2C + WebSocket 高并发配置（32 个并行无栈 Acceptor）。
 default_config(port: u64): ServerConfig ->
@@ -181,7 +242,7 @@ sse_event(event_name: Binary, data: Binary, event_id: Binary): Binary ->
     parts.push(<<"\n\n">>),
     wsProto:unwrap_bin_or(binary:concat_parts(parts), <<"\n">>).
 
-/// 快捷响应构造器：SSE 流响应（带 `text/event-stream` 与 `no-cache` 头，零拷贝 `writev` 批量刷出）。
+/// 快捷响应构造器：批式 SSE 流响应（带 `text/event-stream` 与 `no-cache` 头，零拷贝 `writev` 批量刷出）。
 sse_reply(event_chunks: Vec<Binary>): Resp ->
     hdrs: Vec<{Binary, Binary}> = [
         {<<"content-type">>, <<"text/event-stream; charset=utf-8">>},
@@ -194,6 +255,69 @@ sse_reply(event_chunks: Vec<Binary>): Resp ->
         chunks: event_chunks,
         mode: 1u64
     }.
+
+/// 向实时增量流连接 Sink 推送单段字节块（带 TCP 写完成背压确认；若客户端断开连接则返回 `false`）。
+stream_send(sink: Pid, chunk: Binary): bool ->
+    if chunk.len() == 0u64 -> return true end,
+    req_id = next_internal_req_id(),
+    process:send(sink, StreamPumpMsg::Chunk({process:self(), req_id, chunk})),
+    deadline = time:monotonic_ms() + 30000u64,
+    while true {
+        now = time:monotonic_ms(),
+        if now >= deadline -> return false end,
+        rem_ms = deadline - now,
+        ack_opt: Option<StreamPumpAck> = receive
+            StreamPumpAck { req_id: aid, ok: aok } -> Some(StreamPumpAck { req_id: aid, ok: aok })
+        after rem_ms ->
+            None
+        end,
+        case ack_opt of
+            None -> return false;
+            Some(ack) ->
+                if ack.req_id == req_id ->
+                    return ack.ok
+                end
+        end
+    },
+    false.
+
+/// 向实时增量 SSE 流连接 Sink 推送单条 W3C SSE 事件（如大模型增量 Token 块；客户端断开时返回 `false`）。
+sse_send(sink: Pid, event_name: Binary, data: Binary, event_id: Binary): bool ->
+    stream_send(sink, sse_event(event_name, data, event_id)).
+
+/// 快捷响应构造器：实时增量 Chunked 推送流（HTTP/1.1 下每块即时推向网卡并带 TCP 背压；HTTP/2 与 HTTP/3 下无缝兼容）。
+chunked_stream(status: u64, headers: Vec<{Binary, Binary}>, producer: Fn<Pid, void>): Resp ->
+    p = process:spawn(fn[producer: Fn<Pid, void>]() ->
+        start_opt: Option<Pid> = receive
+            StreamPumpStart { sink: s } -> Some(s)
+        after 30000 ->
+            None
+        end,
+        case start_opt of
+            Some(sink) ->
+                try producer(clone(sink))
+                catch _ -> _ = 0u64
+                end,
+                process:send(sink, StreamPumpMsg::Done);
+            None ->
+                _ = 0u64
+        end
+    end),
+    Resp {
+        status,
+        headers,
+        mode: 3u64,
+        stream_pid: process:pid_to_u64(p)
+    }.
+
+/// 快捷响应构造器：实时增量 SSE 推送流（适用于 AI 网关逐 Token 流式输出与实时事件总线）。
+sse_stream(producer: Fn<Pid, void>): Resp ->
+    hdrs: Vec<{Binary, Binary}> = [
+        {<<"content-type">>, <<"text/event-stream; charset=utf-8">>},
+        {<<"cache-control">>, <<"no-cache">>},
+        {<<"x-accel-buffering">>, <<"no">>}
+    ],
+    chunked_stream(200u64, hdrs, producer).
 
 /// 快捷响应构造器：带路径穿越防护、`Range: bytes=...` (`206` / `416`) 及 > 256 KiB 大文件定常内存流式输出的静态文件服务。
 static_file(req: Req, root_dir: String, rel_path: String, max_bytes: u64): Resp ->
@@ -233,11 +357,11 @@ peer_addr(req: Req): String ->
 header(req: Req, key_lower: Binary): Option<Binary> ->
     wsProto:find_header(req.headers, key_lower).
 
-/// WebSocket 服务端发送文本帧封装。
+/// WebSocket 服务端发送文本帧封装（同时支持 WS 回调内 0-hop 直写与任意跨 Actor 异步安全推送）。
 ws_send_text(sock: u64, txt: String): Result<bool, String> ->
     wsWebSocket:send_text(sock, txt, 15000u64).
 
-/// WebSocket 服务端发送二进制帧封装。
+/// WebSocket 服务端发送二进制帧封装（同时支持 WS 回调内 0-hop 直写与任意跨 Actor 异步安全推送）。
 ws_send_binary(sock: u64, data: Binary): Result<bool, String> ->
     wsWebSocket:send_binary(sock, data, 15000u64).
 
@@ -279,6 +403,110 @@ to_ws_req(r: Req): wsProto::WsReq ->
         keep_alive: r.keep_alive
     }.
 
+safe_call_http_handler(on_http: Fn<Req, Resp>, req: Req): Resp ->
+    try on_http(req)
+    catch _ ->
+        text(500u64, "Internal Server Error")
+    end.
+
+safe_call_ws_upgrade_gate(on_ws_upgrade: Fn<Req, Option<Resp>>, req: Req): Option<Resp> ->
+    try on_ws_upgrade(req)
+    catch _ ->
+        Some(text(500u64, "Internal Server Error"))
+    end.
+
+/// 优雅终止未被消费的流式生产者协程（例如遇到 `HEAD` 或响应头写出失败时零泄漏排空）。
+abort_stream_producer(stream_pid: u64): void ->
+    if stream_pid == 0u64 -> return end,
+    p = process:u64_to_pid(stream_pid),
+    process:send(p, StreamPumpStart { sink: process:self() }),
+    draining = true,
+    while draining {
+        ev_opt: Option<StreamPumpMsg> = receive
+            StreamPumpMsg::Chunk({c, rid, d}) -> Some(StreamPumpMsg::Chunk({c, rid, d}));
+            StreamPumpMsg::Done -> Some(StreamPumpMsg::Done)
+        after 250 ->
+            None
+        end,
+        case ev_opt of
+            None -> draining = false;
+            Some(StreamPumpMsg::Done) -> draining = false;
+            Some(StreamPumpMsg::Chunk({caller, req_id, _})) ->
+                process:send(caller, StreamPumpAck { req_id, ok: false })
+        end
+    }.
+
+/// 在 HTTP/1.1 连接上驱动实时增量 Chunked / SSE 推送循环。
+pump_h1_live_stream(sock: u64, stream_pid: u64, write_timeout_ms: u64, idle_timeout_ms: u64): bool ->
+    if stream_pid == 0u64 ->
+        w0: Result<u64, String> = tcp:write_timeout(sock, <<"0\r\n\r\n">>, write_timeout_ms),
+        return not result:is_err(w0)
+    end,
+    p = process:u64_to_pid(stream_pid),
+    process:send(p, StreamPumpStart { sink: process:self() }),
+    wait_ms: u64 = if idle_timeout_ms == 0u64 -> 60000u64; _ -> idle_timeout_ms end,
+    write_ok = true,
+    pumping = true,
+    while pumping {
+        cur_wait: u64 = if write_ok -> wait_ms; _ -> 250u64 end,
+        msg_opt: Option<StreamPumpMsg> = receive
+            StreamPumpMsg::Chunk({c, rid, d}) -> Some(StreamPumpMsg::Chunk({c, rid, d}));
+            StreamPumpMsg::Done -> Some(StreamPumpMsg::Done)
+        after cur_wait ->
+            None
+        end,
+        case msg_opt of
+            None ->
+                write_ok = false,
+                pumping = false;
+            Some(StreamPumpMsg::Done) ->
+                pumping = false;
+            Some(StreamPumpMsg::Chunk({caller, req_id, data})) ->
+                dlen = data.len(),
+                if not write_ok ->
+                    process:send(caller, StreamPumpAck { req_id, ok: false });
+                dlen == 0u64 ->
+                    process:send(caller, StreamPumpAck { req_id, ok: true });
+                _ ->
+                    segs: Vec<Binary> = [wsProto:u64_to_hex_crlf(dlen), data, <<"\r\n">>],
+                    wv: Result<u64, String> = tcp:write_vectored_timeout(sock, segs, write_timeout_ms),
+                    if result:is_err(wv) ->
+                        write_ok = false,
+                        process:send(caller, StreamPumpAck { req_id, ok: false });
+                    _ ->
+                        process:send(caller, StreamPumpAck { req_id, ok: true })
+                    end
+                end
+        end
+    },
+    if not write_ok -> return false end,
+    wend: Result<u64, String> = tcp:write_timeout(sock, <<"0\r\n\r\n">>, write_timeout_ms),
+    not result:is_err(wend).
+
+/// 为 HTTP/2 与 HTTP/3 聚合 `mode == 3` 实时流生产者的输出块。
+collect_live_stream_body(stream_pid: u64): Binary ->
+    if stream_pid == 0u64 -> return <<>> end,
+    p = process:u64_to_pid(stream_pid),
+    process:send(p, StreamPumpStart { sink: process:self() }),
+    parts: Vec<Binary> = [],
+    collecting = true,
+    while collecting {
+        msg_opt: Option<StreamPumpMsg> = receive
+            StreamPumpMsg::Chunk({c, rid, d}) -> Some(StreamPumpMsg::Chunk({c, rid, d}));
+            StreamPumpMsg::Done -> Some(StreamPumpMsg::Done)
+        after 30000 ->
+            None
+        end,
+        case msg_opt of
+            None -> collecting = false;
+            Some(StreamPumpMsg::Done) -> collecting = false;
+            Some(StreamPumpMsg::Chunk({caller, req_id, data})) ->
+                if data.len() > 0u64 -> parts.push(data) end,
+                process:send(caller, StreamPumpAck { req_id, ok: true })
+        end
+    },
+    wsProto:unwrap_bin_or(binary:concat_parts(parts), <<>>).
+
 inject_alt_svc_if_needed(headers_in: Vec<{Binary, Binary}>, alt_svc_val: Binary): Vec<{Binary, Binary}> ->
     if alt_svc_val.len() == 0u64 ->
         return headers_in
@@ -303,6 +531,10 @@ materialize_stream_resp(resp: Resp, alt_svc_val: Binary): {u64, Vec<{Binary, Bin
             Err(_) -> {500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>}
         end
     end,
+    if resp.mode == 3u64 ->
+        b3 = collect_live_stream_body(resp.stream_pid),
+        return {resp.status, hdrs, b3}
+    end,
     {resp.status, hdrs, resp.body}.
 
 /// 从 `tcp:sockname` 或 `http3:local_addr` 字符串（如 `"127.0.0.1:18080"` 或 `"[::1]:18080"`）解析实际绑定端口。
@@ -325,16 +557,22 @@ flush_h1_pipe(sock: u64, iov: Vec<Binary>, write_timeout_ms: u64): bool ->
     n = iov.len(),
     if n == 0u64 -> return true end,
     if n == 1u64 ->
-        w1: Result<u64, String> = tcp:write_timeout(sock, clone(iov[0]), write_timeout_ms),
+        w1: Result<u64, String> = tcp:write_timeout(sock, clone(iov[0u64]), write_timeout_ms),
         return not result:is_err(w1)
     end,
     wv: Result<u64, String> = tcp:write_vectored_timeout(sock, iov, write_timeout_ms),
     not result:is_err(wv).
 
-/// 发送协议错误响应并通过 `linger_close` 安全排空避免 TCP RST 吞没客户端错误码。
-send_h1_error_and_close(sock: u64, status: u64, msg: Binary, write_timeout_ms: u64): void ->
-    hdrs: Vec<{Binary, Binary}> = [{<<"content-type">>, <<"text/plain">>}],
-    case wsProto:encode_h1_response_direct(<<"GET">>, status, hdrs, msg, false, false, []) of
+/// 发送自定义响应头的错误响应并通过 `linger_close` 安全排空避免 TCP RST 吞没客户端错误码。
+send_h1_custom_and_close(
+    sock: u64,
+    req_method: Binary,
+    status: u64,
+    hdrs: Vec<{Binary, Binary}>,
+    msg: Binary,
+    write_timeout_ms: u64
+): void ->
+    case wsProto:encode_h1_response_direct(req_method, status, hdrs, msg, false, false, []) of
         wsProto::EncodedH1Resp::Single(b) ->
             _ = tcp:write_timeout(sock, b, write_timeout_ms);
         wsProto::EncodedH1Resp::Two({h, b}) ->
@@ -347,7 +585,11 @@ send_h1_error_and_close(sock: u64, status: u64, msg: Binary, write_timeout_ms: u
     end,
     _ = tcp:linger_close(sock).
 
-/// 单趟 O(N) 增量接收并组装 HTTP/1.1 Chunked 请求体（基于 `find_from` + `recv_exact_timeout` + 单次 `concat_parts`，彻底消除多包累加 O(K^2) 重拷）。
+/// 发送协议错误响应并通过 `linger_close` 安全排空。
+send_h1_error_and_close(sock: u64, status: u64, msg: Binary, write_timeout_ms: u64): void ->
+    send_h1_custom_and_close(sock, <<"GET">>, status, [{<<"content-type">>, <<"text/plain">>}], msg, write_timeout_ms).
+
+/// 单趟 O(N) 增量接收并组装 HTTP/1.1 Chunked 请求体（无溢出 `chunk_sz > max_body_bytes - total` 检查）。
 /// 返回 `{tag, body, rest_buf}`：`tag == 1` 成功，`tag == 2` 超出 `max_body_bytes` (413)，`tag == 3` 协议格式错误 (400)，`tag == 0` 连接中断。
 read_h1_chunked_body(
     sock: u64,
@@ -376,7 +618,7 @@ read_h1_chunked_body(
                         return {0u64, <<>>, <<>>}
                 end;
             Some(crlf) ->
-                size_line = binary_slice(buf, 0u64, crlf),
+                size_line = binary_slice(clone(buf), 0u64, crlf),
                 chunk_sz = case wsProto:parse_u64_hex_chunk(size_line) of
                     Some(n) -> n;
                     None -> return {3u64, <<>>, <<>>}
@@ -417,7 +659,7 @@ read_h1_chunked_body(
                         end
                     }
                 end,
-                if total + chunk_sz > max_body_bytes ->
+                if chunk_sz > max_body_bytes orelse total > max_body_bytes - chunk_sz ->
                     return {2u64, <<>>, <<>>}
                 end,
                 need = after_line + chunk_sz + 2u64,
@@ -437,7 +679,7 @@ read_h1_chunked_body(
                 if buf[after_line + chunk_sz] != 13u64 orelse buf[after_line + chunk_sz + 1u64] != 10u64 ->
                     return {3u64, <<>>, <<>>}
                 end,
-                parts.push(binary_slice(buf, after_line, after_line + chunk_sz)),
+                parts.push(binary_slice(clone(buf), after_line, after_line + chunk_sz)),
                 total += chunk_sz,
                 blen_now = buf.len(),
                 buf = if need >= blen_now -> <<>>; _ -> binary_slice(buf, need, blen_now) end
@@ -491,14 +733,16 @@ stream_static_file_h1(
     },
     true.
 
-/// 处理单条 HTTP/1.1 Keep-Alive（含流水线 writev 聚批）/ H2C / WebSocket 连接生命周期。
+/// 处理单条 HTTP/1.1 Keep-Alive（含流水线 writev 聚批）/ H2C / WebSocket（含握手前鉴权）连接生命周期。
 handle_h1_or_upgrade_conn(
     sock: u64,
     scheme_bin: Binary,
     cfg: ServerConfig,
     h2_async_conc: u64,
+    ws_enabled: bool,
     alt_svc_val: Binary,
     on_http: Fn<Req, Resp>,
+    on_ws_upgrade: Fn<Req, Option<Resp>>,
     on_ws: Fn<u64, Req, WsMessage, bool>
 ): void ->
     buf = <<>>,
@@ -595,7 +839,7 @@ handle_h1_or_upgrade_conn(
 
         if switch_h2c ->
             h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
-                materialize_stream_resp(on_http(from_ws_req(wreq)), clone(alt_svc_val))
+                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val))
             end,
             if h2_async_conc > 0u64 ->
                 wsHttp2:serve_h2_conn_async(
@@ -610,7 +854,6 @@ handle_h1_or_upgrade_conn(
                     cfg.max_headers, cfg.max_body_bytes, h2_cb
                 )
             end,
-            _ = tcp:close(sock),
             return
         end,
 
@@ -632,29 +875,33 @@ handle_h1_or_upgrade_conn(
                         send_h1_error_and_close(sock, 413u64, <<"Payload Too Large">>, cfg.write_timeout_ms),
                         return
                     end,
-                    if ph.expect_100 ->
-                        if pipe_iov.len() > 0u64 ->
-                            to_flush = pipe_iov,
-                            pipe_iov = [],
-                            pipe_bytes = 0u64,
-                            if not flush_h1_pipe(sock, to_flush, cfg.write_timeout_ms) ->
-                                _ = tcp:close(sock),
-                                return
-                            end
+
+                    // WebSocket 显式准入控制：仅当服务端注册了 WS 能力 (`ws_enabled == true`) 时执行 RFC 6455 握手与鉴权，
+                    // 纯 HTTP 服务端 (`eWSrv:start` / `start_with_config`) 忽略 Upgrade 头并按普通 HTTP 请求交由 `on_http` 处理！
+                    if ws_enabled andalso ph.ws_bad_status != 0u64 ->
+                        if pipe_iov.len() > 0u64 -> _ = flush_h1_pipe(sock, clone(pipe_iov), cfg.write_timeout_ms) end,
+                        if ph.ws_bad_status == 426u64 ->
+                            send_h1_custom_and_close(
+                                sock,
+                                clone(ph.method),
+                                426u64,
+                                [{<<"content-type">>, <<"text/plain">>}, {<<"sec-websocket-version">>, <<"13">>}],
+                                <<"Upgrade Required">>,
+                                cfg.write_timeout_ms
+                            );
+                        _ ->
+                            send_h1_error_and_close(sock, 400u64, <<"Invalid WebSocket Handshake">>, cfg.write_timeout_ms)
                         end,
-                        w100: Result<u64, String> = tcp:write_timeout(sock, <<"HTTP/1.1 100 Continue\r\n\r\n">>, cfg.write_timeout_ms),
-                        if result:is_err(w100) ->
-                            _ = tcp:close(sock),
-                            return
-                        end
+                        return
                     end,
 
-                    if ph.is_ws_upgrade ->
+                    if ws_enabled andalso ph.is_ws_upgrade ->
                         if pipe_iov.len() > 0u64 ->
                             if not flush_h1_pipe(sock, clone(pipe_iov), cfg.write_timeout_ms) ->
-                                _ = tcp:close(sock),
                                 return
-                            end
+                            end,
+                            pipe_iov = [],
+                            pipe_bytes = 0u64
                         end,
                         ws_req = Req {
                             method: clone(ph.method),
@@ -671,30 +918,54 @@ handle_h1_or_upgrade_conn(
                             stream_id: 0u64,
                             keep_alive: false
                         },
-                        case wsWebSocket:build_upgrade_response(clone(ph.ws_key), <<>>, []) of
-                            Ok(up_bytes) ->
-                                w_up: Result<u64, String> = tcp:write_timeout(sock, up_bytes, cfg.write_timeout_ms),
-                                if not result:is_err(w_up) ->
-                                    ws_cb = fn[on_ws: Fn<u64, Req, WsMessage, bool>, ws_req: Req](s: u64, m: wsWebSocket::WsMsg): bool ->
-                                        um = case m of
-                                            wsWebSocket::WsMsg::Text(t) -> WsMessage::Text(t);
-                                            wsWebSocket::WsMsg::Binary(b) -> WsMessage::Binary(b);
-                                            wsWebSocket::WsMsg::Ping(b) -> WsMessage::Ping(b);
-                                            wsWebSocket::WsMsg::Pong(b) -> WsMessage::Pong(b);
-                                            wsWebSocket::WsMsg::Close(c) -> WsMessage::Close(c)
-                                        end,
-                                        on_ws(s, clone(ws_req), um)
-                                    end,
-                                    wsWebSocket:serve_ws_loop(
-                                        sock, buf, cfg.idle_timeout_ms, cfg.write_timeout_ms,
-                                        cfg.max_ws_frame_bytes, ws_cb
-                                    )
-                                end;
-                            Err(_) ->
-                                _ = 0u64
+                        gate_opt = safe_call_ws_upgrade_gate(clone(on_ws_upgrade), clone(ws_req)),
+                        case gate_opt of
+                            Some(rej_resp) ->
+                                rej_hdrs = inject_alt_svc_if_needed(rej_resp.headers, clone(alt_svc_val)),
+                                send_h1_custom_and_close(
+                                    sock, clone(ph.method), rej_resp.status, rej_hdrs, rej_resp.body, cfg.write_timeout_ms
+                                ),
+                                return;
+                            None ->
+                                case wsWebSocket:build_upgrade_response(clone(ph.ws_key), <<>>, []) of
+                                    Ok(up_bytes) ->
+                                        w_up: Result<u64, String> = tcp:write_timeout(sock, up_bytes, cfg.write_timeout_ms),
+                                        if not result:is_err(w_up) ->
+                                            ws_cb = fn[on_ws: Fn<u64, Req, WsMessage, bool>, ws_req: Req](s: u64, m: wsWebSocket::WsMsg): bool ->
+                                                um = case m of
+                                                    wsWebSocket::WsMsg::Text(t) -> WsMessage::Text(t);
+                                                    wsWebSocket::WsMsg::Binary(b) -> WsMessage::Binary(b);
+                                                    wsWebSocket::WsMsg::Ping(b) -> WsMessage::Ping(b);
+                                                    wsWebSocket::WsMsg::Pong(b) -> WsMessage::Pong(b);
+                                                    wsWebSocket::WsMsg::Close(c) -> WsMessage::Close(c)
+                                                end,
+                                                on_ws(s, clone(ws_req), um)
+                                            end,
+                                            wsWebSocket:serve_ws_loop(
+                                                sock, buf, cfg.idle_timeout_ms, cfg.write_timeout_ms,
+                                                cfg.max_ws_frame_bytes, ws_cb
+                                            )
+                                        end;
+                                    Err(_) ->
+                                        _ = 0u64
+                                end,
+                                return
+                        end
+                    end,
+
+                    if ph.expect_100 ->
+                        if pipe_iov.len() > 0u64 ->
+                            to_flush = pipe_iov,
+                            pipe_iov = [],
+                            pipe_bytes = 0u64,
+                            if not flush_h1_pipe(sock, to_flush, cfg.write_timeout_ms) ->
+                                return
+                            end
                         end,
-                        _ = tcp:close(sock),
-                        return
+                        w100: Result<u64, String> = tcp:write_timeout(sock, <<"HTTP/1.1 100 Continue\r\n\r\n">>, cfg.write_timeout_ms),
+                        if result:is_err(w100) ->
+                            return
+                        end
                     end,
 
                     body = <<>>,
@@ -705,7 +976,7 @@ handle_h1_or_upgrade_conn(
                             body = buf,
                             buf = <<>>;
                         cur_blen > need ->
-                            body = binary_slice(buf, 0u64, need),
+                            body = binary_slice(clone(buf), 0u64, need),
                             buf = binary_slice(buf, need, cur_blen);
                         _ ->
                             if pipe_iov.len() > 0u64 ->
@@ -713,7 +984,6 @@ handle_h1_or_upgrade_conn(
                                 pipe_iov = [],
                                 pipe_bytes = 0u64,
                                 if not flush_h1_pipe(sock, to_flush, cfg.write_timeout_ms) ->
-                                    _ = tcp:close(sock),
                                     return
                                 end
                             end,
@@ -730,12 +1000,10 @@ handle_h1_or_upgrade_conn(
                                                 body = full_b,
                                                 buf = <<>>;
                                             Err(_) ->
-                                                _ = tcp:close(sock),
                                                 return
                                         end
                                     end;
                                 Err(_) ->
-                                    _ = tcp:close(sock),
                                     return
                             end
                         end;
@@ -745,7 +1013,6 @@ handle_h1_or_upgrade_conn(
                             pipe_iov = [],
                             pipe_bytes = 0u64,
                             if not flush_h1_pipe(sock, to_flush, cfg.write_timeout_ms) ->
-                                _ = tcp:close(sock),
                                 return
                             end
                         end,
@@ -760,7 +1027,6 @@ handle_h1_or_upgrade_conn(
                             send_h1_error_and_close(sock, 400u64, <<"Invalid Chunked Body">>, cfg.write_timeout_ms),
                             return;
                         _ ->
-                            _ = tcp:close(sock),
                             return
                         end
                     end,
@@ -782,8 +1048,13 @@ handle_h1_or_upgrade_conn(
                         stream_id: 0u64,
                         keep_alive: ph_ka
                     },
-                    resp = on_http(req),
+                    resp = safe_call_http_handler(clone(on_http), req),
                     resp_hdrs = inject_alt_svc_if_needed(resp.headers, clone(alt_svc_val)),
+                    no_body_resp = bin_eq(clone(req_method_saved), <<"HEAD">>)
+                        orelse resp.status == 204u64
+                        orelse resp.status == 205u64
+                        orelse resp.status == 304u64,
+
                     if resp.mode == 1u64 ->
                         if pipe_iov.len() > 0u64 ->
                             to_flush = pipe_iov,
@@ -796,37 +1067,73 @@ handle_h1_or_upgrade_conn(
                         if keep_running ->
                             case wsProto:encode_h1_stream_head(resp.status, resp_hdrs, ph_ka) of
                                 Ok(shead) ->
-                                    rchunks = resp.chunks,
-                                    cn = rchunks.len(),
-                                    shead_len = shead.len(),
-                                    iov: Vec<Binary> = vec:with_capacity(cn * 3u64 + 2u64),
-                                    iov.push(shead),
-                                    batch_bytes: u64 = shead_len,
-                                    ci: u64 = 0u64,
-                                    while keep_running andalso ci < cn {
-                                        part = clone(rchunks[ci]),
-                                        plen = part.len(),
-                                        if plen > 0u64 ->
-                                            iov.push(wsProto:u64_to_hex_crlf(plen)),
-                                            iov.push(part),
-                                            iov.push(<<"\r\n">>),
-                                            batch_bytes += plen + 8u64,
-                                            if iov.len() >= 120u64 orelse batch_bytes >= 262144u64 ->
-                                                to_send = iov,
-                                                iov = [],
-                                                batch_bytes = 0u64,
-                                                wf_res: Result<u64, String> = tcp:write_vectored_timeout(sock, to_send, cfg.write_timeout_ms),
-                                                if result:is_err(wf_res) -> keep_running = false end
-                                            end
-                                        end,
-                                        ci += 1u64
-                                    },
-                                    if keep_running ->
-                                        iov.push(<<"0\r\n\r\n">>),
-                                        wend: Result<u64, String> = tcp:write_vectored_timeout(sock, iov, cfg.write_timeout_ms),
-                                        if result:is_err(wend) -> keep_running = false end
+                                    if no_body_resp ->
+                                        // RFC 9110/9112：HEAD / 204 / 205 / 304 严禁写出 chunk 帧或 "0\r\n\r\n"，否则污染 Keep-Alive 下一响应！
+                                        wh_only: Result<u64, String> = tcp:write_timeout(sock, shead, cfg.write_timeout_ms),
+                                        if result:is_err(wh_only) -> keep_running = false end;
+                                    _ ->
+                                        rchunks = resp.chunks,
+                                        cn = rchunks.len(),
+                                        shead_len = shead.len(),
+                                        iov: Vec<Binary> = vec:with_capacity(cn * 3u64 + 2u64),
+                                        iov.push(shead),
+                                        batch_bytes: u64 = shead_len,
+                                        ci: u64 = 0u64,
+                                        while keep_running andalso ci < cn {
+                                            part = clone(rchunks[ci]),
+                                            plen = part.len(),
+                                            if plen > 0u64 ->
+                                                iov.push(wsProto:u64_to_hex_crlf(plen)),
+                                                iov.push(part),
+                                                iov.push(<<"\r\n">>),
+                                                batch_bytes += plen + 8u64,
+                                                if iov.len() >= 120u64 orelse batch_bytes >= 262144u64 ->
+                                                    to_send = iov,
+                                                    iov = [],
+                                                    batch_bytes = 0u64,
+                                                    wf_res: Result<u64, String> = tcp:write_vectored_timeout(sock, to_send, cfg.write_timeout_ms),
+                                                    if result:is_err(wf_res) -> keep_running = false end
+                                                end
+                                            end,
+                                            ci += 1u64
+                                        },
+                                        if keep_running ->
+                                            iov.push(<<"0\r\n\r\n">>),
+                                            wend: Result<u64, String> = tcp:write_vectored_timeout(sock, iov, cfg.write_timeout_ms),
+                                            if result:is_err(wend) -> keep_running = false end
+                                        end
                                     end;
                                 Err(_) ->
+                                    keep_running = false
+                            end
+                        end;
+                    resp.mode == 3u64 ->
+                        if pipe_iov.len() > 0u64 ->
+                            to_flush = pipe_iov,
+                            pipe_iov = [],
+                            pipe_bytes = 0u64,
+                            if not flush_h1_pipe(sock, to_flush, cfg.write_timeout_ms) ->
+                                keep_running = false
+                            end
+                        end,
+                        if not keep_running ->
+                            abort_stream_producer(resp.stream_pid);
+                        _ ->
+                            case wsProto:encode_h1_stream_head(resp.status, resp_hdrs, ph_ka) of
+                                Ok(shead) ->
+                                    wh3: Result<u64, String> = tcp:write_timeout(sock, shead, cfg.write_timeout_ms),
+                                    if result:is_err(wh3) ->
+                                        abort_stream_producer(resp.stream_pid),
+                                        keep_running = false;
+                                    no_body_resp ->
+                                        abort_stream_producer(resp.stream_pid);
+                                    _ ->
+                                        if not pump_h1_live_stream(sock, resp.stream_pid, cfg.write_timeout_ms, cfg.idle_timeout_ms) ->
+                                            keep_running = false
+                                        end
+                                    end;
+                                Err(_) ->
+                                    abort_stream_producer(resp.stream_pid),
                                     keep_running = false
                             end
                         end;
@@ -905,17 +1212,18 @@ handle_h1_or_upgrade_conn(
     },
     if pipe_iov.len() > 0u64 ->
         _ = flush_h1_pipe(sock, clone(pipe_iov), cfg.write_timeout_ms)
-    end,
-    _ = tcp:close(sock).
+    end.
 
-/// 处理一条新建 TCP/TLS 连接（零 `getpeername` 热开销、并发准入控制、TCP_NODELAY、TLS ALPN 握手与 H1/H2/WS 分流）。
+/// 处理一条新建 TCP/TLS 连接（`defer` 铁律回收 `sock` 与 `active_conns`，即使回调或协议内部异常也绝不泄漏并发配额）。
 serve_accepted_socket(
     sock: u64,
     cfg: ServerConfig,
     h2_async_conc: u64,
+    ws_enabled: bool,
     alt_svc_val: Binary,
     active_conns: u64,
     on_http: Fn<Req, Resp>,
+    on_ws_upgrade: Fn<Req, Option<Resp>>,
     on_ws: Fn<u64, Req, WsMessage, bool>
 ): void ->
     prev_active = case atomic:fetch_add_u64(active_conns, 1u64) of
@@ -931,6 +1239,11 @@ serve_accepted_socket(
         return
     end,
 
+    defer {
+        _ = tcp:close(sock),
+        _ = atomic:fetch_sub_u64(active_conns, 1u64)
+    },
+
     if cfg.nodelay ->
         _ = tcp:set_nodelay(sock, true)
     end,
@@ -939,14 +1252,11 @@ serve_accepted_socket(
         hs_res: Result<Binary, String> = tls:handshake_timeout(sock, cfg.header_timeout_ms),
         alpn = case hs_res of
             Ok(a) -> a;
-            Err(_) ->
-                _ = tcp:close(sock),
-                _ = atomic:fetch_sub_u64(active_conns, 1u64),
-                return
+            Err(_) -> return
         end,
         if cfg.enable_h2 andalso bin_eq(alpn, <<"h2">>) ->
             h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
-                materialize_stream_resp(on_http(from_ws_req(wreq)), clone(alt_svc_val))
+                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val))
             end,
             if h2_async_conc > 0u64 ->
                 wsHttp2:serve_h2_conn_async(
@@ -961,28 +1271,30 @@ serve_accepted_socket(
                     cfg.max_headers, cfg.max_body_bytes, h2_cb
                 )
             end,
-            _ = tcp:close(sock),
-            _ = atomic:fetch_sub_u64(active_conns, 1u64),
             return
         end,
-        handle_h1_or_upgrade_conn(sock, <<"https">>, cfg, h2_async_conc, alt_svc_val, on_http, on_ws),
-        _ = atomic:fetch_sub_u64(active_conns, 1u64),
+        handle_h1_or_upgrade_conn(
+            sock, <<"https">>, cfg, h2_async_conc, ws_enabled, alt_svc_val, on_http, on_ws_upgrade, on_ws
+        ),
         return
     end,
 
-    handle_h1_or_upgrade_conn(sock, <<"http">>, cfg, h2_async_conc, <<>>, on_http, on_ws),
-    _ = atomic:fetch_sub_u64(active_conns, 1u64).
+    handle_h1_or_upgrade_conn(
+        sock, <<"http">>, cfg, h2_async_conc, ws_enabled, <<>>, on_http, on_ws_upgrade, on_ws
+    ).
 
-/// Ranch 风格原地晋升 Acceptor：接住新连接后立即派生替补 Acceptor，自身直接原地执行连接循环。
+/// Ranch 风格原地晋升 Acceptor：接住新连接后立即派生替补 Acceptor，自身直接原地执行连接循环（遇到非超时错误自动 5ms 退避防 `EMFILE` 忙转）。
 acceptor_loop(
     listener: u64,
     stop_flag: u64,
     active_conns: u64,
     total_accepted: u64,
     h2_async_conc: u64,
+    ws_enabled: bool,
     alt_svc_val: Binary,
     cfg: ServerConfig,
     on_http: Fn<Req, Resp>,
+    on_ws_upgrade: Fn<Req, Option<Resp>>,
     on_ws: Fn<u64, Req, WsMessage, bool>
 ): void ->
     while true {
@@ -998,6 +1310,7 @@ acceptor_loop(
                 cfg_next = clone(cfg),
                 alt_next = clone(alt_svc_val),
                 http_next = clone(on_http),
+                wsg_next = clone(on_ws_upgrade),
                 ws_next = clone(on_ws),
                 _ = process:spawn(fn[
                     listener: u64,
@@ -1005,24 +1318,52 @@ acceptor_loop(
                     active_conns: u64,
                     total_accepted: u64,
                     h2_async_conc: u64,
+                    ws_enabled: bool,
                     alt_next: Binary,
                     cfg_next: ServerConfig,
                     http_next: Fn<Req, Resp>,
+                    wsg_next: Fn<Req, Option<Resp>>,
                     ws_next: Fn<u64, Req, WsMessage, bool>
                 ]() ->
-                    acceptor_loop(listener, stop_flag, active_conns, total_accepted, h2_async_conc, alt_next, cfg_next, http_next, ws_next)
+                    acceptor_loop(
+                        listener, stop_flag, active_conns, total_accepted,
+                        h2_async_conc, ws_enabled, alt_next, cfg_next, http_next, wsg_next, ws_next
+                    )
                 end),
-                serve_accepted_socket(sock, cfg, h2_async_conc, alt_svc_val, active_conns, on_http, on_ws),
+                serve_accepted_socket(
+                    sock, cfg, h2_async_conc, ws_enabled, alt_svc_val, active_conns, on_http, on_ws_upgrade, on_ws
+                ),
                 return;
-            Err(_) ->
-                _ = 0u64
+            Err(ae) ->
+                if not string:contains(clone(ae), "timed out") andalso not string:contains(ae, "timeout") ->
+                    stopped_now = case atomic:load_bool(stop_flag) of Ok(b2) -> b2; Err(_) -> true end,
+                    if not stopped_now ->
+                        time:sleep_ms(5u64)
+                    end
+                end
         end
     }.
+
+/// 常驻托管服务端 TCP/TLS 与 HTTP/3 监听器的守护进程：只有收到 `eWSrv:shutdown(srv)` 命令时才关闭监听器并退出。
+server_guardian_loop(listener: u64, h3_listener: u64, stop_flag: u64): void ->
+    cmd: ServerGuardianShutdown = receive
+        msg -> msg
+    end,
+    _ = atomic:store_bool(stop_flag, true),
+    if listener > 0u64 ->
+        _ = tcp:close(listener)
+    end,
+    if h3_listener > 0u64 ->
+        _ = http3:close(h3_listener)
+    end,
+    process:send(cmd.caller, ServerGuardianAck { req_id: cmd.req_id }).
 
 start_internal(
     cfg: ServerConfig,
     h2_async_conc: u64,
+    ws_enabled: bool,
     on_http: Fn<Req, Resp>,
+    on_ws_upgrade: Fn<Req, Option<Resp>>,
     on_ws: Fn<u64, Req, WsMessage, bool>
 ): Result<Server, String> ->
     if cfg.enable_h3 andalso (not cfg.tls_enable orelse clone(cfg.cert_pem) == "" orelse clone(cfg.key_pem) == "") ->
@@ -1084,9 +1425,39 @@ start_internal(
         <<>>
     end,
 
-    stop_flag = atomic:new_bool(false)?,
-    active_conns = atomic:new_u64(0u64)?,
-    total_accepted = atomic:new_u64(0u64)?,
+    stop_flag = case atomic:new_bool(false) of
+        Ok(sf) -> sf;
+        Err(se) ->
+            if listener > 0u64 -> _ = tcp:close(listener) end,
+            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
+            return Err(se)
+    end,
+    active_conns = case atomic:new_u64(0u64) of
+        Ok(ac) -> ac;
+        Err(ae) ->
+            if listener > 0u64 -> _ = tcp:close(listener) end,
+            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
+            return Err(ae)
+    end,
+    total_accepted = case atomic:new_u64(0u64) of
+        Ok(ta) -> ta;
+        Err(te) ->
+            if listener > 0u64 -> _ = tcp:close(listener) end,
+            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
+            return Err(te)
+    end,
+
+    // 将监听器所有权立即移交常驻守护进程，调用方临时启动进程退出时监听器依然稳态运行！
+    guardian_pid = process:spawn(fn[listener: u64, h3_listener: u64, stop_flag: u64]() ->
+        server_guardian_loop(listener, h3_listener, stop_flag)
+    end),
+    if listener > 0u64 ->
+        _ = tcp:controlling_process(listener, clone(guardian_pid))
+    end,
+    if h3_listener > 0u64 ->
+        _ = http3:controlling_process(h3_listener, clone(guardian_pid))
+    end,
+
     num_acc: u64 = if cfg.acceptors == 0u64 -> 16u64; cfg.acceptors > 256u64 -> 256u64; _ -> cfg.acceptors end,
     pids: Vec<Pid> = [],
     if listener > 0u64 ->
@@ -1094,6 +1465,7 @@ start_internal(
             cfg_i = clone(cfg),
             alt_i = clone(alt_svc_val),
             h_i = clone(on_http),
+            wg_i = clone(on_ws_upgrade),
             w_i = clone(on_ws),
             p = process:spawn(fn[
                 listener: u64,
@@ -1101,12 +1473,17 @@ start_internal(
                 active_conns: u64,
                 total_accepted: u64,
                 h2_async_conc: u64,
+                ws_enabled: bool,
                 alt_i: Binary,
                 cfg_i: ServerConfig,
                 h_i: Fn<Req, Resp>,
+                wg_i: Fn<Req, Option<Resp>>,
                 w_i: Fn<u64, Req, WsMessage, bool>
             ]() ->
-                acceptor_loop(listener, stop_flag, active_conns, total_accepted, h2_async_conc, alt_i, cfg_i, h_i, w_i)
+                acceptor_loop(
+                    listener, stop_flag, active_conns, total_accepted,
+                    h2_async_conc, ws_enabled, alt_i, cfg_i, h_i, wg_i, w_i
+                )
             end),
             pids.push(p)
         }
@@ -1126,7 +1503,7 @@ start_internal(
         for _j in 0u64..h3_acc_cnt {
             h_j = clone(on_http),
             h3_cb = fn[h_j: Fn<Req, Resp>](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
-                materialize_stream_resp(h_j(from_ws_req(wreq)), <<>>)
+                materialize_stream_resp(safe_call_http_handler(h_j, from_ws_req(wreq)), <<>>)
             end,
             hp = process:spawn(fn[
                 h3_listener: u64,
@@ -1161,9 +1538,27 @@ start_internal(
         stop_flag,
         active_conns,
         total_accepted,
+        guardian_pid: process:pid_to_u64(guardian_pid),
         acceptors: pids,
         h3_acceptors: h3_pids
     }).
+
+/// 默认 WebSocket 握手前放行回调（返回 `None` 代表允许升级为 `101 Switching Protocols`）。
+default_ws_allow(_req: Req): Option<Resp> ->
+    None.
+
+/// 默认 WebSocket 空帧处理器。
+default_ws_noop(_sock: u64, _req: Req, _msg: WsMessage): bool ->
+    true.
+
+/// 启动全功能网关服务端（支持 HTTP/1.1 + HTTP/2 异步流 + HTTP/3 + WebSocket `101` 握手前鉴权拦截 + 跨 Actor 推送 + 实时流式 SSE）。
+start_gateway(
+    cfg: ServerConfig,
+    on_http: Fn<Req, Resp>,
+    on_ws_upgrade: Fn<Req, Option<Resp>>,
+    on_ws: Fn<u64, Req, WsMessage, bool>
+): Result<Server, String> ->
+    start_internal(cfg, 128u64, true, on_http, on_ws_upgrade, on_ws).
 
 /// 启动完整服务端（同时注册 HTTP/1.1 + HTTP/2 + HTTP/3 处理器与 WebSocket 帧处理器）。
 start_full(
@@ -1171,9 +1566,9 @@ start_full(
     on_http: Fn<Req, Resp>,
     on_ws: Fn<u64, Req, WsMessage, bool>
 ): Result<Server, String> ->
-    start_internal(cfg, 0u64, on_http, on_ws).
+    start_internal(cfg, 0u64, true, on_http, fn(r: Req): Option<Resp> -> default_ws_allow(r) end, on_ws).
 
-/// 启动带 HTTP/2 连接内异步并发流派发（及可选 HTTP/3 QUIC）的服务端。
+/// 启动带 HTTP/2 连接内异步并发流派发（及可选 HTTP/3 QUIC + WebSocket）的服务端。
 start_h2_concurrent(
     cfg: ServerConfig,
     max_h2_streams_per_conn: u64,
@@ -1181,15 +1576,18 @@ start_h2_concurrent(
     on_ws: Fn<u64, Req, WsMessage, bool>
 ): Result<Server, String> ->
     eff_c: u64 = if max_h2_streams_per_conn == 0u64 -> 128u64; _ -> max_h2_streams_per_conn end,
-    start_internal(cfg, eff_c, on_http, on_ws).
+    start_internal(cfg, eff_c, true, on_http, fn(r: Req): Option<Resp> -> default_ws_allow(r) end, on_ws).
 
-/// 默认 WebSocket 空处理器。
-default_ws_noop(_sock: u64, _req: Req, _msg: WsMessage): bool ->
-    true.
-
-/// 使用配置与 HTTP 处理器启动服务端。
+/// 使用配置与纯 HTTP 处理器启动服务端（不暴露隐式 WebSocket 升级端点）。
 start_with_config(cfg: ServerConfig, on_http: Fn<Req, Resp>): Result<Server, String> ->
-    start_full(cfg, on_http, fn(s: u64, r: Req, m: WsMessage): bool -> default_ws_noop(s, r, m) end).
+    start_internal(
+        cfg,
+        0u64,
+        false,
+        on_http,
+        fn(r: Req): Option<Resp> -> default_ws_allow(r) end,
+        fn(s: u64, r: Req, m: WsMessage): bool -> default_ws_noop(s, r, m) end
+    ).
 
 /// 最简一键启动 HTTP/1.1 + H2C 服务端（默认 32 Acceptor）。
 start(port: u64, on_http: Fn<Req, Resp>): Result<Server, String> ->
@@ -1199,7 +1597,7 @@ start(port: u64, on_http: Fn<Req, Resp>): Result<Server, String> ->
 start_tls(port: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
     start_with_config(default_tls_config(port, cert_pem, key_pem), on_http).
 
-/// 最简一键启动全栈 HTTPS (TCP H1/H2/WSS) + HTTP/3 (同端口 UDP QUIC + 自动 `Alt-Svc: h3` 广播) 服务端。
+/// 最简一键启动全栈 HTTPS (TCP H1/H2) + HTTP/3 (同端口 UDP QUIC + 自动 `Alt-Svc: h3` 广播) 服务端。
 start_tls_h3(port: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
     start_with_config(default_tls_h3_config(port, cert_pem, key_pem), on_http).
 
@@ -1229,9 +1627,19 @@ accepted_total(srv: Server): u64 ->
         Err(_) -> 0u64
     end.
 
-/// 优雅停止 TCP/TLS 与 UDP/QUIC 监听器及所有 Acceptor 进程。
+/// 优雅停止 TCP/TLS 与 UDP/QUIC 监听器、守护进程及所有 Acceptor 进程。
 shutdown(srv: Server): void ->
     _ = atomic:store_bool(srv.stop_flag, true),
+    if srv.guardian_pid > 0u64 ->
+        req_id = next_internal_req_id(),
+        gpid = process:u64_to_pid(srv.guardian_pid),
+        process:send(gpid, ServerGuardianShutdown { caller: process:self(), req_id }),
+        _ack: bool = receive
+            ServerGuardianAck { req_id: aid } -> aid == req_id
+        after 250 ->
+            false
+        end
+    end,
     if srv.listener > 0u64 ->
         _ = tcp:close(srv.listener)
     end,

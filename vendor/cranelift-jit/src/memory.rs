@@ -9,12 +9,104 @@ use std::ffi::c_void;
 use std::io;
 use std::mem;
 use std::ptr;
-#[cfg(target_os = "windows")]
+#[cfg(any(unix, target_os = "windows"))]
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 use wasmtime_jit_icache_coherence as icache_coherence;
+
+#[cfg(unix)]
+pub(crate) struct UnixArena {
+    base: *mut u8,
+    capacity: usize,
+    offset: AtomicUsize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for UnixArena {}
+#[cfg(unix)]
+unsafe impl Sync for UnixArena {}
+
+#[cfg(unix)]
+impl UnixArena {
+    // 64 MiB contiguous virtual reservation (PROT_NONE + MAP_NORESERVE: zero physical RSS
+    // until individual pages are committed). Keeps all code, PLT/GOT, and readonly tables
+    // of a large multi-module JITModule within 64 MiB (<< ±128 MiB AArch64 `bl` and << ±2 GiB
+    // x86_64 PC-relative range), avoiding glibc 128 KiB M_MMAP_THRESHOLD brk-vs-mmap splits.
+    const RESERVE_BYTES: usize = 64 * 1024 * 1024;
+
+    pub(crate) fn new() -> Option<Self> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const MMAP_FLAGS: libc::c_int =
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const MMAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
+
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                Self::RESERVE_BYTES,
+                libc::PROT_NONE,
+                MMAP_FLAGS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                base: ptr.cast::<u8>(),
+                capacity: Self::RESERVE_BYTES,
+                offset: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    fn alloc_committed(&self, size: usize) -> Option<(*mut u8, usize)> {
+        let alloc_size = region::page::ceil(size.max(1) as *const ()) as usize;
+        let mut cur = self.offset.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(alloc_size)?;
+            if next > self.capacity {
+                return None;
+            }
+            match self.offset.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let ptr = unsafe { self.base.add(cur) };
+                    let rc = unsafe {
+                        libc::mprotect(
+                            ptr.cast::<c_void>(),
+                            alloc_size,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                        )
+                    };
+                    if rc != 0 {
+                        return None;
+                    }
+                    return Some((ptr, alloc_size));
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixArena {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            let rc = unsafe { libc::munmap(self.base.cast::<c_void>(), self.capacity) };
+            debug_assert_eq!(rc, 0);
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 pub(crate) struct WindowsArena {
@@ -102,7 +194,7 @@ impl Drop for WindowsArena {
 struct PtrLen {
     #[cfg(all(not(target_os = "windows"), feature = "selinux-fix"))]
     map: Option<MmapMut>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(unix, target_os = "windows"))]
     from_arena: bool,
 
     ptr: *mut u8,
@@ -115,7 +207,7 @@ impl PtrLen {
         Self {
             #[cfg(all(not(target_os = "windows"), feature = "selinux-fix"))]
             map: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(unix, target_os = "windows"))]
             from_arena: false,
 
             ptr: ptr::null_mut(),
@@ -134,9 +226,28 @@ impl PtrLen {
             Self {
                 ptr: mmap.as_mut_ptr(),
                 map: Some(mmap),
+                #[cfg(unix)]
+                from_arena: false,
                 len: alloc_size,
             }
         })
+    }
+
+    #[cfg(unix)]
+    fn with_unix_arena(size: usize, arena: Option<&UnixArena>) -> io::Result<Self> {
+        assert_ne!(size, 0);
+        if let Some(arena) = arena {
+            if let Some((ptr, len)) = arena.alloc_committed(size) {
+                return Ok(Self {
+                    #[cfg(feature = "selinux-fix")]
+                    map: None,
+                    from_arena: true,
+                    ptr,
+                    len,
+                });
+            }
+        }
+        Self::with_size(size)
     }
 
     #[cfg(all(not(target_os = "windows"), not(feature = "selinux-fix")))]
@@ -150,6 +261,8 @@ impl PtrLen {
 
         if !ptr.is_null() {
             Ok(Self {
+                #[cfg(unix)]
+                from_arena: false,
                 ptr,
                 len: alloc_size,
             })
@@ -287,6 +400,10 @@ impl PtrLen {
 #[cfg(all(not(target_os = "windows"), not(feature = "selinux-fix")))]
 impl Drop for PtrLen {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.from_arena {
+            return;
+        }
         if !self.ptr.is_null() {
             let page_size = region::page::size();
             let layout = alloc::Layout::from_size_align(self.len, page_size).unwrap();
@@ -330,6 +447,8 @@ pub(crate) struct Memory {
     current: PtrLen,
     position: usize,
     branch_protection: BranchProtection,
+    #[cfg(unix)]
+    arena: Option<Arc<UnixArena>>,
     #[cfg(target_os = "windows")]
     anchor: Arc<AtomicUsize>,
     #[cfg(target_os = "windows")]
@@ -339,7 +458,7 @@ pub(crate) struct Memory {
 unsafe impl Send for Memory {}
 
 impl Memory {
-    #[cfg(any(not(target_os = "windows"), test))]
+    #[cfg(any(not(any(unix, target_os = "windows")), all(test, target_os = "windows")))]
     pub(crate) fn new(branch_protection: BranchProtection) -> Self {
         Self {
             allocations: Vec::new(),
@@ -347,10 +466,27 @@ impl Memory {
             current: PtrLen::new(),
             position: 0,
             branch_protection,
+            #[cfg(unix)]
+            arena: UnixArena::new().map(Arc::new),
             #[cfg(target_os = "windows")]
             anchor: Arc::new(AtomicUsize::new(0)),
             #[cfg(target_os = "windows")]
             arena: WindowsArena::new().map(Arc::new),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn new_with_unix_arena(
+        branch_protection: BranchProtection,
+        arena: Option<Arc<UnixArena>>,
+    ) -> Self {
+        Self {
+            allocations: Vec::new(),
+            already_protected: 0,
+            current: PtrLen::new(),
+            position: 0,
+            branch_protection,
+            arena,
         }
     }
 
@@ -398,7 +534,11 @@ impl Memory {
         {
             self.current = PtrLen::with_size_near(size, &self.anchor, self.arena.as_deref())?;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(unix)]
+        {
+            self.current = PtrLen::with_unix_arena(size, self.arena.as_deref())?;
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
         {
             self.current = PtrLen::with_size(size)?;
         }
@@ -485,7 +625,9 @@ impl Memory {
         let iter = self.allocations[self.already_protected..].iter();
 
         #[cfg(all(not(target_os = "windows"), feature = "selinux-fix"))]
-        return iter.filter(|&PtrLen { ref map, len, .. }| *len != 0 && map.is_some());
+        return iter.filter(|&PtrLen { ref map, from_arena, len, .. }| {
+            *len != 0 && (*from_arena || map.is_some())
+        });
 
         #[cfg(any(target_os = "windows", not(feature = "selinux-fix")))]
         return iter.filter(|&PtrLen { len, .. }| *len != 0);
@@ -496,7 +638,7 @@ impl Memory {
     pub(crate) unsafe fn free_memory(&mut self) {
         self.allocations.clear();
         self.already_protected = 0;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(unix, target_os = "windows"))]
         {
             self.current = PtrLen::new();
             self.arena = None;
@@ -510,7 +652,7 @@ impl Drop for Memory {
         mem::replace(&mut self.allocations, Vec::new())
             .into_iter()
             .for_each(mem::forget);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(unix, target_os = "windows"))]
         if let Some(arena) = self.arena.take() {
             mem::forget(arena);
         }

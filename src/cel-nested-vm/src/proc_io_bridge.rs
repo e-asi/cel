@@ -207,6 +207,48 @@ fn active_bridges() -> &'static RwLock<Vec<Weak<ProcIoBridge>>> {
     ACTIVE_BRIDGES.get_or_init(|| RwLock::new(Vec::new()))
 }
 
+type DnsJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn submit_dns_job(job: DnsJob) -> Result<(), String> {
+    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    static DNS_TX: OnceLock<Option<SyncSender<DnsJob>>> = OnceLock::new();
+    let tx_opt = DNS_TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<DnsJob>(1024);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let mut spawned = 0usize;
+        for idx in 0..8 {
+            let rx_worker = Arc::clone(&shared_rx);
+            if std::thread::Builder::new()
+                .name(format!("cel-dns-{idx}"))
+                .spawn(move || loop {
+                    let next = {
+                        let guard = rx_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match next {
+                        Ok(task) => task(),
+                        Err(_) => break,
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            } else if spawned > 0 {
+                break;
+            }
+        }
+        (spawned > 0).then_some(tx)
+    });
+    let Some(tx) = tx_opt else {
+        return Err("DNS resolver worker threads unavailable".into());
+    };
+    match tx.try_send(job) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => Err("DNS resolver queue full".into()),
+        Err(TrySendError::Disconnected(_)) => Err("DNS resolver shut down".into()),
+    }
+}
+
 pub(crate) fn on_proc_socket_owner_exit(handle: u64, owner: Pid, _reason: &ExitReason) {
     let bridges: Vec<Arc<ProcIoBridge>> = {
         let guard = active_bridges().read().unwrap_or_else(|e| e.into_inner());
@@ -884,6 +926,37 @@ impl ProcIoBridge {
     ) -> Result<bool, String> {
         if new_owner == Pid::INVALID {
             return Err("invalid target Pid".into());
+        }
+        if let Some(lentry) = self.get_listener(handle) {
+            let caller_raw = caller.raw();
+            let new_raw = new_owner.raw();
+            if lentry.owner_pid.load(Ordering::Acquire) != caller_raw {
+                return Err("not current socket controller".into());
+            }
+            if caller_raw == new_raw {
+                return Ok(true);
+            }
+            if lentry
+                .owner_pid
+                .compare_exchange(caller_raw, new_raw, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err("not current socket controller".into());
+            }
+            if !self
+                .proc_handle
+                .attach_owned_resource(new_owner, handle, on_proc_socket_owner_exit)
+            {
+                let _ = self.proc_handle.detach_owned_resource(caller, handle);
+                if let Some(taken) = self.take_listener(handle) {
+                    taken.listener.close_now();
+                    taken.wake_all_waiters(&self.proc_handle);
+                    self.release_handle(handle);
+                }
+                return Err("target controlling process is not alive".into());
+            }
+            let _ = self.proc_handle.detach_owned_resource(caller, handle);
+            return Ok(true);
         }
         let Some(entry) = self.get_stream(handle) else {
             return Err("unknown or closed socket handle".into());
@@ -1722,7 +1795,10 @@ impl ProcIoBridge {
                 .find(|w| std::ptr::eq(w.as_ptr(), self as *const Self))
                 .cloned()
         };
-        std::thread::spawn(move || {
+        if let Err(err) = submit_dns_job(Box::new(move || {
+            if cancel_bg.load(Ordering::Acquire) {
+                return;
+            }
             let res = (host_key.as_str(), port_u16).to_socket_addrs();
             if cancel_bg.load(Ordering::Acquire) {
                 return;
@@ -1760,7 +1836,9 @@ impl ProcIoBridge {
             };
             *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply);
             let _ = proc_handle.notify_io_ready(owner);
-        });
+        })) {
+            return IoPollOutcome::ReadyBytes(Err(err));
+        }
         IoPollOutcome::Armed(PendingIoOp::DnsResolve { slot, cancelled })
     }
 

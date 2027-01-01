@@ -545,7 +545,17 @@ impl JITModule {
                         writable: Memory::new_with_anchor(BranchProtection::None, anchor, arena),
                     }
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(unix)]
+                {
+                    let arena = crate::memory::UnixArena::new().map(std::sync::Arc::new);
+                    MemoryHandle {
+                        code: Memory::new_with_unix_arena(branch_protection, arena.clone()),
+                        // Branch protection is not applicable to non-executable memory.
+                        readonly: Memory::new_with_unix_arena(BranchProtection::None, arena.clone()),
+                        writable: Memory::new_with_unix_arena(BranchProtection::None, arena),
+                    }
+                }
+                #[cfg(not(any(unix, target_os = "windows")))]
                 {
                     MemoryHandle {
                         code: Memory::new(branch_protection),

@@ -1,7 +1,7 @@
 //! 客户端 HTTP/3 (QUIC + TLS 1.3, RFC 9114) 跨 Actor 零邮箱瓶颈 4 通道条带化共享多路复用池与显式并发会话：
-//! - 热路径 `persistent_term` 0-ns 取表句柄 + 25ns 公共 ETS 表查询，按调用方 `Pid` 哈希条带化至 4 条并行 QUIC 连接，吃满多核 UDP 与 AEAD 加解密吞吐（单 Actor `c=1` 仍按需仅建 1 条连接）。
-//! - 传输层直接投递 origin-form 路径（如 `"/one"`），省去热路径每次请求重复拼接与二次解析 `"https://host:port"` URL 字符串。
-//! - 16 分片冷启动协调器合并并发 QUIC 1-RTT 握手防止惊群，并通过 `http3:controlling_process` 托管生命周期。
+//! - 全 64 位无截断 `Content-Length` 编码（支持任意 `>= 100 KiB` 请求体）。
+//! - 常驻 ETS 守护进程托管会话表 + 96-bit 双哈希 ETS 快查 + Director 精确 `pool_key_bin` 防碰撞隔离。
+//! - 严格单调 `req_id` / `batch_id` 关联，彻底杜绝迟到超时消息串包或 `vec:swap` 越界。
 module wcH3.
 import wcAltSvc.
 import wcConn.
@@ -29,8 +29,9 @@ struct H3BatchReq {
     body: Binary
 }
 
-/// 批量并发流单工作协程返回信封。
+/// 批量并发流单工作协程返回信封（携带 `batch_id` 杜绝超时残留消息越界串批）。
 struct H3BatchDone {
+    batch_id: u64,
     idx: u64,
     ok: bool,
     resp: wcConn::RawResp,
@@ -39,18 +40,27 @@ struct H3BatchDone {
 
 struct H3DirInflight {
     pool_key: u64,
-    waiters: Vec<Pid>
+    pool_key_bin: Binary,
+    verify_tag: u64,
+    is_primary: bool,
+    waiters: Vec<{Pid, u64}>
+}
+
+struct H3KnownEntry {
+    pool_key: u64,
+    pool_key_bin: Binary,
+    sess: u64
 }
 
 enum H3DirCmd {
-    Acquire({Pid, u64, String, u64, bool, String, u64}),
-    DialResult({u64, u64, String}),
+    Acquire({Pid, u64, u64, Binary, u64, String, u64, bool, String, u64}),
+    DialResult({u64, Binary, u64, bool, u64, String}),
     Evict({u64, u64})
 }
 
 enum H3DirReply {
-    Ready(u64),
-    DialErr(String)
+    Ready({u64, u64, bool}),
+    DialErr({u64, String})
 }
 
 pack_u64_be(v: u64): Binary ->
@@ -75,57 +85,46 @@ unpack_u64_be(b: Binary, off: u64): u64 ->
         bor b[off + 7u64].
 
 ensure_h3_pool_table(): u64 ->
-    pt_tid = <<"__ewcli_h3_tid_v1">>,
-    case persistent_term:get(clone(pt_tid)) of
-        Ok(Some(tb)) ->
-            if tb.len() == 8u64 ->
-                return unpack_u64_be(tb, 0u64)
-            end;
-        _ ->
-            _ = 0u64
-    end,
-    tname = "ewcli_h3_pool_v1",
-    case ets:whereis(clone(tname)) of
-        Ok(Some(tid0)) ->
-            _ = persistent_term:put(pt_tid, pack_u64_be(tid0)),
-            return tid0;
-        _ ->
-            _ = 0u64
-    end,
-    case ets:new_set("u64,u64,u64,u64", 0u64) of
-        Ok(tid) ->
-            _ = ets:set_access(tid, "public"),
-            final_tid: u64 = case ets:register_name(tid, clone(tname)) of
-                Ok(true) -> tid;
-                _ ->
-                    _ = ets:close(tid),
-                    case ets:whereis(tname) of
-                        Ok(Some(existing)) -> existing;
-                        _ -> 0u64
-                    end
-            end,
-            if final_tid > 0u64 ->
-                _ = persistent_term:put(pt_tid, pack_u64_be(final_tid))
-            end,
-            final_tid;
-        Err(_) ->
-            0u64
-    end.
+    wcUrl:ensure_public_u64_table("ewcli_h3_pool_v1", <<"__ewcli_h3_tid_v1">>).
+
+heal_h3_pool_table(): u64 ->
+    wcUrl:heal_public_u64_table("ewcli_h3_pool_v1", <<"__ewcli_h3_tid_v1">>).
 
 caller_h3_lane(): u64 ->
     raw = process:pid_to_u64(process:self()),
     (raw bxor (raw bsr 4) bxor (raw bsr 9)) band 3u64.
 
-compute_h3_pool_key(origin_hash: u64, port_num: u64, verify_none: bool, ca_pem: String, lane: u64): u64 ->
-    mask48: u64 = 281474976710655u64,
-    vn_mix: u64 = if verify_none -> 16598013u64; _ -> 0u64 end,
-    ca_mix: u64 = if clone(ca_pem) == "" -> 0u64; _ -> wcUrl:endpoint_hash_bin(binary:from_utf8(ca_pem)) end,
-    lane_mix = (lane band 3u64) * 2654435761u64,
-    port_mix = (port_num band 65535u64) * 65537u64,
-    k = ((origin_hash bxor port_mix) bxor vn_mix bxor ca_mix bxor lane_mix) band mask48,
-    if k == 0u64 -> 1u64; _ -> k end.
+build_h3_pool_identity(
+    host_bin: Binary,
+    port_num: u64,
+    verify_none: bool,
+    ca_pem: String,
+    lane: u64
+): {u64, u64, Binary} ->
+    ca_tag = if clone(ca_pem) == "" -> <<>>;
+                _ ->
+                    case crypto:hash("sha256", binary:from_utf8(ca_pem)) of
+                        Ok(d) -> d;
+                        Err(_) -> <<"ca">>
+                    end
+             end,
+    vn_b: u64 = if verify_none -> 1u64; _ -> 0u64 end,
+    lane_b = lane band 3u64,
+    parts: Vec<Binary> = [
+        host_bin, <<0>>, wcUrl:port_to_bin(port_num), <<0, vn_b:8, lane_b:8>>, ca_tag
+    ],
+    kbin = case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> pack_u64_be(port_num)
+    end,
+    pk = wcUrl:endpoint_hash_bin(clone(kbin)),
+    vtag = wcUrl:secondary_hash_bin(clone(kbin)),
+    {pk, vtag, kbin}.
 
 method_bin_to_str(m: Binary): Result<String, String> ->
+    if wcUrl:has_crlf(clone(m)) ->
+        return Err("HTTP/3 method contains invalid control character")
+    end,
     mlen = m.len(),
     if mlen == 3u64 ->
         if bin_eq(clone(m), <<"GET">>) -> return Ok("GET") end,
@@ -141,6 +140,9 @@ method_bin_to_str(m: Binary): Result<String, String> ->
     binary:to_utf8(m).
 
 raw_path_to_origin_form(raw_path: Binary): Result<String, String> ->
+    if wcUrl:has_crlf(clone(raw_path)) ->
+        return Err("HTTP/3 path contains invalid control character")
+    end,
     if raw_path.len() == 0u64 ->
         return Ok("/")
     end,
@@ -169,33 +171,33 @@ flatten_h3_req_headers(
     headers: Vec<{Binary, Binary}>,
     body_len: u64,
     auto_decompress: bool
-): Vec<Binary> ->
+): Result<Vec<Binary>, String> ->
     n = headers.len(),
     if n == 0u64 andalso body_len == 0u64 ->
         if auto_decompress ->
-            return [<<"user-agent">>, <<"eWCli/1.0">>, <<"accept-encoding">>, <<"gzip">>];
+            return Ok([<<"user-agent">>, <<"eWCli/1.0">>, <<"accept-encoding">>, <<"gzip">>]);
         _ ->
-            return [<<"user-agent">>, <<"eWCli/1.0">>]
+            return Ok([<<"user-agent">>, <<"eWCli/1.0">>])
         end
     end,
     if n == 1u64 ->
         {k0, v0} = clone(headers[0u64]),
-        if bin_eq(clone(k0), <<"content-type">>) ->
+        if not wcUrl:has_crlf(clone(k0)) andalso not wcUrl:has_crlf(clone(v0)) andalso bin_eq(clone(k0), <<"content-type">>) ->
             if body_len > 0u64 ->
-                cl_b = wcUrl:port_to_bin(body_len),
+                cl_b = wcUrl:u64_to_bin(body_len),
                 if auto_decompress ->
-                    return [
+                    return Ok([
                         <<"content-type">>, v0,
                         <<"user-agent">>, <<"eWCli/1.0">>,
                         <<"accept-encoding">>, <<"gzip">>,
                         <<"content-length">>, cl_b
-                    ];
+                    ]);
                 _ ->
-                    return [
+                    return Ok([
                         <<"content-type">>, v0,
                         <<"user-agent">>, <<"eWCli/1.0">>,
                         <<"content-length">>, cl_b
-                    ]
+                    ])
                 end
             end
         end
@@ -206,6 +208,9 @@ flatten_h3_req_headers(
     has_cl = false,
     for i in 0u64..n {
         {k, v} = clone(headers[i]),
+        if k.len() == 0u64 orelse wcUrl:has_crlf(clone(k)) orelse wcUrl:has_crlf(clone(v)) ->
+            return Err("HTTP/3 header contains empty name or CR/LF/NUL")
+        end,
         kl = wcConn:ascii_lower(k),
         if not is_forbidden_h3_req_header(clone(kl)) ->
             if bin_eq(clone(kl), <<"user-agent">>) -> has_ua = true end,
@@ -225,9 +230,9 @@ flatten_h3_req_headers(
     end,
     if body_len > 0u64 andalso not has_cl ->
         flat.push(<<"content-length">>),
-        flat.push(wcUrl:port_to_bin(body_len))
+        flat.push(wcUrl:u64_to_bin(body_len))
     end,
-    flat.
+    Ok(flat).
 
 decode_h3_response_vec(
     origin_hash: u64,
@@ -268,10 +273,7 @@ decode_h3_response_vec(
         i += 2u64
     },
     final_body = if auto_decompress andalso is_gzip andalso raw_body.len() > 0u64 ->
-        case zlib:gunzip(clone(raw_body)) of
-            Ok(unpacked) -> unpacked;
-            Err(_) -> raw_body
-        end;
+        zlib:gunzip(raw_body)?;
     _ ->
         raw_body
     end,
@@ -304,12 +306,21 @@ dial_h3_handle(
     },
     Err(last_err).
 
-find_inflight_idx(list: Vec<H3DirInflight>, pool_key: u64): Option<u64> ->
+find_inflight_idx(list: Vec<H3DirInflight>, pool_key: u64, pool_key_bin: Binary): Option<u64> ->
     for i in 0u64..list.len() {
         it = clone(list[i]),
-        if it.pool_key == pool_key -> return Some(i) end
+        if it.pool_key == pool_key andalso bin_eq(it.pool_key_bin, clone(pool_key_bin)) ->
+            return Some(i)
+        end
     },
     None.
+
+has_any_inflight_key(list: Vec<H3DirInflight>, pool_key: u64): bool ->
+    for i in 0u64..list.len() {
+        it = clone(list[i]),
+        if it.pool_key == pool_key -> return true end
+    },
+    false.
 
 set_inflight_at(xs: Vec<H3DirInflight>, idx: u64, val: H3DirInflight): Vec<H3DirInflight> ->
     v = xs,
@@ -330,38 +341,98 @@ remove_inflight_at(xs: Vec<H3DirInflight>, idx: u64): Vec<H3DirInflight> ->
     _ = vec:pop(v),
     v.
 
-h3_director_loop(tid: u64): void ->
+find_known_idx(list: Vec<H3KnownEntry>, pool_key: u64): Option<u64> ->
+    for i in 0u64..list.len() {
+        it = clone(list[i]),
+        if it.pool_key == pool_key -> return Some(i) end
+    },
+    None.
+
+set_known_at(xs: Vec<H3KnownEntry>, idx: u64, val: H3KnownEntry): Vec<H3KnownEntry> ->
+    v = xs,
+    last = v.len(),
+    v.push(val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+remove_known_at(xs: Vec<H3KnownEntry>, idx: u64): Vec<H3KnownEntry> ->
+    v = xs,
+    n = v.len(),
+    if idx >= n -> return v end,
+    last = n - 1u64,
+    if idx != last ->
+        vec:swap(v, idx, last)
+    end,
+    _ = vec:pop(v),
+    v.
+
+h3_director_loop(): void ->
     me = process:self(),
+    tid = ensure_h3_pool_table(),
     inflight: Vec<H3DirInflight> = [],
+    known: Vec<H3KnownEntry> = [],
     while true {
         cmd: H3DirCmd = receive
             msg -> msg
         end,
+        if tid == 0u64 ->
+            tid = ensure_h3_pool_table()
+        end,
         case cmd of
-            H3DirCmd::Acquire({caller, pk_in, host, pnum_in, vn_in, ca_pem, ct_in}) ->
+            H3DirCmd::Acquire({caller, rid_in, pk_in, pk_bin, vtag_in, host, pnum_in, vn_in, ca_pem, ct_in}) ->
+                req_id: u64 = rid_in,
                 pool_key: u64 = pk_in,
+                verify_tag: u64 = vtag_in,
                 port_num: u64 = pnum_in,
                 verify_none: bool = vn_in,
                 connect_timeout_ms: u64 = ct_in,
-                existing = case ets:lookup_element_u64(tid, pool_key, 1u64) of
-                    Ok(Some(h)) -> h;
-                    _ -> 0u64
+                handled = false,
+                collision_with_known = false,
+                case find_known_idx(clone(known), pool_key) of
+                    Some(kidx) ->
+                        ke = clone(known[kidx]),
+                        if bin_eq(ke.pool_key_bin, clone(pk_bin)) andalso ke.sess > 0u64 ->
+                            process:send(clone(caller), H3DirReply::Ready({req_id, ke.sess, true})),
+                            handled = true;
+                        not bin_eq(ke.pool_key_bin, clone(pk_bin)) ->
+                            collision_with_known = true
+                        end;
+                    None -> _ = 0u64
                 end,
-                if existing > 0u64 ->
-                    process:send(caller, H3DirReply::Ready(existing));
-                _ ->
-                    case find_inflight_idx(clone(inflight), pool_key) of
+                if not handled ->
+                    case find_inflight_idx(clone(inflight), pool_key, clone(pk_bin)) of
                         Some(idx) ->
                             cur = clone(inflight[idx]),
+                            cpk = cur.pool_key,
+                            cpkb = cur.pool_key_bin,
+                            cvtag = cur.verify_tag,
+                            cprim = cur.is_primary,
                             ws = cur.waiters,
-                            ws.push(caller),
-                            inflight = set_inflight_at(inflight, idx, H3DirInflight { pool_key, waiters: ws });
+                            ws.push({caller, req_id}),
+                            inflight = set_inflight_at(inflight, idx, H3DirInflight {
+                                pool_key: cpk,
+                                pool_key_bin: cpkb,
+                                verify_tag: cvtag,
+                                is_primary: cprim,
+                                waiters: ws
+                            });
                         None ->
-                            inflight.push(H3DirInflight { pool_key, waiters: [caller] }),
+                            is_primary = (not collision_with_known) andalso (not has_any_inflight_key(clone(inflight), pool_key)),
+                            inflight.push(H3DirInflight {
+                                pool_key,
+                                pool_key_bin: clone(pk_bin),
+                                verify_tag,
+                                is_primary,
+                                waiters: [{caller, req_id}]
+                            }),
                             dir_pid = clone(me),
                             _ = process:spawn(fn[
                                 dir_pid: Pid,
                                 pool_key: u64,
+                                pk_bin: Binary,
+                                verify_tag: u64,
+                                is_primary: bool,
                                 host: String,
                                 port_num: u64,
                                 verify_none: bool,
@@ -370,51 +441,91 @@ h3_director_loop(tid: u64): void ->
                             ]() ->
                                 case dial_h3_handle(host, port_num, verify_none, ca_pem, connect_timeout_ms) of
                                     Ok(sess) ->
-                                        case http3:controlling_process(sess, clone(dir_pid)) of
-                                            Ok(true) ->
-                                                process:send(dir_pid, H3DirCmd::DialResult({pool_key, sess, ""}));
-                                            _ ->
-                                                _ = http3:close(sess),
-                                                process:send(dir_pid, H3DirCmd::DialResult({pool_key, 0u64, "HTTP/3 controlling_process failed"}))
+                                        if is_primary ->
+                                            case http3:controlling_process(sess, clone(dir_pid)) of
+                                                Ok(true) ->
+                                                    process:send(dir_pid, H3DirCmd::DialResult({pool_key, pk_bin, verify_tag, true, sess, ""}));
+                                                _ ->
+                                                    _ = http3:close(sess),
+                                                    process:send(dir_pid, H3DirCmd::DialResult({pool_key, pk_bin, verify_tag, true, 0u64, "HTTP/3 controlling_process failed"}))
+                                            end;
+                                        _ ->
+                                            process:send(dir_pid, H3DirCmd::DialResult({pool_key, pk_bin, verify_tag, false, sess, ""}))
                                         end;
                                     Err(e) ->
-                                        process:send(dir_pid, H3DirCmd::DialResult({pool_key, 0u64, e}))
+                                        process:send(dir_pid, H3DirCmd::DialResult({pool_key, pk_bin, verify_tag, is_primary, 0u64, e}))
                                 end
                             end)
                     end
                 end;
-            H3DirCmd::DialResult({pk2_in, sess2_in, err_msg}) ->
+            H3DirCmd::DialResult({pk2_in, pk_bin2, vtag2_in, is_prim2_in, sess2_in, err_msg}) ->
                 pk2: u64 = pk2_in,
+                vtag2: u64 = vtag2_in,
+                is_prim2: bool = is_prim2_in,
                 sess2: u64 = sess2_in,
-                if sess2 > 0u64 ->
-                    _ = ets:insert_u64_4(tid, pk2, sess2, time:monotonic_ms(), 1u64)
+                if sess2 > 0u64 andalso is_prim2 ->
+                    if tid > 0u64 ->
+                        case ets:insert_u64_4(tid, pk2, sess2, vtag2, time:monotonic_ms()) of
+                            Ok(_) -> _ = 0u64;
+                            Err(_) ->
+                                tid = heal_h3_pool_table(),
+                                if tid > 0u64 ->
+                                    _ = ets:insert_u64_4(tid, pk2, sess2, vtag2, time:monotonic_ms())
+                                end
+                        end
+                    end,
+                    case find_known_idx(clone(known), pk2) of
+                        Some(kidx2) ->
+                            known = set_known_at(known, kidx2, H3KnownEntry { pool_key: pk2, pool_key_bin: clone(pk_bin2), sess: sess2 });
+                        None ->
+                            known.push(H3KnownEntry { pool_key: pk2, pool_key_bin: clone(pk_bin2), sess: sess2 })
+                    end
                 end,
-                case find_inflight_idx(clone(inflight), pk2) of
+                case find_inflight_idx(clone(inflight), pk2, pk_bin2) of
                     Some(idx2) ->
                         cur2 = clone(inflight[idx2]),
                         inflight = remove_inflight_at(inflight, idx2),
                         ws2 = cur2.waiters,
                         for wi in 0u64..ws2.len() {
-                            w = clone(ws2[wi]),
+                            {w_pid, w_rid} = clone(ws2[wi]),
                             if sess2 > 0u64 ->
-                                process:send(w, H3DirReply::Ready(sess2));
+                                if not is_prim2 andalso wi == 0u64 ->
+                                    _ = http3:controlling_process(sess2, clone(w_pid)),
+                                    process:send(w_pid, H3DirReply::Ready({w_rid, sess2, false}));
+                                not is_prim2 ->
+                                    process:send(w_pid, H3DirReply::DialErr({w_rid, "HTTP/3 hash-collision dedicated dial retry"}));
+                                _ ->
+                                    process:send(w_pid, H3DirReply::Ready({w_rid, sess2, true}))
+                                end;
                             _ ->
-                                process:send(w, H3DirReply::DialErr(clone(err_msg)))
+                                process:send(w_pid, H3DirReply::DialErr({w_rid, clone(err_msg)}))
                             end
                         };
                     None ->
-                        _ = 0u64
+                        if sess2 > 0u64 andalso not is_prim2 ->
+                            _ = http3:close(sess2)
+                        end
                 end;
             H3DirCmd::Evict({pk3_in, stale_in}) ->
                 pk3: u64 = pk3_in,
                 stale_sess: u64 = stale_in,
-                cur_sess = case ets:lookup_element_u64(tid, pk3, 1u64) of
-                    Ok(Some(h)) -> h;
-                    _ -> 0u64
+                if tid > 0u64 ->
+                    cur_sess = case ets:lookup_element_u64(tid, pk3, 1u64) of
+                        Ok(Some(h)) -> h;
+                        _ -> 0u64
+                    end,
+                    if cur_sess == stale_sess andalso stale_sess > 0u64 ->
+                        _ = ets:delete_u64(tid, pk3)
+                    end
                 end,
-                if cur_sess == stale_sess andalso stale_sess > 0u64 ->
-                    _ = ets:delete_u64(tid, pk3),
-                    _ = http3:close(stale_sess)
+                case find_known_idx(clone(known), pk3) of
+                    Some(kidx3) ->
+                        ke3 = clone(known[kidx3]),
+                        if ke3.sess == stale_sess andalso stale_sess > 0u64 ->
+                            known = remove_known_at(known, kidx3),
+                            _ = http3:close(stale_sess)
+                        end;
+                    None -> _ = 0u64
                 end
         end
     }.
@@ -424,68 +535,110 @@ ensure_h3_directors(): Vec<Pid> ->
     case persistent_term:get(clone(pt_key)) of
         Ok(Some(bin)) ->
             if bin.len() == 128u64 ->
-                out: Vec<Pid> = vec:with_capacity(16u64),
-                for i in 0u64..16u64 {
-                    out.push(process:u64_to_pid(unpack_u64_be(clone(bin), i * 8u64)))
-                },
-                return out
+                p0 = process:u64_to_pid(unpack_u64_be(clone(bin), 0u64)),
+                if process:is_alive(p0) ->
+                    out: Vec<Pid> = vec:with_capacity(16u64),
+                    for i in 0u64..16u64 {
+                        out.push(process:u64_to_pid(unpack_u64_be(clone(bin), i * 8u64)))
+                    },
+                    return out
+                end
             end;
         _ ->
             _ = 0u64
     end,
-    tid = ensure_h3_pool_table(),
-    pids: Vec<Pid> = vec:with_capacity(16u64),
-    parts: Vec<Binary> = vec:with_capacity(16u64),
+    _ = ensure_h3_pool_table(),
+    cand: Vec<Pid> = vec:with_capacity(16u64),
     for _s in 0u64..16u64 {
-        p = process:spawn(fn[tid: u64]() -> h3_director_loop(tid) end),
-        pids.push(clone(p)),
-        parts.push(pack_u64_be(process:pid_to_u64(p)))
+        cand.push(process:spawn(fn() -> h3_director_loop() end))
     },
-    case binary:concat_parts(parts) of
-        Ok(packed) -> _ = persistent_term:put(pt_key, packed);
-        Err(_) -> _ = 0u64
+    win_bin = wcUrl:claim_singleton_shards_128(pt_key, cand),
+    out: Vec<Pid> = vec:with_capacity(16u64),
+    if win_bin.len() == 128u64 ->
+        for i in 0u64..16u64 {
+            out.push(process:u64_to_pid(unpack_u64_be(clone(win_bin), i * 8u64)))
+        }
     end,
-    pids.
+    out.
 
 acquire_shared_h3_session(
-    tid: u64,
+    tid_in: u64,
     pool_key: u64,
+    pool_key_bin: Binary,
+    verify_tag: u64,
     host_bin: Binary,
     port_num: u64,
     verify_none: bool,
     ca_pem: String,
     connect_timeout_ms: u64
-): Result<{u64, bool}, String> ->
+): Result<{u64, bool, bool}, String> ->
+    tid = tid_in,
     cached = case ets:lookup_element_u64(tid, pool_key, 1u64) of
         Ok(Some(h)) -> h;
-        _ -> 0u64
+        Ok(None) -> 0u64;
+        Err(_) ->
+            tid = heal_h3_pool_table(),
+            if tid == 0u64 -> 0u64;
+               _ -> case ets:lookup_element_u64(tid, pool_key, 1u64) of Ok(Some(h2)) -> h2; _ -> 0u64 end
+            end
     end,
     if cached > 0u64 ->
-        return Ok({cached, true})
+        tag_ok = case ets:lookup_element_u64(tid, pool_key, 2u64) of
+            Ok(Some(t)) -> t == verify_tag;
+            _ -> false
+        end,
+        if tag_ok ->
+            return Ok({cached, true, true})
+        end
     end,
     host_str = binary:to_utf8(host_bin)?,
     dirs = ensure_h3_directors(),
     shard_idx = pool_key band 15u64,
     dir_pid = clone(dirs[shard_idx]),
+    my_req_id = wcUrl:next_req_id(),
+    eff_ct: u64 = if connect_timeout_ms == 0u64 -> 5000u64; _ -> connect_timeout_ms end,
     process:send(dir_pid, H3DirCmd::Acquire({
         process:self(),
+        my_req_id,
         pool_key,
+        pool_key_bin,
+        verify_tag,
         host_str,
         port_num,
         verify_none,
         ca_pem,
-        connect_timeout_ms
+        eff_ct
     })),
-    wait_ms = connect_timeout_ms + 1000u64,
-    rep: H3DirReply = receive
-        msg -> msg
-    after wait_ms ->
-        H3DirReply::DialErr("HTTP/3 shared session acquire timed out")
-    end,
-    case rep of
-        H3DirReply::Ready(h) -> Ok({h, false});
-        H3DirReply::DialErr(e) -> Err(e)
-    end.
+    deadline_ms = time:monotonic_ms() + eff_ct + 1000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms ->
+            return Err("HTTP/3 shared session acquire timed out")
+        end,
+        rem_ms = deadline_ms - now_ms,
+        rep_opt: Option<H3DirReply> = receive
+            H3DirReply::Ready(a) -> Some(H3DirReply::Ready(a));
+            H3DirReply::DialErr(e) -> Some(H3DirReply::DialErr(e))
+        after rem_ms ->
+            None
+        end,
+        case rep_opt of
+            None ->
+                return Err("HTTP/3 shared session acquire timed out");
+            Some(H3DirReply::Ready({rid, h, is_shared})) ->
+                if rid == my_req_id ->
+                    return Ok({h, false, is_shared})
+                end,
+                if not is_shared andalso h > 0u64 ->
+                    _ = http3:close(h)
+                end;
+            Some(H3DirReply::DialErr({rid, e})) ->
+                if rid == my_req_id ->
+                    return Err(e)
+                end
+        end
+    },
+    Err("HTTP/3 shared session acquire timed out").
 
 evict_shared_h3_session(pool_key: u64, stale_sess: u64): void ->
     dirs = ensure_h3_directors(),
@@ -493,7 +646,7 @@ evict_shared_h3_session(pool_key: u64, stale_sess: u64): void ->
     dir_pid = clone(dirs[shard_idx]),
     process:send(dir_pid, H3DirCmd::Evict({pool_key, stale_sess})).
 
-/// 跨 Actor 4 通道条带化共享 QUIC 会话池单次 HTTP/3 请求执行（热路径 0-ns 取表 + 25ns ETS 命中 + origin-form 零 URL 重拼）。
+/// 跨 Actor 4 通道条带化共享 QUIC 会话池单次 HTTP/3 请求执行。
 h3_shared_exchange(
     origin_hash: u64,
     host_bin: Binary,
@@ -514,28 +667,40 @@ h3_shared_exchange(
     if tid == 0u64 ->
         return Err("HTTP/3 shared ETS pool unavailable")
     end,
-    lane = caller_h3_lane(),
-    pool_key = compute_h3_pool_key(origin_hash, target_port, verify_none, clone(ca_pem), lane),
-    {sess, from_cache} = acquire_shared_h3_session(
-        tid, pool_key, clone(host_bin), target_port, verify_none, clone(ca_pem), connect_timeout_ms
-    )?,
     method_str = method_bin_to_str(method_bin)?,
     path_str = raw_path_to_origin_form(raw_path)?,
-    flat_hdrs = flatten_h3_req_headers(headers, clone(body).len(), auto_decompress),
+    flat_hdrs = flatten_h3_req_headers(headers, clone(body).len(), auto_decompress)?,
+    lane = caller_h3_lane(),
+    {pool_key, verify_tag, pool_key_bin} = build_h3_pool_identity(
+        clone(host_bin), target_port, verify_none, clone(ca_pem), lane
+    ),
+    {sess, from_cache, is_shared} = acquire_shared_h3_session(
+        tid, pool_key, clone(pool_key_bin), verify_tag, clone(host_bin), target_port, verify_none, clone(ca_pem), connect_timeout_ms
+    )?,
     case http3:send_request_timeout(sess, clone(method_str), clone(path_str), clone(flat_hdrs), clone(body), read_timeout_ms) of
         Ok(parts) ->
+            if not is_shared -> _ = http3:close(sess) end,
             decode_h3_response_vec(origin_hash, parts, auto_decompress);
         Err(e1) ->
-            evict_shared_h3_session(pool_key, sess),
+            if is_shared ->
+                evict_shared_h3_session(pool_key, sess);
+            _ ->
+                _ = http3:close(sess)
+            end,
             if from_cache andalso is_idempotent ->
-                {sess2, _} = acquire_shared_h3_session(
-                    tid, pool_key, host_bin, target_port, verify_none, ca_pem, connect_timeout_ms
+                {sess2, _, is_shared2} = acquire_shared_h3_session(
+                    tid, pool_key, pool_key_bin, verify_tag, host_bin, target_port, verify_none, ca_pem, connect_timeout_ms
                 )?,
                 case http3:send_request_timeout(sess2, method_str, path_str, flat_hdrs, body, read_timeout_ms) of
                     Ok(parts2) ->
+                        if not is_shared2 -> _ = http3:close(sess2) end,
                         return decode_h3_response_vec(origin_hash, parts2, auto_decompress);
                     Err(e2) ->
-                        evict_shared_h3_session(pool_key, sess2),
+                        if is_shared2 ->
+                            evict_shared_h3_session(pool_key, sess2);
+                        _ ->
+                            _ = http3:close(sess2)
+                        end,
                         return Err(e2)
                 end
             end,
@@ -568,13 +733,16 @@ h3_client_connect(
         healthy: true
     }).
 
-normalize_origin_path_str(raw_path: String): String ->
-    if clone(raw_path) == "" -> "/";
-       string:starts_with(clone(raw_path), "/") -> raw_path;
-       _ -> "/${raw_path}"
+normalize_origin_path_str(raw_path: String): Result<String, String> ->
+    if wcUrl:has_crlf(binary:from_utf8(clone(raw_path))) ->
+        return Err("HTTP/3 path contains invalid control character")
+    end,
+    if clone(raw_path) == "" -> Ok("/");
+       string:starts_with(clone(raw_path), "/") -> Ok(raw_path);
+       _ -> Ok("/${raw_path}")
     end.
 
-/// 在显式持久化 HTTP/3 会话上执行单条请求（直接投递 origin-form 路径避免重复拼装完整 URL）。
+/// 在显式持久化 HTTP/3 会话上执行单条请求。
 h3_client_exchange_single(
     cli: H3Client,
     method: String,
@@ -587,13 +755,16 @@ h3_client_exchange_single(
     if not cli.healthy ->
         return Err("H3Session already closed")
     end,
-    eff_path = normalize_origin_path_str(raw_path),
-    flat_hdrs = flatten_h3_req_headers(headers, clone(body).len(), auto_decompress),
+    if wcUrl:has_crlf(binary:from_utf8(clone(method))) ->
+        return Err("HTTP/3 method contains invalid control character")
+    end,
+    eff_path = normalize_origin_path_str(raw_path)?,
+    flat_hdrs = flatten_h3_req_headers(headers, clone(body).len(), auto_decompress)?,
     parts = http3:send_request_timeout(cli.handle, method, eff_path, flat_hdrs, body, read_timeout_ms)?,
     raw = decode_h3_response_vec(0u64, parts, auto_decompress)?,
     Ok({raw, cli}).
 
-/// 在显式持久化 HTTP/3 会话上并发多路复用执行 `N` 条请求流，按原序返回全部响应。
+/// 在显式持久化 HTTP/3 会话上并发多路复用执行 `N` 条请求流，按原序返回全部响应（带 `batch_id` 与越界保护）。
 h3_client_exchange_batch(
     cli: H3Client,
     items: Vec<H3BatchReq>,
@@ -608,6 +779,7 @@ h3_client_exchange_batch(
         empty: Vec<wcConn::RawResp> = [],
         return Ok({empty, cli})
     end,
+    my_batch_id = wcUrl:next_req_id(),
     me = process:self(),
     sess_h = cli.handle,
     for idx in 0u64..n {
@@ -615,46 +787,79 @@ h3_client_exchange_batch(
         caller = clone(me),
         _ = process:spawn(fn[
             caller: Pid,
+            my_batch_id: u64,
             idx: u64,
             sess_h: u64,
             it: H3BatchReq,
             auto_decompress: bool,
             read_timeout_ms: u64
         ]() ->
-            eff_p = normalize_origin_path_str(it.raw_path),
-            flat = flatten_h3_req_headers(it.headers, clone(it.body).len(), auto_decompress),
-            case http3:send_request_timeout(sess_h, it.method, eff_p, flat, it.body, read_timeout_ms) of
-                Ok(parts) ->
-                    case decode_h3_response_vec(0u64, parts, auto_decompress) of
-                        Ok(raw) ->
-                            process:send(caller, H3BatchDone { idx, ok: true, resp: raw, err: "" });
-                        Err(de) ->
-                            process:send(caller, H3BatchDone { idx, ok: false, resp: wcConn:empty_raw_resp(), err: de })
-                    end;
-                Err(e) ->
-                    process:send(caller, H3BatchDone { idx, ok: false, resp: wcConn:empty_raw_resp(), err: e })
+            H3BatchReq { method: it_method, raw_path: it_raw_path, headers: it_headers, body: it_body } = it,
+            p_res = normalize_origin_path_str(it_raw_path),
+            f_res = flatten_h3_req_headers(it_headers, clone(it_body).len(), auto_decompress),
+            case p_res of
+                Err(pe) ->
+                    process:send(caller, H3BatchDone { batch_id: my_batch_id, idx, ok: false, resp: wcConn:empty_raw_resp(), err: pe });
+                Ok(eff_p) ->
+                    case f_res of
+                        Err(fe) ->
+                            process:send(caller, H3BatchDone { batch_id: my_batch_id, idx, ok: false, resp: wcConn:empty_raw_resp(), err: fe });
+                        Ok(flat) ->
+                            case http3:send_request_timeout(sess_h, it_method, eff_p, flat, it_body, read_timeout_ms) of
+                                Ok(parts) ->
+                                    case decode_h3_response_vec(0u64, parts, auto_decompress) of
+                                        Ok(raw) ->
+                                            process:send(caller, H3BatchDone { batch_id: my_batch_id, idx, ok: true, resp: raw, err: "" });
+                                        Err(de) ->
+                                            process:send(caller, H3BatchDone { batch_id: my_batch_id, idx, ok: false, resp: wcConn:empty_raw_resp(), err: de })
+                                    end;
+                                Err(e) ->
+                                    process:send(caller, H3BatchDone { batch_id: my_batch_id, idx, ok: false, resp: wcConn:empty_raw_resp(), err: e })
+                            end
+                    end
             end
         end)
     },
     slots: Vec<wcConn::RawResp> = vec:with_capacity(n),
+    seen: Vec<bool> = vec:with_capacity(n),
     for _k in 0u64..n {
-        slots.push(wcConn:empty_raw_resp())
+        slots.push(wcConn:empty_raw_resp()),
+        seen.push(false)
     },
     first_err = "",
-    wait_ms = read_timeout_ms + 2000u64,
-    for _r in 0u64..n {
+    eff_rt: u64 = if read_timeout_ms == 0u64 -> 30000u64; _ -> read_timeout_ms end,
+    deadline_ms = time:monotonic_ms() + eff_rt + 2000u64,
+    got_cnt: u64 = 0u64,
+    while got_cnt < n {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms ->
+            if clone(first_err) == "" -> first_err = "HTTP/3 batch timed out" end,
+            break
+        end,
+        rem_ms = deadline_ms - now_ms,
         done: H3BatchDone = receive
             msg -> msg
-        after wait_ms ->
-            H3BatchDone { idx: 0u64, ok: false, resp: wcConn:empty_raw_resp(), err: "HTTP/3 batch timed out" }
+        after rem_ms ->
+            H3BatchDone { batch_id: 0u64, idx: n, ok: false, resp: wcConn:empty_raw_resp(), err: "HTTP/3 batch timed out" }
         end,
-        if done.ok ->
-            last = slots.len(),
-            slots.push(done.resp),
-            vec:swap(slots, done.idx, last),
-            _ = vec:pop(slots);
-        _ ->
-            if clone(first_err) == "" -> first_err = done.err end
+        if done.batch_id == 0u64 ->
+            if clone(first_err) == "" -> first_err = "HTTP/3 batch timed out" end,
+            break
+        end,
+        if done.batch_id == my_batch_id andalso done.idx < n andalso not seen[done.idx] ->
+            last_s = seen.len(),
+            seen.push(true),
+            vec:swap(seen, done.idx, last_s),
+            _ = vec:pop(seen),
+            got_cnt += 1u64,
+            if done.ok ->
+                last = slots.len(),
+                slots.push(done.resp),
+                vec:swap(slots, done.idx, last),
+                _ = vec:pop(slots);
+            _ ->
+                if clone(first_err) == "" -> first_err = done.err end
+            end
         end
     },
     if clone(first_err) != "" ->

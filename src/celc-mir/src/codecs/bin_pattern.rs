@@ -672,9 +672,27 @@ impl CompiledBinPattern {
     }
 }
 
+const GLOBAL_CP_MAX_BYTES: usize = 32 * 1024 * 1024;
+const TLS_FALLBACK_LRU_CAP: usize = 16;
+
+impl CompiledBinPattern {
+    fn estimated_heap_bytes(&self) -> usize {
+        match &self.engine {
+            PatternEngine::Byte1(_) => 64,
+            PatternEngine::Single { len, .. } => 128 + *len,
+            PatternEngine::Multi(ac) => {
+                ac.trans.len() * std::mem::size_of::<[u16; 256]>()
+                    + ac.meta.len() * std::mem::size_of::<AcStateMeta>()
+                    + 128
+            }
+        }
+    }
+}
+
 struct CpIdTable {
     by_id: Vec<Arc<CompiledBinPattern>>,
     by_key: HashMap<Vec<Vec<u8>>, u64, FastBuildHasher>,
+    total_bytes: usize,
 }
 
 fn cp_table() -> &'static RwLock<CpIdTable> {
@@ -683,34 +701,71 @@ fn cp_table() -> &'static RwLock<CpIdTable> {
         RwLock::new(CpIdTable {
             by_id: Vec::new(),
             by_key: HashMap::with_hasher(FastBuildHasher::default()),
+            total_bytes: 0,
         })
     })
 }
 
+type FallbackLruEntry = (Vec<Vec<u8>>, Arc<CompiledBinPattern>);
+
 thread_local! {
     static TLS_CP_SLOTS: RefCell<Vec<Option<Arc<CompiledBinPattern>>>> = const { RefCell::new(Vec::new()) };
+    static TLS_FALLBACK_LRU: RefCell<VecDeque<FallbackLruEntry>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn validate_patterns_fast(patterns: &[&[u8]]) -> Result<usize> {
+    if patterns.is_empty() {
+        return Err("binary:compile_pattern requires a non-empty pattern list".into());
+    }
+    if patterns.len() > MAX_CP_PATTERNS {
+        return Err("binary:compile_pattern exceeds maximum pattern count".into());
+    }
+    let mut total = 0usize;
+    for p in patterns {
+        if p.is_empty() {
+            return Err("binary:compile_pattern rejects empty pattern binary".into());
+        }
+        total = total.saturating_add(p.len());
+        if total > MAX_CP_TOTAL_BYTES {
+            return Err("binary:compile_pattern exceeds maximum total pattern bytes".into());
+        }
+    }
+    Ok(total)
 }
 
 pub fn compile_id(patterns: &[&[u8]]) -> Result<u64> {
-    let compiled = Arc::new(CompiledBinPattern::compile(patterns)?);
+    let _ = validate_patterns_fast(patterns)?;
     let key: Vec<Vec<u8>> = patterns.iter().map(|p| p.to_vec()).collect();
     {
         let rguard = cp_table().read().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = rguard.by_key.get(&key) {
             return Ok(id);
         }
-        if rguard.by_id.len() >= GLOBAL_CP_CAP {
+        if rguard.by_id.len() >= GLOBAL_CP_CAP || rguard.total_bytes >= GLOBAL_CP_MAX_BYTES {
             return Ok(0);
         }
     }
+    let compiled = Arc::new(CompiledBinPattern::compile(patterns)?);
+    let est_bytes = compiled.estimated_heap_bytes();
     let mut wguard = cp_table().write().unwrap_or_else(|e| e.into_inner());
     if let Some(&id) = wguard.by_key.get(&key) {
         return Ok(id);
     }
-    if wguard.by_id.len() >= GLOBAL_CP_CAP {
+    if wguard.by_id.len() >= GLOBAL_CP_CAP
+        || wguard.total_bytes.saturating_add(est_bytes) > GLOBAL_CP_MAX_BYTES
+    {
+        drop(wguard);
+        TLS_FALLBACK_LRU.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            if lru.len() >= TLS_FALLBACK_LRU_CAP {
+                lru.pop_back();
+            }
+            lru.push_front((key, compiled));
+        });
         return Ok(0);
     }
     let id = (wguard.by_id.len() + 1) as u64;
+    wguard.total_bytes = wguard.total_bytes.saturating_add(est_bytes);
     wguard.by_id.push(Arc::clone(&compiled));
     wguard.by_key.insert(key, id);
     drop(wguard);
@@ -770,8 +825,31 @@ pub fn with_compiled_or_fallback<T>(
     if let Some(res) = try_with_cached_id(cache_id, |cp| (f_opt.take().unwrap())(cp)) {
         return res;
     }
-    let transient = CompiledBinPattern::compile(fallback_patterns)?;
-    (f_opt.take().unwrap())(&transient)
+    let lru_hit = TLS_FALLBACK_LRU.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        let pos = lru.iter().position(|(k, _)| {
+            k.len() == fallback_patterns.len()
+                && k.iter().zip(fallback_patterns.iter()).all(|(a, b)| a.as_slice() == *b)
+        })?;
+        if pos > 0 {
+            let entry = lru.remove(pos).unwrap();
+            lru.push_front(entry);
+        }
+        Some(Arc::clone(&lru[0].1))
+    });
+    if let Some(cp) = lru_hit {
+        return (f_opt.take().unwrap())(&cp);
+    }
+    let compiled = Arc::new(CompiledBinPattern::compile(fallback_patterns)?);
+    let key: Vec<Vec<u8>> = fallback_patterns.iter().map(|p| p.to_vec()).collect();
+    TLS_FALLBACK_LRU.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        if lru.len() >= TLS_FALLBACK_LRU_CAP {
+            lru.pop_back();
+        }
+        lru.push_front((key, Arc::clone(&compiled)));
+    });
+    (f_opt.take().unwrap())(&compiled)
 }
 
 #[cfg(test)]

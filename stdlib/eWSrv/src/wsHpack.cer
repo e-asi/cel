@@ -1,168 +1,198 @@
-//! RFC 7541 HPACK 首部压缩与规范 Huffman 编解码器（底层 4-bit 状态表加速 + O(1) 游标驱逐动态表）。
+//! RFC 7541 HPACK 服务端首部压缩与规范 Huffman 编解码器（含对端 `SETTINGS_HEADER_TABLE_SIZE` 动态表容量更新前缀与无溢出解码）。
 module wsHpack.
 export_all.
 
-/// HPACK 动态表上下文（按 RFC 7541 Section 4.1 `len(name) + len(val) + 32` 字节计费，`head` 游标实现 O(1) 零拷贝驱逐）。
+/// HPACK 动态表上下文。
 struct HpackCtx {
     entries: Vec<{Binary, Binary}>,
     head: u64,
     cur_bytes: u64,
     max_bytes: u64,
-    protocol_max_bytes: u64
+    protocol_max_bytes: u64,
+    pending_size_update: bool,
+    min_pending_size: u64
 }
 
 new_ctx(max_bytes: u64): HpackCtx ->
     HpackCtx {
         entries: [],
-        head: 0,
-        cur_bytes: 0,
+        head: 0u64,
+        cur_bytes: 0u64,
         max_bytes,
-        protocol_max_bytes: max_bytes
+        protocol_max_bytes: max_bytes,
+        pending_size_update: false,
+        min_pending_size: max_bytes
     }.
 
-/// RFC 7541 Appendix B Huffman 编码（委托无装箱 64-bit 位缓冲原语）。
+/// RFC 7541 Appendix B Huffman 编码。
 huffman_encode(raw: Binary): Result<Binary, String> ->
     binary:hpack_huffman_encode(raw).
 
-/// RFC 7541 Appendix B Huffman 解码（委托无装箱 4-bit 半字节状态表原语，严格校验 EOS <= 7-bit 全 1 填充）。
+/// RFC 7541 Appendix B Huffman 解码。
 huffman_decode(wire: Binary): Result<Binary, String> ->
     binary:hpack_huffman_decode(wire).
 
 bin_eq(a: Binary, b: Binary): bool ->
-    len(a) == len(b) andalso std::binary::starts_with(a, b).
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 /// 查询 RFC 7541 Appendix A 静态表（索引 1..61）。
 static_entry(idx: u64): Option<{Binary, Binary}> ->
     case idx of
-        1 -> Some({<<":authority">>, <<"">>});
-        2 -> Some({<<":method">>, <<"GET">>});
-        3 -> Some({<<":method">>, <<"POST">>});
-        4 -> Some({<<":path">>, <<"/">>});
-        5 -> Some({<<":path">>, <<"/index.html">>});
-        6 -> Some({<<":scheme">>, <<"http">>});
-        7 -> Some({<<":scheme">>, <<"https">>});
-        8 -> Some({<<":status">>, <<"200">>});
-        9 -> Some({<<":status">>, <<"204">>});
-        10 -> Some({<<":status">>, <<"206">>});
-        11 -> Some({<<":status">>, <<"304">>});
-        12 -> Some({<<":status">>, <<"400">>});
-        13 -> Some({<<":status">>, <<"404">>});
-        14 -> Some({<<":status">>, <<"500">>});
-        15 -> Some({<<"accept-charset">>, <<"">>});
-        16 -> Some({<<"accept-encoding">>, <<"gzip, deflate">>});
-        17 -> Some({<<"accept-language">>, <<"">>});
-        18 -> Some({<<"accept-ranges">>, <<"">>});
-        19 -> Some({<<"accept">>, <<"">>});
-        20 -> Some({<<"access-control-allow-origin">>, <<"">>});
-        21 -> Some({<<"age">>, <<"">>});
-        22 -> Some({<<"allow">>, <<"">>});
-        23 -> Some({<<"authorization">>, <<"">>});
-        24 -> Some({<<"cache-control">>, <<"">>});
-        25 -> Some({<<"content-disposition">>, <<"">>});
-        26 -> Some({<<"content-encoding">>, <<"">>});
-        27 -> Some({<<"content-language">>, <<"">>});
-        28 -> Some({<<"content-length">>, <<"">>});
-        29 -> Some({<<"content-location">>, <<"">>});
-        30 -> Some({<<"content-range">>, <<"">>});
-        31 -> Some({<<"content-type">>, <<"">>});
-        32 -> Some({<<"cookie">>, <<"">>});
-        33 -> Some({<<"date">>, <<"">>});
-        34 -> Some({<<"etag">>, <<"">>});
-        35 -> Some({<<"expect">>, <<"">>});
-        36 -> Some({<<"expires">>, <<"">>});
-        37 -> Some({<<"from">>, <<"">>});
-        38 -> Some({<<"host">>, <<"">>});
-        39 -> Some({<<"if-match">>, <<"">>});
-        40 -> Some({<<"if-modified-since">>, <<"">>});
-        41 -> Some({<<"if-none-match">>, <<"">>});
-        42 -> Some({<<"if-range">>, <<"">>});
-        43 -> Some({<<"if-unmodified-since">>, <<"">>});
-        44 -> Some({<<"last-modified">>, <<"">>});
-        45 -> Some({<<"link">>, <<"">>});
-        46 -> Some({<<"location">>, <<"">>});
-        47 -> Some({<<"max-forwards">>, <<"">>});
-        48 -> Some({<<"proxy-authenticate">>, <<"">>});
-        49 -> Some({<<"proxy-authorization">>, <<"">>});
-        50 -> Some({<<"range">>, <<"">>});
-        51 -> Some({<<"referer">>, <<"">>});
-        52 -> Some({<<"refresh">>, <<"">>});
-        53 -> Some({<<"retry-after">>, <<"">>});
-        54 -> Some({<<"server">>, <<"">>});
-        55 -> Some({<<"set-cookie">>, <<"">>});
-        56 -> Some({<<"strict-transport-security">>, <<"">>});
-        57 -> Some({<<"transfer-encoding">>, <<"">>});
-        58 -> Some({<<"user-agent">>, <<"">>});
-        59 -> Some({<<"vary">>, <<"">>});
-        60 -> Some({<<"via">>, <<"">>});
-        61 -> Some({<<"www-authenticate">>, <<"">>});
+        1u64 -> Some({<<":authority">>, <<"">>});
+        2u64 -> Some({<<":method">>, <<"GET">>});
+        3u64 -> Some({<<":method">>, <<"POST">>});
+        4u64 -> Some({<<":path">>, <<"/">>});
+        5u64 -> Some({<<":path">>, <<"/index.html">>});
+        6u64 -> Some({<<":scheme">>, <<"http">>});
+        7u64 -> Some({<<":scheme">>, <<"https">>});
+        8u64 -> Some({<<":status">>, <<"200">>});
+        9u64 -> Some({<<":status">>, <<"204">>});
+        10u64 -> Some({<<":status">>, <<"206">>});
+        11u64 -> Some({<<":status">>, <<"304">>});
+        12u64 -> Some({<<":status">>, <<"400">>});
+        13u64 -> Some({<<":status">>, <<"404">>});
+        14u64 -> Some({<<":status">>, <<"500">>});
+        15u64 -> Some({<<"accept-charset">>, <<"">>});
+        16u64 -> Some({<<"accept-encoding">>, <<"gzip, deflate">>});
+        17u64 -> Some({<<"accept-language">>, <<"">>});
+        18u64 -> Some({<<"accept-ranges">>, <<"">>});
+        19u64 -> Some({<<"accept">>, <<"">>});
+        20u64 -> Some({<<"access-control-allow-origin">>, <<"">>});
+        21u64 -> Some({<<"age">>, <<"">>});
+        22u64 -> Some({<<"allow">>, <<"">>});
+        23u64 -> Some({<<"authorization">>, <<"">>});
+        24u64 -> Some({<<"cache-control">>, <<"">>});
+        25u64 -> Some({<<"content-disposition">>, <<"">>});
+        26u64 -> Some({<<"content-encoding">>, <<"">>});
+        27u64 -> Some({<<"content-language">>, <<"">>});
+        28u64 -> Some({<<"content-length">>, <<"">>});
+        29u64 -> Some({<<"content-location">>, <<"">>});
+        30u64 -> Some({<<"content-range">>, <<"">>});
+        31u64 -> Some({<<"content-type">>, <<"">>});
+        32u64 -> Some({<<"cookie">>, <<"">>});
+        33u64 -> Some({<<"date">>, <<"">>});
+        34u64 -> Some({<<"etag">>, <<"">>});
+        35u64 -> Some({<<"expect">>, <<"">>});
+        36u64 -> Some({<<"expires">>, <<"">>});
+        37u64 -> Some({<<"from">>, <<"">>});
+        38u64 -> Some({<<"host">>, <<"">>});
+        39u64 -> Some({<<"if-match">>, <<"">>});
+        40u64 -> Some({<<"if-modified-since">>, <<"">>});
+        41u64 -> Some({<<"if-none-match">>, <<"">>});
+        42u64 -> Some({<<"if-range">>, <<"">>});
+        43u64 -> Some({<<"if-unmodified-since">>, <<"">>});
+        44u64 -> Some({<<"last-modified">>, <<"">>});
+        45u64 -> Some({<<"link">>, <<"">>});
+        46u64 -> Some({<<"location">>, <<"">>});
+        47u64 -> Some({<<"max-forwards">>, <<"">>});
+        48u64 -> Some({<<"proxy-authenticate">>, <<"">>});
+        49u64 -> Some({<<"proxy-authorization">>, <<"">>});
+        50u64 -> Some({<<"range">>, <<"">>});
+        51u64 -> Some({<<"referer">>, <<"">>});
+        52u64 -> Some({<<"refresh">>, <<"">>});
+        53u64 -> Some({<<"retry-after">>, <<"">>});
+        54u64 -> Some({<<"server">>, <<"">>});
+        55u64 -> Some({<<"set-cookie">>, <<"">>});
+        56u64 -> Some({<<"strict-transport-security">>, <<"">>});
+        57u64 -> Some({<<"transfer-encoding">>, <<"">>});
+        58u64 -> Some({<<"user-agent">>, <<"">>});
+        59u64 -> Some({<<"vary">>, <<"">>});
+        60u64 -> Some({<<"via">>, <<"">>});
+        61u64 -> Some({<<"www-authenticate">>, <<"">>});
         _ -> None
     end.
 
-/// 在静态表 + 动态表中按统一索引（1..61 静态，62.. 动态新到旧）查找。
 lookup_index(ctx: HpackCtx, idx: u64): Option<{Binary, Binary}> ->
-    if idx == 0 -> return None end,
-    if idx <= 61 -> return static_entry(idx) end,
-    dyn_off = idx - 62,
-    total = len(ctx.entries),
+    if idx == 0u64 -> return None end,
+    if idx <= 61u64 -> return static_entry(idx) end,
+    dyn_off = idx - 62u64,
+    total = ctx.entries.len(),
     if ctx.head >= total -> return None end,
     live = total - ctx.head,
     if dyn_off >= live -> return None end,
-    pos = total - 1 - dyn_off,
+    pos = total - 1u64 - dyn_off,
     Some(clone(ctx.entries[pos])).
 
-/// O(1) 游标推进驱逐超限旧动态表项（仅当无效前缀 >= 64 且占半数以上时摊还紧缩一次）。
 evict_to_limit(entries_in: Vec<{Binary, Binary}>, head_in: u64, cur_in: u64, limit: u64): {Vec<{Binary, Binary}>, u64, u64} ->
     if cur_in <= limit -> return {entries_in, head_in, cur_in} end,
-    n = len(entries_in),
+    n = entries_in.len(),
     head = head_in,
     cur = cur_in,
     while head < n andalso cur > limit {
         {k, v} = clone(entries_in[head]),
-        sz = len(k) + len(v) + 32,
-        next_cur: u64 = if sz >= cur -> 0; _ -> cur - sz end,
+        sz = k.len() + v.len() + 32u64,
+        next_cur: u64 = if sz >= cur -> 0u64; _ -> cur - sz end,
         cur = next_cur,
-        head += 1
+        head += 1u64
     },
     if head >= n ->
-        return {[], 0, 0}
+        return {[], 0u64, 0u64}
     end,
-    if head >= 64 andalso head * 2 >= n ->
-        kept: Vec<{Binary, Binary}> = vec:with_capacity(n - head + 8),
+    if head >= 64u64 andalso head * 2u64 >= n ->
+        kept: Vec<{Binary, Binary}> = vec:with_capacity(n - head + 8u64),
         i = head,
         while i < n {
             kept.push(clone(entries_in[i])),
-            i += 1
+            i += 1u64
         },
-        return {kept, 0, cur}
+        return {kept, 0u64, cur}
     end,
     {entries_in, head, cur}.
 
-/// 向动态表插入新表项（若单条 > max_bytes 则按 RFC 7541 清空动态表）。
 insert_dynamic(ctx: HpackCtx, name: Binary, val: Binary): HpackCtx ->
-    entry_sz = len(name) + len(val) + 32,
-    if entry_sz > ctx.max_bytes ->
+    entry_sz = name.len() + val.len() + 32u64,
+    mx = ctx.max_bytes,
+    pmx = ctx.protocol_max_bytes,
+    psu = ctx.pending_size_update,
+    mps = ctx.min_pending_size,
+    if entry_sz > mx ->
         return HpackCtx {
             entries: [],
-            head: 0,
-            cur_bytes: 0,
-            max_bytes: ctx.max_bytes,
-            protocol_max_bytes: ctx.protocol_max_bytes
+            head: 0u64,
+            cur_bytes: 0u64,
+            max_bytes: mx,
+            protocol_max_bytes: pmx,
+            pending_size_update: psu,
+            min_pending_size: mps
         }
     end,
-    need_limit = ctx.max_bytes - entry_sz,
+    need_limit = mx - entry_sz,
     {kept, new_head, new_cur} = evict_to_limit(ctx.entries, ctx.head, ctx.cur_bytes, need_limit),
     kept.push({name, val}),
     HpackCtx {
         entries: kept,
         head: new_head,
         cur_bytes: new_cur + entry_sz,
-        max_bytes: ctx.max_bytes,
-        protocol_max_bytes: ctx.protocol_max_bytes
+        max_bytes: mx,
+        protocol_max_bytes: pmx,
+        pending_size_update: psu,
+        min_pending_size: mps
     }.
 
-/// 更新动态表上限。
+/// 应用对端 `SETTINGS_HEADER_TABLE_SIZE` 变更，并在下一首部块按 RFC 7541 §4.2 输出动态表容量更新前缀。
+apply_peer_table_size(ctx: HpackCtx, peer_proto_max: u64): HpackCtx ->
+    eff_max: u64 = if peer_proto_max > 4096u64 -> 4096u64; _ -> peer_proto_max end,
+    {kept, new_head, new_cur} = evict_to_limit(ctx.entries, ctx.head, ctx.cur_bytes, eff_max),
+    new_min: u64 = if ctx.pending_size_update andalso ctx.min_pending_size < eff_max ->
+        ctx.min_pending_size;
+    _ ->
+        eff_max
+    end,
+    HpackCtx {
+        entries: kept,
+        head: new_head,
+        cur_bytes: new_cur,
+        max_bytes: eff_max,
+        protocol_max_bytes: peer_proto_max,
+        pending_size_update: true,
+        min_pending_size: new_min
+    }.
+
 resize_dynamic(ctx: HpackCtx, new_max: u64): Result<HpackCtx, String> ->
-    if new_max > ctx.protocol_max_bytes ->
+    pmx = ctx.protocol_max_bytes,
+    psu = ctx.pending_size_update,
+    mps = ctx.min_pending_size,
+    if new_max > pmx ->
         return Err("HPACK dynamic table size update exceeds SETTINGS_HEADER_TABLE_SIZE")
     end,
     {kept, new_head, new_cur} = evict_to_limit(ctx.entries, ctx.head, ctx.cur_bytes, new_max),
@@ -171,76 +201,77 @@ resize_dynamic(ctx: HpackCtx, new_max: u64): Result<HpackCtx, String> ->
         head: new_head,
         cur_bytes: new_cur,
         max_bytes: new_max,
-        protocol_max_bytes: ctx.protocol_max_bytes
+        protocol_max_bytes: pmx,
+        pending_size_update: psu,
+        min_pending_size: mps
     }).
 
-/// 编码 RFC 7541 Section 5.1 前缀整数。
 encode_int(prefix_bits: u64, high_mask: u64, val: u64): Result<Binary, String> ->
-    one_l: u64 = 1,
-    limit = (one_l bsl prefix_bits) - 1,
+    limit = (1u64 bsl prefix_bits) - 1u64,
     if val < limit ->
         b0 = high_mask bor val,
         return Ok(<<b0:8>>)
     end,
     b0 = high_mask bor limit,
     rem = val - limit,
-    if rem < 128 ->
+    if rem < 128u64 ->
         return Ok(<<b0:8, rem:8>>)
     end,
-    if rem < 16384 ->
-        c0 = (rem band 127) bor 128,
+    if rem < 16384u64 ->
+        c0 = (rem band 127u64) bor 128u64,
         c1 = rem bsr 7,
         return Ok(<<b0:8, c0:8, c1:8>>)
     end,
     parts: Vec<Binary> = [<<b0:8>>],
-    while rem >= 128 {
-        b = (rem band 127) bor 128,
+    while rem >= 128u64 {
+        b = (rem band 127u64) bor 128u64,
         parts.push(<<b:8>>),
         rem = rem bsr 7
     },
     parts.push(<<rem:8>>),
     binary:concat_parts(parts).
 
-/// 解码 RFC 7541 Section 5.1 前缀整数，返回 `{value, next_pos}`。
 decode_int(buf: Binary, pos: u64, prefix_bits: u64): Result<{u64, u64}, String> ->
-    blen = len(buf),
+    blen = buf.len(),
     if pos >= blen -> return Err("HPACK integer truncated") end,
-    one_l: u64 = 1,
-    limit = (one_l bsl prefix_bits) - 1,
+    limit = (1u64 bsl prefix_bits) - 1u64,
     val = buf[pos] band limit,
-    p = pos + 1,
+    p = pos + 1u64,
     if val < limit -> return Ok({val, p}) end,
-    shift: u64 = 0,
+    shift: u64 = 0u64,
+    max_u64: u64 = 18446744073709551615u64,
     while true {
         if p >= blen -> return Err("HPACK integer continuation truncated") end,
-        if shift > 56 -> return Err("HPACK integer overflow") end,
+        if shift > 56u64 -> return Err("HPACK integer overflow") end,
         b = buf[p],
-        p += 1,
-        val += ((b band 127) bsl shift),
-        if (b band 128) == 0 -> return Ok({val, p}) end,
-        shift += 7
+        p += 1u64,
+        low7 = b band 127u64,
+        if shift == 56u64 andalso low7 > 127u64 -> return Err("HPACK integer overflow") end,
+        addend = low7 bsl shift,
+        if val > max_u64 - addend -> return Err("HPACK integer overflow") end,
+        val += addend,
+        if (b band 128u64) == 0u64 -> return Ok({val, p}) end,
+        shift += 7u64
     },
     Err("unreachable").
 
-/// 编码 HPACK 字符串（当长度 >= 12 时使用原生 Huffman 择优编码，短串直接原样发出）。
 encode_str(s: Binary, use_huffman: bool): Result<Binary, String> ->
-    if use_huffman andalso len(s) >= 12 ->
+    if use_huffman andalso s.len() >= 12u64 ->
         h = huffman_encode(clone(s))?,
-        if len(h) < len(s) ->
-            hdr = encode_int(7, 128, len(h))?,
+        if h.len() < s.len() ->
+            hdr = encode_int(7u64, 128u64, h.len())?,
             return binary:concat(hdr, h)
         end
     end,
-    hdr = encode_int(7, 0, len(s))?,
+    hdr = encode_int(7u64, 0u64, s.len())?,
     binary:concat(hdr, s).
 
-/// 解码 HPACK 字符串，返回 `{decoded_bytes, next_pos}`。
 decode_str(buf: Binary, pos: u64): Result<{Binary, u64}, String> ->
-    blen = len(buf),
+    blen = buf.len(),
     if pos >= blen -> return Err("HPACK string truncated") end,
-    is_huff = (buf[pos] band 128) != 0,
-    {slen, p1} = decode_int(clone(buf), pos, 7)?,
-    if p1 + slen > blen -> return Err("HPACK string body truncated") end,
+    is_huff = (buf[pos] band 128u64) != 0u64,
+    {slen, p1} = decode_int(clone(buf), pos, 7u64)?,
+    if slen > blen - p1 -> return Err("HPACK string body truncated") end,
     raw = binary_slice(buf, p1, p1 + slen),
     if is_huff ->
         dec = huffman_decode(raw)?,
@@ -248,138 +279,169 @@ decode_str(buf: Binary, pos: u64): Result<{Binary, u64}, String> ->
     end,
     Ok({raw, p1 + slen}).
 
-/// 查找静态表 + 动态表的完全匹配或名称匹配：`{exact_idx, name_idx}`（0 表示未命中）。
 find_match(ctx: HpackCtx, name: Binary, val: Binary): {u64, u64} ->
-    name_hit: u64 = 0,
+    name_hit: u64 = 0u64,
     if bin_eq(clone(name), <<":status">>) ->
-        if bin_eq(clone(val), <<"200">>) -> return {8, 8} end,
-        if bin_eq(clone(val), <<"204">>) -> return {9, 8} end,
-        if bin_eq(clone(val), <<"206">>) -> return {10, 8} end,
-        if bin_eq(clone(val), <<"304">>) -> return {11, 8} end,
-        if bin_eq(clone(val), <<"400">>) -> return {12, 8} end,
-        if bin_eq(clone(val), <<"404">>) -> return {13, 8} end,
-        if bin_eq(clone(val), <<"500">>) -> return {14, 8} end,
-        name_hit = 8; bin_eq(clone(name), <<":method">>) ->
-        if bin_eq(clone(val), <<"GET">>) -> return {2, 2} end,
-        if bin_eq(clone(val), <<"POST">>) -> return {3, 2} end,
-        name_hit = 2; bin_eq(clone(name), <<":path">>) ->
-        if bin_eq(clone(val), <<"/">>) -> return {4, 4} end,
-        if bin_eq(clone(val), <<"/index.html">>) -> return {5, 4} end,
-        name_hit = 4; bin_eq(clone(name), <<":scheme">>) ->
-        if bin_eq(clone(val), <<"http">>) -> return {6, 6} end,
-        if bin_eq(clone(val), <<"https">>) -> return {7, 6} end,
-        name_hit = 6; bin_eq(clone(name), <<":authority">>) ->
-        name_hit = 1; bin_eq(clone(name), <<"content-type">>) ->
-        name_hit = 31; bin_eq(clone(name), <<"content-length">>) ->
-        return {0, 28}; bin_eq(clone(name), <<"accept-encoding">>) ->
-        if bin_eq(clone(val), <<"gzip, deflate">>) -> return {16, 16} end,
-        name_hit = 16; bin_eq(clone(name), <<"accept">>) ->
-        name_hit = 19; bin_eq(clone(name), <<"user-agent">>) ->
-        name_hit = 58; bin_eq(clone(name), <<"server">>) ->
-        name_hit = 54; bin_eq(clone(name), <<"authorization">>) ->
-        name_hit = 23; bin_eq(clone(name), <<"cache-control">>) ->
-        name_hit = 24; bin_eq(clone(name), <<"location">>) ->
-        name_hit = 46
+        if bin_eq(clone(val), <<"200">>) -> return {8u64, 8u64} end,
+        if bin_eq(clone(val), <<"204">>) -> return {9u64, 8u64} end,
+        if bin_eq(clone(val), <<"206">>) -> return {10u64, 8u64} end,
+        if bin_eq(clone(val), <<"304">>) -> return {11u64, 8u64} end,
+        if bin_eq(clone(val), <<"400">>) -> return {12u64, 8u64} end,
+        if bin_eq(clone(val), <<"404">>) -> return {13u64, 8u64} end,
+        if bin_eq(clone(val), <<"500">>) -> return {14u64, 8u64} end,
+        name_hit = 8u64;
+    bin_eq(clone(name), <<":method">>) ->
+        if bin_eq(clone(val), <<"GET">>) -> return {2u64, 2u64} end,
+        if bin_eq(clone(val), <<"POST">>) -> return {3u64, 2u64} end,
+        name_hit = 2u64;
+    bin_eq(clone(name), <<":path">>) ->
+        if bin_eq(clone(val), <<"/">>) -> return {4u64, 4u64} end,
+        if bin_eq(clone(val), <<"/index.html">>) -> return {5u64, 4u64} end,
+        name_hit = 4u64;
+    bin_eq(clone(name), <<":scheme">>) ->
+        if bin_eq(clone(val), <<"http">>) -> return {6u64, 6u64} end,
+        if bin_eq(clone(val), <<"https">>) -> return {7u64, 6u64} end,
+        name_hit = 6u64;
+    bin_eq(clone(name), <<":authority">>) ->
+        name_hit = 1u64;
+    bin_eq(clone(name), <<"content-type">>) ->
+        name_hit = 31u64;
+    bin_eq(clone(name), <<"content-length">>) ->
+        return {0u64, 28u64};
+    bin_eq(clone(name), <<"accept-encoding">>) ->
+        if bin_eq(clone(val), <<"gzip, deflate">>) -> return {16u64, 16u64} end,
+        name_hit = 16u64;
+    bin_eq(clone(name), <<"accept">>) ->
+        name_hit = 19u64;
+    bin_eq(clone(name), <<"user-agent">>) ->
+        name_hit = 58u64;
+    bin_eq(clone(name), <<"server">>) ->
+        name_hit = 54u64;
+    bin_eq(clone(name), <<"authorization">>) ->
+        name_hit = 23u64;
+    bin_eq(clone(name), <<"cache-control">>) ->
+        name_hit = 24u64;
+    bin_eq(clone(name), <<"location">>) ->
+        name_hit = 46u64
     end,
-    total = len(ctx.entries),
+    total = ctx.entries.len(),
     if total > ctx.head ->
         live = total - ctx.head,
-        i: u64 = 0,
-        while i < live {
-            pos = total - 1 - i,
+        for i in 0u64..live {
+            pos = total - 1u64 - i,
             {dk, dv} = clone(ctx.entries[pos]),
             if bin_eq(clone(dk), clone(name)) ->
-                dyn_idx = 62 + i,
+                dyn_idx = 62u64 + i,
                 if bin_eq(clone(dv), clone(val)) -> return {dyn_idx, dyn_idx} end,
-                if name_hit == 0 -> name_hit = dyn_idx end
-            end,
-            i += 1
+                if name_hit == 0u64 -> name_hit = dyn_idx end
+            end
         }
     end,
-    if name_hit == 0 ->
-        si: u64 = 15,
-        while si <= 61 {
+    if name_hit == 0u64 ->
+        si: u64 = 15u64,
+        while si <= 61u64 {
             case static_entry(si) of
                 Some({sk, sv}) ->
                     if bin_eq(clone(sk), clone(name)) ->
                         if bin_eq(clone(sv), clone(val)) -> return {si, si} end,
-                        if name_hit == 0 -> name_hit = si end
+                        if name_hit == 0u64 -> name_hit = si end
                     end;
                 None -> _ = 0u64
             end,
-            si += 1
+            si += 1u64
         }
     end,
-    {0, name_hit}.
+    {0u64, name_hit}.
 
-/// 判断某字段是否适合写入动态表（高变动的 `content-length`、`authorization`、`cookie` 不污染动态表）。
-should_index_field(name: Binary, val: Binary): bool ->
-    if len(name) + len(val) > 512 -> return false end,
-    if bin_eq(clone(name), <<"content-length">>) orelse bin_eq(clone(name), <<"authorization">>) orelse bin_eq(clone(name), <<"proxy-authorization">>) orelse bin_eq(clone(name), <<"cookie">>) orelse bin_eq(clone(name), <<"set-cookie">>) ->
+should_index_field(ctx: HpackCtx, name: Binary, val: Binary): bool ->
+    if ctx.max_bytes < 64u64 -> return false end,
+    if name.len() + val.len() > 512u64 -> return false end,
+    if bin_eq(clone(name), <<"content-length">>)
+        orelse bin_eq(clone(name), <<"authorization">>)
+        orelse bin_eq(clone(name), <<"proxy-authorization">>)
+        orelse bin_eq(clone(name), <<"cookie">>)
+        orelse bin_eq(name, <<"set-cookie">>) ->
         return false
     end,
     true.
 
-/// 将首部列表编码为 HPACK 块并更新编码端 `HpackCtx`。
 encode_headers(ctx_in: HpackCtx, headers: Vec<{Binary, Binary}>, use_huffman: bool): Result<{Binary, HpackCtx}, String> ->
     ctx = ctx_in,
-    n = len(headers),
-    out: Vec<Binary> = vec:with_capacity(n * 2 + 2),
-    i: u64 = 0,
-    while i < n {
+    n = headers.len(),
+    out: Vec<Binary> = vec:with_capacity(n * 2u64 + 4u64),
+    if ctx.pending_size_update ->
+        out.push(encode_int(5u64, 32u64, ctx.min_pending_size)?),
+        if ctx.max_bytes != ctx.min_pending_size ->
+            out.push(encode_int(5u64, 32u64, ctx.max_bytes)?)
+        end,
+        ctx = HpackCtx {
+            entries: ctx.entries,
+            head: ctx.head,
+            cur_bytes: ctx.cur_bytes,
+            max_bytes: ctx.max_bytes,
+            protocol_max_bytes: ctx.protocol_max_bytes,
+            pending_size_update: false,
+            min_pending_size: ctx.max_bytes
+        }
+    end,
+    for i in 0u64..n {
         {k, v} = clone(headers[i]),
         {exact_idx, name_idx} = find_match(clone(ctx), clone(k), clone(v)),
-        if exact_idx > 0 ->
-            out.push(encode_int(7, 128, exact_idx)?); should_index_field(clone(k), clone(v)) ->
-            if name_idx > 0 ->
-                out.push(encode_int(6, 64, name_idx)?),
-                out.push(encode_str(clone(v), use_huffman)?); _ ->
+        if exact_idx > 0u64 ->
+            out.push(encode_int(7u64, 128u64, exact_idx)?);
+        should_index_field(clone(ctx), clone(k), clone(v)) ->
+            if name_idx > 0u64 ->
+                out.push(encode_int(6u64, 64u64, name_idx)?),
+                out.push(encode_str(clone(v), use_huffman)?);
+            _ ->
                 out.push(<<64:8>>),
                 out.push(encode_str(clone(k), use_huffman)?),
                 out.push(encode_str(clone(v), use_huffman)?)
             end,
-            ctx = insert_dynamic(ctx, k, v); _ ->
-            if name_idx > 0 ->
-                out.push(encode_int(4, 0, name_idx)?),
-                out.push(encode_str(v, use_huffman)?); _ ->
+            ctx = insert_dynamic(ctx, k, v);
+        _ ->
+            if name_idx > 0u64 ->
+                out.push(encode_int(4u64, 0u64, name_idx)?),
+                out.push(encode_str(v, use_huffman)?);
+            _ ->
                 out.push(<<0:8>>),
                 out.push(encode_str(k, use_huffman)?),
                 out.push(encode_str(v, use_huffman)?)
             end
-        end,
-        i += 1
+        end
     },
     block = binary:concat_parts(out)?,
     Ok({block, ctx}).
 
-/// 解码完整 HPACK 首部块（已拼接完所有 CONTINUATION 片段）并更新解码端 `HpackCtx`。
 decode_headers(ctx_in: HpackCtx, block: Binary, max_headers: u64): Result<{Vec<{Binary, Binary}>, HpackCtx}, String> ->
     ctx = ctx_in,
-    headers: Vec<{Binary, Binary}> = vec:with_capacity(8),
-    blen = len(block),
-    pos: u64 = 0,
+    headers: Vec<{Binary, Binary}> = vec:with_capacity(8u64),
+    blen = block.len(),
+    pos: u64 = 0u64,
     allow_size_update = true,
     while pos < blen {
-        if len(headers) >= max_headers ->
+        if headers.len() >= max_headers ->
             return Err("HPACK header count exceeds max_headers")
         end,
         b0 = block[pos],
-        if (b0 band 128) != 0 ->
+        if (b0 band 128u64) != 0u64 ->
             allow_size_update = false,
-            {idx, p1} = decode_int(clone(block), pos, 7)?,
+            {idx, p1} = decode_int(clone(block), pos, 7u64)?,
             pos = p1,
-            lkp1 = if idx <= 61 -> static_entry(idx); _ -> lookup_index(clone(ctx), idx) end,
+            lkp1 = if idx <= 61u64 -> static_entry(idx); _ -> lookup_index(clone(ctx), idx) end,
             case lkp1 of
                 Some(pair) -> headers.push(pair);
                 None -> return Err("HPACK invalid indexed header index")
-            end; (b0 band 64) != 0 ->
+            end;
+        (b0 band 64u64) != 0u64 ->
             allow_size_update = false,
-            {name_idx, p1} = decode_int(clone(block), pos, 6)?,
-            name = if name_idx == 0 ->
+            {name_idx, p1} = decode_int(clone(block), pos, 6u64)?,
+            name = if name_idx == 0u64 ->
                 {nm, p2} = decode_str(clone(block), p1)?,
                 p1 = p2,
-                nm; _ ->
-                lkp2 = if name_idx <= 61 -> static_entry(name_idx); _ -> lookup_index(clone(ctx), name_idx) end,
+                nm;
+            _ ->
+                lkp2 = if name_idx <= 61u64 -> static_entry(name_idx); _ -> lookup_index(clone(ctx), name_idx) end,
                 case lkp2 of
                     Some({nm, _}) -> nm;
                     None -> return Err("HPACK invalid literal-indexed name index")
@@ -388,20 +450,23 @@ decode_headers(ctx_in: HpackCtx, block: Binary, max_headers: u64): Result<{Vec<{
             {val, p3} = decode_str(clone(block), p1)?,
             pos = p3,
             ctx = insert_dynamic(ctx, clone(name), clone(val)),
-            headers.push({name, val}); (b0 band 32) != 0 ->
+            headers.push({name, val});
+        (b0 band 32u64) != 0u64 ->
             if not allow_size_update ->
                 return Err("HPACK dynamic table size update after header field")
             end,
-            {new_sz, p1} = decode_int(clone(block), pos, 5)?,
+            {new_sz, p1} = decode_int(clone(block), pos, 5u64)?,
             pos = p1,
-            ctx = resize_dynamic(ctx, new_sz)?; _ ->
+            ctx = resize_dynamic(ctx, new_sz)?;
+        _ ->
             allow_size_update = false,
-            {name_idx, p1} = decode_int(clone(block), pos, 4)?,
-            name = if name_idx == 0 ->
+            {name_idx, p1} = decode_int(clone(block), pos, 4u64)?,
+            name = if name_idx == 0u64 ->
                 {nm, p2} = decode_str(clone(block), p1)?,
                 p1 = p2,
-                nm; _ ->
-                lkp2 = if name_idx <= 61 -> static_entry(name_idx); _ -> lookup_index(clone(ctx), name_idx) end,
+                nm;
+            _ ->
+                lkp2 = if name_idx <= 61u64 -> static_entry(name_idx); _ -> lookup_index(clone(ctx), name_idx) end,
                 case lkp2 of
                     Some({nm, _}) -> nm;
                     None -> return Err("HPACK invalid literal name index")

@@ -11303,62 +11303,79 @@ fn try_proc_sync_std_io(
             let Some(Value::Text(rel)) = args.first() else {
                 return mk_err("file path missing".into());
             };
-            if rel.is_empty() || rel.contains('\0') {
-                return mk_err("invalid file path".into());
+            let rel_path = std::path::Path::new(rel);
+            if rel.is_empty()
+                || rel.contains('\0')
+                || !rel_path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                })
+            {
+                return mk_err("expected a relative path within the I/O root".into());
             }
-            let root_canon = match root.canonicalize() {
-                Ok(r) => r,
-                Err(e) => return mk_err(e.to_string()),
-            };
-            let resolve_inside = |p: &str, must_exist: bool| -> Result<std::path::PathBuf, String> {
-                let joined = root_canon.join(p);
-                if must_exist {
-                    let actual = joined.canonicalize().map_err(|e| e.to_string())?;
-                    if !actual.starts_with(&root_canon) {
-                        return Err("path escapes standard I/O root".into());
-                    }
-                    Ok(actual)
-                } else {
-                    let parent = joined
-                        .parent()
-                        .ok_or_else(|| "invalid file parent".to_owned())?
-                        .canonicalize()
-                        .map_err(|e| e.to_string())?;
-                    if !parent.starts_with(&root_canon) {
-                        return Err("path escapes standard I/O root".into());
-                    }
-                    let fname = joined
-                        .file_name()
-                        .ok_or_else(|| "missing file name".to_owned())?;
-                    let out = parent.join(fname);
-                    if let Ok(meta) = out.symlink_metadata() {
+            let mut walk = root.to_path_buf();
+            for comp in rel_path.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    walk.push(seg);
+                    if let Ok(meta) = walk.symlink_metadata() {
                         if meta.file_type().is_symlink() {
-                            return Err("symlinks are not permitted".into());
+                            return mk_err("symlinks are not permitted".into());
                         }
                     }
-                    Ok(out)
                 }
+            }
+            let dir = match cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
+                Ok(d) => d,
+                Err(e) => return mk_err(e.to_string()),
             };
+            let require_child = matches!(
+                base,
+                builtins::FS_WRITE
+                    | builtins::FS_WRITE_TEXT
+                    | builtins::FS_APPEND
+                    | builtins::FS_APPEND_TEXT
+                    | builtins::FS_DELETE
+                    | builtins::FS_MAKE_DIR
+                    | builtins::FS_ENSURE_DIR
+            );
+            if require_child
+                && !rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return mk_err("operation requires a child of the I/O root".into());
+            }
             match base {
-                builtins::FS_IS_REGULAR => match resolve_inside(rel, true) {
-                    Ok(p) => mk_ok(Value::Bool(p.is_file())),
+                builtins::FS_IS_REGULAR => match dir.metadata(rel_path) {
+                    Ok(m) => mk_ok(Value::Bool(m.is_file())),
                     Err(_) => mk_ok(Value::Bool(false)),
                 },
-                builtins::FS_IS_DIR => match resolve_inside(rel, true) {
-                    Ok(p) => mk_ok(Value::Bool(p.is_dir())),
+                builtins::FS_IS_DIR => match dir.metadata(rel_path) {
+                    Ok(m) => mk_ok(Value::Bool(m.is_dir())),
                     Err(_) => mk_ok(Value::Bool(false)),
                 },
-                builtins::FS_SIZE => match resolve_inside(rel, true).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+                builtins::FS_SIZE => match dir.metadata(rel_path) {
                     Ok(m) if m.is_file() => mk_ok(Value::U64(m.len())),
                     Ok(_) => mk_err("not a regular file".into()),
-                    Err(e) => mk_err(e),
+                    Err(e) => mk_err(e.to_string()),
                 },
-                builtins::FS_READ_FILE_INFO => match resolve_inside(rel, true).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+                builtins::FS_READ_FILE_INFO => match dir.metadata(rel_path) {
                     Ok(m) => {
-                        let kind = if m.is_file() { "regular" } else if m.is_dir() { "directory" } else { "other" };
-                        mk_ok(Value::Record(vec![Value::Text(kind.into()), Value::U64(m.len())]))
+                        let kind = if m.is_dir() {
+                            "directory"
+                        } else if m.is_file() {
+                            "file"
+                        } else {
+                            "other"
+                        };
+                        mk_ok(Value::Record(vec![
+                            Value::Text(kind.into()),
+                            Value::U64(m.len()),
+                        ]))
                     }
-                    Err(e) => mk_err(e),
+                    Err(e) => mk_err(e.to_string()),
                 },
                 builtins::FS_READ | builtins::FS_READ_TEXT => {
                     let Some(Value::U64(limit)) = args.get(1) else {
@@ -11367,14 +11384,22 @@ fn try_proc_sync_std_io(
                     if *limit == 0 || *limit > max_bytes as u64 {
                         return mk_err("read limit exceeds max_bytes".into());
                     }
-                    let path = match resolve_inside(rel, true) {
-                        Ok(p) => p,
-                        Err(e) => return mk_err(e),
-                    };
-                    let data = match std::fs::read(&path) {
-                        Ok(b) => b,
+                    let file = match dir.open(rel_path) {
+                        Ok(f) => f,
                         Err(e) => return mk_err(e.to_string()),
                     };
+                    let meta = match file.metadata() {
+                        Ok(m) if m.is_file() => m,
+                        Ok(_) => return mk_err("not a regular file".into()),
+                        Err(e) => return mk_err(e.to_string()),
+                    };
+                    if meta.len() > *limit {
+                        return mk_err("file exceeds max_bytes".into());
+                    }
+                    let mut data = Vec::with_capacity(meta.len() as usize);
+                    if let Err(e) = file.take(limit.saturating_add(1)).read_to_end(&mut data) {
+                        return mk_err(e.to_string());
+                    }
                     if data.len() as u64 > *limit {
                         return mk_err("file exceeds max_bytes".into());
                     }
@@ -11388,17 +11413,15 @@ fn try_proc_sync_std_io(
                     }
                 }
                 builtins::FS_READ_RANGE => {
-                    let (Some(Value::U64(offset)), Some(Value::U64(limit))) = (args.get(1), args.get(2)) else {
+                    let (Some(Value::U64(offset)), Some(Value::U64(limit))) =
+                        (args.get(1), args.get(2))
+                    else {
                         return mk_err("missing range offset or limit".into());
                     };
                     if *limit == 0 || *limit > max_bytes as u64 {
                         return mk_err("range limit exceeds max_bytes".into());
                     }
-                    let path = match resolve_inside(rel, true) {
-                        Ok(p) => p,
-                        Err(e) => return mk_err(e),
-                    };
-                    let mut file = match std::fs::File::open(&path) {
+                    let mut file = match dir.open(rel_path) {
                         Ok(f) => f,
                         Err(e) => return mk_err(e.to_string()),
                     };
@@ -11420,43 +11443,59 @@ fn try_proc_sync_std_io(
                     }
                     mk_ok(Value::bytes(buf))
                 }
-                builtins::FS_WRITE | builtins::FS_WRITE_TEXT | builtins::FS_APPEND | builtins::FS_APPEND_TEXT => {
+                builtins::FS_WRITE
+                | builtins::FS_WRITE_TEXT
+                | builtins::FS_APPEND
+                | builtins::FS_APPEND_TEXT => {
                     let data: &[u8] = match (base, args.get(1)) {
-                        (builtins::FS_WRITE | builtins::FS_APPEND, Some(Value::Bytes(b))) => b.as_slice(),
-                        (builtins::FS_WRITE_TEXT | builtins::FS_APPEND_TEXT, Some(Value::Text(s))) => s.as_bytes(),
+                        (builtins::FS_WRITE | builtins::FS_APPEND, Some(Value::Bytes(b))) => {
+                            b.as_slice()
+                        }
+                        (
+                            builtins::FS_WRITE_TEXT | builtins::FS_APPEND_TEXT,
+                            Some(Value::Text(s)),
+                        ) => s.as_bytes(),
                         _ => return mk_err("missing file write payload".into()),
                     };
                     if data.len() > max_bytes {
                         return mk_err("payload exceeds max_bytes".into());
                     }
-                    let path = match resolve_inside(rel, false) {
-                        Ok(p) => p,
-                        Err(e) => return mk_err(e),
-                    };
                     let is_append = matches!(base, builtins::FS_APPEND | builtins::FS_APPEND_TEXT);
-                    let res = if is_append {
-                        std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(data))
+                    let mut opts = cap_std::fs::OpenOptions::new();
+                    opts.write(true).create(true);
+                    if is_append {
+                        opts.append(true);
                     } else {
-                        std::fs::write(&path, data)
-                    };
+                        opts.truncate(true);
+                    }
+                    let res = dir
+                        .open_with(rel_path, &opts)
+                        .and_then(|mut f| f.write_all(data));
                     match res {
                         Ok(()) => mk_ok(Value::U64(data.len() as u64)),
                         Err(e) => mk_err(e.to_string()),
                     }
                 }
-                builtins::FS_DELETE => match resolve_inside(rel, true).and_then(|p| std::fs::remove_file(p).map_err(|e| e.to_string())) {
+                builtins::FS_DELETE => match dir.remove_file(rel_path) {
                     Ok(()) => mk_ok(Value::Bool(true)),
-                    Err(e) => mk_err(e),
+                    Err(e) => mk_err(e.to_string()),
                 },
-                builtins::FS_MAKE_DIR => match resolve_inside(rel, false).and_then(|p| std::fs::create_dir(p).map_err(|e| e.to_string())) {
+                builtins::FS_MAKE_DIR => match dir.create_dir(rel_path) {
                     Ok(()) => mk_ok(Value::Bool(true)),
-                    Err(e) => mk_err(e),
+                    Err(e) => mk_err(e.to_string()),
                 },
                 builtins::FS_ENSURE_DIR => {
-                    let candidate = root_canon.join(rel);
-                    match std::fs::create_dir_all(&candidate).and_then(|()| candidate.canonicalize()) {
-                        Ok(actual) if actual.starts_with(&root_canon) => mk_ok(Value::Bool(true)),
-                        Ok(_) => mk_err("path escapes standard I/O root".into()),
+                    let target_dir = if rel.ends_with('/') {
+                        Some(rel_path)
+                    } else {
+                        rel_path.parent().filter(|p| !p.as_os_str().is_empty())
+                    };
+                    let res = match target_dir {
+                        Some(d) => dir.create_dir_all(d),
+                        None => Ok(()),
+                    };
+                    match res {
+                        Ok(()) => mk_ok(Value::Bool(true)),
                         Err(e) => mk_err(e.to_string()),
                     }
                 }

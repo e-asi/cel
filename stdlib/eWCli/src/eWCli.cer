@@ -1,6 +1,6 @@
 //! `eWCli` 商用高并发高可靠 HTTP/1.1 + HTTPS + HTTP/2 + HTTP/3 (QUIC) + WebSocket + LLM 流式 (SSE / NDJSON) 客户端统一门面。
-//! 业务层只需 `import eWCli.`，自动享受 L1(4 槽 LRU + 满槽平滑降级 L2) + L2(16 分片) 两级连接池、
-//! 跨 Actor 共享全双工 HTTP/2 与 HTTP/3 QUIC 多路复用池、`Alt-Svc: h3` 自动协议升级、零 String 堆分配热路径、Happy Eyeballs 拨号、代理升级与熔断保护。
+//! 业务层只需 `import eWCli.`，自动享受安全域隔离 L1+L2 两级连接池、跨 Actor 共享全双工 HTTP/2 与 HTTP/3 QUIC 多路复用池、
+//! `Alt-Svc: h3` 自动探测与失败瞬时驱逐、跨域重定向敏感凭据剥离、真流式 SSE/NDJSON 与零泄漏租约回收。
 module eWCli.
 import wcAltSvc.
 import wcConn.
@@ -150,7 +150,7 @@ opts_h2(opts: RequestOpts, h2c_prior: bool): RequestOpts ->
 opts_h3(opts: RequestOpts): RequestOpts ->
     RequestOpts { prefer_h3: true, ..opts }.
 
-/// 开启 `Alt-Svc: h3=":port"` 自动发现升级：首包走 HTTPS H1/H2 并缓存服务端 `Alt-Svc`，后续请求自动无缝切至 HTTP/3 QUIC（UDP 不可达时自动回退 TCP）。
+/// 开启 `Alt-Svc: h3=":port"` 自动发现升级：首包走 HTTPS H1/H2 并缓存服务端 `Alt-Svc`，后续请求自动无缝切至 HTTP/3 QUIC（UDP 不可达时瞬时驱逐回退 TCP）。
 opts_auto_h3(opts: RequestOpts): RequestOpts ->
     RequestOpts { auto_h3_alt_svc: true, ..opts }.
 
@@ -198,7 +198,8 @@ resp_header(resp: Response, key_lower: Binary): Option<Binary> ->
     },
     None.
 
-note_h2_alt_svc_if_present(origin_hash: u64, headers: Vec<{Binary, Binary}>): void ->
+note_h2_alt_svc_if_present(is_tls: bool, origin_hash: u64, headers: Vec<{Binary, Binary}>): void ->
+    if not is_tls -> return end,
     for i in 0u64..headers.len() {
         {k, v} = clone(headers[i]),
         if wcConn:bin_eq(k, <<"alt-svc">>) ->
@@ -219,9 +220,82 @@ build_dial_opts(opts: RequestOpts, alpn_csv: String): wcSock::DialOpts ->
         proxy: opts.proxy
     }.
 
-/// 带代理或自定义私有 CA 证书时的隔离 HTTP/2 单连接请求路径。
+/// 解析重定向 `Location`（支持绝对 URL、协议相对 `//host/path`、根相对 `/path` 与同目录相对路径）。
+resolve_redirect_url(u: wcUrl::WireUrl, loc_str: String): Option<String> ->
+    trimmed = string:trim(loc_str),
+    if clone(trimmed) == "" -> return None end,
+    if string:starts_with(clone(trimmed), "http://") orelse string:starts_with(clone(trimmed), "https://") ->
+        return Some(trimmed)
+    end,
+    if string:starts_with(clone(trimmed), "//") ->
+        sch = if u.is_tls -> "https:"; _ -> "http:" end,
+        return Some("${sch}${trimmed}")
+    end,
+    orig = wcUrl:wire_origin_str(clone(u)),
+    if string:starts_with(clone(trimmed), "/") ->
+        return Some("${orig}${trimmed}")
+    end,
+    pbin = u.path,
+    last_slash: u64 = 0u64,
+    for i in 0u64..pbin.len() {
+        if pbin[i] == 47u64 -> last_slash = i end
+    },
+    base_dir = case binary:to_utf8(binary_slice(pbin, 0u64, last_slash + 1u64)) of
+        Ok(s) -> s;
+        Err(_) -> "/"
+    end,
+    Some("${orig}${base_dir}${trimmed}").
+
+/// RFC 9110 §15.4 跨域或 HTTPS->HTTP 降级重定向时自动剥离 `Authorization`、`Cookie`、`Proxy-Authorization` 与 `Host`，并在方法切为 `GET` 时剥离实体头。
+sanitize_redirect_headers(
+    headers: Vec<{Binary, Binary}>,
+    cross_origin_or_downgrade: bool,
+    switched_to_get: bool
+): Vec<{Binary, Binary}> ->
+    if not cross_origin_or_downgrade andalso not switched_to_get ->
+        return headers
+    end,
+    out: Vec<{Binary, Binary}> = vec:with_capacity(headers.len()),
+    for i in 0u64..headers.len() {
+        {k, v} = clone(headers[i]),
+        kl = wcConn:ascii_lower(clone(k)),
+        drop_cred = cross_origin_or_downgrade andalso (
+            bin_eq(clone(kl), <<"authorization">>)
+                orelse bin_eq(clone(kl), <<"cookie">>)
+                orelse bin_eq(clone(kl), <<"proxy-authorization">>)
+                orelse bin_eq(clone(kl), <<"host">>)
+        ),
+        drop_body_hdr = switched_to_get andalso (
+            bin_eq(clone(kl), <<"content-length">>)
+                orelse bin_eq(clone(kl), <<"content-type">>)
+                orelse bin_eq(kl, <<"transfer-encoding">>)
+        ),
+        if not drop_cred andalso not drop_body_hdr ->
+            out.push({k, v})
+        end
+    },
+    out.
+
+/// 计算安全域与传输协议隔离的 48-bit 熔断键哈希（直连默认校验热路径零分配）。
+circuit_breaker_hash(u: wcUrl::WireUrl, opts: RequestOpts): u64 ->
+    mask48: u64 = 281474976710655u64,
+    base_h = if clone(opts.ca_pem) == "" andalso opts.proxy.kind == 0u64 ->
+        if not opts.verify_none -> u.endpoint_hash;
+           _ -> (u.endpoint_hash bxor 119304647u64) band mask48
+        end;
+    _ ->
+        {ph, _} = wcPool:build_pool_identity(
+            clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+        ),
+        ph
+    end,
+    raw_h = if opts.prefer_h3 -> (base_h bxor 185739204619473u64) band mask48; _ -> base_h band mask48 end,
+    if raw_h == 0u64 -> 5u64; _ -> raw_h end.
+
+/// 带代理或哈希碰撞隔离时的单连接 HTTP/2 请求路径。
 attempt_prefer_h2_isolated(
     u: wcUrl::WireUrl,
+    cb_hash: u64,
     had_strikes: bool,
     method_bin: Binary,
     headers: Vec<{Binary, Binary}>,
@@ -233,14 +307,14 @@ attempt_prefer_h2_isolated(
     dialed = case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
         Ok(dc) -> dc;
         Err(e) ->
-            _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+            _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
             return Err(e)
     end,
     if dialed.is_h2 orelse opts.h2c_prior_knowledge ->
         case wcConn:h2_init(dialed.sock, u.is_tls, clone(u.authority), opts.write_timeout_ms) of
             Err(e) ->
                 _ = tcp:close(dialed.sock),
-                _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                 return Err(e);
             Ok(h2c) ->
                 ex_res = wcConn:h2_exchange_single(
@@ -250,9 +324,9 @@ attempt_prefer_h2_isolated(
                 _ = tcp:close(dialed.sock),
                 case ex_res of
                     Ok({raw, _}) ->
-                        if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                        if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                         if opts.auto_h3_alt_svc ->
-                            note_h2_alt_svc_if_present(u.origin_hash, clone(raw.headers))
+                            note_h2_alt_svc_if_present(u.is_tls, u.origin_hash, clone(raw.headers))
                         end,
                         return Ok(Response {
                             status: raw.status,
@@ -261,11 +335,14 @@ attempt_prefer_h2_isolated(
                             body: raw.body
                         });
                     Err(e) ->
-                        _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                        _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                         return Err(e)
                 end
         end
     end,
+    u_is_tls1 = u.is_tls,
+    u_orig_h1 = u.origin_hash,
+    want_alt1 = opts.auto_h3_alt_svc,
     ex1 = wcConn:h1_exchange_wire(
         dialed.sock, clone(u.origin_bin), method_bin, u.raw_path, u.authority,
         headers, body, opts.auto_decompress, opts.read_timeout_ms, opts.write_timeout_ms, opts.max_body_bytes
@@ -273,14 +350,15 @@ attempt_prefer_h2_isolated(
     _ = tcp:close(dialed.sock),
     case ex1 of
         Ok(raw) ->
-            if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+            if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
+            if want_alt1 -> note_h2_alt_svc_if_present(u_is_tls1, u_orig_h1, clone(raw.headers)) end,
             Ok(Response { status: raw.status, version: raw.version, headers: raw.headers, body: raw.body });
         Err(e) ->
-            _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+            _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
             Err(e)
     end.
 
-/// 全局两级池单次尝试执行请求（热路径全程零 `String` 堆分配；支持 HTTP/3 QUIC 共享池、`Alt-Svc: h3` 自动升级、共享 H2 池与 L1+L2 H1 池）。
+/// 全局两级池单次尝试执行请求（完整安全域池键隔离；支持 HTTP/3 QUIC 共享池、`Alt-Svc: h3` 快速探测与驱逐、共享 H2 池与 L1+L2 H1 池）。
 attempt_once_global(
     u: wcUrl::WireUrl,
     method_bin: Binary,
@@ -288,7 +366,8 @@ attempt_once_global(
     body: Binary,
     opts: RequestOpts
 ): Result<Response, String> ->
-    {cb_open, had_strikes} = wcAltSvc:check_hash_fast(u.endpoint_hash),
+    cb_hash = circuit_breaker_hash(clone(u), clone(opts)),
+    {cb_open, had_strikes} = wcAltSvc:check_hash_fast(cb_hash),
     if cb_open ->
         return Err("circuit breaker open for endpoint")
     end,
@@ -319,7 +398,7 @@ attempt_once_global(
         ),
         return case h3_res of
             Ok(raw3) ->
-                if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                 Ok(Response {
                     status: raw3.status,
                     version: raw3.version,
@@ -327,7 +406,7 @@ attempt_once_global(
                     body: raw3.body
                 });
             Err(e3) ->
-                _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                 Err(e3)
         end
     end,
@@ -335,6 +414,7 @@ attempt_once_global(
     if opts.auto_h3_alt_svc andalso u.is_tls andalso opts.proxy.kind == 0u64 ->
         case wcAltSvc:lookup_h3_alt_port_fast(u.origin_hash) of
             Some(h3_alt_port) ->
+                probe_ct: u64 = if opts.connect_timeout_ms > 1000u64 -> 1000u64; _ -> opts.connect_timeout_ms end,
                 h3_auto_res = wcH3:h3_shared_exchange(
                     u.origin_hash,
                     clone(u.host_bin),
@@ -348,12 +428,12 @@ attempt_once_global(
                     clone(body),
                     opts.auto_decompress,
                     wcRetry:is_idempotent(clone(method_bin)),
-                    opts.connect_timeout_ms,
+                    probe_ct,
                     opts.read_timeout_ms
                 ),
                 case h3_auto_res of
                     Ok(raw_a3) ->
-                        if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                        if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                         return Ok(Response {
                             status: raw_a3.status,
                             version: raw_a3.version,
@@ -361,7 +441,8 @@ attempt_once_global(
                             body: raw_a3.body
                         });
                     Err(_) ->
-                        _ = 0u64
+                        // UDP 被拦截或对端 H3 不可达：立即驱逐失效 Alt-Svc 记录，防止后续每次请求白白卡顿超时
+                        wcAltSvc:clear_h3_alt_port_hash(u.origin_hash)
                 end;
             None ->
                 _ = 0u64
@@ -369,13 +450,14 @@ attempt_once_global(
     end,
 
     if opts.prefer_h2 andalso (u.is_tls orelse opts.h2c_prior_knowledge) ->
-        if opts.proxy.kind == 0u64 andalso clone(opts.ca_pem) == "" ->
+        if opts.proxy.kind == 0u64 ->
             h2_out = wcConn:h2_shared_exchange(
-                u.origin_hash,
+                clone(u.origin_bin),
                 clone(u.host_bin),
                 u.port_num,
                 u.is_tls,
                 opts.verify_none,
+                clone(opts.ca_pem),
                 opts.h2c_prior_knowledge,
                 clone(u.authority),
                 clone(method_bin),
@@ -390,9 +472,9 @@ attempt_once_global(
             ),
             case h2_out of
                 wcConn::H2SharedOutcome::Resp(raw) ->
-                    if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                    if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                     if opts.auto_h3_alt_svc ->
-                        note_h2_alt_svc_if_present(u.origin_hash, clone(raw.headers))
+                        note_h2_alt_svc_if_present(u.is_tls, u.origin_hash, clone(raw.headers))
                     end,
                     return Ok(Response {
                         status: raw.status,
@@ -400,22 +482,32 @@ attempt_once_global(
                         headers: raw.headers,
                         body: raw.body
                     });
+                wcConn::H2SharedOutcome::CollisionIsolate ->
+                    return attempt_prefer_h2_isolated(u, cb_hash, had_strikes, method_bin, headers, body, opts);
                 wcConn::H2SharedOutcome::Failed(e) ->
-                    _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                    _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                     return Err(e);
                 wcConn::H2SharedOutcome::FallbackH1 ->
                     _ = 0u64
             end;
         _ ->
-            return attempt_prefer_h2_isolated(u, had_strikes, method_bin, headers, body, opts)
+            return attempt_prefer_h2_isolated(u, cb_hash, had_strikes, method_bin, headers, body, opts)
         end
     end,
 
-    gl = wcPool:checkout_global(u.origin_hash, opts.pool_wait_timeout_ms)?,
+    {pool_hash, pool_key_bin} = wcPool:build_pool_identity(
+        clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+    ),
+    gl = wcPool:checkout_global_keyed(pool_hash, clone(pool_key_bin), opts.pool_wait_timeout_ms)?,
     sock = gl.sock,
     from_warm_pool = gl.mode == 0u64 orelse gl.mode == 1u64,
     if not from_warm_pool ->
-        host_str = wcUrl:wire_host_str(clone(u))?,
+        host_str = case wcUrl:wire_host_str(clone(u)) of
+            Ok(hs) -> hs;
+            Err(he) ->
+                wcPool:checkin_global(gl, 0u64, false),
+                return Err(he)
+        end,
         dopts = build_dial_opts(clone(opts), "http/1.1"),
         case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
             Ok(dc) ->
@@ -423,11 +515,16 @@ attempt_once_global(
                 gl = wcPool:bind_dialed_global(gl, sock);
             Err(e) ->
                 wcPool:checkin_global(gl, 0u64, false),
-                _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                 return Err(e)
         end
     end,
 
+    u_is_tls_g = u.is_tls,
+    u_orig_h_g = u.origin_hash,
+    want_alt_g = opts.auto_h3_alt_svc,
+    u_is_tls_p = u.is_tls,
+    u_orig_h_p = u.origin_hash,
     ex_res = wcConn:h1_exchange_wire(
         sock, clone(u.origin_bin), clone(method_bin), clone(u.raw_path), clone(u.authority),
         clone(headers), clone(body), opts.auto_decompress, opts.read_timeout_ms, opts.write_timeout_ms, opts.max_body_bytes
@@ -435,7 +532,8 @@ attempt_once_global(
     case ex_res of
         Ok(raw) ->
             wcPool:checkin_global(gl, sock, raw.keep_alive),
-            if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+            if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
+            if want_alt_g -> note_h2_alt_svc_if_present(u_is_tls_g, u_orig_h_g, clone(raw.headers)) end,
             Ok(Response {
                 status: raw.status,
                 version: raw.version,
@@ -445,10 +543,15 @@ attempt_once_global(
         Err(e) ->
             wcPool:checkin_global(gl, sock, false),
             if from_warm_pool andalso wcRetry:is_idempotent(clone(method_bin)) ->
-                gl2 = wcPool:checkout_global(u.origin_hash, opts.pool_wait_timeout_ms)?,
+                gl2 = wcPool:checkout_global_keyed(pool_hash, pool_key_bin, opts.pool_wait_timeout_ms)?,
                 sock2 = gl2.sock,
                 if gl2.mode == 2u64 ->
-                    host_str2 = wcUrl:wire_host_str(clone(u))?,
+                    host_str2 = case wcUrl:wire_host_str(clone(u)) of
+                        Ok(hs2) -> hs2;
+                        Err(he2) ->
+                            wcPool:checkin_global(gl2, 0u64, false),
+                            return Err(he2)
+                    end,
                     dopts2 = build_dial_opts(clone(opts), "http/1.1"),
                     case wcSock:dial(host_str2, u.port_num, u.is_tls, dopts2) of
                         Ok(dc2) ->
@@ -456,7 +559,7 @@ attempt_once_global(
                             gl2 = wcPool:bind_dialed_global(gl2, sock2);
                         Err(e2) ->
                             wcPool:checkin_global(gl2, 0u64, false),
-                            _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                            _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                             return Err(e2)
                     end
                 end,
@@ -466,7 +569,8 @@ attempt_once_global(
                 ) of
                     Ok(raw2) ->
                         wcPool:checkin_global(gl2, sock2, raw2.keep_alive),
-                        if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                        if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
+                        if want_alt_g -> note_h2_alt_svc_if_present(u_is_tls_g, u_orig_h_g, clone(raw2.headers)) end,
                         return Ok(Response {
                             status: raw2.status,
                             version: raw2.version,
@@ -475,15 +579,15 @@ attempt_once_global(
                         });
                     Err(e3) ->
                         wcPool:checkin_global(gl2, sock2, false),
-                        _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                        _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                         return Err(e3)
                 end
             end,
-            _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+            _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
             Err(e)
     end.
 
-/// 显式连接池单次尝试执行请求（全程预计算哈希直通，零热路径 `String` 分配）。
+/// 显式连接池单次尝试执行请求（全程安全域池键隔离）。
 attempt_once(
     pool: wcPool::Pool,
     u: wcUrl::WireUrl,
@@ -495,37 +599,40 @@ attempt_once(
     if opts.prefer_h3 ->
         return attempt_once_global(u, method_bin, headers, body, opts)
     end,
-    {cb_open, had_strikes} = wcAltSvc:check_hash_fast(u.endpoint_hash),
+    cb_hash = circuit_breaker_hash(clone(u), clone(opts)),
+    {cb_open, had_strikes} = wcAltSvc:check_hash_fast(cb_hash),
     if cb_open ->
         return Err("circuit breaker open for endpoint")
     end,
     if opts.auto_h3_alt_svc andalso u.is_tls andalso opts.proxy.kind == 0u64 ->
         case wcAltSvc:lookup_h3_alt_port_fast(u.origin_hash) of
             Some(h3_alt_port) ->
+                probe_ct: u64 = if opts.connect_timeout_ms > 1000u64 -> 1000u64; _ -> opts.connect_timeout_ms end,
                 case wcH3:h3_shared_exchange(
                     u.origin_hash, clone(u.host_bin), u.is_ipv6, h3_alt_port,
                     opts.verify_none, clone(opts.ca_pem), clone(method_bin), clone(u.raw_path),
                     clone(headers), clone(body), opts.auto_decompress,
-                    wcRetry:is_idempotent(clone(method_bin)), opts.connect_timeout_ms, opts.read_timeout_ms
+                    wcRetry:is_idempotent(clone(method_bin)), probe_ct, opts.read_timeout_ms
                 ) of
                     Ok(raw_a3) ->
-                        if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                        if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                         return Ok(Response { status: raw_a3.status, version: raw_a3.version, headers: raw_a3.headers, body: raw_a3.body });
                     Err(_) ->
-                        _ = 0u64
+                        wcAltSvc:clear_h3_alt_port_hash(u.origin_hash)
                 end;
             None ->
                 _ = 0u64
         end
     end,
     if opts.prefer_h2 andalso (u.is_tls orelse opts.h2c_prior_knowledge) ->
-        if opts.proxy.kind == 0u64 andalso clone(opts.ca_pem) == "" ->
+        if opts.proxy.kind == 0u64 ->
             h2_out = wcConn:h2_shared_exchange(
-                u.origin_hash,
+                clone(u.origin_bin),
                 clone(u.host_bin),
                 u.port_num,
                 u.is_tls,
                 opts.verify_none,
+                clone(opts.ca_pem),
                 opts.h2c_prior_knowledge,
                 clone(u.authority),
                 clone(method_bin),
@@ -540,9 +647,9 @@ attempt_once(
             ),
             case h2_out of
                 wcConn::H2SharedOutcome::Resp(raw) ->
-                    if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                    if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                     if opts.auto_h3_alt_svc ->
-                        note_h2_alt_svc_if_present(u.origin_hash, clone(raw.headers))
+                        note_h2_alt_svc_if_present(u.is_tls, u.origin_hash, clone(raw.headers))
                     end,
                     return Ok(Response {
                         status: raw.status,
@@ -550,22 +657,32 @@ attempt_once(
                         headers: raw.headers,
                         body: raw.body
                     });
+                wcConn::H2SharedOutcome::CollisionIsolate ->
+                    return attempt_prefer_h2_isolated(u, cb_hash, had_strikes, method_bin, headers, body, opts);
                 wcConn::H2SharedOutcome::Failed(e) ->
-                    _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                    _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                     return Err(e);
                 wcConn::H2SharedOutcome::FallbackH1 ->
                     _ = 0u64
             end;
         _ ->
-            return attempt_prefer_h2_isolated(u, had_strikes, method_bin, headers, body, opts)
+            return attempt_prefer_h2_isolated(u, cb_hash, had_strikes, method_bin, headers, body, opts)
         end
     end,
 
-    lease = wcPool:checkout_by_hash(clone(pool), u.origin_hash, opts.pool_wait_timeout_ms)?,
+    {pool_hash, pool_key_bin} = wcPool:build_pool_identity(
+        clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+    ),
+    lease = wcPool:checkout_keyed(clone(pool), pool_hash, clone(pool_key_bin), opts.pool_wait_timeout_ms)?,
     sock = lease.sock,
     from_warm_pool = lease.mode == 1u64,
     if not from_warm_pool ->
-        host_str = wcUrl:wire_host_str(clone(u))?,
+        host_str = case wcUrl:wire_host_str(clone(u)) of
+            Ok(hs) -> hs;
+            Err(he) ->
+                wcPool:checkin(lease, 0u64, false),
+                return Err(he)
+        end,
         dopts = build_dial_opts(clone(opts), "http/1.1"),
         case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
             Ok(dc) ->
@@ -573,11 +690,14 @@ attempt_once(
                 lease = wcPool:bind_dialed(lease, sock);
             Err(e) ->
                 wcPool:checkin(lease, 0u64, false),
-                _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                 return Err(e)
         end
     end,
 
+    u_is_tls_p = u.is_tls,
+    u_orig_h_p = u.origin_hash,
+    want_alt_p = opts.auto_h3_alt_svc,
     ex_res = wcConn:h1_exchange_wire(
         sock, clone(u.origin_bin), clone(method_bin), clone(u.raw_path), clone(u.authority),
         clone(headers), clone(body), opts.auto_decompress, opts.read_timeout_ms, opts.write_timeout_ms, opts.max_body_bytes
@@ -585,7 +705,8 @@ attempt_once(
     case ex_res of
         Ok(raw) ->
             wcPool:checkin(lease, sock, raw.keep_alive),
-            if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+            if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
+            if want_alt_p -> note_h2_alt_svc_if_present(u_is_tls_p, u_orig_h_p, clone(raw.headers)) end,
             Ok(Response {
                 status: raw.status,
                 version: raw.version,
@@ -595,10 +716,15 @@ attempt_once(
         Err(e) ->
             wcPool:checkin(lease, sock, false),
             if from_warm_pool andalso wcRetry:is_idempotent(clone(method_bin)) ->
-                lease2 = wcPool:checkout_by_hash(pool, u.origin_hash, opts.pool_wait_timeout_ms)?,
+                lease2 = wcPool:checkout_keyed(pool, pool_hash, pool_key_bin, opts.pool_wait_timeout_ms)?,
                 sock2 = lease2.sock,
                 if lease2.mode != 1u64 ->
-                    host_str2 = wcUrl:wire_host_str(clone(u))?,
+                    host_str2 = case wcUrl:wire_host_str(clone(u)) of
+                        Ok(hs2) -> hs2;
+                        Err(he2) ->
+                            wcPool:checkin(lease2, 0u64, false),
+                            return Err(he2)
+                    end,
                     dopts2 = build_dial_opts(clone(opts), "http/1.1"),
                     case wcSock:dial(host_str2, u.port_num, u.is_tls, dopts2) of
                         Ok(dc2) ->
@@ -606,7 +732,7 @@ attempt_once(
                             lease2 = wcPool:bind_dialed(lease2, sock2);
                         Err(e2) ->
                             wcPool:checkin(lease2, 0u64, false),
-                            _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                            _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                             return Err(e2)
                     end
                 end,
@@ -616,7 +742,8 @@ attempt_once(
                 ) of
                     Ok(raw2) ->
                         wcPool:checkin(lease2, sock2, raw2.keep_alive),
-                        if had_strikes -> wcAltSvc:record_success_hash(u.endpoint_hash) end,
+                        if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
+                        if want_alt_p -> note_h2_alt_svc_if_present(u_is_tls_p, u_orig_h_p, clone(raw2.headers)) end,
                         return Ok(Response {
                             status: raw2.status,
                             version: raw2.version,
@@ -625,15 +752,15 @@ attempt_once(
                         });
                     Err(e3) ->
                         wcPool:checkin(lease2, sock2, false),
-                        _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+                        _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
                         return Err(e3)
                 end
             end,
-            _ = wcAltSvc:record_failure_hash(u.endpoint_hash, time:monotonic_ms()),
+            _ = wcAltSvc:record_failure_hash(cb_hash, time:monotonic_ms()),
             Err(e)
     end.
 
-/// 带显式连接池、自动重试退避（`429`/`503` `Retry-After`）与重定向跟随的核心请求入口。
+/// 带显式连接池、自动重试退避（`429`/`503` `Retry-After`）与跨域凭据安全剥离重定向的核心请求入口。
 request_with_pool(
     pool: wcPool::Pool,
     method: String,
@@ -644,6 +771,7 @@ request_with_pool(
 ): Result<Response, String> ->
     cur_url = url,
     cur_method = method_to_bin(method),
+    cur_headers = headers,
     cur_body = body,
     redirects: u64 = 0u64,
 
@@ -654,7 +782,7 @@ request_with_pool(
         last_err = "",
         while option:is_none(clone(resp_opt)) {
             res = attempt_once(
-                clone(pool), clone(u), clone(cur_method), clone(headers), clone(cur_body), clone(opts)
+                clone(pool), clone(u), clone(cur_method), clone(cur_headers), clone(cur_body), clone(opts)
             ),
             case res of
                 Ok(r) ->
@@ -703,22 +831,31 @@ request_with_pool(
             Ok(s) -> s;
             Err(_) -> return Ok(resp)
         end,
-        if string:starts_with(clone(loc_str), "http://") orelse string:starts_with(clone(loc_str), "https://") ->
-            cur_url = loc_str;
-        string:starts_with(clone(loc_str), "/") ->
-            cur_url = wcUrl:wire_origin_str(u) + loc_str;
-        _ ->
-            return Ok(resp)
+        next_url = case resolve_redirect_url(clone(u), loc_str) of
+            Some(nu) -> nu;
+            None -> return Ok(resp)
         end,
+        next_u = case wcUrl:parse_wire(clone(next_url)) of
+            Ok(wu) -> wu;
+            Err(_) -> return Ok(resp)
+        end,
+        cross_or_downgrade = (not bin_eq(clone(next_u.origin_bin), clone(u.origin_bin)))
+            orelse (u.is_tls andalso not next_u.is_tls),
+        switched_to_get = false,
         if resp.status == 303u64 orelse ((resp.status == 301u64 orelse resp.status == 302u64) andalso wcConn:bin_eq(clone(cur_method), <<"POST">>)) ->
-            cur_method = <<"GET">>,
-            cur_body = <<>>
+            if not wcConn:bin_eq(clone(cur_method), <<"HEAD">>) ->
+                cur_method = <<"GET">>
+            end,
+            cur_body = <<>>,
+            switched_to_get = true
         end,
+        cur_headers = sanitize_redirect_headers(cur_headers, cross_or_downgrade, switched_to_get),
+        cur_url = next_url,
         redirects += 1u64
     },
     Err("unreachable").
 
-/// 使用全局 L1+L2 两级连接池（或跨 Actor 共享 HTTP/2 / HTTP/3 QUIC 池）发起通用请求（热路径零 `String` 堆分配）。
+/// 使用全局 L1+L2 两级连接池（或跨 Actor 共享 HTTP/2 / HTTP/3 QUIC 池）发起通用请求。
 do_request(
     method: String,
     url: String,
@@ -728,6 +865,7 @@ do_request(
 ): Result<Response, String> ->
     cur_url = url,
     cur_method = method_to_bin(method),
+    cur_headers = headers,
     cur_body = body,
     redirects: u64 = 0u64,
 
@@ -738,7 +876,7 @@ do_request(
         last_err = "",
         while option:is_none(clone(resp_opt)) {
             res = attempt_once_global(
-                clone(u), clone(cur_method), clone(headers), clone(cur_body), clone(opts)
+                clone(u), clone(cur_method), clone(cur_headers), clone(cur_body), clone(opts)
             ),
             case res of
                 Ok(r) ->
@@ -787,17 +925,26 @@ do_request(
             Ok(s) -> s;
             Err(_) -> return Ok(resp)
         end,
-        if string:starts_with(clone(loc_str), "http://") orelse string:starts_with(clone(loc_str), "https://") ->
-            cur_url = loc_str;
-        string:starts_with(clone(loc_str), "/") ->
-            cur_url = wcUrl:wire_origin_str(u) + loc_str;
-        _ ->
-            return Ok(resp)
+        next_url = case resolve_redirect_url(clone(u), loc_str) of
+            Some(nu) -> nu;
+            None -> return Ok(resp)
         end,
+        next_u = case wcUrl:parse_wire(clone(next_url)) of
+            Ok(wu) -> wu;
+            Err(_) -> return Ok(resp)
+        end,
+        cross_or_downgrade = (not bin_eq(clone(next_u.origin_bin), clone(u.origin_bin)))
+            orelse (u.is_tls andalso not next_u.is_tls),
+        switched_to_get = false,
         if resp.status == 303u64 orelse ((resp.status == 301u64 orelse resp.status == 302u64) andalso wcConn:bin_eq(clone(cur_method), <<"POST">>)) ->
-            cur_method = <<"GET">>,
-            cur_body = <<>>
+            if not wcConn:bin_eq(clone(cur_method), <<"HEAD">>) ->
+                cur_method = <<"GET">>
+            end,
+            cur_body = <<>>,
+            switched_to_get = true
         end,
+        cur_headers = sanitize_redirect_headers(cur_headers, cross_or_downgrade, switched_to_get),
+        cur_url = next_url,
         redirects += 1u64
     },
     Err("unreachable").
@@ -901,12 +1048,12 @@ h2_batch(
 ): Result<{Vec<Response>, H2Session}, String> ->
     breqs: Vec<wcConn::H2BatchReq> = vec:with_capacity(items.len()),
     for i in 0u64..items.len() {
-        it = clone(items[i]),
+        BatchItem { method: it_m, path: it_p, headers: it_h, body: it_b } = clone(items[i]),
         breqs.push(wcConn::H2BatchReq {
-            method: method_to_bin(it.method),
-            raw_path: binary:from_utf8(it.path),
-            headers: it.headers,
-            body: it.body
+            method: method_to_bin(it_m),
+            raw_path: binary:from_utf8(it_p),
+            headers: it_h,
+            body: it_b
         })
     },
     {raws, next_inner} = wcConn:h2_exchange_batch(
@@ -959,12 +1106,12 @@ h3_batch(
 ): Result<{Vec<Response>, H3Session}, String> ->
     breqs: Vec<wcH3::H3BatchReq> = vec:with_capacity(items.len()),
     for i in 0u64..items.len() {
-        it = clone(items[i]),
+        BatchItem { method: it_m, path: it_p, headers: it_h, body: it_b } = clone(items[i]),
         breqs.push(wcH3::H3BatchReq {
-            method: it.method,
-            raw_path: it.path,
-            headers: it.headers,
-            body: it.body
+            method: it_m,
+            raw_path: it_p,
+            headers: it_h,
+            body: it_b
         })
     },
     {raws, next_inner} = wcH3:h3_client_exchange_batch(
@@ -981,7 +1128,7 @@ h3_batch(
 h3_close(sess: H3Session): void ->
     wcH3:h3_client_close(sess.inner).
 
-/// 流式分块请求（显式连接池版；独立 `first_byte_timeout_ms` 首包预算与 `chunk_idle_timeout_ms` 流间超时；`stream_started` 后绝不自动重试）。
+/// 流式分块请求（显式连接池版；精确统计 `chunks_received`，零租约泄漏，`stream_started` 后绝不自动重试）。
 stream_chunks_with_pool(
     pool: wcPool::Pool,
     method: String,
@@ -993,19 +1140,27 @@ stream_chunks_with_pool(
 ): Result<StreamOutcome, String> ->
     u = wcUrl:parse_wire(url)?,
     mbin = method_to_bin(method),
+    {pool_hash, pool_key_bin} = wcPool:build_pool_identity(
+        clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+    ),
     attempt: u64 = 0u64,
     while true {
-        lease = wcPool:checkout_by_hash(clone(pool), u.origin_hash, opts.pool_wait_timeout_ms)?,
+        lease = wcPool:checkout_keyed(clone(pool), pool_hash, clone(pool_key_bin), opts.pool_wait_timeout_ms)?,
         sock = lease.sock,
         if lease.mode != 1u64 ->
-            host_str = wcUrl:wire_host_str(clone(u))?,
+            host_str = case wcUrl:wire_host_str(clone(u)) of
+                Ok(hs) -> hs;
+                Err(he) ->
+                    wcPool:checkin(lease, 0u64, false),
+                    return Err(he)
+            end,
             dopts = build_dial_opts(clone(opts), "http/1.1"),
             case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
                 Ok(dc) ->
                     sock = dc.sock,
                     lease = wcPool:bind_dialed(lease, sock);
                 Err(e) ->
-                    wcPool:checkin(lease, 0u64, false),
+                    wcPool:checkin(clone(lease), 0u64, false),
                     if wcRetry:should_retry(clone(mbin), opts.retry_non_idempotent, false, attempt, opts.max_retries, true, 0u64) ->
                         wait_ms = wcRetry:backoff_ms(attempt, opts.retry_base_ms, opts.retry_max_ms, [], time:monotonic_us()),
                         time:sleep_ms(wait_ms),
@@ -1017,8 +1172,7 @@ stream_chunks_with_pool(
             end
         end,
         if sock > 0u64 ->
-            chunk_cnt: u64 = 0u64,
-            {st, rhdrs, ka, started, err_msg} = wcConn:h1_stream_exchange(
+            {st, rhdrs, ka, started, chunk_cnt, err_msg} = wcConn:h1_stream_exchange(
                 sock, clone(mbin), clone(u.raw_path), clone(u.authority),
                 clone(headers), clone(body),
                 opts.first_byte_timeout_ms, opts.chunk_idle_timeout_ms, opts.write_timeout_ms,
@@ -1038,7 +1192,6 @@ stream_chunks_with_pool(
                 time:sleep_ms(wait_ms),
                 attempt += 1u64;
             _ ->
-                if started -> chunk_cnt = 1u64 end,
                 return Ok(StreamOutcome {
                     status: st,
                     headers: rhdrs,
@@ -1061,19 +1214,27 @@ stream_chunks(
 ): Result<StreamOutcome, String> ->
     u = wcUrl:parse_wire(url)?,
     mbin = method_to_bin(method),
+    {pool_hash, pool_key_bin} = wcPool:build_pool_identity(
+        clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+    ),
     attempt: u64 = 0u64,
     while true {
-        gl = wcPool:checkout_global(u.origin_hash, opts.pool_wait_timeout_ms)?,
+        gl = wcPool:checkout_global_keyed(pool_hash, clone(pool_key_bin), opts.pool_wait_timeout_ms)?,
         sock = gl.sock,
         if gl.mode == 2u64 ->
-            host_str = wcUrl:wire_host_str(clone(u))?,
+            host_str = case wcUrl:wire_host_str(clone(u)) of
+                Ok(hs) -> hs;
+                Err(he) ->
+                    wcPool:checkin_global(gl, 0u64, false),
+                    return Err(he)
+            end,
             dopts = build_dial_opts(clone(opts), "http/1.1"),
             case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
                 Ok(dc) ->
                     sock = dc.sock,
                     gl = wcPool:bind_dialed_global(gl, sock);
                 Err(e) ->
-                    wcPool:checkin_global(gl, 0u64, false),
+                    wcPool:checkin_global(clone(gl), 0u64, false),
                     if wcRetry:should_retry(clone(mbin), opts.retry_non_idempotent, false, attempt, opts.max_retries, true, 0u64) ->
                         wait_ms = wcRetry:backoff_ms(attempt, opts.retry_base_ms, opts.retry_max_ms, [], time:monotonic_us()),
                         time:sleep_ms(wait_ms),
@@ -1085,8 +1246,7 @@ stream_chunks(
             end
         end,
         if sock > 0u64 ->
-            chunk_cnt: u64 = 0u64,
-            {st, rhdrs, ka, started, err_msg} = wcConn:h1_stream_exchange(
+            {st, rhdrs, ka, started, chunk_cnt, err_msg} = wcConn:h1_stream_exchange(
                 sock, clone(mbin), clone(u.raw_path), clone(u.authority),
                 clone(headers), clone(body),
                 opts.first_byte_timeout_ms, opts.chunk_idle_timeout_ms, opts.write_timeout_ms,
@@ -1106,7 +1266,6 @@ stream_chunks(
                 time:sleep_ms(wait_ms),
                 attempt += 1u64;
             _ ->
-                if started -> chunk_cnt = 1u64 end,
                 return Ok(StreamOutcome {
                     status: st,
                     headers: rhdrs,
@@ -1118,7 +1277,7 @@ stream_chunks(
     },
     Err("unreachable").
 
-/// 流式拉取并解析 W3C SSE 事件序列（游标式零重复切片 Chunked + 单游标 `feed_sse` + L1+L2 Keep-Alive 复用）。
+/// 流式拉取并解析 W3C SSE 事件序列（全程零 `?` 裸退出，100% 保证异常时 `checkin_global` 归还关闭套接字，修复 Chunked `\r|\n` 跨包下溢）。
 stream_sse_collect(
     method: String,
     url: String,
@@ -1130,12 +1289,20 @@ stream_sse_collect(
     mbin = method_to_bin(method),
     shdrs = clone(headers),
     shdrs.push({<<"accept">>, <<"text/event-stream">>}),
+    {pool_hash, pool_key_bin} = wcPool:build_pool_identity(
+        clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+    ),
 
-    gl = wcPool:checkout_global(u.origin_hash, opts.pool_wait_timeout_ms)?,
+    gl = wcPool:checkout_global_keyed(pool_hash, clone(pool_key_bin), opts.pool_wait_timeout_ms)?,
     sock = gl.sock,
     from_warm = gl.mode == 0u64 orelse gl.mode == 1u64,
     if not from_warm ->
-        host_str = wcUrl:wire_host_str(clone(u))?,
+        host_str = case wcUrl:wire_host_str(clone(u)) of
+            Ok(hs) -> hs;
+            Err(he) ->
+                wcPool:checkin_global(gl, 0u64, false),
+                return Err(he)
+        end,
         dopts = build_dial_opts(clone(opts), "http/1.1"),
         case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
             Ok(dc) ->
@@ -1147,19 +1314,24 @@ stream_sse_collect(
         end
     end,
 
-    sent_ok = not result:is_err(wcConn:send_h1_request(sock, clone(mbin), clone(u.raw_path), clone(u.authority), clone(shdrs), clone(body), false, opts.write_timeout_ms)),
-    rh_res = if sent_ok -> wcConn:read_h1_response_head(sock, opts.first_byte_timeout_ms);
-                _ -> Err("SSE request send failed")
-             end,
+    rh_res = case wcConn:send_h1_request(sock, clone(mbin), clone(u.raw_path), clone(u.authority), clone(shdrs), clone(body), false, opts.write_timeout_ms) of
+        Ok(_) -> wcConn:read_h1_response_head(sock, opts.first_byte_timeout_ms);
+        Err(se) -> Err(se)
+    end,
     {rh, init_buf} = case rh_res of
         Ok(pair) -> pair;
         Err(e) ->
             wcPool:checkin_global(gl, sock, false),
             if from_warm andalso wcRetry:is_idempotent(clone(mbin)) ->
-                gl2 = wcPool:checkout_global(u.origin_hash, opts.pool_wait_timeout_ms)?,
+                gl2 = wcPool:checkout_global_keyed(pool_hash, pool_key_bin, opts.pool_wait_timeout_ms)?,
                 sock2 = gl2.sock,
                 if gl2.mode == 2u64 ->
-                    host_str2 = wcUrl:wire_host_str(clone(u))?,
+                    host_str2 = case wcUrl:wire_host_str(clone(u)) of
+                        Ok(hs2) -> hs2;
+                        Err(he2) ->
+                            wcPool:checkin_global(gl2, 0u64, false),
+                            return Err(he2)
+                    end,
                     dopts2 = build_dial_opts(clone(opts), "http/1.1"),
                     case wcSock:dial(host_str2, u.port_num, u.is_tls, dopts2) of
                         Ok(dc2) ->
@@ -1172,7 +1344,7 @@ stream_sse_collect(
                 end,
                 gl = gl2,
                 sock = sock2,
-                case wcConn:send_h1_request(sock, mbin, u.raw_path, u.authority, shdrs, body, false, opts.write_timeout_ms) of
+                case wcConn:send_h1_request(sock, clone(mbin), u.raw_path, u.authority, shdrs, body, false, opts.write_timeout_ms) of
                     Ok(_) -> _ = 0u64;
                     Err(ew) ->
                         wcPool:checkin_global(gl, sock, false),
@@ -1194,6 +1366,10 @@ stream_sse_collect(
         wcPool:checkin_global(gl, sock, false),
         return Ok({rh.status, items})
     end,
+    if bin_eq(mbin, <<"HEAD">>) orelse rh.status == 204u64 orelse rh.status == 304u64 ->
+        wcPool:checkin_global(gl, sock, rh.keep_alive andalso init_buf.len() == 0u64),
+        return Ok({rh.status, items})
+    end,
 
     raw_buf = init_buf,
     sse_buf = <<>>,
@@ -1212,13 +1388,25 @@ stream_sse_collect(
                         raw_buf = if pos >= rbl0 -> <<>>; _ -> binary_slice(raw_buf, pos, rbl0) end,
                         pos = 0u64
                     end,
+                    if raw_buf.len() > 4096u64 ->
+                        wcPool:checkin_global(gl, sock, false),
+                        return Err("SSE chunked size line exceeds 4 KiB")
+                    end,
                     cur_rbl = raw_buf.len(),
                     t_ms: u64 = if started -> opts.chunk_idle_timeout_ms; _ -> opts.first_byte_timeout_ms end,
-                    r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, t_ms),
-                    case r_res of
+                    case tcp:recv_timeout(sock, 65536u64, t_ms) of
                         Ok(c) ->
-                            if c.len() == 0u64 -> eof = true;
-                               _ -> raw_buf = if cur_rbl == 0u64 -> c; _ -> binary:concat(raw_buf, c)? end
+                            if c.len() == 0u64 ->
+                                eof = true;
+                            cur_rbl == 0u64 ->
+                                raw_buf = c;
+                            _ ->
+                                case binary:concat(raw_buf, c) of
+                                    Ok(nb) -> raw_buf = nb;
+                                    Err(ce) ->
+                                        wcPool:checkin_global(gl, sock, false),
+                                        return Err(ce)
+                                end
                             end;
                         Err(e) ->
                             wcPool:checkin_global(gl, sock, false),
@@ -1234,20 +1422,15 @@ stream_sse_collect(
                     if csz == 0u64 ->
                         if pos > 0u64 ->
                             rblz = raw_buf.len(),
-                            raw_buf = binary_slice(raw_buf, pos, rblz),
+                            raw_buf = binary_slice(clone(raw_buf), pos, rblz),
                             crlf = crlf - pos,
                             pos = 0u64
                         end,
-                        while raw_buf.len() < crlf + 4u64 {
-                            rc_end = tcp:recv_timeout(sock, 1024u64, opts.chunk_idle_timeout_ms)?,
-                            if rc_end.len() == 0u64 -> break end,
-                            raw_buf = binary:concat(raw_buf, rc_end)?
-                        },
-                        if raw_buf.len() >= crlf + 4u64 ->
-                            rbl_end = raw_buf.len(),
-                            raw_buf = if crlf + 4u64 >= rbl_end -> <<>>; _ -> binary_slice(raw_buf, crlf + 4u64, rbl_end) end,
-                            clean_reuse = raw_buf.len() == 0u64
+                        case wcConn:consume_h1_chunked_trailers(sock, raw_buf, crlf, opts.chunk_idle_timeout_ms) of
+                            Ok(ok_ka) -> clean_reuse = ok_ka;
+                            Err(_) -> clean_reuse = false
                         end,
+                        raw_buf = <<>>,
                         eof = true;
                     _ ->
                         data_start = crlf + 2u64,
@@ -1255,6 +1438,10 @@ stream_sse_collect(
                         rbl_now = raw_buf.len(),
                         piece = <<>>,
                         if rbl_now >= need ->
+                            if raw_buf[data_start + csz] != 13u64 orelse raw_buf[data_start + csz + 1u64] != 10u64 ->
+                                wcPool:checkin_global(gl, sock, false),
+                                return Err("missing CRLF after SSE chunk")
+                            end,
                             piece = binary_slice(raw_buf, data_start, data_start + csz),
                             if need >= rbl_now ->
                                 raw_buf = <<>>,
@@ -1264,14 +1451,40 @@ stream_sse_collect(
                             end;
                         _ ->
                             rem_r = rbl_now - data_start,
-                            head_r = if rem_r > 0u64 -> binary_slice(raw_buf, data_start, rbl_now); _ -> <<>> end,
+                            data_r: u64 = if rem_r > csz -> csz; _ -> rem_r end,
+                            crlf_r = rem_r - data_r,
+                            if crlf_r == 1u64 andalso raw_buf[data_start + csz] != 13u64 ->
+                                wcPool:checkin_global(gl, sock, false),
+                                return Err("missing CR after SSE chunk")
+                            end,
+                            head_r = if data_r > 0u64 -> binary_slice(raw_buf, data_start, data_start + data_r); _ -> <<>> end,
                             raw_buf = <<>>,
                             pos = 0u64,
+                            tail_d_len = csz - data_r,
+                            missing_w = tail_d_len + (2u64 - crlf_r),
                             t_ms: u64 = if started -> opts.chunk_idle_timeout_ms; _ -> opts.first_byte_timeout_ms end,
-                            case tcp:recv_exact_timeout(sock, (csz + 2u64) - rem_r, t_ms) of
+                            case tcp:recv_exact_timeout(sock, missing_w, t_ms) of
                                 Ok(rc_tail) ->
-                                    tail_d = binary_slice(rc_tail, 0u64, csz - rem_r),
-                                    piece = if rem_r == 0u64 -> tail_d; _ -> binary:concat(head_r, tail_d)? end;
+                                    bad_crlf = if crlf_r == 1u64 -> rc_tail[tail_d_len] != 10u64;
+                                                  _ -> rc_tail[tail_d_len] != 13u64 orelse rc_tail[tail_d_len + 1u64] != 10u64
+                                               end,
+                                    if bad_crlf ->
+                                        wcPool:checkin_global(gl, sock, false),
+                                        return Err("missing CRLF after SSE chunk")
+                                    end,
+                                    if data_r == 0u64 ->
+                                        piece = binary_slice(clone(rc_tail), 0u64, tail_d_len);
+                                    tail_d_len == 0u64 ->
+                                        piece = head_r;
+                                    _ ->
+                                        tail_d = binary_slice(rc_tail, 0u64, tail_d_len),
+                                        case binary:concat(head_r, tail_d) of
+                                            Ok(joined) -> piece = joined;
+                                            Err(ce2) ->
+                                                wcPool:checkin_global(gl, sock, false),
+                                                return Err(ce2)
+                                        end
+                                    end;
                                 Err(e) ->
                                     wcPool:checkin_global(gl, sock, false),
                                     return Err(e)
@@ -1280,6 +1493,10 @@ stream_sse_collect(
                         started = true,
                         {evs, next_sse} = wcStream:feed_sse(sse_buf, piece),
                         sse_buf = next_sse,
+                        if sse_buf.len() > opts.max_body_bytes ->
+                            wcPool:checkin_global(gl, sock, false),
+                            return Err("unterminated SSE event exceeds max_body_bytes")
+                        end,
                         for ei in 0u64..evs.len() {
                             ev = clone(evs[ei]),
                             items.push(SseItem {
@@ -1305,7 +1522,8 @@ stream_sse_collect(
         init_raw_len = raw_buf.len(),
         if init_raw_len > 0u64 ->
             started = true,
-            {evs0, next0} = wcStream:feed_sse(sse_buf, clone(raw_buf)),
+            take0: u64 = if rh.has_cl andalso init_raw_len > rh.content_length -> rh.content_length; _ -> init_raw_len end,
+            {evs0, next0} = wcStream:feed_sse(sse_buf, binary_slice(clone(raw_buf), 0u64, take0)),
             sse_buf = next0,
             for ei0 in 0u64..evs0.len() {
                 ev = clone(evs0[ei0]),
@@ -1313,22 +1531,32 @@ stream_sse_collect(
                 if ev.is_done -> saw_done = true end
             }
         end,
+        has_extra0 = rh.has_cl andalso init_raw_len > rh.content_length,
         used0: u64 = if init_raw_len > rh.content_length -> rh.content_length; _ -> init_raw_len end,
         rem: u64 = if rh.has_cl -> rh.content_length - used0; _ -> 999999999u64 end,
+        has_extra_later = false,
         while rem > 0u64 andalso not saw_done {
             t_ms: u64 = if started -> opts.chunk_idle_timeout_ms; _ -> opts.first_byte_timeout_ms end,
-            rc_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, t_ms),
-            case rc_res of
+            case tcp:recv_timeout(sock, 65536u64, t_ms) of
                 Ok(c) ->
                     clen = c.len(),
                     if clen == 0u64 -> break end,
                     started = true,
+                    take_c = clen,
                     if rh.has_cl ->
+                        if clen > rem ->
+                            has_extra_later = true,
+                            take_c = rem
+                        end,
                         nrem: u64 = if clen >= rem -> 0u64; _ -> rem - clen end,
                         rem = nrem
                     end,
-                    {evs, next_sse} = wcStream:feed_sse(sse_buf, c),
+                    {evs, next_sse} = wcStream:feed_sse(sse_buf, binary_slice(c, 0u64, take_c)),
                     sse_buf = next_sse,
+                    if sse_buf.len() > opts.max_body_bytes ->
+                        wcPool:checkin_global(gl, sock, false),
+                        return Err("unterminated SSE event exceeds max_body_bytes")
+                    end,
                     for ei in 0u64..evs.len() {
                         ev = clone(evs[ei]),
                         items.push(SseItem { event_type: ev.event_type, data: ev.data, id: ev.id, is_done: ev.is_done }),
@@ -1339,7 +1567,7 @@ stream_sse_collect(
                     return Err(e)
             end
         },
-        if rh.has_cl andalso rem == 0u64 ->
+        if rh.has_cl andalso rem == 0u64 andalso not has_extra0 andalso not has_extra_later ->
             clean_reuse = true
         end
     end,
@@ -1347,7 +1575,7 @@ stream_sse_collect(
     wcPool:checkin_global(gl, sock, rh.keep_alive andalso clean_reuse),
     Ok({rh.status, items}).
 
-/// 流式拉取并解析 NDJSON 行序列（适用于 Ollama / JSONL 流式接口）。
+/// 真流式增量拉取并解析 NDJSON 行序列（基于游标式 `stream_chunks` + `feed_ndjson` 遵守 `first_byte_timeout_ms` 与 `chunk_idle_timeout_ms`）。
 stream_ndjson_collect(
     method: String,
     url: String,
@@ -1355,11 +1583,272 @@ stream_ndjson_collect(
     body: Binary,
     opts: RequestOpts
 ): Result<{u64, Vec<Binary>}, String> ->
-    resp = do_request(method, url, headers, body, opts)?,
-    {lines, tail} = wcStream:feed_ndjson(<<>>, resp.body),
-    out = lines,
-    if tail.len() > 0u64 -> out.push(tail) end,
-    Ok({resp.status, out}).
+    u = wcUrl:parse_wire(url)?,
+    mbin = method_to_bin(method),
+    {pool_hash, pool_key_bin} = wcPool:build_pool_identity(
+        clone(u.origin_bin), u.origin_hash, opts.verify_none, clone(opts.ca_pem), clone(opts.proxy)
+    ),
+    gl = wcPool:checkout_global_keyed(pool_hash, clone(pool_key_bin), opts.pool_wait_timeout_ms)?,
+    sock = gl.sock,
+    from_warm = gl.mode == 0u64 orelse gl.mode == 1u64,
+    if not from_warm ->
+        host_str = case wcUrl:wire_host_str(clone(u)) of
+            Ok(hs) -> hs;
+            Err(he) ->
+                wcPool:checkin_global(gl, 0u64, false),
+                return Err(he)
+        end,
+        dopts = build_dial_opts(clone(opts), "http/1.1"),
+        case wcSock:dial(host_str, u.port_num, u.is_tls, dopts) of
+            Ok(dc) ->
+                sock = dc.sock,
+                gl = wcPool:bind_dialed_global(gl, sock);
+            Err(e) ->
+                wcPool:checkin_global(gl, 0u64, false),
+                return Err(e)
+        end
+    end,
+
+    rh_res = case wcConn:send_h1_request(sock, clone(mbin), clone(u.raw_path), clone(u.authority), clone(headers), clone(body), false, opts.write_timeout_ms) of
+        Ok(_) -> wcConn:read_h1_response_head(sock, opts.first_byte_timeout_ms);
+        Err(se) -> Err(se)
+    end,
+    {rh, init_buf} = case rh_res of
+        Ok(pair) -> pair;
+        Err(e) ->
+            wcPool:checkin_global(gl, sock, false),
+            if from_warm andalso wcRetry:is_idempotent(clone(mbin)) ->
+                gl2 = wcPool:checkout_global_keyed(pool_hash, pool_key_bin, opts.pool_wait_timeout_ms)?,
+                sock2 = gl2.sock,
+                if gl2.mode == 2u64 ->
+                    host_str2 = case wcUrl:wire_host_str(clone(u)) of
+                        Ok(hs2) -> hs2;
+                        Err(he2) ->
+                            wcPool:checkin_global(gl2, 0u64, false),
+                            return Err(he2)
+                    end,
+                    dopts2 = build_dial_opts(clone(opts), "http/1.1"),
+                    case wcSock:dial(host_str2, u.port_num, u.is_tls, dopts2) of
+                        Ok(dc2) ->
+                            sock2 = dc2.sock,
+                            gl2 = wcPool:bind_dialed_global(gl2, sock2);
+                        Err(e2) ->
+                            wcPool:checkin_global(gl2, 0u64, false),
+                            return Err(e2)
+                    end
+                end,
+                gl = gl2,
+                sock = sock2,
+                case wcConn:send_h1_request(sock, clone(mbin), u.raw_path, u.authority, headers, body, false, opts.write_timeout_ms) of
+                    Ok(_) -> _ = 0u64;
+                    Err(ew) ->
+                        wcPool:checkin_global(gl, sock, false),
+                        return Err(ew)
+                end,
+                case wcConn:read_h1_response_head(sock, opts.first_byte_timeout_ms) of
+                    Ok(pair2) -> pair2;
+                    Err(er) ->
+                        wcPool:checkin_global(gl, sock, false),
+                        return Err(er)
+                end;
+            _ ->
+                return Err(e)
+            end
+    end,
+
+    out_lines: Vec<Binary> = [],
+    if rh.status >= 400u64 ->
+        wcPool:checkin_global(gl, sock, false),
+        return Ok({rh.status, out_lines})
+    end,
+    if bin_eq(mbin, <<"HEAD">>) orelse rh.status == 204u64 orelse rh.status == 304u64 ->
+        wcPool:checkin_global(gl, sock, rh.keep_alive andalso init_buf.len() == 0u64),
+        return Ok({rh.status, out_lines})
+    end,
+
+    nd_buf = <<>>,
+    raw_buf = init_buf,
+    started = false,
+    clean_reuse = false,
+    if rh.is_chunked ->
+        pos: u64 = 0u64,
+        eof = false,
+        while not eof {
+            case binary:find_from(clone(raw_buf), <<13, 10>>, pos) of
+                None ->
+                    if pos > 0u64 ->
+                        rbl0 = raw_buf.len(),
+                        raw_buf = if pos >= rbl0 -> <<>>; _ -> binary_slice(raw_buf, pos, rbl0) end,
+                        pos = 0u64
+                    end,
+                    if raw_buf.len() > 4096u64 ->
+                        wcPool:checkin_global(gl, sock, false),
+                        return Err("NDJSON chunked size line exceeds 4 KiB")
+                    end,
+                    cur_rbl = raw_buf.len(),
+                    t_ms: u64 = if started -> opts.chunk_idle_timeout_ms; _ -> opts.first_byte_timeout_ms end,
+                    case tcp:recv_timeout(sock, 65536u64, t_ms) of
+                        Ok(c) ->
+                            if c.len() == 0u64 -> eof = true;
+                               cur_rbl == 0u64 -> raw_buf = c;
+                               _ ->
+                                   case binary:concat(raw_buf, c) of
+                                       Ok(nb) -> raw_buf = nb;
+                                       Err(ce) ->
+                                           wcPool:checkin_global(gl, sock, false),
+                                           return Err(ce)
+                                   end
+                            end;
+                        Err(e) ->
+                            wcPool:checkin_global(gl, sock, false),
+                            return Err(e)
+                    end;
+                Some(crlf) ->
+                    csz = case wcConn:parse_hex_chunk_size_range(clone(raw_buf), pos, crlf) of
+                        Some(n) -> n;
+                        None ->
+                            wcPool:checkin_global(gl, sock, false),
+                            return Err("invalid NDJSON chunk hex")
+                    end,
+                    if csz == 0u64 ->
+                        if pos > 0u64 ->
+                            rblz = raw_buf.len(),
+                            raw_buf = binary_slice(clone(raw_buf), pos, rblz),
+                            crlf = crlf - pos,
+                            pos = 0u64
+                        end,
+                        case wcConn:consume_h1_chunked_trailers(sock, raw_buf, crlf, opts.chunk_idle_timeout_ms) of
+                            Ok(ok_ka) -> clean_reuse = ok_ka;
+                            Err(_) -> clean_reuse = false
+                        end,
+                        raw_buf = <<>>,
+                        eof = true;
+                    _ ->
+                        data_start = crlf + 2u64,
+                        need = data_start + csz + 2u64,
+                        rbl_now = raw_buf.len(),
+                        piece = <<>>,
+                        if rbl_now >= need ->
+                            if raw_buf[data_start + csz] != 13u64 orelse raw_buf[data_start + csz + 1u64] != 10u64 ->
+                                wcPool:checkin_global(gl, sock, false),
+                                return Err("missing CRLF after NDJSON chunk")
+                            end,
+                            piece = binary_slice(raw_buf, data_start, data_start + csz),
+                            if need >= rbl_now ->
+                                raw_buf = <<>>,
+                                pos = 0u64;
+                            _ ->
+                                pos = need
+                            end;
+                        _ ->
+                            rem_r = rbl_now - data_start,
+                            data_r: u64 = if rem_r > csz -> csz; _ -> rem_r end,
+                            crlf_r = rem_r - data_r,
+                            if crlf_r == 1u64 andalso raw_buf[data_start + csz] != 13u64 ->
+                                wcPool:checkin_global(gl, sock, false),
+                                return Err("missing CR after NDJSON chunk")
+                            end,
+                            head_r = if data_r > 0u64 -> binary_slice(raw_buf, data_start, data_start + data_r); _ -> <<>> end,
+                            raw_buf = <<>>,
+                            pos = 0u64,
+                            tail_d_len = csz - data_r,
+                            missing_w = tail_d_len + (2u64 - crlf_r),
+                            t_ms: u64 = if started -> opts.chunk_idle_timeout_ms; _ -> opts.first_byte_timeout_ms end,
+                            case tcp:recv_exact_timeout(sock, missing_w, t_ms) of
+                                Ok(rc_tail) ->
+                                    bad_crlf = if crlf_r == 1u64 -> rc_tail[tail_d_len] != 10u64;
+                                                  _ -> rc_tail[tail_d_len] != 13u64 orelse rc_tail[tail_d_len + 1u64] != 10u64
+                                               end,
+                                    if bad_crlf ->
+                                        wcPool:checkin_global(gl, sock, false),
+                                        return Err("missing CRLF after NDJSON chunk")
+                                    end,
+                                    if data_r == 0u64 ->
+                                        piece = binary_slice(clone(rc_tail), 0u64, tail_d_len);
+                                    tail_d_len == 0u64 ->
+                                        piece = head_r;
+                                    _ ->
+                                        tail_d = binary_slice(rc_tail, 0u64, tail_d_len),
+                                        case binary:concat(head_r, tail_d) of
+                                            Ok(joined) -> piece = joined;
+                                            Err(ce2) ->
+                                                wcPool:checkin_global(gl, sock, false),
+                                                return Err(ce2)
+                                        end
+                                    end;
+                                Err(e) ->
+                                    wcPool:checkin_global(gl, sock, false),
+                                    return Err(e)
+                            end
+                        end,
+                        started = true,
+                        {lns, next_nd} = wcStream:feed_ndjson(nd_buf, piece),
+                        nd_buf = next_nd,
+                        if nd_buf.len() > opts.max_body_bytes ->
+                            wcPool:checkin_global(gl, sock, false),
+                            return Err("NDJSON line exceeds max_body_bytes")
+                        end,
+                        for li in 0u64..lns.len() {
+                            out_lines.push(clone(lns[li]))
+                        }
+                    end
+            end
+        };
+    _ ->
+        init_raw_len = raw_buf.len(),
+        if init_raw_len > 0u64 ->
+            started = true,
+            take0: u64 = if rh.has_cl andalso init_raw_len > rh.content_length -> rh.content_length; _ -> init_raw_len end,
+            {lns0, next0} = wcStream:feed_ndjson(nd_buf, binary_slice(clone(raw_buf), 0u64, take0)),
+            nd_buf = next0,
+            for li0 in 0u64..lns0.len() {
+                out_lines.push(clone(lns0[li0]))
+            }
+        end,
+        has_extra0 = rh.has_cl andalso init_raw_len > rh.content_length,
+        used0: u64 = if init_raw_len > rh.content_length -> rh.content_length; _ -> init_raw_len end,
+        rem: u64 = if rh.has_cl -> rh.content_length - used0; _ -> 999999999u64 end,
+        has_extra_later = false,
+        while rem > 0u64 {
+            t_ms: u64 = if started -> opts.chunk_idle_timeout_ms; _ -> opts.first_byte_timeout_ms end,
+            case tcp:recv_timeout(sock, 65536u64, t_ms) of
+                Ok(c) ->
+                    clen = c.len(),
+                    if clen == 0u64 -> break end,
+                    started = true,
+                    take_c = clen,
+                    if rh.has_cl ->
+                        if clen > rem ->
+                            has_extra_later = true,
+                            take_c = rem
+                        end,
+                        nrem: u64 = if clen >= rem -> 0u64; _ -> rem - clen end,
+                        rem = nrem
+                    end,
+                    {lns, next_nd} = wcStream:feed_ndjson(nd_buf, binary_slice(c, 0u64, take_c)),
+                    nd_buf = next_nd,
+                    if nd_buf.len() > opts.max_body_bytes ->
+                        wcPool:checkin_global(gl, sock, false),
+                        return Err("NDJSON line exceeds max_body_bytes")
+                    end,
+                    for li in 0u64..lns.len() {
+                        out_lines.push(clone(lns[li]))
+                    };
+                Err(e) ->
+                    wcPool:checkin_global(gl, sock, false),
+                    return Err(e)
+            end
+        },
+        if rh.has_cl andalso rem == 0u64 andalso not has_extra0 andalso not has_extra_later ->
+            clean_reuse = true
+        end
+    end,
+
+    if nd_buf.len() > 0u64 ->
+        out_lines.push(nd_buf)
+    end,
+    wcPool:checkin_global(gl, sock, rh.keep_alive andalso clean_reuse),
+    Ok({rh.status, out_lines}).
 
 /// 建立客户端 WebSocket 连接（支持 `ws://`、`wss://` 及 HTTP CONNECT / SOCKS5 代理隧道）。
 ws_connect(url: String, extra_headers: Vec<{Binary, Binary}>, opts: RequestOpts): Result<WsClient, String> ->
@@ -1407,7 +1896,7 @@ ws_close(ws: WsClient, code: u64, reason: String): void ->
     end,
     _ = tcp:close(ws.inner.sock).
 
-/// 建立显式持久化 HTTP/1.1 Keep-Alive 连接（适用于单连接极致吞吐或长驻管道调用）。
+/// 建立显式持久化 HTTP/1.1 Keep-Alive 连接。
 h1_connect(url: String, opts: RequestOpts): Result<H1Session, String> ->
     u = wcUrl:parse(url)?,
     dopts = build_dial_opts(opts, "http/1.1"),
