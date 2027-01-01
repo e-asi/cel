@@ -37,7 +37,6 @@ examples/starters/<starter-name>/
 | `async-job-queue` | 异步任务队列（S7-#58） | 重试配额控制、死信（DLQ）统计 Actor |
 | `distributed-cluster-starter` | 分布式集群节点（S7-#58） | `std/distributed` 拓扑快照 + `std/crypto` HMAC-SHA256 发现令牌 + 主备故障切换 |
 | `port-external-worker` | Port 外部进程隔离池（S7-#59） | 真实 `std/port` 子进程交互（`--allow-port /bin/cat`）+ 崩溃补位/熔断监督 Actor |
-| `port-watch-rebuild` | 文件监听自动重建（S7-#59） | 真实 `std/port` 拉起 `cel watch --once --json` + 防抖去重调度 Actor |
 | `file-upload-starter` | 分块文件上传（S7-#60） | 上传配额检查 + `std/fs` 落盘写入 + `std/crypto` 流式 SHA-256 摘要校验 |
 | `rolling-upgrade-starter` | 滚动升级与回滚（S7-#60） | 有状态 Actor v1→v2 在线 schema 迁移 + 回滚快照恢复 |
 | `auth-session-starter` | 认证会话签名（S7-#60） | `std/crypto` HMAC-SHA256 签名与常量时间验签 |

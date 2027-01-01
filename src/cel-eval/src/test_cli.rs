@@ -17,7 +17,7 @@ use celc_parser::{Item, MacroDefinitions, Type, TUPLE_TYPE};
 use celc_project::config::ProjectConfig;
 use celc_project::deps::ensure_deps;
 
-const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--failed-only] [--coverage] [--warn-unused] [--allow-io] [--no-io] [--allow-env NAME] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
+const USAGE: &str = "usage: cel test [PATH] [--filter PATTERN] [--failed-only] [--coverage] [--warn-unused] [--allow-io] [--no-io] [--allow-env NAME] [--allow-port CMD] [--timeout-ms N] [--memory-bytes N] [--mailbox-capacity N] [--json]";
 
 struct TestArgs {
     target: PathBuf,
@@ -29,6 +29,7 @@ struct TestArgs {
     allow_io: bool,
     explicit_io: bool,
     exposed_env: std::collections::HashMap<String, String>,
+    allowed_ports: Vec<String>,
     timeout_ms: Option<u64>,
     memory_bytes: Option<usize>,
     mailbox_capacity: Option<usize>,
@@ -38,6 +39,7 @@ struct TestArgs {
 struct FileDirectives {
     allow_io: Option<bool>,
     exposed_env: std::collections::HashMap<String, String>,
+    allowed_ports: Vec<String>,
     timeout_ms: Option<u64>,
     memory_bytes: Option<usize>,
     mailbox_capacity: Option<usize>,
@@ -89,6 +91,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut allow_io = true;
     let mut explicit_io = false;
     let mut exposed_env = std::collections::HashMap::new();
+    let mut allowed_ports = Vec::new();
     let mut timeout_ms = None;
     let mut memory_bytes = None;
     let mut mailbox_capacity = None;
@@ -132,6 +135,17 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
                 if let Ok(val) = std::env::var(name) {
                     exposed_env.insert(name.clone(), val);
                 }
+                i += 1;
+            }
+            "--allow-port" => {
+                i += 1;
+                let cmd = args
+                    .get(i)
+                    .ok_or("--allow-port requires a command name")?;
+                if cmd.is_empty() || cmd.contains('\0') {
+                    return Err("invalid port command name".into());
+                }
+                allowed_ports.push(cmd.clone());
                 i += 1;
             }
             "--filter" | "-f" => {
@@ -202,6 +216,7 @@ fn parse_args(args: &[String]) -> Result<ParsedCli, String> {
         allow_io,
         explicit_io,
         exposed_env,
+        allowed_ports,
         timeout_ms,
         memory_bytes,
         mailbox_capacity,
@@ -279,6 +294,17 @@ fn parse_file_directives(source: &str) -> Result<FileDirectives, String> {
                         if let Ok(val) = std::env::var(name) {
                             directives.exposed_env.insert((*name).to_string(), val);
                         }
+                        idx += 1;
+                    }
+                    "--allow-port" => {
+                        idx += 1;
+                        let cmd = tokens
+                            .get(idx)
+                            .ok_or("test-args: --allow-port requires a command name")?;
+                        if cmd.is_empty() || cmd.contains('\0') {
+                            return Err(format!("test-args: invalid port command: {cmd}"));
+                        }
+                        directives.allowed_ports.push((*cmd).to_string());
                         idx += 1;
                     }
                     "--timeout-ms" => {
@@ -695,6 +721,12 @@ fn run_test_file(
     for (k, v) in &cli.exposed_env {
         effective_env.insert(k.clone(), v.clone());
     }
+    let mut effective_ports = directives.allowed_ports;
+    for p in &cli.allowed_ports {
+        if !effective_ports.contains(p) {
+            effective_ports.push(p.clone());
+        }
+    }
 
     let parsed = match celc_parser::parse_module_file_with_macros(&source, file, project_macros) {
         Ok((p, _)) => p,
@@ -779,6 +811,7 @@ fn run_test_file(
         if effective_allow_io {
             runtime.io = Some(cel_nested_vm::std_io::Config {
                 environment: effective_env.clone(),
+                allowed_ports: effective_ports.clone(),
                 ..Default::default()
             });
         }
@@ -789,6 +822,7 @@ fn run_test_file(
     // entry directly on the shared Program (avoids re-parsing/re-linking stdlib).
     let shared_sync = if !has_actors
         && effective_env.is_empty()
+        && effective_ports.is_empty()
         && effective_mailbox_capacity.is_none()
         && selected.iter().all(|(_, _, is_async)| !*is_async)
     {
@@ -1343,5 +1377,97 @@ async main(): i64 ->
             diags.iter().any(|d| d.message.contains("RequestRef payload mismatch")),
             "unexpected diagnostics: {diags:?}"
         );
+    }
+
+    #[test]
+    fn port_subsystem_enforces_allowlist_and_line_echo_round_trip() {
+        let src = r#"
+import port.
+async main(): Result<Binary, String> ->
+    args: Vec<String> = vec:new(),
+    case await port:open_line("cat", args) of
+        Ok(p) ->
+            _ = await port:send(p, <<"hello-port">>),
+            got = await port:recv_timeout(p, 3000),
+            pid = await port:os_pid(p),
+            _ = await port:close(p),
+            case {got, pid} of
+                {Ok(bytes), Ok(id)} when id > 0 -> Ok(bytes);
+                {Err(e), _} -> Err(e);
+                _ -> Err("bad pid")
+            end;
+        Err(e) -> Err(e)
+    end.
+"#;
+        // 1. Default config (empty allowed_ports) must deny `cat`.
+        let rt_denied = crate::Runtime {
+            io: Some(cel_nested_vm::std_io::Config::default()),
+            ..Default::default()
+        };
+        let exec_denied = crate::evaluate_with_runtime(
+            src,
+            crate::Mode::Program,
+            crate::Options::default(),
+            rt_denied,
+        )
+        .expect("eval denied");
+        assert!(exec_denied.outcome.error.is_none());
+        match exec_denied.outcome.reply {
+            Some(celc_mir::sum_layout::Value::Err(inner)) => {
+                let s = format!("{inner:?}");
+                assert!(s.contains("denied"), "expected allowlist denial, got {s}");
+            }
+            other => panic!("expected Err(denied), got {other:?}"),
+        }
+
+        // 2. With allowed_ports = ["cat"], line-framed echo succeeds.
+        let rt_ok = crate::Runtime {
+            io: Some(cel_nested_vm::std_io::Config {
+            allowed_ports: vec!["cat".into()],
+            max_ports: 4,
+            ..Default::default()
+        }),
+            ..Default::default()
+        };
+        let exec_ok = crate::evaluate_with_runtime(
+            src,
+            crate::Mode::Program,
+            crate::Options::default(),
+            rt_ok,
+        )
+        .expect("eval ok");
+        assert!(exec_ok.outcome.error.is_none(), "runtime error: {:?}", exec_ok.outcome.error);
+        match exec_ok.outcome.reply {
+            Some(celc_mir::sum_layout::Value::Ok(inner)) => {
+                assert_eq!(*inner, celc_mir::sum_layout::Value::bytes(b"hello-port".to_vec()));
+            }
+            other => panic!("expected Ok(\"hello-port\"), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn std_test_diff_stacktrace_and_property_helper_work() {
+        let src = r#"
+import test.
+prop_id(x: i64): bool -> (x + 0) == x.
+main(): Result<bool, String> ->
+    case test:for_all_i64(42, 20, -100, 100, fn_ref(prop_id), "identity") of
+        Ok(_) -> test:assert_eq_i64(7, 9, "mismatch");
+        Err(e) -> Err(e)
+    end.
+"#;
+        let exec = crate::evaluate(src, crate::Mode::Program, crate::Options::default()).expect("eval");
+        assert!(exec.outcome.error.is_none(), "err: {:?}", exec.outcome.error);
+        match exec.outcome.reply {
+            Some(celc_mir::sum_layout::Value::Err(inner)) => {
+                let celc_mir::sum_layout::Value::Text(msg) = inner.as_ref() else {
+                    panic!("expected Err(Text), got {inner:?}");
+                };
+                assert!(msg.contains("expected: 9"), "missing expected diff: {msg}");
+                assert!(msg.contains("actual:   7"), "missing actual diff: {msg}");
+                assert!(msg.contains("stacktrace:"), "missing stacktrace: {msg}");
+            }
+            other => panic!("expected Err(diff+stacktrace), got {other:?}"),
+        }
     }
 }

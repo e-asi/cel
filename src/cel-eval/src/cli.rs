@@ -31,8 +31,6 @@ mod fmt_cli;
 mod fix_cli;
 #[path="grammar_cli.rs"]
 mod grammar_cli;
-#[path="watch_cli.rs"]
-mod watch_cli;
 #[path="lsp_cli.rs"]
 mod lsp_cli;
 
@@ -49,7 +47,6 @@ pub const USAGE:&str="Direct source execution & project toolchain:
   cel fmt FILE.cer|- [--style erlang|rust] [--check] [--write]  lossless whitespace formatting
   cel fix [PATH] [--style erlang|rust] [--check] [--json]       safe mechanical style fixer
   cel grammar [--ebnf|--json|--textmate]                        emit canonical grammar synced with lexer
-  cel watch [DIR] [--interval-ms N] [--ext EXT] [--once]        watch files and emit NDJSON events
   cel test [PATH] [--filter PAT] [--allow-io] [--json] run .cer unit tests (test_* / *_test / main)
   cel run FILE.cer|FILE.cpl|FILE.cps [--json] [--timeout-ms N] [--grace-ms N] [-- APP_ARGS...]
   cel run - [--json]
@@ -124,7 +121,7 @@ shell --module-root DIR resolves modules loaded with load(\"app.math\") from DIR
 load() with a module name and reload() check modules before replacement.
 Use help() for session commands, and begin/end to group lines.
 Async calls and Shell submissions have a 30s default deadline; FFI is pending.";
-pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"fix"|"grammar"|"watch"|"lsp"|"crash-dump")||build_cli::recognizes(command)}
+pub fn recognizes(command:&str)->bool{matches!(command,"run"|"eval"|"run-project"|"serve"|"serve-node"|"shell"|"publish"|"release"|"upgrade"|"doc"|"test"|"fmt"|"fix"|"grammar"|"lsp"|"crash-dump")||build_cli::recognizes(command)}
 pub(crate) fn service_publication_report(result:crate::Result<crate::resident::Publication>){if let Ok(text)=publication::report(result){eprintln!("{text}");}}
 struct Arguments{
  command:String,input:Vec<String>,stdin:bool,batch:bool,program:bool,json:bool,options:Options,
@@ -428,7 +425,6 @@ pub fn run(args:&[String])->i32{
   if cmd=="fmt"{return fmt_cli::run(&args[1..]);}
   if cmd=="fix"{return fix_cli::run(&args[1..]);}
   if cmd=="grammar"{return grammar_cli::run(&args[1..]);}
-  if cmd=="watch"{return watch_cli::run(&args[1..]);}
   if cmd=="lsp"{return lsp_cli::run(&args[1..]);}
   if cmd=="crash-dump"{return crate::crash_dump::run_cli(&args[1..]);}
   if build_cli::recognizes(cmd){return build_cli::run(cmd,&args[1..]);}
