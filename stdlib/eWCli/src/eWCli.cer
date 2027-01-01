@@ -168,17 +168,39 @@ opts_with_socks5_proxy(opts: RequestOpts, host: String, port_num: u64, user: Str
         ..opts
     }.
 
-/// 创建独立 16 分片连接池实例。
+/// 配置全局共享池（L2 连接池、H2Director、H3Director）的分片数：传入 `0` 按当前 VM 调度线程数动态扩展（保底 `8` 分片、无硬上限），传入 `> 0` 使用显式分片数，返回实际生效分片数。
+configure_shards(num_shards: u64): u64 ->
+    wcUrl:configure_global_shards(num_shards).
+
+/// 查询当前全局生效的分片数量（显式配置值或按 `cel:schedulers()` 动态推导值）。
+effective_shards(): u64 ->
+    wcUrl:effective_shards().
+
+/// 创建独立连接池实例（未显式传分片数时默认按当前 VM 调度器线程数动态扩展）。
 new_pool(max_per_shard: u64, max_idle_ms: u64): wcPool::Pool ->
     wcPool:start_pool(wcPool::PoolConfig {
-        num_shards: 16u64,
+        num_shards: 0u64,
         max_per_shard,
         max_idle_per_shard: max_per_shard,
         max_idle_ms,
         wait_timeout_ms: 5000u64
     }).
 
-/// 获取全局默认 16 分片连接池。
+/// 创建显式指定分片数的独立连接池实例（`num_shards == 0` 时按调度线程数动态扩展）。
+new_pool_sharded(num_shards: u64, max_per_shard: u64, max_idle_ms: u64): wcPool::Pool ->
+    wcPool:start_pool(wcPool::PoolConfig {
+        num_shards,
+        max_per_shard,
+        max_idle_per_shard: max_per_shard,
+        max_idle_ms,
+        wait_timeout_ms: 5000u64
+    }).
+
+/// 按完整 `wcPool::PoolConfig` 创建独立连接池实例。
+new_pool_with_config(cfg: wcPool::PoolConfig): wcPool::Pool ->
+    wcPool:start_pool(cfg).
+
+/// 获取运行域全局默认自适应分片连接池。
 default_pool(): wcPool::Pool ->
     wcPool:global_default_pool().
 

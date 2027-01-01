@@ -712,6 +712,8 @@ main(): bool ->
         false
     end,
     assert(det_creator_dead andalso det_msg.port > 0u64),
+    // 等待超过 250ms 的 Acceptor 轮询周期，确保临时创建者进程退出不会连带销毁守护进程托管的 stop_flag 原子句柄！
+    time:sleep_ms(300u64),
     // 创建者进程已退出，服务端依然正常响应 HTTP 请求，且拒绝非预期 WebSocket 101 升级！
     r_det_http = case eWCli:http_get("http://127.0.0.1:${det_msg.port}/one") of Ok(v) -> v; Err(_) -> return false end,
     assert(r_det_http.status == 200u64 andalso bin_eq(r_det_http.body, <<"one">>)),
@@ -1070,6 +1072,51 @@ main(): bool ->
     end,
     assert(rh3_only.status == 200u64 andalso rh3_only.version == 30u64 andalso bin_eq(rh3_only.body, <<"one">>)),
     eWSrv:shutdown(h3_only_srv),
+
+    // 13. Scheduler-Adaptive Dynamic Scaling (Floor 8, Uncapped Upper Growth) & Explicit Parameter Overrides
+    sched_cnt = cel:schedulers(),
+    assert(sched_cnt >= 1u64),
+    exp_acc: u64 = if sched_cnt <= 2u64 -> 8u64; _ -> sched_cnt * 4u64 end,
+    assert(eWSrv:default_acceptors() == exp_acc),
+
+    auto_srv = case eWSrv:start(0u64, fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    assert(eWSrv:acceptor_count(clone(auto_srv)) == exp_acc),
+    eWSrv:shutdown(auto_srv),
+
+    explicit_srv = case eWSrv:start_n(0u64, 7u64, fn(r: eWSrv::Req): eWSrv::Resp -> handle_http(r) end) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    assert(eWSrv:acceptor_count(clone(explicit_srv)) == 7u64),
+    exp_port = eWSrv:bound_port(clone(explicit_srv)),
+
+    // Floor >= 8 verification + >256 uncapped pool (300 shards) + global configure_shards(6) override & reset to 0 (auto)
+    auto_shards = eWCli:effective_shards(),
+    exp_shards: u64 = if sched_cnt <= 4u64 -> 8u64; _ -> auto_shards end,
+    assert(auto_shards >= 8u64 andalso auto_shards == exp_shards andalso (auto_shards band (auto_shards - 1u64)) == 0u64),
+    cpool300 = eWCli:new_pool_sharded(300u64, 4u64, 60000u64),
+    assert(clone(cpool300).shards.len() == 300u64),
+    rc300 = case eWCli:request_with_pool(clone(cpool300), "GET", "http://127.0.0.1:${exp_port}/one", [], <<>>, eWCli:default_opts()) of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rc300.status == 200u64 andalso bin_eq(rc300.body, <<"one">>)),
+    eWCli:stop_pool(cpool300),
+
+    assert(eWCli:configure_shards(6u64) == 6u64),
+    assert(eWCli:effective_shards() == 6u64),
+    assert(eWCli:default_pool().shards.len() == 6u64),
+    rg6 = case eWCli:http_get("http://127.0.0.1:${exp_port}/one") of
+        Ok(v) -> v;
+        Err(_) -> return false
+    end,
+    assert(rg6.status == 200u64 andalso bin_eq(rg6.body, <<"one">>)),
+    assert(eWCli:configure_shards(0u64) == auto_shards),
+    assert(eWCli:default_pool().shards.len() == auto_shards),
+    eWSrv:shutdown(explicit_srv),
 
     eWSrv:shutdown(srv),
     true.

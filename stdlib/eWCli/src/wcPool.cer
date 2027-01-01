@@ -8,13 +8,13 @@ import wcSock.
 import wcUrl.
 export_all.
 
-/// 连接池配置。
+/// 连接池配置（`num_shards == 0` 时按当前 VM 调度器线程数动态扩展且保底 `8` 分片，无硬编码上限）。
 struct PoolConfig {
-    num_shards: u64,
-    max_per_shard: u64,
-    max_idle_per_shard: u64,
-    max_idle_ms: u64,
-    wait_timeout_ms: u64
+    num_shards: u64 = 0u64,
+    max_per_shard: u64 = 64u64,
+    max_idle_per_shard: u64 = 64u64,
+    max_idle_ms: u64 = 60000u64,
+    wait_timeout_ms: u64 = 5000u64
 }
 
 /// 连接池句柄（默认 16 个独立 C1M 分片进程并发服务）。
@@ -105,10 +105,12 @@ bin_eq(a: Binary, b: Binary): bool ->
     a.len() == b.len() andalso std::binary::starts_with(a, b).
 
 default_pool_config(): PoolConfig ->
+    ns = wcUrl:effective_shards(),
+    per_shard: u64 = if ns > 0u64 andalso ns < 8u64 -> (512u64 + ns - 1u64) / ns; _ -> 64u64 end,
     PoolConfig {
-        num_shards: 16u64,
-        max_per_shard: 64u64,
-        max_idle_per_shard: 64u64,
+        num_shards: ns,
+        max_per_shard: per_shard,
+        max_idle_per_shard: per_shard,
         max_idle_ms: 60000u64,
         wait_timeout_ms: 5000u64
     }.
@@ -648,36 +650,27 @@ shard_loop(cfg: PoolConfig): void ->
         end
     }.
 
-/// 创建新的多分片连接池实例。
+/// 创建新的多分片连接池实例（`cfg.num_shards == 0` 时按调度线程数动态伸缩，无硬编码上限）。
 start_pool(cfg: PoolConfig): Pool ->
-    n: u64 = if cfg.num_shards == 0u64 -> 16u64; cfg.num_shards > 64u64 -> 64u64; _ -> cfg.num_shards end,
+    n: u64 = if cfg.num_shards == 0u64 -> wcUrl:effective_shards(); _ -> cfg.num_shards end,
+    eff_cfg = PoolConfig { num_shards: n, ..cfg },
     shards: Vec<Pid> = [],
     for _i in 0u64..n {
-        c = clone(cfg),
+        c = clone(eff_cfg),
         p = process:spawn(fn[c: PoolConfig]() ->
             shard_loop(c)
         end),
         shards.push(p)
     },
-    Pool { shards, cfg }.
+    Pool { shards, cfg: eff_cfg }.
 
-encode_shards_128(shards: Vec<Pid>): Binary ->
-    parts: Vec<Binary> = vec:with_capacity(16u64),
-    for i in 0u64..16u64 {
-        raw_p = process:pid_to_u64(clone(shards[i])),
-        parts.push(pack_u64_be(raw_p))
-    },
-    case binary:concat_parts(parts) of
-        Ok(b) -> b;
-        Err(_) -> <<>>
-    end.
-
-/// 初始化或恢复运行域全局 16 分片连接池（由常驻 ETS 守护进程持有表，短命进程退出永不丢失）。
+/// 初始化或恢复运行域全局自适应分片连接池（由常驻 ETS 守护进程持有表，短命进程退出永不丢失）。
 ensure_global_pool_bin(): Binary ->
     pt_key = <<"__ewcli_gpool_bin_v1">>,
+    want_len = wcUrl:effective_shards() * 8u64,
     case persistent_term:get(clone(pt_key)) of
         Ok(Some(bin)) ->
-            if bin.len() == 128u64 ->
+            if bin.len() == want_len andalso wcUrl:is_valid_shards_bin(clone(bin)) ->
                 p0 = process:u64_to_pid(unpack_u64_be(clone(bin), 0u64)),
                 if process:is_alive(p0) ->
                     return bin
@@ -687,35 +680,37 @@ ensure_global_pool_bin(): Binary ->
     end,
     cfg = default_pool_config(),
     fresh = start_pool(cfg),
-    wcUrl:claim_singleton_shards_128(pt_key, fresh.shards).
+    wcUrl:claim_singleton_shards(pt_key, fresh.shards).
 
-/// 获取运行域全局默认 16 分片连接池句柄（供 `eWCli:default_pool()` / `eWCli:pool_stats` 使用）。
+/// 获取运行域全局默认自适应分片连接池句柄（供 `eWCli:default_pool()` / `eWCli:pool_stats` 使用）。
 global_default_pool(): Pool ->
     cfg = default_pool_config(),
     bin = ensure_global_pool_bin(),
-    if bin.len() == 128u64 ->
+    if wcUrl:is_valid_shards_bin(clone(bin)) ->
+        scnt = bin.len() bsr 3,
         shards: Vec<Pid> = [],
-        for i in 0u64..16u64 {
+        for i in 0u64..scnt {
             shards.push(process:u64_to_pid(unpack_u64_be(clone(bin), i * 8u64)))
         },
-        return Pool { shards, cfg }
+        return Pool { shards, cfg: PoolConfig { num_shards: scnt, ..cfg } }
     end,
     start_pool(cfg).
 
-/// 将从 Actor 本地 L1 槽位淘汰出的健康空闲连接平滑降级归还到 L2 16 分片池。
+/// 将从 Actor 本地 L1 槽位淘汰出的健康空闲连接平滑降级归还到 L2 分片池。
 donate_evicted_to_l2(ev_oh: u64, ev_key: Binary, ev_sock: u64, ev_ms: u64): void ->
     if ev_sock == 0u64 -> return end,
     gbin = case persistent_term:get(<<"__ewcli_gpool_bin_v1">>) of
-        Ok(Some(b)) -> if b.len() == 128u64 -> b; _ -> ensure_global_pool_bin() end;
+        Ok(Some(b)) -> if wcUrl:is_valid_shards_bin(clone(b)) -> b; _ -> ensure_global_pool_bin() end;
         _ -> ensure_global_pool_bin()
     end,
-    if gbin.len() < 128u64 ->
+    if not wcUrl:is_valid_shards_bin(clone(gbin)) ->
         _ = tcp:close(ev_sock),
         return
     end,
+    scnt = gbin.len() bsr 3,
     me_u64 = process:pid_to_u64(process:self()),
     mixed = me_u64 bxor (me_u64 bsr 12) bxor (me_u64 bsl 7) bxor ev_oh,
-    sidx = mixed band 15u64,
+    sidx = wcUrl:pick_shard_idx(mixed, scnt),
     shard_pid = process:u64_to_pid(unpack_u64_be(gbin, sidx * 8u64)),
     case tcp:controlling_process(ev_sock, clone(shard_pid)) of
         Ok(true) -> process:send(shard_pid, ShardCmd::DonateIdle({ev_oh, ev_key, ev_sock, ev_ms}));
@@ -838,21 +833,26 @@ checkout_global_keyed(origin_hash: u64, pool_key_bin: Binary, wait_timeout_ms: u
     end,
 
     gbin = case persistent_term:get(<<"__ewcli_gpool_bin_v1">>) of
-        Ok(Some(b)) -> if b.len() == 128u64 -> b; _ -> ensure_global_pool_bin() end;
+        Ok(Some(b)) -> if wcUrl:is_valid_shards_bin(clone(b)) -> b; _ -> ensure_global_pool_bin() end;
         _ -> ensure_global_pool_bin()
     end,
-    if gbin.len() < 128u64 ->
+    if not wcUrl:is_valid_shards_bin(clone(gbin)) ->
         return Err("global connection pool unavailable")
     end,
     me = process:self(),
     me_u64 = process:pid_to_u64(clone(me)),
     mixed = me_u64 bxor (me_u64 bsr 12) bxor (me_u64 bsl 7) bxor origin_hash,
-    sidx = mixed band 15u64,
+    scnt = gbin.len() bsr 3,
+    sidx = wcUrl:pick_shard_idx(mixed, scnt),
     shard_pid = process:u64_to_pid(unpack_u64_be(gbin, sidx * 8u64)),
     if not process:is_alive(clone(shard_pid)) ->
         _ = persistent_term:erase(<<"__ewcli_gpool_bin_v1">>),
         gbin2 = ensure_global_pool_bin(),
-        shard_pid = process:u64_to_pid(unpack_u64_be(gbin2, sidx * 8u64))
+        if not wcUrl:is_valid_shards_bin(clone(gbin2)) ->
+            return Err("global connection pool unavailable")
+        end,
+        sidx2 = wcUrl:pick_shard_idx(mixed, gbin2.len() bsr 3),
+        shard_pid = process:u64_to_pid(unpack_u64_be(gbin2, sidx2 * 8u64))
     end,
 
     eff_wait: u64 = if wait_timeout_ms == 0u64 -> 5000u64; _ -> wait_timeout_ms end,

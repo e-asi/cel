@@ -41,6 +41,7 @@ enum GuardianCmd {
     EnsureU64({Pid, u64, String}),
     ClaimInit({Pid, u64, u64}),
     ClaimShards({Pid, u64, Binary, Binary}),
+    ResetShards({Pid, u64}),
     Stop
 }
 
@@ -157,15 +158,23 @@ ets_guardian_loop(): void ->
                                       1u64
                                end,
                 process:send(caller, GuardianReply { req_id: rid, tid: won_val });
+            GuardianCmd::ResetShards({caller, rid_in}) ->
+                rid: u64 = rid_in,
+                shard_sets = [],
+                _ = persistent_term:erase(<<"__ewcli_gpool_bin_v1">>),
+                _ = persistent_term:erase(<<"__ewcli_h2dir_bin_v1">>),
+                _ = persistent_term:erase(<<"__ewcli_h3_dirs_v1">>),
+                process:send(caller, GuardianReply { req_id: rid, tid: 1u64 });
             GuardianCmd::ClaimShards({caller, rid_in, pt_key, cand_bin}) ->
                 rid: u64 = rid_in,
+                want_len = clone(cand_bin).len(),
                 existing_bin = <<>>,
                 found_idx: u64 = 999999u64,
                 for si in 0u64..shard_sets.len() {
                     {sk, sb} = clone(shard_sets[si]),
                     if bin_eq(sk, clone(pt_key)) ->
                         found_idx = si,
-                        if sb.len() == 128u64 ->
+                        if sb.len() == want_len andalso is_valid_shards_bin(clone(sb)) ->
                             p0 = process:u64_to_pid(unpack_u64_be(clone(sb), 0u64)),
                             if process:is_alive(p0) ->
                                 existing_bin = sb
@@ -173,7 +182,7 @@ ets_guardian_loop(): void ->
                         end
                     end
                 },
-                if existing_bin.len() == 128u64 ->
+                if existing_bin.len() == want_len andalso is_valid_shards_bin(clone(existing_bin)) ->
                     process:send(caller, GuardianReply { req_id: rid, tid: 0u64, shards_bin: existing_bin });
                 _ ->
                     if found_idx < shard_sets.len() ->
@@ -184,7 +193,7 @@ ets_guardian_loop(): void ->
                     _ ->
                         shard_sets.push({clone(pt_key), clone(cand_bin)})
                     end,
-                    if cand_bin.len() == 128u64 ->
+                    if is_valid_shards_bin(clone(cand_bin)) ->
                         _ = persistent_term:put(pt_key, clone(cand_bin))
                     end,
                     process:send(caller, GuardianReply { req_id: rid, tid: 1u64, shards_bin: cand_bin })
@@ -767,9 +776,90 @@ basic_auth_value(username: String, password: String): Binary ->
         Err(_) -> <<"Basic ">>
     end.
 
-/// 经由常驻守护进程原子注册全局单例 16 分片进程组（若并发竞争落败则自动终止多余候选协程并返回胜出分片二进制）。
-claim_singleton_shards_128(pt_key: Binary, cand_pids: Vec<Pid>): Binary ->
-    parts: Vec<Binary> = vec:with_capacity(16u64),
+/// 校验分片 PID 打包二进制合法性（8 字节对齐，无硬编码分片数上限）。
+is_valid_shards_bin(b: Binary): bool ->
+    n = b.len(),
+    n >= 8u64 andalso (n band 7u64) == 0u64.
+
+/// 根据当前 VM 活跃调度器线程数（`cel:schedulers()`）动态推导默认分片数（保底 `8`，按 `next_pow2(schedulers * 2)` 无硬上限扩展）。
+default_shards(): u64 ->
+    sched = cel:schedulers(),
+    max_half: u64 = 2305843009213693952u64,
+    raw: u64 = if sched <= 4u64 -> 8u64;
+                  sched >= max_half -> max_half * 2u64;
+                  _ -> sched * 2u64
+               end,
+    p: u64 = 8u64,
+    while p < raw {
+        p = p bsl 1
+    },
+    p.
+
+/// 查询当前全局生效分片数：若用户显式设置了分片数（`> 0`）则采用显式值，否则按调度线程数动态伸缩。
+effective_shards(): u64 ->
+    case persistent_term:get(<<"__ewcli_cfg_shards_v1">>) of
+        Ok(Some(b)) ->
+            if b.len() == 8u64 ->
+                v = unpack_u64_be(b, 0u64),
+                if v >= 1u64 -> return v end
+            end;
+        _ -> _ = 0u64
+    end,
+    default_shards().
+
+/// 动态设置全局分片数（传入 `0` 恢复按调度线程数自动扩展，传入 `> 0` 使用显式分片数，无硬编码上限），返回实际生效分片数。
+configure_global_shards(num_shards: u64): u64 ->
+    max_safe_shards: u64 = 8388608u64,
+    if num_shards == 0u64 ->
+        _ = persistent_term:erase(<<"__ewcli_cfg_shards_v1">>);
+    _ ->
+        eff_in: u64 = if num_shards > max_safe_shards -> max_safe_shards; _ -> num_shards end,
+        _ = persistent_term:put(<<"__ewcli_cfg_shards_v1">>, pack_u64_be(eff_in))
+    end,
+    eff = effective_shards(),
+    want_len = eff * 8u64,
+    need_reset = false,
+    case persistent_term:get(<<"__ewcli_gpool_bin_v1">>) of
+        Ok(Some(b1)) -> if b1.len() != want_len -> need_reset = true end;
+        _ -> _ = 0u64
+    end,
+    case persistent_term:get(<<"__ewcli_h2dir_bin_v1">>) of
+        Ok(Some(b2)) -> if b2.len() != want_len -> need_reset = true end;
+        _ -> _ = 0u64
+    end,
+    case persistent_term:get(<<"__ewcli_h3_dirs_v1">>) of
+        Ok(Some(b3)) -> if b3.len() != want_len -> need_reset = true end;
+        _ -> _ = 0u64
+    end,
+    if need_reset ->
+        _ = persistent_term:erase(<<"__ewcli_gpool_bin_v1">>),
+        _ = persistent_term:erase(<<"__ewcli_h2dir_bin_v1">>),
+        _ = persistent_term:erase(<<"__ewcli_h3_dirs_v1">>),
+        case ensure_ets_guardian() of
+            Some(gpid) ->
+                rid = next_req_id(),
+                process:send(gpid, GuardianCmd::ResetShards({process:self(), rid})),
+                _ = receive
+                    GuardianReply { req_id: r, tid: _, shards_bin: _ } -> r == rid
+                after 500 ->
+                    false
+                end;
+            None -> _ = 0u64
+        end
+    end,
+    eff.
+
+/// 零除法快路径分片选择：2 的幂分片数走位掩码，自定义任意分片数自动走取模。
+pick_shard_idx(hash_val: u64, shard_cnt: u64): u64 ->
+    if shard_cnt <= 1u64 -> return 0u64 end,
+    if (shard_cnt band (shard_cnt - 1u64)) == 0u64 ->
+        return hash_val band (shard_cnt - 1u64)
+    end,
+    hash_val % shard_cnt.
+
+/// 经由常驻守护进程原子注册全局单例多分片进程组（若并发竞争落败则自动终止多余候选协程并返回胜出分片二进制）。
+claim_singleton_shards(pt_key: Binary, cand_pids: Vec<Pid>): Binary ->
+    parts: Vec<Binary> = [],
     for i in 0u64..cand_pids.len() {
         parts.push(pack_u64_be(process:pid_to_u64(clone(cand_pids[i]))))
     },
@@ -777,7 +867,7 @@ claim_singleton_shards_128(pt_key: Binary, cand_pids: Vec<Pid>): Binary ->
         Ok(b) -> b;
         Err(_) -> <<>>
     end,
-    if cand_bin.len() != 128u64 -> return cand_bin end,
+    if not is_valid_shards_bin(clone(cand_bin)) -> return cand_bin end,
     gpid = case ensure_ets_guardian() of
         Some(p) -> p;
         None ->
@@ -810,3 +900,7 @@ claim_singleton_shards_128(pt_key: Binary, cand_pids: Vec<Pid>): Binary ->
         end
     },
     cand_bin.
+
+/// 兼容别名：转发至通用多分片注册入口 `claim_singleton_shards`。
+claim_singleton_shards_128(pt_key: Binary, cand_pids: Vec<Pid>): Binary ->
+    claim_singleton_shards(pt_key, cand_pids).

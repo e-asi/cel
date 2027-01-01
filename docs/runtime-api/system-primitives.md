@@ -914,6 +914,7 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::cel::string_to_atom(text: String) -> Result<atom, String>` | 将字符串转换为 Atom，不存在时在全局 Atom 表中注册（受表上限约束）。 |
 | `std::cel::string_to_existing_atom(text: String) -> Result<atom, String>` | 仅当全局 Atom 表中已存在该名称时返回对应 Atom，否则返回 `Err`。 |
 | `std::cel::atom_count() -> u64` | 返回当前全局 Atom 表中已注册的 Atom 数量。 |
+| `std::cel::schedulers() -> u64` | 返回当前 VM 运行域配置的活跃调度器工作线程数（至少为 `1`）。 |
 
 ### 外部进程端口原语（`std::port::*`）
 

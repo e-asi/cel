@@ -6387,6 +6387,7 @@ impl ScheduledActor{
 }
 impl Runnable for ScheduledActor{
  fn run(&self,budget:usize)->bool{
+  let _sched_guard=celc_mir::atom::enter_scheduler_count(self.env.scheduler.worker_count());
   const MAX_TAIL_HANDOFF_HOPS_IDLE:usize=128;
   const MAX_TAIL_HANDOFF_HOPS_BUSY:usize=8;
   let cached_owner=self.owner.upgrade();

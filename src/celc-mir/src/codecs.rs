@@ -1098,6 +1098,7 @@ pub fn execute_builtin(builtin:ValueBuiltin,args:&[&Value])->Result<Value>{
    Ok(success(crate::atom::AtomId::existing(s).map(Value::Atom).ok_or_else(||format!("atom `{s}` does not exist"))))
   }
   (ValueBuiltin::AtomCount,[])=>Ok(Value::U64(crate::atom::atom_count() as u64)),
+  (ValueBuiltin::Schedulers,[])=>Ok(Value::U64(crate::atom::scheduler_count() as u64)),
   (ValueBuiltin::BinaryFind | ValueBuiltin::BinaryStartsWith | ValueBuiltin::BinaryEndsWith,[data,pattern]) =>
    binary_match(builtin,bytes(data)?,bytes(pattern)?),
   (ValueBuiltin::JsonFloat,[Value::Float(FloatValue::F64(bits))]) => {

@@ -1,6 +1,7 @@
 //! 查询与控制当前运行域中的 Actor 状态（类似 Erlang `sys`）。
 module sys.
 export [
+    schedulers/0,
     self_id/0,
     get_status/1,
     suspend/1,
@@ -9,6 +10,9 @@ export [
     trace/2,
     get_state/1
 ].
+
+/// 返回当前 VM 运行域配置的活跃调度器工作线程数（至少为 `1`）。
+schedulers(): u64 -> std::cel::schedulers().
 
 /// 获取当前 Actor 的数字标识。
 self_id(): Result<u64,String> -> std::table::self_id().

@@ -166,6 +166,7 @@ h3_stream_worker_loop(
     busy_ctr: u64,
     worker_ctr: u64,
     alive_ctr: u64,
+    max_workers: u64,
     max_uri_bytes: u64,
     max_headers: u64,
     max_body_bytes: u64,
@@ -191,12 +192,12 @@ h3_stream_worker_loop(
                     Ok(w) -> w;
                     Err(_) -> 1u64
                 end,
-                if prev_busy + 1u64 >= cur_workers andalso cur_workers < 64u64 ->
+                if prev_busy + 1u64 >= cur_workers andalso cur_workers < max_workers ->
                     prev_w = case atomic:fetch_add_u64(worker_ctr, 1u64) of
                         Ok(pw) -> pw;
-                        Err(_) -> 64u64
+                        Err(_) -> max_workers
                     end,
-                    if prev_w < 64u64 ->
+                    if prev_w < max_workers ->
                         _ = atomic:fetch_add_u64(alive_ctr, 1u64),
                         cb_sib = clone(on_req),
                         _ = process:spawn(fn[
@@ -205,6 +206,7 @@ h3_stream_worker_loop(
                             busy_ctr: u64,
                             worker_ctr: u64,
                             alive_ctr: u64,
+                            max_workers: u64,
                             max_uri_bytes: u64,
                             max_headers: u64,
                             max_body_bytes: u64,
@@ -217,7 +219,7 @@ h3_stream_worker_loop(
                             defer { _ = atomic:fetch_sub_u64(alive_ctr, 1u64) },
                             h3_stream_worker_loop(
                                 sess, stop_flag, busy_ctr, worker_ctr, alive_ctr,
-                                max_uri_bytes, max_headers, max_body_bytes,
+                                max_workers, max_uri_bytes, max_headers, max_body_bytes,
                                 idle_timeout_ms, body_timeout_ms, write_timeout_ms,
                                 auto_gzip, cb_sib
                             )
@@ -247,6 +249,7 @@ serve_h3_session(
     stop_flag: u64,
     active_conns: u64,
     max_connections: u64,
+    max_workers: u64,
     max_uri_bytes: u64,
     max_headers: u64,
     max_body_bytes: u64,
@@ -287,7 +290,7 @@ serve_h3_session(
 
     h3_stream_worker_loop(
         sess, stop_flag, busy_ctr, worker_ctr, alive_ctr,
-        max_uri_bytes, max_headers, max_body_bytes,
+        max_workers, max_uri_bytes, max_headers, max_body_bytes,
         idle_timeout_ms, body_timeout_ms, write_timeout_ms,
         auto_gzip, on_req
     ),
@@ -309,6 +312,7 @@ h3_acceptor_loop(
     active_conns: u64,
     total_accepted: u64,
     max_connections: u64,
+    max_workers: u64,
     max_uri_bytes: u64,
     max_headers: u64,
     max_body_bytes: u64,
@@ -334,6 +338,7 @@ h3_acceptor_loop(
                     active_conns: u64,
                     total_accepted: u64,
                     max_connections: u64,
+                    max_workers: u64,
                     max_uri_bytes: u64,
                     max_headers: u64,
                     max_body_bytes: u64,
@@ -345,12 +350,12 @@ h3_acceptor_loop(
                 ](): void ->
                     h3_acceptor_loop(
                         h3_listener, stop_flag, active_conns, total_accepted,
-                        max_connections, max_uri_bytes, max_headers, max_body_bytes,
+                        max_connections, max_workers, max_uri_bytes, max_headers, max_body_bytes,
                         idle_timeout_ms, body_timeout_ms, write_timeout_ms, auto_gzip, next_cb
                     )
                 end),
                 serve_h3_session(
-                    sess, stop_flag, active_conns, max_connections,
+                    sess, stop_flag, active_conns, max_connections, max_workers,
                     max_uri_bytes, max_headers, max_body_bytes,
                     idle_timeout_ms, body_timeout_ms, write_timeout_ms, auto_gzip, on_req
                 ),

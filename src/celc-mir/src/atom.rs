@@ -144,6 +144,55 @@ fn table()->&'static Table{
 /// UTF-8 payload retained for interned names, excluding index allocations.
 pub fn atom_name_bytes()->usize{table().shards.iter().map(|s|s.name_bytes.load(Ordering::Relaxed)).sum()}
 pub fn atom_count()->usize{table().total.load(Ordering::Acquire)}
+
+thread_local! {
+    static TLS_SCHEDULER_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub struct SchedulerCountGuard {
+    prev: usize,
+}
+
+impl Drop for SchedulerCountGuard {
+    fn drop(&mut self) {
+        let _ = TLS_SCHEDULER_WORKERS.try_with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub fn enter_scheduler_count(workers: usize) -> SchedulerCountGuard {
+    let w = workers.max(1);
+    let prev = TLS_SCHEDULER_WORKERS
+        .try_with(|c| {
+            let old = c.get();
+            c.set(w);
+            old
+        })
+        .unwrap_or(0);
+    SchedulerCountGuard { prev }
+}
+
+#[inline]
+pub fn set_worker_scheduler_count(workers: usize) {
+    let w = workers.max(1);
+    let _ = TLS_SCHEDULER_WORKERS.try_with(|c| {
+        if c.get() != w {
+            c.set(w);
+        }
+    });
+}
+
+#[inline]
+pub fn scheduler_count() -> usize {
+    let tls = TLS_SCHEDULER_WORKERS.try_with(|c| c.get()).unwrap_or(0);
+    if tls > 0 {
+        return tls;
+    }
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1)
+}
 impl AtomId{
     pub fn try_intern(name:&str)->Result<Self,AtomError>{
         if name.len()>celc_parser::MAX_ATOM_BYTES{return Err(AtomError::TooLong);}

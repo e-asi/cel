@@ -63,6 +63,15 @@ struct ServerGuardianShutdown {
     req_id: u64
 }
 
+struct ServerGuardianReady {
+    req_id: u64,
+    ok: bool,
+    stop_flag: u64,
+    active_conns: u64,
+    total_accepted: u64,
+    err: String
+}
+
 struct ServerGuardianAck {
     req_id: u64
 }
@@ -80,7 +89,9 @@ enum WsMessage {
 struct ServerConfig {
     host: String = "127.0.0.1",
     port: u64 = 0u64,
-    acceptors: u64 = 32u64,
+    acceptors: u64 = 0u64,
+    h3_acceptors: u64 = 0u64,
+    h3_stream_workers: u64 = 0u64,
     tls_enable: bool = false,
     cert_pem: String = "",
     key_pem: String = "",
@@ -148,7 +159,30 @@ next_internal_req_id(): u64 ->
     me_raw = process:pid_to_u64(process:self()) band 4294967295u64,
     (me_raw bsl 32) bor seq.
 
-/// 默认明文 HTTP/1.1 + H2C + WebSocket 高并发配置（32 个并行无栈 Acceptor）。
+/// 根据当前 VM 活跃调度器线程数动态推导默认 TCP/TLS Acceptor 并发数（保底 `8`，按 `schedulers * 4` 无硬上限扩展）。
+default_acceptors(): u64 ->
+    sched = cel:schedulers(),
+    if sched <= 2u64 -> 8u64; _ -> sched * 4u64 end.
+
+/// 根据当前 VM 活跃调度器线程数动态推导默认 QUIC HTTP/3 Acceptor 并发数（保底 `8`，按 `schedulers * 2` 无硬上限扩展）。
+default_h3_acceptors(): u64 ->
+    sched = cel:schedulers(),
+    if sched <= 4u64 -> 8u64; _ -> sched * 2u64 end.
+
+/// 根据当前 VM 活跃调度器线程数动态推导单条 QUIC 会话的最大并发流 Worker 上限（保底 `64`，按 `schedulers * 16` 无硬上限扩展）。
+default_h3_stream_workers(): u64 ->
+    sched = cel:schedulers(),
+    if sched <= 4u64 -> 64u64; _ -> sched * 16u64 end.
+
+/// 在 `ServerConfig` 上显式指定 TCP/TLS 监听 Acceptor 数量（传 `0` 恢复按调度线程数动态扩展）。
+with_acceptors(cfg: ServerConfig, acceptors: u64): ServerConfig ->
+    ServerConfig { acceptors, ..cfg }.
+
+/// 在 `ServerConfig` 上显式指定 TCP/TLS 与 HTTP/3 QUIC 监听 Acceptor 数量（传 `0` 按调度线程数动态扩展）。
+with_h3_acceptors(cfg: ServerConfig, acceptors: u64, h3_acceptors: u64): ServerConfig ->
+    ServerConfig { acceptors, h3_acceptors, ..cfg }.
+
+/// 默认明文 HTTP/1.1 + H2C + WebSocket 高并发配置（`acceptors == 0` 按调度线程数动态扩展）。
 default_config(port: u64): ServerConfig ->
     ServerConfig { port }.
 
@@ -1344,8 +1378,35 @@ acceptor_loop(
         end
     }.
 
-/// 常驻托管服务端 TCP/TLS 与 HTTP/3 监听器的守护进程：只有收到 `eWSrv:shutdown(srv)` 命令时才关闭监听器并退出。
-server_guardian_loop(listener: u64, h3_listener: u64, stop_flag: u64): void ->
+/// 常驻托管服务端监听器与原子计数器（`stop_flag`/`active_conns`/`total_accepted`）的守护进程：
+/// 确保临时启动进程退出后 `concurrent::retire` 绝不连带回收服务端原子标志，只有收到 `eWSrv:shutdown(srv)` 时才统一关闭并释放。
+server_guardian_loop(starter: Pid, init_rid: u64, listener: u64, h3_listener: u64): void ->
+    stop_flag = case atomic:new_bool(false) of
+        Ok(sf) -> sf;
+        Err(se) ->
+            process:send(starter, ServerGuardianReady { req_id: init_rid, ok: false, stop_flag: 0u64, active_conns: 0u64, total_accepted: 0u64, err: se }),
+            return
+    end,
+    active_conns = case atomic:new_u64(0u64) of
+        Ok(ac) -> ac;
+        Err(ae) ->
+            process:send(starter, ServerGuardianReady { req_id: init_rid, ok: false, stop_flag: 0u64, active_conns: 0u64, total_accepted: 0u64, err: ae }),
+            return
+    end,
+    total_accepted = case atomic:new_u64(0u64) of
+        Ok(ta) -> ta;
+        Err(te) ->
+            process:send(starter, ServerGuardianReady { req_id: init_rid, ok: false, stop_flag: 0u64, active_conns: 0u64, total_accepted: 0u64, err: te }),
+            return
+    end,
+    process:send(starter, ServerGuardianReady {
+        req_id: init_rid,
+        ok: true,
+        stop_flag,
+        active_conns,
+        total_accepted,
+        err: ""
+    }),
     cmd: ServerGuardianShutdown = receive
         msg -> msg
     end,
@@ -1425,32 +1486,44 @@ start_internal(
         <<>>
     end,
 
-    stop_flag = case atomic:new_bool(false) of
-        Ok(sf) -> sf;
-        Err(se) ->
-            if listener > 0u64 -> _ = tcp:close(listener) end,
-            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
-            return Err(se)
-    end,
-    active_conns = case atomic:new_u64(0u64) of
-        Ok(ac) -> ac;
-        Err(ae) ->
-            if listener > 0u64 -> _ = tcp:close(listener) end,
-            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
-            return Err(ae)
-    end,
-    total_accepted = case atomic:new_u64(0u64) of
-        Ok(ta) -> ta;
-        Err(te) ->
-            if listener > 0u64 -> _ = tcp:close(listener) end,
-            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
-            return Err(te)
-    end,
-
-    // 将监听器所有权立即移交常驻守护进程，调用方临时启动进程退出时监听器依然稳态运行！
-    guardian_pid = process:spawn(fn[listener: u64, h3_listener: u64, stop_flag: u64]() ->
-        server_guardian_loop(listener, h3_listener, stop_flag)
+    // 由常驻守护进程内部分配并持有原子标志/计数器与监听器所有权，临时启动进程退出后哪怕经过任意多个 250ms 轮询周期也绝不失效！
+    init_rid = next_internal_req_id(),
+    me_starter = process:self(),
+    guardian_pid = process:spawn(fn[me_starter: Pid, init_rid: u64, listener: u64, h3_listener: u64]() ->
+        server_guardian_loop(me_starter, init_rid, listener, h3_listener)
     end),
+    g_ready: Option<ServerGuardianReady> = receive
+        ServerGuardianReady {
+            req_id: r,
+            ok: gok,
+            stop_flag: sf,
+            active_conns: ac,
+            total_accepted: ta,
+            err: ge
+        } -> Some(ServerGuardianReady {
+            req_id: r,
+            ok: gok,
+            stop_flag: sf,
+            active_conns: ac,
+            total_accepted: ta,
+            err: ge
+        })
+    after 2000 ->
+        None
+    end,
+    {stop_flag, active_conns, total_accepted} = case g_ready of
+        Some(gr) ->
+            if not gr.ok orelse gr.req_id != init_rid ->
+                if listener > 0u64 -> _ = tcp:close(listener) end,
+                if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
+                return Err(if clone(gr.err) == "" -> "server guardian init failed"; _ -> gr.err end)
+            end,
+            {gr.stop_flag, gr.active_conns, gr.total_accepted};
+        None ->
+            if listener > 0u64 -> _ = tcp:close(listener) end,
+            if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
+            return Err("server guardian init timed out")
+    end,
     if listener > 0u64 ->
         _ = tcp:controlling_process(listener, clone(guardian_pid))
     end,
@@ -1458,7 +1531,9 @@ start_internal(
         _ = http3:controlling_process(h3_listener, clone(guardian_pid))
     end,
 
-    num_acc: u64 = if cfg.acceptors == 0u64 -> 16u64; cfg.acceptors > 256u64 -> 256u64; _ -> cfg.acceptors end,
+    num_acc: u64 = if cfg.acceptors == 0u64 -> default_acceptors();
+                      _ -> cfg.acceptors
+                   end,
     pids: Vec<Pid> = [],
     if listener > 0u64 ->
         for _i in 0u64..num_acc {
@@ -1491,7 +1566,16 @@ start_internal(
 
     h3_pids: Vec<Pid> = [],
     if h3_listener > 0u64 ->
-        h3_acc_cnt: u64 = if num_acc > 16u64 -> 16u64; _ -> num_acc end,
+        h3_acc_cnt: u64 = if cfg.h3_acceptors > 0u64 ->
+                              cfg.h3_acceptors;
+                          cfg.acceptors > 0u64 ->
+                              num_acc;
+                          _ ->
+                              default_h3_acceptors()
+                          end,
+        max_h3_workers: u64 = if cfg.h3_stream_workers == 0u64 -> default_h3_stream_workers();
+                                 _ -> cfg.h3_stream_workers
+                              end,
         max_conns = cfg.max_connections,
         max_uri = cfg.max_uri_bytes,
         max_hdrs = cfg.max_headers,
@@ -1511,6 +1595,7 @@ start_internal(
                 active_conns: u64,
                 total_accepted: u64,
                 max_conns: u64,
+                max_h3_workers: u64,
                 max_uri: u64,
                 max_hdrs: u64,
                 max_body: u64,
@@ -1522,7 +1607,7 @@ start_internal(
             ]() ->
                 wsHttp3:h3_acceptor_loop(
                     h3_listener, stop_flag, active_conns, total_accepted,
-                    max_conns, max_uri, max_hdrs, max_body,
+                    max_conns, max_h3_workers, max_uri, max_hdrs, max_body,
                     idle_ms, body_ms, write_ms, agz, h3_cb
                 )
             end),
@@ -1589,17 +1674,29 @@ start_with_config(cfg: ServerConfig, on_http: Fn<Req, Resp>): Result<Server, Str
         fn(s: u64, r: Req, m: WsMessage): bool -> default_ws_noop(s, r, m) end
     ).
 
-/// 最简一键启动 HTTP/1.1 + H2C 服务端（默认 32 Acceptor）。
+/// 最简一键启动 HTTP/1.1 + H2C 服务端（未传监听数时按调度线程数动态扩展 Acceptor）。
 start(port: u64, on_http: Fn<Req, Resp>): Result<Server, String> ->
     start_with_config(default_config(port), on_http).
 
-/// 最简一键启动 HTTPS + HTTP/2 (ALPN) 服务端。
+/// 显式传入监听 Acceptor 并发数启动 HTTP/1.1 + H2C 服务端（`acceptors == 0` 时按调度线程数动态扩展）。
+start_n(port: u64, acceptors: u64, on_http: Fn<Req, Resp>): Result<Server, String> ->
+    start_with_config(with_acceptors(default_config(port), acceptors), on_http).
+
+/// 最简一键启动 HTTPS + HTTP/2 (ALPN) 服务端（未传监听数时按调度线程数动态扩展 Acceptor）。
 start_tls(port: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
     start_with_config(default_tls_config(port, cert_pem, key_pem), on_http).
+
+/// 显式传入监听 Acceptor 并发数启动 HTTPS + HTTP/2 (ALPN) 服务端（`acceptors == 0` 时按调度线程数动态扩展）。
+start_tls_n(port: u64, acceptors: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
+    start_with_config(with_acceptors(default_tls_config(port, cert_pem, key_pem), acceptors), on_http).
 
 /// 最简一键启动全栈 HTTPS (TCP H1/H2) + HTTP/3 (同端口 UDP QUIC + 自动 `Alt-Svc: h3` 广播) 服务端。
 start_tls_h3(port: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
     start_with_config(default_tls_h3_config(port, cert_pem, key_pem), on_http).
+
+/// 显式传入监听 Acceptor 并发数启动全栈 HTTPS + HTTP/3 服务端（`acceptors == 0` 时按调度线程数动态扩展）。
+start_tls_h3_n(port: u64, acceptors: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
+    start_with_config(with_acceptors(default_tls_h3_config(port, cert_pem, key_pem), acceptors), on_http).
 
 /// 最简一键启动纯 UDP QUIC HTTP/3 独立服务端。
 start_h3_only(port: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Resp>): Result<Server, String> ->
@@ -1608,6 +1705,14 @@ start_h3_only(port: u64, cert_pem: String, key_pem: String, on_http: Fn<Req, Res
 /// 查询服务端实际监听端口（支持传入 `port = 0` 获取系统动态分配端口）。
 bound_port(srv: Server): u64 ->
     srv.port.
+
+/// 查询服务端当前已启动的 TCP/TLS 监听 Acceptor 数量。
+acceptor_count(srv: Server): u64 ->
+    srv.acceptors.len().
+
+/// 查询服务端当前已启动的 QUIC HTTP/3 监听 Acceptor 数量。
+h3_acceptor_count(srv: Server): u64 ->
+    srv.h3_acceptors.len().
 
 /// 查询服务端 HTTP/3 QUIC 实际绑定的 UDP 端口（未开启 HTTP/3 时返回 `0`）。
 bound_h3_port(srv: Server): u64 ->

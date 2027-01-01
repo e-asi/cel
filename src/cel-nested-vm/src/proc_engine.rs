@@ -9068,6 +9068,7 @@ unsafe fn pcb_cold_jit_trampoline(
         return 0;
     }
     let shared = unsafe { &*eng_ptr };
+    celc_mir::atom::set_worker_scheduler_count(shared.workers);
     let outcome = match unsafe { step_pcb_cold_jit_proc(slot, shared, ctx) } {
         Ok(out) => out,
         Err(reason) => {
@@ -10491,6 +10492,11 @@ fn try_spawn_pcb_jit_from_closure(
 
 fn compact_vm_proc_step(proc_cell: &mut CompactVmProc, ctx: &mut ProcContext<'_>) -> StepOutcome {
     ensure_worker_drop_offload_armed();
+    let eng_ptr = ctx.engine_context().cast::<Arc<EngineShared>>();
+    if !eng_ptr.is_null() {
+        let shared = unsafe { &*eng_ptr };
+        celc_mir::atom::set_worker_scheduler_count(shared.workers);
+    }
 
     match proc_cell {
         CompactVmProc::Empty => {

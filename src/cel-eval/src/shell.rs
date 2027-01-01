@@ -856,6 +856,7 @@ impl Session {
         self.shared=prepared.shared;
         let resource_bytes=if asynchronous{0}else{self.shared_stats().retained_bytes};
         options.max_memory_bytes=options.max_memory_bytes.saturating_sub(resource_bytes);
+        let _sched_guard = celc_mir::atom::enter_scheduler_count(self.config.schedulers);
         let returned = executable.run(incoming_values, options,self.shared_backend.as_mut(), &mut self.actor_runtime,self.config.schedulers,self.config.max_actors,self.config.io.clone(),|service|{
             let names=self.code_names.clone();
             crate::code_server::attach_live(service,&self.config.code_path,Some(self.config.module_root.clone()),

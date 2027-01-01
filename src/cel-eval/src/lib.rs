@@ -431,6 +431,7 @@ pub fn evaluate_loaded_package_with_runtime(
  if let Some(exec_img) = pkg.exec_image {
   match exec_img {
    celc_project::bundle::PrelinkedImage::SyncMir(raw_cexe) if !needs_managed_host => {
+    let _sched_guard = celc_mir::atom::enter_scheduler_count(runtime.schedulers);
     celc_parser::value_limits::validate_all().map_err(|e| vec![Diagnostic::new("arguments", "E_LIMIT_CONFIG", e)])?;
     service_status::validate(&runtime)?;
     let functions = celc_mir::exec_wire::decode_sync_functions(&raw_cexe)
@@ -532,6 +533,7 @@ fn dispatch(ast:Program,mode:Mode,options:Options,runtime:Runtime)->Result<Execu
  dispatch_entry(ast,mode,entry,options,runtime)
 }
 fn dispatch_entry(ast:Program,mode:Mode,entry:&str,options:Options,runtime:Runtime)->Result<Execution>{
+ let _sched_guard=celc_mir::atom::enter_scheduler_count(runtime.schedulers);
  celc_parser::value_limits::validate_all().map_err(|e|vec![Diagnostic::new("arguments","E_LIMIT_CONFIG",e)])?;
  service_status::validate(&runtime)?;
  if let Some(node)=&runtime.node{node.validate().map_err(|e|vec![Diagnostic::new("arguments","E_NODE_CONFIG",e)])?;}

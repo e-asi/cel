@@ -3229,31 +3229,23 @@ h2_director_shard_loop(): void ->
         end
     }.
 
-encode_dir_shards_128(shards: Vec<Pid>): Binary ->
-    parts: Vec<Binary> = vec:with_capacity(16u64),
-    for i in 0u64..16u64 {
-        parts.push(pack_u64_be_mux(process:pid_to_u64(clone(shards[i]))))
-    },
-    case binary:concat_parts(parts) of
-        Ok(b) -> b;
-        Err(_) -> <<>>
-    end.
-
 ensure_h2_director_bin(): Binary ->
     pt_key = <<"__ewcli_h2dir_bin_v1">>,
+    want_n = wcUrl:effective_shards(),
+    want_len = want_n * 8u64,
     case persistent_term:get(clone(pt_key)) of
         Ok(Some(bin)) ->
-            if bin.len() == 128u64 ->
+            if bin.len() == want_len andalso wcUrl:is_valid_shards_bin(clone(bin)) ->
                 p0 = process:u64_to_pid(unpack_u64_be_mux(clone(bin), 0u64)),
                 if process:is_alive(p0) -> return bin end
             end;
         _ -> _ = 0u64
     end,
     fresh: Vec<Pid> = [],
-    for _fi in 0u64..16u64 {
+    for _fi in 0u64..want_n {
         fresh.push(process:spawn(fn() -> h2_director_shard_loop() end))
     },
-    wcUrl:claim_singleton_shards_128(pt_key, fresh).
+    wcUrl:claim_singleton_shards(pt_key, fresh).
 
 acquire_shared_h2_mux(
     tid_in: u64,
@@ -3311,10 +3303,11 @@ acquire_shared_h2_mux(
     end,
 
     dbin = ensure_h2_director_bin(),
-    if dbin.len() < 128u64 ->
+    if not wcUrl:is_valid_shards_bin(clone(dbin)) ->
         return H2DirReply::DialErr({my_req_id, "H2 director unavailable"})
     end,
-    sidx = mux_key band 15u64,
+    scnt = dbin.len() bsr 3,
+    sidx = wcUrl:pick_shard_idx(mux_key, scnt),
     dir_pid = process:u64_to_pid(unpack_u64_be_mux(dbin, sidx * 8u64)),
     me = process:self(),
     eff_conn: u64 = if connect_timeout_ms == 0u64 -> 5000u64; _ -> connect_timeout_ms end,

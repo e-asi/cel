@@ -364,7 +364,7 @@ fn declared_module_header(source: &str) -> Option<&str> {
 const AUTO_CEL_FUNCS: &[&str] = &[
     "hd", "tl", "length", "reverse", "append", "member",
     "max", "min", "abs",
-    "atom_to_string", "string_to_atom", "string_to_existing_atom", "atom_count",
+    "atom_to_string", "string_to_atom", "string_to_existing_atom", "atom_count", "schedulers",
     "integer_to_string", "u64_to_string", "float_to_string", "bool_to_string",
     "string_to_integer", "string_to_float",
 ];

@@ -532,13 +532,15 @@ h3_director_loop(): void ->
 
 ensure_h3_directors(): Vec<Pid> ->
     pt_key = <<"__ewcli_h3_dirs_v1">>,
+    want_n = wcUrl:effective_shards(),
+    want_len = want_n * 8u64,
     case persistent_term:get(clone(pt_key)) of
         Ok(Some(bin)) ->
-            if bin.len() == 128u64 ->
+            if bin.len() == want_len andalso wcUrl:is_valid_shards_bin(clone(bin)) ->
                 p0 = process:u64_to_pid(unpack_u64_be(clone(bin), 0u64)),
                 if process:is_alive(p0) ->
-                    out: Vec<Pid> = vec:with_capacity(16u64),
-                    for i in 0u64..16u64 {
+                    out: Vec<Pid> = [],
+                    for i in 0u64..want_n {
                         out.push(process:u64_to_pid(unpack_u64_be(clone(bin), i * 8u64)))
                     },
                     return out
@@ -548,14 +550,15 @@ ensure_h3_directors(): Vec<Pid> ->
             _ = 0u64
     end,
     _ = ensure_h3_pool_table(),
-    cand: Vec<Pid> = vec:with_capacity(16u64),
-    for _s in 0u64..16u64 {
+    cand: Vec<Pid> = [],
+    for _s in 0u64..want_n {
         cand.push(process:spawn(fn() -> h3_director_loop() end))
     },
-    win_bin = wcUrl:claim_singleton_shards_128(pt_key, cand),
-    out: Vec<Pid> = vec:with_capacity(16u64),
-    if win_bin.len() == 128u64 ->
-        for i in 0u64..16u64 {
+    win_bin = wcUrl:claim_singleton_shards(pt_key, cand),
+    out: Vec<Pid> = [],
+    if wcUrl:is_valid_shards_bin(clone(win_bin)) ->
+        scnt = win_bin.len() bsr 3,
+        for i in 0u64..scnt {
             out.push(process:u64_to_pid(unpack_u64_be(clone(win_bin), i * 8u64)))
         }
     end,
@@ -593,7 +596,10 @@ acquire_shared_h3_session(
     end,
     host_str = binary:to_utf8(host_bin)?,
     dirs = ensure_h3_directors(),
-    shard_idx = pool_key band 15u64,
+    if dirs.len() == 0u64 ->
+        return Err("HTTP/3 director unavailable")
+    end,
+    shard_idx = wcUrl:pick_shard_idx(pool_key, dirs.len()),
     dir_pid = clone(dirs[shard_idx]),
     my_req_id = wcUrl:next_req_id(),
     eff_ct: u64 = if connect_timeout_ms == 0u64 -> 5000u64; _ -> connect_timeout_ms end,
@@ -642,7 +648,8 @@ acquire_shared_h3_session(
 
 evict_shared_h3_session(pool_key: u64, stale_sess: u64): void ->
     dirs = ensure_h3_directors(),
-    shard_idx = pool_key band 15u64,
+    if dirs.len() == 0u64 -> return end,
+    shard_idx = wcUrl:pick_shard_idx(pool_key, dirs.len()),
     dir_pid = clone(dirs[shard_idx]),
     process:send(dir_pid, H3DirCmd::Evict({pool_key, stale_sess})).
 

@@ -20,6 +20,10 @@ string_to_existing_atom(s: String): Result<atom, String> ->
 atom_count(): u64 ->
     std::cel::atom_count().
 
+/// 返回当前 VM 运行域配置的活跃调度器工作线程数（`--workers` / `--schedulers`，默认等于宿主可用逻辑核数，至少为 `1`）。
+schedulers(): u64 ->
+    std::cel::schedulers().
+
 /// 将 `i64` 转为十进制字符串。
 integer_to_string(n: i64): String -> to_string(n).
 
