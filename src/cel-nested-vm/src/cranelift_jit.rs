@@ -3588,6 +3588,8 @@ pub(super) fn create_jit_module() -> Result<CodeMemory, String> {
                 "cel_jit_binary_push_pair" => Some(binary::jit_binary_push_pair as *const u8),
                 "cel_jit_binary_from_u64" => Some(binary::jit_binary_from_u64 as *const u8),
                 "cel_jit_binary_from_u64_concat" => Some(binary::jit_binary_from_u64_concat as *const u8),
+                "cel_jit_binary_from_u64_scratch" => Some(binary::jit_binary_from_u64_scratch as *const u8),
+                "cel_jit_binary_from_u64_concat_const" => Some(binary::jit_binary_from_u64_concat_const as *const u8),
                 "cel_jit_binary_push_u64" => Some(binary::jit_binary_push_u64 as *const u8),
                 "cel_jit_dispatch_lookup" => Some(branches::jit_dispatch_lookup as *const u8),
                 "cel_jit_dispatch_lookup_params" => Some(branches::jit_dispatch_lookup_params as *const u8),
@@ -6519,7 +6521,17 @@ fn decode_entry_value(
         }
         ValueShape::Binary => {
             let idx = *slots.first()? as usize;
-            let bytes = ctx.binaries.get(idx)?.to_shared_bytes();
+            let bin = ctx.binaries.get(idx)?;
+            let bytes = match (bin, ctx.binary_headers.get(idx)) {
+                (binary::CowBinary::Inline { buf, .. }, Some(hdr))
+                    if (hdr.len as usize) <= binary::INLINE_BIN_CAP =>
+                {
+                    celc_mir::sum_layout::SharedBytes::from(unsafe {
+                        buf.as_slice(hdr.len as usize)
+                    })
+                }
+                _ => bin.to_shared_bytes(),
+            };
             Some((Value::Bytes(bytes), 1))
         }
         ValueShape::Text | ValueShape::HeapText => {

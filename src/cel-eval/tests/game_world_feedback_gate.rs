@@ -320,3 +320,91 @@ main(): bool ->
     assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
     assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
 }
+
+#[test]
+fn binary_inline_write_cap_fusion_and_readonly_const_hoist_parity() {
+    // End-to-end correctness & CoW isolation gate for:
+    // 1. Read-only `Op::Const(Bytes)` static view projection & prologue handle hoisting inside loops;
+    // 2. `CowBinary::Inline` (`binary_caps = 38`) inline Cranelift `istore` appends, clone/elided-clone
+    //    CoW isolation, `Vec<Binary>` clone + `vec:remove` CoW isolation, slice isolation, and >38B spill;
+    // 3. Fused `PendingBinary + const_bytes` (`jit_binary_from_u64_concat_const`) both in ephemeral
+    //    loop-scratch mode and when escaping into a `Vec<Binary>` without aliasing!
+    let src = r#"
+module binary_jit_hotpath_gate.
+import std.binary.
+import std.vec.
+
+check_cow_and_spill(seed: u64): bool ->
+    // 1. Fused PendingBinary(4B) + const(15B) = 19B Inline, cloned before trailing append
+    base = <<seed:32/little, 0:120>>,
+    snap = clone(base),
+    ext = <<base/binary, 250:8, (seed + 1):32/little>>,
+    if len(snap) != 19 orelse len(ext) != 24 -> return false end,
+    if snap[0] != (seed band 255) orelse snap[18] != 0 -> return false end,
+    if ext[19] != 250 orelse ext[20] != ((seed + 1) band 255) -> return false end,
+
+    // 2. Spill across INLINE_BIN_CAP (38B): 35B -> 43B
+    b35 = <<seed:32/little, 0:248>>,
+    b35_copy = clone(b35),
+    b43 = <<b35/binary, (seed + 9):64/big>>,
+    if len(b35_copy) != 35 orelse len(b43) != 43 -> return false end,
+    if b43[42] != ((seed + 9) band 255) -> return false end,
+
+    // 3. Vec<Binary> clone + vec:remove + trailing append CoW isolation
+    vb: Vec<Binary> = vec:new(),
+    vec:push(vb, <<seed:32/little, 7:8>>),
+    vb_snap = clone(vb),
+    removed = vec:remove(vb, 0),
+    mutated = <<removed/binary, 99:8, 100:8>>,
+    orig_item = clone(vb_snap[0]),
+    if len(clone(orig_item)) != 5 orelse len(mutated) != 7 -> return false end,
+    if mutated[5] != 99 orelse mutated[6] != 100 -> return false end,
+    true.
+
+main(): bool ->
+    if not check_cow_and_spill(77) -> return false end,
+
+    // 4. Read-only Const(Bytes) Len/Index elision + prologue-hoisted Concat/StartsWith handle inside loop
+    i: u64 = 0,
+    acc_ro: u64 = 0,
+    while i < 500 {
+        c1 = <<10:8, 0:80, 45:8, 0:184>>,
+        c2 = <<9:8, 0:72, 88:8>>,
+        acc_ro += len(c1) + c1[0] + c1[11],
+        if binary:starts_with(clone(c2), <<9:8, 0:72>>) ->
+            joined = <<i:16/big, c2/binary>>,
+            acc_ro += len(joined) + joined[12]
+        end,
+        i += 1
+    },
+    // Per iter: (35 + 10 + 45) + (13 + 88) = 90 + 101 = 191 -> * 500 = 95500
+    if acc_ro != 95500 -> return false end,
+
+    // 5. Ephemeral scratch binary loop vs escaping Vec<Binary> loop
+    j: u64 = 0,
+    acc_eph: u64 = 0,
+    saved: Vec<Binary> = vec:new(),
+    while j < 64 {
+        eph = <<j:32/little, 0:184, (j + 3):32/little>>,
+        acc_eph += len(eph) + eph[0] + eph[27],
+        esc = <<j:32/little, 0:184, (j + 100):32/little>>,
+        vec:push(saved, esc),
+        j += 1
+    },
+    if len(clone(saved)) != 64 -> return false end,
+    k: u64 = 0,
+    while k < 64 {
+        item = clone(saved[k]),
+        if len(clone(item)) != 31 orelse item[0] != k orelse item[27] != (k + 100) ->
+            return false
+        end,
+        k += 1
+    },
+    acc_eph == 6208.
+"#;
+
+    let exec = evaluate_with_runtime(src, Mode::Program, Options::default(), Runtime::default())
+        .unwrap_or_else(|errs| panic!("binary_jit_hotpath_gate failed: {errs:?}"));
+    assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
+    assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
+}

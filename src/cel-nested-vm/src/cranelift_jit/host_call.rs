@@ -4055,6 +4055,7 @@ fn fast_direct_store_get(ctx: &mut JitContext<'_>) -> u8 {
     let handle = ctx.arg_slots[0];
     let key_handle = ctx.arg_slots[1] as usize;
     ctx.slice_fuel -= 1;
+    super::binary::sync_binary_len(ctx, key_handle);
     let Some(bin) = ctx.binaries.get(key_handle) else {
         return FAULT_INVALID_VALUE as u8;
     };
@@ -4134,6 +4135,8 @@ fn fast_direct_store_put(ctx: &mut JitContext<'_>) -> u8 {
     let key_handle = ctx.arg_slots[1] as usize;
     let val_handle = ctx.arg_slots[2] as usize;
     ctx.slice_fuel -= 1;
+    super::binary::sync_binary_len(ctx, key_handle);
+    super::binary::sync_binary_len(ctx, val_handle);
     let (Some(key_bin), Some(val_bin)) = (ctx.binaries.get(key_handle), ctx.binaries.get(val_handle)) else {
         return FAULT_INVALID_VALUE as u8;
     };
@@ -4180,6 +4183,7 @@ fn fast_direct_store_append(ctx: &mut JitContext<'_>) -> u8 {
     let handle = ctx.arg_slots[0];
     let val_handle = ctx.arg_slots[1] as usize;
     ctx.slice_fuel -= 1;
+    super::binary::sync_binary_len(ctx, val_handle);
     let Some(val_bin) = ctx.binaries.get(val_handle) else {
         return FAULT_INVALID_VALUE as u8;
     };
@@ -4221,6 +4225,7 @@ fn fast_direct_store_remove(ctx: &mut JitContext<'_>) -> u8 {
     let handle = ctx.arg_slots[0];
     let key_handle = ctx.arg_slots[1] as usize;
     ctx.slice_fuel -= 1;
+    super::binary::sync_binary_len(ctx, key_handle);
     let Some(key_bin) = ctx.binaries.get(key_handle) else {
         return FAULT_INVALID_VALUE as u8;
     };
@@ -4332,6 +4337,7 @@ fn fast_direct_udp_send(ctx: &mut JitContext<'_>) -> u8 {
     let port = ctx.arg_slots[2];
     let bin_handle = ctx.arg_slots[3] as usize;
     ctx.slice_fuel -= 1;
+    super::binary::sync_binary_len(ctx, bin_handle);
     let Some(ip_str) = super::text::resolve_str(ctx, ip_handle) else {
         return FAULT_INVALID_VALUE as u8;
     };
@@ -5370,6 +5376,7 @@ fn fast_direct_tcp_write(ctx: &mut JitContext<'_>) -> u8 {
         ctx.codec_error = Some("await ticket exhausted".into());
         return FAULT_HOST_CALL as u8;
     };
+    super::binary::sync_binary_len(ctx, bin_handle);
     let Some(bin) = ctx.binaries.get(bin_handle) else {
         return FAULT_INVALID_VALUE as u8;
     };

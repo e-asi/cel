@@ -725,6 +725,7 @@ fn unpack(ctx: &mut JitContext, entry: &HostHeapOp) -> Result<(), u32> {
                 ctx.texts.push(s);
             }
             7 => {
+                super::binary::sync_binary_len(ctx, w0 as usize);
                 let b = ctx.binaries.get(w0 as usize).ok_or(FAULT_INVALID_VALUE)?.clone();
                 if !map::check_mem(ctx, std::mem::size_of::<super::vec::VecHeader<u8>>()) {
                     return Err(FAULT_MEMORY);

@@ -66,6 +66,8 @@ pub(super) struct RuntimeHelperIds {
     binary_pack_u64_concat_const: Option<FuncId>,
     fill_ephemeral_blob: Option<FuncId>,
     binary_pack_u64_scratch: Option<FuncId>,
+    binary_from_u64_scratch: Option<FuncId>,
+    binary_from_u64_concat_const: Option<FuncId>,
     vec_new: Option<FuncId>,
     vec_new_splat: Option<FuncId>,
     vec_clone: Option<FuncId>,
@@ -221,6 +223,8 @@ impl RuntimeHelperIds {
             binary_pack_u64_concat_const: None,
             fill_ephemeral_blob: None,
             binary_pack_u64_scratch: None,
+            binary_from_u64_scratch: None,
+            binary_from_u64_concat_const: None,
             vec_new: None,
             vec_new_splat: None,
             vec_clone: None,
@@ -469,6 +473,14 @@ impl RuntimeHelperIds {
     fn id_binary_pack_u64_scratch(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
         *self.binary_pack_u64_scratch.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_pack_u64_scratch", &[ptr_ty, types::I8, types::I64, types::I8], &[types::I64]))
+    }
+    fn id_binary_from_u64_scratch(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_from_u64_scratch.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_from_u64_scratch", &[ptr_ty, types::I64, types::I8, types::I8], &[types::I64]))
+    }
+    fn id_binary_from_u64_concat_const(&mut self, module: &mut JITModule) -> FuncId {
+        let ptr_ty = self.ptr_ty;
+        *self.binary_from_u64_concat_const.get_or_insert_with(|| declare_runtime_helper(module, "cel_jit_binary_from_u64_concat_const", &[ptr_ty, types::I64, types::I8, types::I64, types::I8], &[types::I64]))
     }
     fn id_vec_new(&mut self, module: &mut JITModule) -> FuncId {
         let ptr_ty = self.ptr_ty;
@@ -971,6 +983,8 @@ pub(super) struct RuntimeHelperRefs<'a> {
     binary_pack_u64_concat_const: Option<FuncRef>,
     fill_ephemeral_blob: Option<FuncRef>,
     binary_pack_u64_scratch: Option<FuncRef>,
+    binary_from_u64_scratch: Option<FuncRef>,
+    binary_from_u64_concat_const: Option<FuncRef>,
     vec_new: Option<FuncRef>,
     vec_new_splat: Option<FuncRef>,
     vec_clone: Option<FuncRef>,
@@ -1126,6 +1140,8 @@ impl<'a> RuntimeHelperRefs<'a> {
             binary_pack_u64_concat_const: None,
             fill_ephemeral_blob: None,
             binary_pack_u64_scratch: None,
+            binary_from_u64_scratch: None,
+            binary_from_u64_concat_const: None,
             vec_new: None,
             vec_new_splat: None,
             vec_clone: None,
@@ -1567,6 +1583,28 @@ impl<'a> RuntimeHelperRefs<'a> {
     }
     #[inline] pub(super) fn call_binary_pack_u64_scratch(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
         let fref = self.binary_pack_u64_scratch(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_from_u64_scratch(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_from_u64_scratch { return r; }
+        let id = self.ids.id_binary_from_u64_scratch(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_from_u64_scratch = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_from_u64_scratch(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_from_u64_scratch(builder.func);
+        builder.ins().call(fref, args)
+    }
+    #[inline] pub(super) fn binary_from_u64_concat_const(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+        if let Some(r) = self.binary_from_u64_concat_const { return r; }
+        let id = self.ids.id_binary_from_u64_concat_const(self.module);
+        let r = self.module.declare_func_in_func(id, func);
+        self.binary_from_u64_concat_const = Some(r);
+        r
+    }
+    #[inline] pub(super) fn call_binary_from_u64_concat_const(&mut self, builder: &mut FunctionBuilder, args: &[ClifVal]) -> cranelift_codegen::ir::Inst {
+        let fref = self.binary_from_u64_concat_const(builder.func);
         builder.ins().call(fref, args)
     }
     #[inline] pub(super) fn vec_new(&mut self, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
@@ -9255,6 +9293,10 @@ fn loop_qualifies_for_arena8_rewind(
     vector_plan: Option<&VectorPlan>,
     functions: &HashMap<&str, &Function>,
     scratch_vec_blocks: &[usize],
+    ephemeral_scratch_regs: &std::collections::HashSet<usize>,
+    ephemeral_blobs: &std::collections::HashMap<usize, (Reg, Reg, u64, usize)>,
+    binary_slice_plan: &BinarySlicePlan,
+    non_alloc_const_bins: &std::collections::HashSet<usize>,
 ) -> bool {
     // 1. Reconstruct natural loop body from all back-edges `bi -> h` (`rpo_pos[bi] >= rpo_pos[h]`).
     let mut loop_blocks = std::collections::HashSet::new();
@@ -9379,18 +9421,27 @@ fn loop_qualifies_for_arena8_rewind(
                 | Op::MapPut { source, .. }
                 | Op::MapRemove { source, .. }
                 | Op::TextSplice { source, .. }
-                | Op::TextTruncate { source, .. }
-                | Op::BinaryPush { source, .. } => {
+                | Op::TextTruncate { source, .. } => {
                     if outer_derived.contains(source) {
                         return false;
                     }
                     has_arena_alloc = true;
                 }
-                Op::BinaryConcat { left, .. } => {
+                Op::BinaryPush { dest, source, .. } => {
+                    if outer_derived.contains(source) {
+                        return false;
+                    }
+                    if !ephemeral_scratch_regs.contains(&dest.0) {
+                        has_arena_alloc = true;
+                    }
+                }
+                Op::BinaryConcat { dest, left, .. } => {
                     if outer_derived.contains(left) && vector_plan.is_some_and(|p| p.moves_update_source(b, oi)) {
                         return false;
                     }
-                    has_arena_alloc = true;
+                    if !ephemeral_scratch_regs.contains(&dest.0) && !ephemeral_blobs.contains_key(&dest.0) {
+                        has_arena_alloc = true;
+                    }
                 }
                 Op::TextConcat { left, .. } => {
                     if outer_derived.contains(left) && vector_plan.is_some_and(|p| p.moves_update_source(b, oi)) {
@@ -9398,14 +9449,27 @@ fn loop_qualifies_for_arena8_rewind(
                     }
                     has_arena_alloc = true;
                 }
+                Op::BinaryNew { dest } => {
+                    if !ephemeral_scratch_regs.contains(&dest.0) {
+                        has_arena_alloc = true;
+                    }
+                }
+                Op::Slice { source, .. } => {
+                    if !(func.kinds[source.0] == ValueShape::Binary && binary_slice_plan.ephemeral.contains(&(b, oi))) {
+                        has_arena_alloc = true;
+                    }
+                }
+                Op::Const { dest, value: celc_mir::sum_layout::Value::Bytes(_) } => {
+                    if !non_alloc_const_bins.contains(&dest.0) {
+                        has_arena_alloc = true;
+                    }
+                }
                 Op::VecNew { .. }
                 | Op::VecFrom { .. }
                 | Op::VecClone { .. }
                 | Op::MapNew { .. }
-                | Op::BinaryNew { .. }
                 | Op::TextClone { .. }
-                | Op::Array { .. }
-                | Op::Slice { .. } => {
+                | Op::Array { .. } => {
                     has_arena_alloc = true;
                 }
                 Op::Clone { dest, .. } if !is_pure_scalar_loop_shape(&func.kinds[dest.0]) => {
@@ -11385,6 +11449,350 @@ fn find_scratch_pack_u64_for_fast_table(
     result
 }
 
+fn analyze_readonly_const_bins(
+    func: &Function,
+    fused_skips: &std::collections::HashSet<usize>,
+    bsp: &BinarySlicePlan,
+    elided_clones: &std::collections::HashSet<Reg>,
+    has_loops: bool,
+    has_fault_targets: bool,
+    const_bytes: &mut Vec<std::sync::Arc<[u8]>>,
+) -> (
+    std::collections::HashMap<usize, (*const u8, usize)>,
+    std::collections::HashMap<usize, (u64, *const u8, usize)>,
+) {
+    let n_regs = func.kinds.len();
+    let mut def_counts = vec![0u32; n_regs];
+    let mut use_counts = vec![0u32; n_regs];
+    let mut exit_used = vec![false; n_regs];
+    let mut only_len_or_index = vec![true; n_regs];
+    let mut only_readonly_non_escaping = vec![true; n_regs];
+    let mut elided_clone_edges: Vec<(usize, usize)> = Vec::new();
+
+    for &p in &func.parameters {
+        if p.0 < n_regs {
+            def_counts[p.0] = def_counts[p.0].saturating_add(1);
+        }
+    }
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (oi, op) in block.operations.iter().enumerate() {
+            for d in celc_mir::nested::defined_register_iter(op) {
+                if d.0 < n_regs {
+                    def_counts[d.0] = def_counts[d.0].saturating_add(1);
+                }
+            }
+            if let Op::Clone { dest, source } = op {
+                if dest.0 < n_regs && source.0 < n_regs && elided_clones.contains(dest) {
+                    use_counts[source.0] = use_counts[source.0].saturating_add(1);
+                    only_len_or_index[source.0] = false;
+                    elided_clone_edges.push((source.0, dest.0));
+                    continue;
+                }
+            }
+            for r in celc_mir::nested::operand_iter(op) {
+                if r.0 >= n_regs {
+                    continue;
+                }
+                use_counts[r.0] = use_counts[r.0].saturating_add(1);
+                let is_len_idx = match op {
+                    Op::Len { source, .. } => *source == r,
+                    Op::Index { source, index, .. } => *source == r && *index != r,
+                    _ => false,
+                };
+                if !is_len_idx {
+                    only_len_or_index[r.0] = false;
+                }
+                let is_ro = is_len_idx
+                    || match op {
+                        Op::Equal { .. } => true,
+                        Op::BinaryConcat { left, right, .. } => *right == r && *left != r,
+                        Op::Slice { source, .. } => {
+                            *source == r && !bsp.moved.contains(&(bi, oi))
+                        }
+                        Op::Call { name, .. } => matches!(
+                            super::codecs::operation(name),
+                            Some(super::codecs::Codec::Value(
+                                celc_parser::value_builtins::ValueBuiltin::BinaryStartsWith
+                                    | celc_parser::value_builtins::ValueBuiltin::BinaryEndsWith
+                                    | celc_parser::value_builtins::ValueBuiltin::BinaryFind
+                                    | celc_parser::value_builtins::ValueBuiltin::BinaryFindFrom
+                            ))
+                        ),
+                        _ => false,
+                    };
+                if !is_ro {
+                    only_readonly_non_escaping[r.0] = false;
+                }
+            }
+        }
+        let mut ebins = Vec::new();
+        collect_exit_binary_reads(func, &block.exit, &mut ebins);
+        for r in ebins {
+            if r.0 < n_regs {
+                use_counts[r.0] = use_counts[r.0].saturating_add(1);
+                exit_used[r.0] = true;
+                only_len_or_index[r.0] = false;
+                only_readonly_non_escaping[r.0] = false;
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if r.0 < n_regs {
+                    exit_used[r.0] = true;
+                    only_len_or_index[r.0] = false;
+                    only_readonly_non_escaping[r.0] = false;
+                }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < n_regs {
+                        exit_used[r.0] = true;
+                        only_len_or_index[r.0] = false;
+                        only_readonly_non_escaping[r.0] = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(src, dst) in &elided_clone_edges {
+            if (!only_readonly_non_escaping[dst] || exit_used[dst]) && only_readonly_non_escaping[src] {
+                only_readonly_non_escaping[src] = false;
+                changed = true;
+            }
+            if exit_used[dst] && !exit_used[src] {
+                exit_used[src] = true;
+                changed = true;
+            }
+        }
+    }
+
+    let mut elided = std::collections::HashMap::new();
+    let mut hoisted = std::collections::HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for op in &block.operations {
+            if let Op::Const { dest, value: celc_mir::sum_layout::Value::Bytes(bytes) } = op {
+                let r = dest.0;
+                if r >= n_regs
+                    || func.kinds[r] != ValueShape::Binary
+                    || fused_skips.contains(&r)
+                    || def_counts[r] != 1
+                    || use_counts[r] == 0
+                    || exit_used[r]
+                {
+                    continue;
+                }
+                let idx = if let Some(pos) = const_bytes.iter().position(|e| e.as_ref() == bytes.as_slice()) {
+                    pos
+                } else {
+                    let pos = const_bytes.len();
+                    const_bytes.push(std::sync::Arc::<[u8]>::from(bytes.as_slice()));
+                    pos
+                };
+                let arc = &const_bytes[idx];
+                let blen = arc.len();
+                if only_len_or_index[r] && blen <= 4096 {
+                    elided.insert(r, (arc.as_ptr(), blen));
+                } else if !has_fault_targets
+                    && has_loops
+                    && bi != 0
+                    && blen <= 256
+                    && only_readonly_non_escaping[r]
+                {
+                    hoisted.insert(r, (idx as u64, arc.as_ptr(), blen));
+                }
+            }
+        }
+    }
+    (elided, hoisted)
+}
+
+fn find_ephemeral_scratch_bin_regs(
+    func: &Function,
+    scratch_pack_u64: &std::collections::HashMap<usize, u8>,
+    fused_concats: &std::collections::HashMap<usize, FusedConstBinConcat>,
+    ephemeral_blobs: &std::collections::HashMap<usize, (Reg, Reg, u64, usize)>,
+    borrowed_bin_regs: &std::collections::HashSet<Reg>,
+    vector_plan: Option<&VectorPlan>,
+    const_bytes: &[std::sync::Arc<[u8]>],
+) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    if !scratch_pack_u64.is_empty() {
+        return out;
+    }
+    let Some(vp) = vector_plan else {
+        return out;
+    };
+    let n_regs = func.kinds.len();
+    let mut def_counts = vec![0u32; n_regs];
+    let mut total_uses = vec![0u32; n_regs];
+    for &p in &func.parameters {
+        if p.0 < n_regs {
+            def_counts[p.0] = def_counts[p.0].saturating_add(1);
+        }
+    }
+    for block in &func.blocks {
+        for op in &block.operations {
+            for d in celc_mir::nested::defined_register_iter(op) {
+                if d.0 < n_regs {
+                    def_counts[d.0] = def_counts[d.0].saturating_add(1);
+                }
+            }
+            for r in celc_mir::nested::operand_iter(op) {
+                if r.0 < n_regs {
+                    total_uses[r.0] = total_uses[r.0].saturating_add(1);
+                }
+            }
+        }
+        let mut ebins = Vec::new();
+        collect_exit_binary_reads(func, &block.exit, &mut ebins);
+        for r in ebins {
+            if r.0 < n_regs {
+                total_uses[r.0] = total_uses[r.0].saturating_add(2);
+            }
+        }
+        match &block.exit {
+            Some(Exit::Return(r)) | Some(Exit::Branch { condition: r, .. }) => {
+                if r.0 < n_regs {
+                    total_uses[r.0] = total_uses[r.0].saturating_add(2);
+                }
+            }
+            Some(Exit::ReturnCaptured { reply, values }) => {
+                for r in reply.iter().chain(values) {
+                    if r.0 < n_regs {
+                        total_uses[r.0] = total_uses[r.0].saturating_add(2);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        let mut last_reserved_end: Option<usize> = None;
+        for (op_idx, op) in block.operations.iter().enumerate() {
+            if last_reserved_end.is_some_and(|end| op_idx <= end) {
+                continue;
+            }
+            let (start_reg, init_bytes) = match op {
+                Op::BinaryNew { dest } => (*dest, 0usize),
+                Op::BinaryConcat { dest, .. } if !ephemeral_blobs.contains_key(&dest.0) => {
+                    if let Some(&FusedConstBinConcat::PackU64Const { const_id, .. }) = fused_concats.get(&dest.0) {
+                        (*dest, 8usize.saturating_add(const_bytes[const_id as usize].len()))
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            if start_reg.0 >= n_regs
+                || def_counts[start_reg.0] != 1
+                || borrowed_bin_regs.contains(&start_reg)
+            {
+                continue;
+            }
+            let mut cur_reg = start_reg;
+            let mut cur_bytes = init_bytes;
+            let mut chain_regs = vec![start_reg.0];
+            let mut final_reads = 0u32;
+            let mut last_use_idx = op_idx;
+            let mut valid = true;
+
+            for (scan_idx, sop) in block.operations.iter().enumerate().skip(op_idx + 1) {
+                if matches!(sop, Op::Call { .. } | Op::CallUnit { .. }) {
+                    valid = false;
+                    break;
+                }
+                if final_reads == 0 && total_uses[cur_reg.0] == 1 {
+                    match sop {
+                        Op::BinaryPush { dest, source, value }
+                            if *source == cur_reg
+                                && *value != cur_reg
+                                && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
+                                && !borrowed_bin_regs.contains(&cur_reg)
+                                && !borrowed_bin_regs.contains(dest)
+                                && dest.0 < n_regs
+                                && def_counts[dest.0] == 1
+                                && vp.moves_update_source(b_idx, scan_idx) =>
+                        {
+                            cur_bytes = cur_bytes.saturating_add(1);
+                            cur_reg = *dest;
+                            chain_regs.push(dest.0);
+                            last_use_idx = scan_idx;
+                            continue;
+                        }
+                        Op::BinaryConcat { dest, left, right }
+                            if *left == cur_reg
+                                && *right != cur_reg
+                                && !ephemeral_blobs.contains_key(&dest.0)
+                                && !borrowed_bin_regs.contains(&cur_reg)
+                                && !borrowed_bin_regs.contains(dest)
+                                && dest.0 < n_regs
+                                && def_counts[dest.0] == 1
+                                && vp.moves_update_source(b_idx, scan_idx) =>
+                        {
+                            if let Some(&FusedConstBinConcat::LeftConst { const_id, .. }) = fused_concats.get(&dest.0) {
+                                cur_bytes = cur_bytes.saturating_add(const_bytes[const_id as usize].len());
+                                cur_reg = *dest;
+                                chain_regs.push(dest.0);
+                                last_use_idx = scan_idx;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut cur_mentions = 0u32;
+                for r in celc_mir::nested::operand_iter(sop) {
+                    if r == cur_reg {
+                        cur_mentions += 1;
+                    } else if chain_regs[..chain_regs.len() - 1].contains(&r.0) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    break;
+                }
+                if cur_mentions > 0 {
+                    let is_ro = match sop {
+                        Op::Len { source, .. } => *source == cur_reg,
+                        Op::Index { source, index, .. } => *source == cur_reg && *index != cur_reg,
+                        Op::Equal { .. } => true,
+                        _ => false,
+                    };
+                    if !is_ro {
+                        valid = false;
+                        break;
+                    }
+                    final_reads = final_reads.saturating_add(cur_mentions);
+                    last_use_idx = scan_idx;
+                    if final_reads == total_uses[cur_reg.0] {
+                        break;
+                    }
+                }
+            }
+
+            if valid
+                && cur_bytes > 0
+                && cur_bytes <= super::binary::INLINE_BIN_CAP
+                && total_uses[cur_reg.0] > 0
+                && final_reads == total_uses[cur_reg.0]
+            {
+                for r in chain_regs {
+                    out.insert(r);
+                }
+                last_reserved_end = Some(last_use_idx);
+            }
+        }
+    }
+    out
+}
+
 fn find_elided_binary_slice_lens(
     func: &Function,
 ) -> (std::collections::HashSet<usize>, std::collections::HashMap<usize, (Reg, Reg, Reg)>) {
@@ -11736,6 +12144,29 @@ pub(super) fn compile_function(
     let elided_clones = find_elided_clones(func, functions);
     let binary_slice_plan = analyze_binary_slices(func, &elided_clones);
     let borrowed_bin_regs = compute_borrowed_binary_regs(func, &elided_clones);
+    let func_has_loops = schedule.headers.iter().skip(1).any(|&is_loop| is_loop);
+    let (elided_readonly_const_bins, hoisted_readonly_const_specs) = analyze_readonly_const_bins(
+        func,
+        &fused_const_bin_skips,
+        &binary_slice_plan,
+        &elided_clones,
+        func_has_loops,
+        has_fault_targets,
+        const_bytes,
+    );
+    let mut non_alloc_const_bins: std::collections::HashSet<usize> =
+        fused_const_bin_skips.iter().copied().collect();
+    non_alloc_const_bins.extend(elided_readonly_const_bins.keys().copied());
+    non_alloc_const_bins.extend(hoisted_readonly_const_specs.keys().copied());
+    let ephemeral_scratch_regs = find_ephemeral_scratch_bin_regs(
+        func,
+        &scratch_pack_u64,
+        &fused_const_bin_concats,
+        &ephemeral_blobs,
+        &borrowed_bin_regs,
+        vector_plan.as_ref(),
+        const_bytes,
+    );
     let mut walk_len_vars: Vec<Variable> = Vec::with_capacity(fused_walk.group_count);
     for _ in 0..fused_walk.group_count {
         let v = Variable::from_u32(next_inline_var);
@@ -11898,6 +12329,7 @@ pub(super) fn compile_function(
     } else {
         None
     };
+
     let has_binary_param = func.parameters.iter().any(|r| func.kinds[r.0] == ValueShape::Binary);
     let readonly_binaries = has_binary_param && func.blocks.iter().enumerate().all(|(bi, b)| {
         b.operations.iter().enumerate().all(|(oi, op)| match op {
@@ -11955,6 +12387,35 @@ pub(super) fn compile_function(
                 let l = builder.ins().load(types::I64, MemFlags::trusted(), hdr, 8);
                 entry_bin_hdrs.insert(param_reg, (p, l));
             }
+        }
+    }
+    if !elided_readonly_const_bins.is_empty() {
+        let pty = builder.func.dfg.value_type(ctx_ptr);
+        let mut sorted_elided: Vec<(usize, (*const u8, usize))> =
+            elided_readonly_const_bins.iter().map(|(&r, &v)| (r, v)).collect();
+        sorted_elided.sort_unstable_by_key(|&(r, _)| r);
+        for (r, (raw_ptr, blen)) in sorted_elided {
+            let c_ptr = builder.ins().iconst(pty, raw_ptr as usize as i64);
+            let c_len = builder.ins().iconst(types::I64, blen as i64);
+            entry_bin_hdrs.insert(Reg(r), (c_ptr, c_len));
+        }
+    }
+    let mut hoisted_readonly_const_handles: std::collections::HashMap<usize, ClifVal> =
+        std::collections::HashMap::with_capacity(hoisted_readonly_const_specs.len());
+    if !hoisted_readonly_const_specs.is_empty() {
+        let pty = builder.func.dfg.value_type(ctx_ptr);
+        let mut sorted_hoisted: Vec<(usize, (u64, *const u8, usize))> =
+            hoisted_readonly_const_specs.into_iter().collect();
+        sorted_hoisted.sort_unstable_by_key(|&(r, _)| r);
+        for (r, (cid, raw_ptr, blen)) in sorted_hoisted {
+            let cid_val = builder.ins().iconst(types::I64, cid as i64);
+            let call = helpers.call_binary_from_const(&mut builder, &[ctx_ptr, cid_val]);
+            let fresh_h = builder.inst_results(call)[0];
+            super::ops::check_ctx_fault(&mut builder, ctx_ptr, fault_block);
+            hoisted_readonly_const_handles.insert(r, fresh_h);
+            let c_ptr = builder.ins().iconst(pty, raw_ptr as usize as i64);
+            let c_len = builder.ins().iconst(types::I64, blen as i64);
+            entry_bin_hdrs.insert(Reg(r), (c_ptr, c_len));
         }
     }
     let is_heap_seq = |s: &ValueShape| match s {
@@ -17633,6 +18094,10 @@ pub(super) fn compile_function(
                 vector_plan.as_ref(),
                 functions,
                 &scratch_vec_blocks,
+                &ephemeral_scratch_regs,
+                &ephemeral_blobs,
+                &binary_slice_plan,
+                &non_alloc_const_bins,
             ) {
                 continue;
             }
@@ -20293,7 +20758,12 @@ pub(super) fn compile_function(
                 }
                 (None, _) => {
                     let (packed, len_and_bad) = pack_pending_bytes(builder, &pb.bytes);
-                    let call = helpers.call_binary_from_u64(builder, &[ctx_ptr, packed, len_and_bad]);
+                    let call = if ephemeral_scratch_regs.contains(&pb.reg.0) {
+                        let s0 = builder.ins().iconst(types::I8, 0);
+                        helpers.call_binary_from_u64_scratch(builder, &[ctx_ptr, packed, len_and_bad, s0])
+                    } else {
+                        helpers.call_binary_from_u64(builder, &[ctx_ptr, packed, len_and_bad])
+                    };
                     let h = builder.inst_results(call)[0];
                     super::ops::check_ctx_fault(builder, ctx_ptr, cur_fb);
                     h
@@ -20429,14 +20899,18 @@ pub(super) fn compile_function(
                     Op::BinaryPush { source, value, .. } => {
                         *source == pb.reg
                             && pb.bytes.len() < 8
+                            && !borrowed_bin_regs.contains(source)
                             && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
                             && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx))
                     }
                     Op::BinaryConcat { dest, left, right } => {
-                        !fused_const_bin_concats.contains_key(&dest.0)
+                        fused_const_bin_concats
+                            .get(&dest.0)
+                            .is_none_or(|fk| matches!(fk, FusedConstBinConcat::LeftConst { .. }))
                             && !ephemeral_blobs.contains_key(&dest.0)
                             && *left == pb.reg
                             && *right != pb.reg
+                            && !borrowed_bin_regs.contains(left)
                             && pb.base.is_none()
                             && !pb.bytes.is_empty()
                             && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx))
@@ -20793,6 +21267,7 @@ pub(super) fn compile_function(
                 }
                 Op::BinaryPush { dest, source, value }
                     if pending_bin.as_ref().is_some_and(|pb| pb.reg == *source && pb.bytes.len() < 8)
+                        && !borrowed_bin_regs.contains(source)
                         && matches!(func.kinds[value.0], ValueShape::U64 | ValueShape::I64)
                         && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
                 {
@@ -20811,6 +21286,31 @@ pub(super) fn compile_function(
                         base: Some(regs[source.0][0]),
                         bytes: vec![regs[value.0][0]],
                     });
+                }
+                Op::BinaryConcat { dest, left, right }
+                    if !ephemeral_blobs.contains_key(&dest.0)
+                        && matches!(fused_const_bin_concats.get(&dest.0), Some(FusedConstBinConcat::LeftConst { .. }))
+                        && pending_bin.as_ref().is_some_and(|pb| pb.reg == *left && pb.base.is_none() && !pb.bytes.is_empty())
+                        && *right != *left
+                        && !borrowed_bin_regs.contains(left)
+                        && vector_plan.as_ref().is_some_and(|p| p.moves_update_source(b_idx, op_idx)) =>
+                {
+                    let Some(&FusedConstBinConcat::LeftConst { const_id, .. }) = fused_const_bin_concats.get(&dest.0) else {
+                        unreachable!()
+                    };
+                    let pb = pending_bin.take().unwrap();
+                    let (packed, len_and_bad) = pack_pending_bytes(&mut builder, &pb.bytes);
+                    let cid = builder.ins().iconst(types::I64, const_id as i64);
+                    let sslot_val = if ephemeral_scratch_regs.contains(&dest.0) { 0i64 } else { 0xFFi64 };
+                    let sslot = builder.ins().iconst(types::I8, sslot_val);
+                    let call = helpers.call_binary_from_u64_concat_const(
+                        &mut builder,
+                        &[ctx_ptr, packed, len_and_bad, cid, sslot],
+                    );
+                    let new_handle = builder.inst_results(call)[0];
+                    super::ops::check_ctx_fault(&mut builder, ctx_ptr, op_fault_block);
+                    regs[dest.0] = vec![new_handle];
+                    block_bin_hdrs.clear();
                 }
                 Op::BinaryConcat { dest, left, right }
                     if !fused_const_bin_concats.contains_key(&dest.0)
@@ -23593,9 +24093,15 @@ pub(super) fn compile_function(
                         }
                     }
                     if let Op::Const { dest, .. } = other {
-                        if fused_const_bin_skips.contains(&dest.0) {
+                        if fused_const_bin_skips.contains(&dest.0)
+                            || elided_readonly_const_bins.contains_key(&dest.0)
+                        {
                             let zero = builder.ins().iconst(types::I64, 0);
                             regs[dest.0] = vec![zero];
+                            continue;
+                        }
+                        if let Some(&hoisted_h) = hoisted_readonly_const_handles.get(&dest.0) {
+                            regs[dest.0] = vec![hoisted_h];
                             continue;
                         }
                     }
@@ -25294,7 +25800,7 @@ fn compute_borrowed_binary_regs(
     for block in &func.blocks {
         for op in &block.operations {
             match op {
-                Op::Index { dest, .. } | Op::MapGet { dest, .. } => {
+                Op::Index { dest, .. } | Op::MapGet { dest, .. } | Op::VecRemove { dest, .. } => {
                     if func.kinds[dest.0] == ValueShape::Binary
                         || (func.kinds[dest.0] == ValueShape::HeapText
                             && elided_clones.contains(dest))

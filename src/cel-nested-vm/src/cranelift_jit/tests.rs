@@ -730,8 +730,8 @@ fn every_standard_value_primitive_runs_on_cranelift() {
                     Value::Text("x".into())
                 } else if name == "std::term::decode_tokens" {
                     Value::Atom("ok".into())
-                } else if name == "std::binary::concat_parts" {
-                    Value::Bytes(vec![0, 255].into())
+                } else if ty.arguments[0].name == "Binary" {
+                    Value::Bytes(vec![1, 255].into())
                 } else if name == "std::zip::create" {
                     Value::Record(vec![Value::Text("a.txt".into()), Value::Bytes(vec![1, 2].into())])
                 } else if name == "std::uri::compose_query" {
