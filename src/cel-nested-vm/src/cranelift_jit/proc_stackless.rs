@@ -5957,23 +5957,27 @@ impl StacklessProcTable {
         self.const_pool = pool;
     }
 
-    pub(crate) fn compile_pair(
-        main_plan: Option<&OwnedPlan>,
+    pub(crate) fn compile_multi(
+        main_plans: &[Option<&OwnedPlan>],
         spawn_plan: Option<&OwnedPlan>,
-    ) -> (Option<Arc<Self>>, Option<Arc<Self>>) {
+    ) -> (Vec<Option<Arc<Self>>>, Option<Arc<Self>>) {
         let mut shared_consts: Vec<String> = Vec::new();
-        let mut main_tbl = main_plan.and_then(|plan| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut local = shared_consts.clone();
-                let res = Self::compile_main_inner(plan, &mut local).ok().flatten();
-                if res.is_some() {
-                    shared_consts = local;
-                }
-                res
-            }))
-            .ok()
-            .flatten()
-        });
+        let mut main_tbls: Vec<Option<Self>> = Vec::with_capacity(main_plans.len());
+        for mp in main_plans {
+            let tbl = mp.and_then(|plan| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut local = shared_consts.clone();
+                    let res = Self::compile_main_inner(plan, &mut local).ok().flatten();
+                    if res.is_some() {
+                        shared_consts = local;
+                    }
+                    res
+                }))
+                .ok()
+                .flatten()
+            });
+            main_tbls.push(tbl);
+        }
         let mut spawn_tbl = spawn_plan.and_then(|plan| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut local = shared_consts.clone();
@@ -5987,14 +5991,21 @@ impl StacklessProcTable {
             .flatten()
         });
         let pool = SharedConstTextPool::from_texts(shared_consts);
-        if let Some(m) = main_tbl.as_mut() {
-            m.install_shared_const_pool(Arc::clone(&pool));
-        }
+        let main_arcs = main_tbls
+            .into_iter()
+            .map(|mut m_opt| {
+                if let Some(m) = m_opt.as_mut() {
+                    m.install_shared_const_pool(Arc::clone(&pool));
+                }
+                m_opt.map(Arc::new)
+            })
+            .collect();
         if let Some(s) = spawn_tbl.as_mut() {
             s.install_shared_const_pool(pool);
         }
-        (main_tbl.map(Arc::new), spawn_tbl.map(Arc::new))
+        (main_arcs, spawn_tbl.map(Arc::new))
     }
+
 
     fn compile_main_inner(
         plan: &OwnedPlan,

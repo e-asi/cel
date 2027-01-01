@@ -179,6 +179,14 @@ pub(crate) fn is_seg_spec_keyword(word: &str) -> bool {
 impl Parser<'_> {
     /// Parse optional `:Size` and `/TypeSpecifierList` after a binary segment value/pattern.
     pub(crate) fn parse_binary_seg_spec(&mut self, is_string_literal: bool) -> Result<(SegSpec, bool), Diagnostic> {
+        self.parse_binary_seg_spec_ext(is_string_literal, false)
+    }
+
+    pub(crate) fn parse_binary_seg_spec_ext(
+        &mut self,
+        is_string_literal: bool,
+        allow_wide_zero_padding: bool,
+    ) -> Result<(SegSpec, bool), Diagnostic> {
         let mut saw_spec = false;
         let mut raw_size: Option<SegSize> = None;
 
@@ -333,7 +341,8 @@ impl Parser<'_> {
                     return self.fail("integer binary segment requires a constant size (1..=64 bits)");
                 };
                 let bits = n.saturating_mul(resolved_unit);
-                if !(1..=64).contains(&bits) {
+                let max_bits = if allow_wide_zero_padding { 65_536 } else { 64 };
+                if !(1..=max_bits).contains(&bits) {
                     return self.fail("integer binary segment must be 1..=64 bits");
                 }
                 Some(SegSize::Const(n))
@@ -406,7 +415,7 @@ impl Parser<'_> {
         self.expression_tail(lhs, 0, false)
     }
 
-    fn try_const_int_expr(expr: &Expr) -> Option<i128> {
+    pub(crate) fn try_const_int_expr(expr: &Expr) -> Option<i128> {
         match expr {
             Expr::Integer(n) => Some(*n as i128),
             Expr::UnsignedInteger(n) => Some(*n as i128),

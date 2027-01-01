@@ -495,3 +495,196 @@ pub(crate) fn execute_compiled_managed(compiled:&CompiledManaged,mut options:Opt
   CompiledManaged::Async(prepared)=>execute_prepared(prepared.clone(),options,runtime),
  }
 }
+
+fn resolve_linked_entry_name(ast: &Program, entry: &str) -> Option<String> {
+    if ast
+        .items
+        .iter()
+        .any(|it| matches!(it, Item::Function(f) if f.name == entry && f.params.is_empty() && f.type_params.is_empty()))
+    {
+        return Some(entry.to_owned());
+    }
+    let suffix = format!("__{entry}");
+    ast.items.iter().find_map(|it| match it {
+        Item::Function(f) if f.params.is_empty() && f.type_params.is_empty() && f.name.ends_with(&suffix) => {
+            Some(f.name.clone())
+        }
+        _ => None,
+    })
+}
+
+fn try_prepare_proc_multi(
+    ast: &Program,
+    entries: &[String],
+    runtime: &Runtime,
+    image: Arc<CodeImage>,
+) -> Result<Option<Vec<cel_nested_vm::proc_engine::PreparedProcProgram>>> {
+    if entries.is_empty()
+        || runtime.actor.is_some()
+        || runtime.service.is_some()
+        || runtime.node.is_some()
+        || runtime.service_update.is_some()
+    {
+        return Ok(None);
+    }
+    let mut actor_lowered: Option<Program> = None;
+    if !celc_actor::proc_lower::has_source_proc_ops(ast)
+        && !celc_actor::proc_lower::uses_proc_runtime(ast)
+    {
+        let all_valid = entries.iter().all(|entry| {
+            ast.items.iter().any(|it| {
+                matches!(it, Item::Function(f) if &f.name == entry && f.params.is_empty() && f.type_params.is_empty())
+            })
+        }) && !ast.items.iter().any(|it| match it {
+            Item::Function(f) => f.name.starts_with(ENTRY_ACTOR),
+            Item::Actor(a) => a.name.starts_with(ENTRY_ACTOR),
+        });
+        if all_valid
+            && ast.imports.is_empty()
+            && ast.items.iter().any(|it| matches!(it, Item::Actor(_)))
+            && (runtime.io.is_some() || !ast_mentions_io(ast))
+            && celc_actor::local_actor::prepare(ast).is_ok()
+        {
+            actor_lowered = celc_actor::actor_to_proc::try_lower_actors_to_proc(ast);
+        }
+        if actor_lowered.is_none() {
+            return Ok(None);
+        }
+    }
+    let is_actor_lowered = actor_lowered.is_some();
+    let ast = actor_lowered.as_ref().unwrap_or(ast);
+    if !ast.imports.is_empty() {
+        return Err(error("link", "E_IMPORTS", "link async imports before evaluation"));
+    }
+    let local = match celc_actor::local_actor::prepare(ast) {
+        Ok(l) => l,
+        Err(_) if is_actor_lowered => return Ok(None),
+        Err(e) => return Err(error("actor", "E_ACTOR_LANGUAGE", e.0)),
+    };
+    if !local.actors().is_empty() {
+        return Ok(None);
+    }
+    let lowered = local.program();
+    match cel_nested_vm::proc_engine::PreparedProcProgram::compile_multi(lowered, entries, image) {
+        Ok(list) => Ok(Some(list)),
+        Err(_) if is_actor_lowered => Ok(None),
+        Err(msg) => Err(error("lower", "E_ASYNC_MIR", celc_actor::local_actor::display_error(&msg))),
+    }
+}
+
+pub(crate) fn compile_managed_test_entries(
+    ast: Program,
+    entries: &[String],
+    runtime: &Runtime,
+) -> Result<std::collections::HashMap<String, CompiledManaged>> {
+    let image = Arc::new(CodeImage::new(1, [0; 32], runtime.schema_version.max(1), ()));
+    if runtime.schema_version == 0 {
+        return Err(error("arguments", "E_SCHEMA_VERSION", "Schema version must be positive"));
+    }
+    let mut resolved = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(sym) = resolve_linked_entry_name(&ast, entry) else {
+            return Err(error("entry", "E_ENTRY", format!("missing test entry `{entry}`")));
+        };
+        resolved.push(sym);
+    }
+    if let Some(proc_progs) = try_prepare_proc_multi(&ast, &resolved, runtime, Arc::clone(&image))? {
+        return Ok(entries
+            .iter()
+            .cloned()
+            .zip(proc_progs.into_iter().map(|p| CompiledManaged::Proc(Arc::new(p))))
+            .collect());
+    }
+    if !ast.imports.is_empty() {
+        return Err(error("link", "E_IMPORTS", "link async imports before evaluation"));
+    }
+    if ast.items.iter().any(|item| match item {
+        Item::Function(function) => function.name.starts_with(ENTRY_ACTOR),
+        Item::Actor(actor) => actor.name.starts_with(ENTRY_ACTOR),
+    }) {
+        return Err(error("entry", "E_ENTRY", "reserved dynamic entry name"));
+    }
+    let local = celc_actor::local_actor::prepare(&ast)
+        .map_err(|e| error("actor", "E_ACTOR_LANGUAGE", e.0))?;
+    let base_ast = local.program();
+    let shared_catalog = if !local.actors().is_empty() {
+        Some(Arc::new(
+            cel_nested_vm::local_actor::Catalog::compile_managed(&local, Arc::clone(&image))
+                .map_err(|fault| {
+                    error(
+                        "lower",
+                        "E_ACTOR_CATALOG",
+                        celc_actor::local_actor::display_error(&format!("{fault:?}")),
+                    )
+                })?,
+        ))
+    } else {
+        None
+    };
+
+    let mut out = std::collections::HashMap::with_capacity(entries.len());
+    for (orig_name, sym_name) in entries.iter().zip(resolved.iter()) {
+        let function = base_ast
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Function(f) if &f.name == sym_name => Some(f.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| error("entry", "E_ENTRY", "missing async entry"))?;
+        let mut entry_ast = base_ast.clone();
+        entry_ast.items.push(entry_actor(ENTRY_ACTOR, function));
+        let plan = Arc::new(
+            Plan::compile_managed(&entry_ast, ENTRY_ACTOR, image.state_schema).map_err(|fault| {
+                error(
+                    "lower",
+                    "E_ASYNC_MIR",
+                    celc_actor::local_actor::display_error(&format!("{fault:?}")),
+                )
+            })?,
+        );
+        let signature = plan
+            .contract()
+            .handlers
+            .iter()
+            .find(|h| h.name == "Execute")
+            .ok_or_else(|| error("entry", "E_HANDLER", "unknown Handler Execute"))?;
+        let handler = signature.id;
+        let result = signature.output.clone();
+        let needs_local = plan
+            .handler_program(handler)
+            .unwrap()
+            .functions()
+            .values()
+            .flat_map(|function| function.segments())
+            .any(|segment| {
+                matches!(&segment.exit, SegmentExit::Await { callee, .. } if builtins::is_local_actor(callee))
+            });
+        let catalog = if needs_local {
+            shared_catalog.clone()
+        } else {
+            None
+        };
+        validate_handlers(
+            &plan,
+            &[handler],
+            &local,
+            catalog.as_deref(),
+            runtime.io.is_some(),
+            runtime.io.is_some(),
+        )?;
+        out.insert(
+            orig_name.clone(),
+            CompiledManaged::Async(Prepared {
+                plan,
+                handler,
+                arguments: Vec::new(),
+                result,
+                catalog,
+                image: Arc::clone(&image),
+                service: None,
+            }),
+        );
+    }
+    Ok(out)
+}

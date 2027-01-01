@@ -289,29 +289,49 @@ impl PreparedProcProgram {
         entry: &str,
         image: Arc<CodeImage>,
     ) -> Result<Self, String> {
+        Self::compile_multi(program, &[entry.to_owned()], image).map(|mut v| v.remove(0))
+    }
+
+    pub fn compile_multi(
+        program: &Program,
+        entries: &[String],
+        image: Arc<CodeImage>,
+    ) -> Result<Vec<Self>, String> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut ast = program.clone();
-        let mut found_entry = false;
+        let mut found_entries = vec![false; entries.len()];
         for item in &mut ast.items {
             if let Item::Function(f) = item {
-                if f.name == entry {
-                    if !f.params.is_empty() || !f.type_params.is_empty() {
-                        return Err("managed main must be parameterless and concrete".into());
+                for (idx, entry) in entries.iter().enumerate() {
+                    if &f.name == entry {
+                        if !f.params.is_empty() || !f.type_params.is_empty() {
+                            return Err("managed main must be parameterless and concrete".into());
+                        }
+                        f.is_async = true;
+                        found_entries[idx] = true;
                     }
-                    f.is_async = true;
-                    found_entry = true;
                 }
             }
         }
-        if !found_entry {
-            return Err(format!("missing entry function `{entry}`"));
+        for (idx, found) in found_entries.iter().enumerate() {
+            if !found {
+                return Err(format!("missing entry function `{}`", entries[idx]));
+            }
         }
 
-        let main_owned =
-            celc_async_mir::owned::lower_managed_program(&ast, entry).map_err(|e| e.0)?;
-        validate_executable(&main_owned)?;
-        let result_shape = main_owned.entry().result().cloned();
-        let main_exec =
-            Executable::prepare(Arc::new(main_owned)).map_err(|e| format!("{e:?}"))?;
+        let mut main_execs: Vec<(Arc<Executable>, Option<ValueShape>)> =
+            Vec::with_capacity(entries.len());
+        for entry in entries {
+            let main_owned =
+                celc_async_mir::owned::lower_managed_program(&ast, entry).map_err(|e| e.0)?;
+            validate_executable(&main_owned)?;
+            let result_shape = main_owned.entry().result().cloned();
+            let main_exec =
+                Executable::prepare(Arc::new(main_owned)).map_err(|e| format!("{e:?}"))?;
+            main_execs.push((main_exec, result_shape));
+        }
 
         let has_spawn_entry = ast
             .items
@@ -329,13 +349,16 @@ impl PreparedProcProgram {
         let spawn_oneshot_jit = spawn_exec
             .as_ref()
             .and_then(|exe| exe.direct_inline_host_acyclic_jit());
-        let (main_stackless_jit, spawn_stackless_jit) = StacklessProcTable::compile_pair(
-            main_exec.entry_owned_plan().map(Arc::as_ref),
-            spawn_exec
-                .as_ref()
-                .and_then(|exe| exe.entry_owned_plan())
-                .map(Arc::as_ref),
-        );
+        let main_plan_refs: Vec<Option<&celc_async_mir::owned::OwnedPlan>> = main_execs
+            .iter()
+            .map(|(exe, _)| exe.entry_owned_plan().map(Arc::as_ref))
+            .collect();
+        let spawn_plan_ref = spawn_exec
+            .as_ref()
+            .and_then(|exe| exe.entry_owned_plan())
+            .map(Arc::as_ref);
+        let (main_stackless_jits, spawn_stackless_jit) =
+            StacklessProcTable::compile_multi(&main_plan_refs, spawn_plan_ref);
 
         let mut recv_take_ty_by_hex: HashMap<&str, &celc_parser::Type> = HashMap::new();
         for item in &ast.items {
@@ -650,19 +673,29 @@ impl PreparedProcProgram {
 
         let tcp_tags = assign_code_image_schema_type_ids(&mut op_meta, &mut wait_take_ops)?;
         let fast_ops = Arc::new(FastOpTable::from_op_meta(&op_meta));
-        Ok(Self {
-            main_exec,
-            main_stackless_jit,
-            spawn_exec,
-            spawn_oneshot_jit,
-            spawn_stackless_jit,
-            result_shape,
-            op_meta: Arc::new(op_meta),
-            fast_ops,
-            wait_take_ops: Arc::new(wait_take_ops),
-            tcp_tags,
-            image,
-        })
+        let op_meta = Arc::new(op_meta);
+        let wait_take_ops = Arc::new(wait_take_ops);
+        Ok(main_execs
+            .into_iter()
+            .zip(main_stackless_jits)
+            .map(|((main_exec, result_shape), main_stackless_jit)| Self {
+                main_exec,
+                main_stackless_jit,
+                spawn_exec: spawn_exec.clone(),
+                spawn_oneshot_jit: spawn_oneshot_jit.clone(),
+                spawn_stackless_jit: spawn_stackless_jit.clone(),
+                result_shape,
+                op_meta: Arc::clone(&op_meta),
+                fast_ops: Arc::clone(&fast_ops),
+                wait_take_ops: Arc::clone(&wait_take_ops),
+                tcp_tags: TcpSchemaTags {
+                    data_tag32: tcp_tags.data_tag32,
+                    error_tag32: tcp_tags.error_tag32,
+                    status_tag32: tcp_tags.status_tag32,
+                },
+                image: Arc::clone(&image),
+            })
+            .collect())
     }
 }
 

@@ -1504,14 +1504,19 @@ impl<'a> AsyncTryDesugar<'a> {
             Statement::Let { name, ty, value } => {
                 if let Some((callee, args)) = await_call(value)? {
                     if args.iter().any(|a| !is_infallible_sync_expr(a)) {
+                        let arg_hints = self.hints.arguments(&callee, ty.as_ref(), &args);
                         let mut expanded = Vec::new();
                         let mut tmp_args = Vec::with_capacity(args.len());
-                        for a in args {
+                        for (idx, a) in args.into_iter().enumerate() {
                             if is_infallible_sync_expr(&a) {
                                 tmp_args.push(a);
                             } else {
-                                let aty = self.hints.ty(&a, None);
+                                let expected = arg_hints.get(idx).and_then(Option::as_ref);
+                                let aty = self.hints.ty(&a, expected);
                                 let tname = self.fresh("aarg");
+                                if let Some(ref t) = aty {
+                                    self.hints.locals.insert(tname.clone(), t.clone());
+                                }
                                 expanded.push(Statement::Let { name: tname.clone(), ty: aty, value: a });
                                 tmp_args.push(Expr::Variable(tname));
                             }
@@ -1611,14 +1616,19 @@ impl<'a> AsyncTryDesugar<'a> {
             Statement::Expr(value) => {
                 if let Some((callee, args)) = await_call(value)? {
                     if args.iter().any(|a| !is_infallible_sync_expr(a)) {
+                        let arg_hints = self.hints.arguments(&callee, None, &args);
                         let mut expanded = Vec::new();
                         let mut tmp_args = Vec::with_capacity(args.len());
-                        for a in args {
+                        for (idx, a) in args.into_iter().enumerate() {
                             if is_infallible_sync_expr(&a) {
                                 tmp_args.push(a);
                             } else {
-                                let aty = self.hints.ty(&a, None);
+                                let expected = arg_hints.get(idx).and_then(Option::as_ref);
+                                let aty = self.hints.ty(&a, expected);
                                 let tname = self.fresh("aarg");
+                                if let Some(ref t) = aty {
+                                    self.hints.locals.insert(tname.clone(), t.clone());
+                                }
                                 expanded.push(Statement::Let { name: tname.clone(), ty: aty, value: a });
                                 tmp_args.push(Expr::Variable(tname));
                             }

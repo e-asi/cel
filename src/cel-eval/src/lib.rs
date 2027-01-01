@@ -322,6 +322,16 @@ pub(crate) fn evaluate_in_memory_entry_with_runtime(modules:&std::collections::B
  runtime.package_modules=Some(modules);runtime.code_modules=names.into();
  dispatch_entry(ast,Mode::Program,entry,options,runtime)
 }
+pub(crate) fn evaluate_in_memory_project_cached(modules:&std::collections::BTreeMap<String,String>,entry_module:&str,options:Options,mut runtime:Runtime,cache:&std::sync::Mutex<celc_project::ParsedModuleCache>)->Result<Execution>{
+ if runtime.async_snippet||runtime.actor.is_some(){return Err(vec![Diagnostic::new("profile","E_UNSUPPORTED","project execution accepts a parameterless main")]);}
+ let modules=std::sync::Arc::new(modules.clone());
+ let (ast,names)={
+  let mut guard=cache.lock().unwrap();
+  celc_project::load_memory_image_cached(&modules,entry_module,false,&mut guard)
+ }.map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ runtime.package_modules=Some(modules);runtime.code_modules=names.into();
+ dispatch(ast,Mode::Program,options,runtime)
+}
 fn eval_package_modules(modules:std::sync::Arc<std::collections::BTreeMap<String,String>>,entry_module:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
  let (ast,names)=celc_project::load_memory_image(&modules,entry_module,false).map_err(|error|vec![
   Diagnostic::new("link","E_LINK",error.0)])?;
@@ -341,6 +351,10 @@ impl PreparedSyncProgram{
  }
  pub fn compile_in_memory(modules:&std::collections::BTreeMap<String,String>,entry_module:&str)->Result<Option<Self>>{
   let ast=celc_project::load_in_memory_dynamic(modules,entry_module).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
+  Self::from_linked(ast)
+ }
+ pub(crate) fn compile_in_memory_cached(modules:&std::collections::BTreeMap<String,String>,entry_module:&str,cache:&mut celc_project::ParsedModuleCache)->Result<Option<Self>>{
+  let (ast,_)=celc_project::load_memory_image_cached(modules,entry_module,false,cache).map_err(|e|vec![Diagnostic::new("link","E_LINK",e.0)])?;
   Self::from_linked(ast)
  }
  fn from_linked(ast:Program)->Result<Option<Self>>{

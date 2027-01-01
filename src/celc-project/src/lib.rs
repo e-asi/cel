@@ -206,7 +206,7 @@ struct Module{
  module_info_attached:bool,
 }
 #[derive(Default)]
-pub(crate) struct ParsedModuleCache{
+pub struct ParsedModuleCache{
  entries:HashMap<String,(Program,celc_parser::MacroDefinitions)>,
 }
 
@@ -1255,7 +1255,7 @@ pub(crate) fn load_memory_library_cached(modules:&BTreeMap<String,String>,root:&
  let linked=link_modules(&loader.modules,root,false,Some(root))?;
  Ok((linked,loader.modules.into_iter().map(|m|m.name).collect()))
 }
-pub(crate) fn load_memory_image_cached(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool,cache:&mut ParsedModuleCache)->Result<(Program,Vec<String>)>{
+pub fn load_memory_image_cached(modules:&BTreeMap<String,String>,entry:&str,native_entry:bool,cache:&mut ParsedModuleCache)->Result<(Program,Vec<String>)>{
  if !valid_module(entry){return fail("invalid root module");}
  let mut loader=Loader::from_sources_cached(modules,cache);
  loader.visit(entry)?;

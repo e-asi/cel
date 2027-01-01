@@ -2654,7 +2654,8 @@ impl Parser<'_>{
    }
    let value=self.binary_segment_value()?;
    let is_str=matches!(value,Expr::String(_));
-   let (spec,saw_spec)=self.parse_binary_seg_spec(is_str)?;
+   let is_zero=Self::try_const_int_expr(&value)==Some(0);
+   let (spec,saw_spec)=self.parse_binary_seg_spec_ext(is_str,is_zero)?;
    if spec.kind==list_patterns::seg_spec::SegKind::Float
     && spec.fixed_bit_width()==Some(32)
     && list_patterns::seg_spec::is_float_literal_expr(&value)
@@ -2663,6 +2664,29 @@ impl Parser<'_>{
     return self.fail("32-bit /float binary literal out of range");
    }
    if saw_spec||is_str||!spec.is_plain_u8(){has_segmented=true;}
+   if is_zero && spec.kind==list_patterns::seg_spec::SegKind::Integer {
+    if let Some(bits)=spec.fixed_bit_width().filter(|&b|b>64) {
+     let mut rem=bits;
+     while rem>0 {
+      let chunk=rem.min(64);
+      segments.push((
+       Expr::UnsignedInteger(0),
+       list_patterns::seg_spec::SegSpec{
+        kind:list_patterns::seg_spec::SegKind::Integer,
+        size:Some(list_patterns::seg_spec::SegSize::Const(chunk)),
+        signed:false,
+        little:false,
+        unit:1,
+       },
+       true,
+      ));
+      rem-=chunk;
+     }
+     if self.eat(","){continue;}
+     if !self.at("||")&&!self.at(">>"){return self.fail("expected comma, || or >> in binary");}
+     continue;
+    }
+   }
    segments.push((value,spec,saw_spec));
    if self.eat(","){continue;}
    if !self.at("||")&&!self.at(">>"){return self.fail("expected comma, || or >> in binary");}

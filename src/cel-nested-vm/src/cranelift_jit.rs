@@ -2115,9 +2115,28 @@ pub(super) fn register_runtime_clone_plan(ctx: &mut JitContext, shape: &ValueSha
     let Some(plan) = ClonePlan::new(shape) else {
         return u32::MAX;
     };
+    debug_assert_eq!(ctx.runtime_clone_plans.len(), ctx.runtime_clone_shapes.len());
     let idx = ctx.runtime_clone_plans.len();
     ctx.runtime_clone_plans.push(Arc::new(plan));
     ctx.runtime_clone_shapes.push(shape.clone());
+    RUNTIME_PLAN_TAG | (idx as u32)
+}
+
+pub(super) fn register_prebuilt_runtime_clone_plan(
+    ctx: &mut JitContext,
+    plan: &Arc<ClonePlan>,
+) -> u32 {
+    if let Some(pos) = ctx
+        .runtime_clone_plans
+        .iter()
+        .position(|existing| Arc::ptr_eq(existing, plan))
+    {
+        return RUNTIME_PLAN_TAG | (pos as u32);
+    }
+    debug_assert_eq!(ctx.runtime_clone_plans.len(), ctx.runtime_clone_shapes.len());
+    let idx = ctx.runtime_clone_plans.len();
+    ctx.runtime_clone_plans.push(Arc::clone(plan));
+    ctx.runtime_clone_shapes.push(ValueShape::Bool);
     RUNTIME_PLAN_TAG | (idx as u32)
 }
 
@@ -4666,6 +4685,8 @@ impl CompiledProgram {
         }
         ctx.arg_slots[..state_slots].copy_from_slice(&encoded);
         let base_heap_bytes = ctx.heap_bytes;
+        let base_vecs_len = ctx.vecs.len();
+        let base_maps_len = ctx.maps.len();
         let can_batch = max_batch > 1
             && !matches!(first.kind, flat_msg::FlatKind::Envelope)
             && !info.uses_heap_cells
@@ -4711,8 +4732,8 @@ impl CompiledProgram {
                             let max_len = vm.max_len.unwrap_or_else(|| (len as usize).max(1));
                             let logical_cap = (capacity as usize).max(len as usize);
                             if let Some((stride, signed)) = vm.packed {
-                                ctx.vecs.clear();
-                                ctx.vec_headers.clear();
+                                ctx.vecs.truncate(base_vecs_len);
+                                ctx.vec_headers.truncate(base_vecs_len);
                                 if let Some(storage) = vec::alloc_packed_from_words(&mut ctx, pwords, stride, signed) {
                                     let id = vec::push_vec(
                                         &mut ctx,
@@ -4729,11 +4750,17 @@ impl CompiledProgram {
                                 } else {
                                     false
                                 }
-                            } else if ctx.vecs.len() == 1
+                            } else if base_vecs_len == 0
+                                && ctx.vecs.len() == 1
                                 && ctx.vecs[0].elem_slots == vm.elem_slots
                                 && !ctx.vecs[0].data.is_shared()
                                 && !ctx.vecs[0].data.is_packed()
                             {
+                                let elem_shape_id = if let Some(plan) = &vm.clone_plan {
+                                    register_prebuilt_runtime_clone_plan(&mut ctx, plan)
+                                } else {
+                                    u32::MAX
+                                };
                                 let v = &mut ctx.vecs[0];
                                 let need_bytes = pwords.len().max(v.data.owned_capacity()).saturating_mul(8);
                                 if ctx.heap_bytes.saturating_add(need_bytes) <= ctx.max_memory_bytes {
@@ -4742,6 +4769,7 @@ impl CompiledProgram {
                                         buf.clear();
                                         buf.extend_from_slice(pwords);
                                     }
+                                    v.elem_shape_id = elem_shape_id;
                                     v.max_len = max_len;
                                     v.capacity = logical_cap;
                                     vec::sync_vec_header(&mut ctx, 0);
@@ -4751,15 +4779,12 @@ impl CompiledProgram {
                                     false
                                 }
                             } else {
-                                ctx.vecs.clear();
-                                ctx.vec_headers.clear();
+                                ctx.vecs.truncate(base_vecs_len);
+                                ctx.vec_headers.truncate(base_vecs_len);
                                 if let Some(mut data) = vec::try_alloc_words(&mut ctx, pwords.len()) {
                                     data.extend_from_slice(pwords);
                                     let elem_shape_id = if let Some(plan) = &vm.clone_plan {
-                                        if ctx.runtime_clone_plans.is_empty() {
-                                            ctx.runtime_clone_plans.push(Arc::clone(plan));
-                                        }
-                                        RUNTIME_PLAN_TAG
+                                        register_prebuilt_runtime_clone_plan(&mut ctx, plan)
                                     } else {
                                         u32::MAX
                                     };
@@ -4793,8 +4818,14 @@ impl CompiledProgram {
                             let stride = 1 + vs;
                             let owned_words = 2usize.saturating_add(vs);
                             let use_flat1x2 = vs == 2 && (len as usize) <= 8;
-                            let reused_in_place = if ctx.maps.len() == 1 {
-                                if let map::JitMap::Multi { key_slots: 1, val_slots: mvs, entries, .. } = &mut ctx.maps[0] {
+                            let val_shape_id_for_map = if let Some(plan) = &hm.val_clone_plan {
+                                register_prebuilt_runtime_clone_plan(&mut ctx, plan)
+                            } else {
+                                u32::MAX
+                            };
+                            let reused_in_place = if base_maps_len == 0 && ctx.maps.len() == 1 {
+                                if let map::JitMap::Multi { key_slots: 1, val_slots: mvs, val_shape_id: mvsid, entries, .. } = &mut ctx.maps[0] {
+                                    *mvsid = val_shape_id_for_map;
                                     if *mvs == vs {
                                         let mt = Arc::make_mut(entries);
                                         if use_flat1x2 {
@@ -4838,8 +4869,8 @@ impl CompiledProgram {
                                 ctx.sync_map_header(0);
                                 ok
                             } else {
-                                ctx.maps.clear();
-                                ctx.map_scalar_headers.clear();
+                                ctx.maps.truncate(base_maps_len);
+                                ctx.map_scalar_headers.truncate(base_maps_len);
                                 let mut arc_table = ctx
                                     .recycled_multi_map
                                     .take()
@@ -4873,14 +4904,7 @@ impl CompiledProgram {
                                     }
                                 };
                                 if ok {
-                                    let val_shape_id = if let Some(plan) = &hm.val_clone_plan {
-                                        if ctx.runtime_clone_plans.is_empty() {
-                                            ctx.runtime_clone_plans.push(Arc::clone(plan));
-                                        }
-                                        RUNTIME_PLAN_TAG
-                                    } else {
-                                        u32::MAX
-                                    };
+                                    let val_shape_id = val_shape_id_for_map;
                                     let id = ctx.push_map(map::JitMap::Multi {
                                         key_slots: 1,
                                         val_slots: vs,
@@ -5546,9 +5570,7 @@ impl CompiledProgram {
                 };
                 if let Some(storage) = storage_opt {
                     let elem_shape_id = if let Some(plan) = &vm.clone_plan {
-                        let idx = ctx.runtime_clone_plans.len();
-                        ctx.runtime_clone_plans.push(Arc::clone(plan));
-                        RUNTIME_PLAN_TAG | (idx as u32)
+                        register_prebuilt_runtime_clone_plan(&mut ctx, plan)
                     } else {
                         u32::MAX
                     };

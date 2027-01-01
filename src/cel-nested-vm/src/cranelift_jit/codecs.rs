@@ -283,10 +283,10 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
                 }
                 let s_w = start.checked_mul(vector.elem_slots)?;
                 let e_w = (start + slen).checked_mul(vector.elem_slots)?;
-                let all_words = vector.data.as_slice();
-                if e_w > all_words.len() {
+                if e_w > vector.data.readable_cap() {
                     return None;
                 }
+                let all_words = unsafe { std::slice::from_raw_parts(vector.data.as_ptr(), e_w) };
                 for child in all_words[s_w..e_w].chunks_exact(vector.elem_slots) {
                     let (size, cost) = measure(ctx, elem, child)?;
                     add(size, cost);
@@ -311,11 +311,11 @@ pub(super) fn measure(ctx: &JitContext, shape: &ValueShape, slots: &[u64]) -> Op
                     return None;
                 }
                 let need_w = vlen.checked_mul(vector.elem_slots)?;
-                let raw = vector.data.as_slice();
-                if need_w > raw.len() {
+                if need_w > vector.data.readable_cap() {
                     return None;
                 }
-                for child in raw[..need_w].chunks_exact(vector.elem_slots) {
+                let raw = unsafe { std::slice::from_raw_parts(vector.data.as_ptr(), need_w) };
+                for child in raw.chunks_exact(vector.elem_slots) {
                     let (size, cost) = measure(ctx, elem, child)?;
                     add(size, cost);
                 }

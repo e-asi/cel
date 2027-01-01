@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::{
-    evaluate_in_memory_project_with_runtime, evaluate_with_runtime, Mode, Options,
+    evaluate_with_runtime, Mode, Options,
     PreparedSyncProgram, Runtime,
 };
 use celc_mir::sum_layout::Value;
@@ -529,14 +529,15 @@ fn run_suite(args: TestArgs) -> i32 {
         None
     };
 
-    // Run independent test files in parallel while preserving deterministic output order.
+    // Run independent test files in parallel while sharing parsed AST cache across files.
+    let parse_cache = std::sync::Mutex::new(celc_project::ParsedModuleCache::default());
     let per_file: Vec<(Vec<CaseResult>, usize, usize)> = std::thread::scope(|scope| {
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
         let chunk_size = files.len().div_ceil(workers).max(1);
         let handles: Vec<_> = files.chunks(chunk_size).map(|chunk| {
             scope.spawn(|| chunk.iter().map(|file| run_test_file(
                 file, project_modules.as_ref(), &project_macros, args.filter.as_deref(),
-                failed_filter.as_ref(), &base_options, &args,
+                failed_filter.as_ref(), &base_options, &args, &parse_cache,
             )).collect::<Vec<_>>())
         }).collect();
         handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -639,6 +640,7 @@ fn run_suite(args: TestArgs) -> i32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn run_test_file(
     file: &Path,
     project_modules: Option<&BTreeMap<String, String>>,
@@ -647,6 +649,7 @@ fn run_test_file(
     failed_filter: Option<&std::collections::HashSet<String>>,
     base_options: &Options,
     cli: &TestArgs,
+    parse_cache: &std::sync::Mutex<celc_project::ParsedModuleCache>,
 ) -> (Vec<CaseResult>, usize, usize) {
     let mut results = Vec::new();
     let mut filtered_out = 0usize;
@@ -769,7 +772,21 @@ fn run_test_file(
         return (results, filtered_out, total_fn_count);
     }
 
-    // Fast path: compile pure synchronous test files ONCE and invoke every test_*
+    let make_case_runtime = || {
+        let mut runtime = Runtime::default();
+        if let Some(cap) = effective_mailbox_capacity {
+            runtime.mailbox_capacity = cap;
+        }
+        if effective_allow_io {
+            runtime.io = Some(cel_nested_vm::std_io::Config {
+                environment: effective_env.clone(),
+                ..Default::default()
+            });
+        }
+        runtime
+    };
+
+    // Fast path 1: compile pure synchronous test files ONCE and invoke every test_*
     // entry directly on the shared Program (avoids re-parsing/re-linking stdlib).
     let shared_sync = if !has_actors
         && effective_env.is_empty()
@@ -784,11 +801,57 @@ fn run_test_file(
                 format!("{source}\n\nmain(): void -> begin end.\n")
             };
             linked.insert(test_module_name.clone(), entry_src);
-            PreparedSyncProgram::compile_in_memory(&linked, &test_module_name)
+            let mut guard = parse_cache.lock().unwrap();
+            PreparedSyncProgram::compile_in_memory_cached(&linked, &test_module_name, &mut guard)
         } else {
             PreparedSyncProgram::compile_standalone(&source, &display_file)
         };
         compile_res.ok().flatten()
+    } else {
+        None
+    };
+
+    // Fast path 2: for multi-test Actor/async files, link ONCE and compile shared
+    // Actor Catalog / Proc stackless JIT table ONCE across all test_* entries while
+    // executing each test_* on its own fresh isolated VM / Runtime.
+    let shared_managed = if shared_sync.is_none() && selected.len() >= 2 {
+        let entry_names: Vec<String> = selected.iter().map(|(n, _, _)| n.clone()).collect();
+        let template_rt = make_case_runtime();
+        if let Some(mods) = project_modules {
+            let mut linked_map = mods.clone();
+            let entry_src = if has_main {
+                source.clone()
+            } else {
+                format!("{source}\n\nmain(): void -> begin end.\n")
+            };
+            linked_map.insert(test_module_name.clone(), entry_src);
+            let linked_arc = std::sync::Arc::new(linked_map);
+            let load_res = {
+                let mut guard = parse_cache.lock().unwrap();
+                celc_project::load_memory_image_cached(&linked_arc, &test_module_name, false, &mut guard)
+            };
+            if let Ok((linked_ast, mod_names)) = load_res {
+                crate::asynchronous::compile_managed_test_entries(linked_ast, &entry_names, &template_rt)
+                    .ok()
+                    .map(|suite| (suite, Some(linked_arc), mod_names))
+            } else {
+                None
+            }
+        } else if let Ok(raw_ast) = crate::parse_checked_program(&source, &display_file) {
+            let link_res = template_rt
+                .code_path
+                .directories(template_rt.code_root.as_deref())
+                .and_then(|paths| celc_project::link_code_image(raw_ast, paths));
+            if let Ok((linked_ast, mod_names)) = link_res {
+                crate::asynchronous::compile_managed_test_entries(linked_ast, &entry_names, &template_rt)
+                    .ok()
+                    .map(|suite| (suite, None, mod_names))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -804,17 +867,16 @@ fn run_test_file(
         let t0 = Instant::now();
         let outcome = if let Some(ref prepared) = shared_sync {
             prepared.run_entry(&fn_name, opts)
+        } else if let Some((compiled, pkg_mods, code_mods)) = shared_managed
+            .as_ref()
+            .and_then(|(suite, pkg, cm)| suite.get(&fn_name).map(|c| (c, pkg, cm)))
+        {
+            let mut runtime = make_case_runtime();
+            runtime.package_modules = pkg_mods.clone();
+            runtime.code_modules = code_mods.clone().into();
+            crate::asynchronous::execute_compiled_managed(compiled, opts, runtime)
         } else {
-            let mut runtime = Runtime::default();
-            if let Some(cap) = effective_mailbox_capacity {
-                runtime.mailbox_capacity = cap;
-            }
-            if effective_allow_io {
-                runtime.io = Some(cel_nested_vm::std_io::Config {
-                    environment: effective_env.clone(),
-                    ..Default::default()
-                });
-            }
+            let runtime = make_case_runtime();
             if has_main && fn_name != "main" {
                 if let Some(mods) = project_modules {
                     let mut linked = mods.clone();
@@ -842,7 +904,7 @@ fn run_test_file(
                 if let Some(mods) = project_modules {
                     let mut linked = mods.clone();
                     linked.insert(test_module_name.clone(), case_source);
-                    evaluate_in_memory_project_with_runtime(&linked, &test_module_name, opts, runtime)
+                    crate::evaluate_in_memory_project_cached(&linked, &test_module_name, opts, runtime, parse_cache)
                 } else {
                     evaluate_with_runtime(&case_source, Mode::Program, opts, runtime)
                 }

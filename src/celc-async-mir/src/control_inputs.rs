@@ -30,7 +30,7 @@ fn save_typed(&mut self,body:&mut Vec<Statement>,value:Expr,expected:Option<&Typ
     // Source ownership was checked before expansion. Snapshot a local read
     // without introducing a synthetic move for read-only calls/comparisons.
     let ty=self.hints.ty(&value,expected);
-    let value=if matches!(bare(&value),Expr::Variable(name)if name!="None"){
+    let value=if is_local_place_read(&value){
         Expr::Call{callee:Box::new(Expr::Variable("clone".into())),arguments:vec![value]}
     }else{value};
     if let Some(ty)=&ty{self.hints.locals.insert(name.clone(),ty.clone());}
@@ -224,6 +224,13 @@ fn expand(&mut self,body: &mut Vec<Statement>) -> Result<()> {
     *body=output;
     Ok(())
 }
+}
+fn is_local_place_read(expr:&Expr)->bool{
+ match bare(expr){
+  Expr::Variable(name)=>name!="None"&&name!="state",
+  Expr::Field{base,..}=>is_local_place_read(base),
+  _=>false,
+ }
 }
 fn place_has_index(expr:&Expr)->bool{
  match expr{
