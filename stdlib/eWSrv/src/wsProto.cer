@@ -1,5 +1,5 @@
-//! HTTP/1.x 零 JSON-DOM 二进制报文解析（严格 RFC 9112 防走私、RFC 6455 握手头强校验）、
-//! 无溢出十进制/十六进制长度解码、`auto_gzip` 权威长度重算与多斜杠免疫静态文件规划。
+//! HTTP/1.x 零 JSON-DOM 二进制报文解析（严格 RFC 9112 防走私、完整 C0/DEL 控制字符拦截、RFC 6455 握手头强校验）、
+//! 无溢出十进制/十六进制长度解码、`auto_gzip` MIME 白名单与 `q=0` 协商、权威长度重算及多斜杠免疫静态文件规划。
 module wsProto.
 export_all.
 
@@ -33,6 +33,18 @@ ci_eq_range(buf: Binary, start: u64, stop: u64, b_lower: Binary): bool ->
         if cl != b_lower[i] -> return false end
     },
     true.
+
+/// RFC 9110 §5.5 首部值/扩展/Trailer 控制字符扫描：拒绝除 HTAB (`9`) 外的所有 C0 控制字节 (`0..31`) 与 DEL (`127`)。
+has_ctl_value_byte(buf: Binary, start: u64, stop: u64): bool ->
+    i = start,
+    while i < stop {
+        vc = buf[i],
+        if (vc < 32u64 andalso vc != 9u64) orelse vc == 127u64 ->
+            return true
+        end,
+        i += 1u64
+    },
+    false.
 
 /// HTTP 请求结构（供 HTTP/1.1、HTTP/2 与 HTTP/3 统一使用）。
 struct WsReq {
@@ -237,7 +249,7 @@ parse_u64_dec(b: Binary): Option<u64> ->
     },
     Some(acc).
 
-/// 无溢出十六进制 chunk 长度解析（支持 `;...` chunk extension，剥离前导 0 后限制 15 位有效十六进制防 `chunk_sz + 2` 溢出）。
+/// 无溢出十六进制 chunk 长度解析（支持 `;...` chunk extension 并拦截扩展中的控制字符，剥离前导 0 后限制 15 位有效十六进制防溢出）。
 parse_u64_hex_chunk(line: Binary): Option<u64> ->
     llen = line.len(),
     end_pos = llen,
@@ -247,6 +259,9 @@ parse_u64_hex_chunk(line: Binary): Option<u64> ->
             break
         end
     },
+    if end_pos < llen andalso has_ctl_value_byte(clone(line), end_pos + 1u64, llen) ->
+        return None
+    end,
     semi = if end_pos == llen -> line; _ -> binary_slice(line, 0u64, end_pos) end,
     trimmed = trim_ows(semi),
     n = trimmed.len(),
@@ -482,7 +497,6 @@ is_valid_sec_ws_key(k: Binary): bool ->
             orelse c == 43u64 orelse c == 47u64,
         if not is_b64 -> return false end
     },
-    // 第 22 个字符（索引 21）编码 16 字节末尾 4 bit，低 2 bit 必须为 0（仅 A/Q/g/w）
     c21 = k[21u64],
     c21 == 65u64 orelse c21 == 81u64 orelse c21 == 103u64 orelse c21 == 119u64.
 
@@ -498,11 +512,19 @@ is_valid_tchar_range(buf: Binary, start: u64, stop: u64): bool ->
     },
     true.
 
-/// 按小写键名查询首个请求头。
+/// 按小写键名查询首个请求头（用于键名已规范化为小写的请求头）。
 find_header(headers: Vec<{Binary, Binary}>, key_lower: Binary): Option<Binary> ->
     for i in 0u64..headers.len() {
         {k, v} = clone(headers[i]),
         if bin_eq(k, clone(key_lower)) -> return Some(v) end
+    },
+    None.
+
+/// 大小写不敏感查询首个首部（用于业务回调返回的大小写混排响应头）。
+find_header_ci(headers: Vec<{Binary, Binary}>, key_lower: Binary): Option<Binary> ->
+    for i in 0u64..headers.len() {
+        {k, v} = clone(headers[i]),
+        if ci_eq(k, clone(key_lower)) -> return Some(v) end
     },
     None.
 
@@ -516,7 +538,7 @@ split_path_query(raw: Binary): {Binary, Binary} ->
     },
     {raw, <<>>}.
 
-/// 单趟前向解析 HTTP/1.x 请求头（严格执行 RFC 9112 §6 `Transfer-Encoding` 与 `Content-Length` 防请求走私，强校验 RFC 6455 WS 升级头）。
+/// 单趟前向解析 HTTP/1.x 请求头（支持 RFC 9112 §2.2 前置空行跳过、`505`/`501` 标准状态码、完整 C0/DEL 首部控制字符拦截与防走私校验）。
 parse_h1_head(
     buf: Binary,
     enable_h2c: bool,
@@ -537,13 +559,27 @@ parse_h1_head(
             end
         end
     end,
-    scan_lim: u64 = if blen > max_header_bytes -> max_header_bytes; _ -> blen end,
+    // RFC 9112 §2.2：容忍 Keep-Alive 请求前至多 8 个空 CRLF 行
+    lead_off: u64 = 0u64,
+    lead_lines: u64 = 0u64,
+    while lead_lines < 8u64 andalso lead_off + 1u64 < blen andalso buf[lead_off] == 13u64 andalso buf[lead_off + 1u64] == 10u64 {
+        lead_off += 2u64,
+        lead_lines += 1u64
+    },
+    if lead_off >= blen ->
+        return ParseHeadResult::NeedMore
+    end,
+    if blen - lead_off == 1u64 andalso buf[lead_off] == 13u64 ->
+        return ParseHeadResult::NeedMore
+    end,
+    rem_len = blen - lead_off,
+    scan_lim: u64 = if rem_len > max_header_bytes -> lead_off + max_header_bytes; _ -> blen end,
     first_crlf: u64 = blen,
     sp1: u64 = blen,
     sp2: u64 = blen,
     extra_sp = false,
     qpos: u64 = blen,
-    ri: u64 = 0u64,
+    ri: u64 = lead_off,
     while ri + 1u64 < scan_lim {
         ch = buf[ri],
         if ch == 13u64 andalso buf[ri + 1u64] == 10u64 ->
@@ -565,7 +601,7 @@ parse_h1_head(
         ri += 1u64
     },
     if first_crlf == blen ->
-        if blen > max_header_bytes ->
+        if rem_len > max_header_bytes ->
             return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
         end,
         return ParseHeadResult::NeedMore
@@ -573,14 +609,15 @@ parse_h1_head(
     if sp1 == blen orelse sp2 == blen orelse extra_sp ->
         return ParseHeadResult::Error({400u64, <<"Malformed Request-Line">>})
     end,
-    if not is_valid_tchar_range(clone(buf), 0u64, sp1) ->
+    if not is_valid_tchar_range(clone(buf), lead_off, sp1) ->
         return ParseHeadResult::Error({400u64, <<"Invalid HTTP Method">>})
     end,
-    method = if sp1 == 3u64 andalso buf[0u64] == 71u64 andalso buf[1u64] == 69u64 andalso buf[2u64] == 84u64 -> <<"GET">>;
-                sp1 == 4u64 andalso buf[0u64] == 80u64 andalso buf[1u64] == 79u64 andalso buf[2u64] == 83u64 andalso buf[3u64] == 84u64 -> <<"POST">>;
-                sp1 == 4u64 andalso buf[0u64] == 72u64 andalso buf[1u64] == 69u64 andalso buf[2u64] == 65u64 andalso buf[3u64] == 68u64 -> <<"HEAD">>;
-                sp1 == 3u64 andalso buf[0u64] == 80u64 andalso buf[1u64] == 85u64 andalso buf[2u64] == 84u64 -> <<"PUT">>;
-                _ -> binary_slice(buf, 0u64, sp1)
+    mlen = sp1 - lead_off,
+    method = if mlen == 3u64 andalso buf[lead_off] == 71u64 andalso buf[lead_off + 1u64] == 69u64 andalso buf[lead_off + 2u64] == 84u64 -> <<"GET">>;
+                mlen == 4u64 andalso buf[lead_off] == 80u64 andalso buf[lead_off + 1u64] == 79u64 andalso buf[lead_off + 2u64] == 83u64 andalso buf[lead_off + 3u64] == 84u64 -> <<"POST">>;
+                mlen == 4u64 andalso buf[lead_off] == 72u64 andalso buf[lead_off + 1u64] == 69u64 andalso buf[lead_off + 2u64] == 65u64 andalso buf[lead_off + 3u64] == 68u64 -> <<"HEAD">>;
+                mlen == 3u64 andalso buf[lead_off] == 80u64 andalso buf[lead_off + 1u64] == 85u64 andalso buf[lead_off + 2u64] == 84u64 -> <<"PUT">>;
+                _ -> binary_slice(buf, lead_off, sp1)
              end,
     target_start = sp1 + 1u64,
     uri_len = sp2 - target_start,
@@ -593,17 +630,23 @@ parse_h1_head(
     vstart = sp2 + 1u64,
     vlen = first_crlf - vstart,
     if vlen != 8u64 orelse buf[vstart] != 72u64 orelse buf[vstart + 1u64] != 84u64 orelse buf[vstart + 2u64] != 84u64
-        orelse buf[vstart + 3u64] != 80u64 orelse buf[vstart + 4u64] != 47u64 orelse buf[vstart + 5u64] != 49u64
-        orelse buf[vstart + 6u64] != 46u64 ->
-        return ParseHeadResult::Error({400u64, <<"Unsupported HTTP Version">>})
+        orelse buf[vstart + 3u64] != 80u64 orelse buf[vstart + 4u64] != 47u64 orelse buf[vstart + 6u64] != 46u64 ->
+        return ParseHeadResult::Error({400u64, <<"Malformed HTTP Version">>})
     end,
+    vmajor = buf[vstart + 5u64],
     vminor = buf[vstart + 7u64],
+    if vmajor < 48u64 orelse vmajor > 57u64 orelse vminor < 48u64 orelse vminor > 57u64 ->
+        return ParseHeadResult::Error({400u64, <<"Malformed HTTP Version">>})
+    end,
+    if vmajor != 49u64 ->
+        return ParseHeadResult::Error({505u64, <<"HTTP Version Not Supported">>})
+    end,
     version: u64 = if vminor == 49u64 -> 11u64;
                       vminor == 48u64 -> 10u64;
-                      _ -> return ParseHeadResult::Error({400u64, <<"Unsupported HTTP Version">>})
+                      _ -> return ParseHeadResult::Error({505u64, <<"HTTP Version Not Supported">>})
                    end,
 
-    use_simd_lines = blen >= 512u64,
+    use_simd_lines = rem_len >= 512u64,
     headers: Vec<{Binary, Binary}> = vec:with_capacity(if use_simd_lines -> 12u64; _ -> 4u64 end),
     authority = <<>>,
     has_host = false,
@@ -625,14 +668,14 @@ parse_h1_head(
     hdr_count: u64 = 0u64,
     while true {
         if pos + 1u64 >= scan_lim ->
-            if blen > max_header_bytes ->
+            if rem_len > max_header_bytes ->
                 return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
             end,
             return ParseHeadResult::NeedMore
         end,
         if buf[pos] == 13u64 andalso buf[pos + 1u64] == 10u64 ->
             head_end = pos + 2u64,
-            if head_end > max_header_bytes ->
+            if head_end - lead_off > max_header_bytes ->
                 return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
             end,
             break
@@ -670,7 +713,7 @@ parse_h1_head(
             }
         end,
         if line_end == blen ->
-            if blen > max_header_bytes ->
+            if rem_len > max_header_bytes ->
                 return ParseHeadResult::Error({431u64, <<"Request Header Fields Too Large">>})
             end,
             return ParseHeadResult::NeedMore
@@ -698,12 +741,9 @@ parse_h1_head(
         while ve > vs andalso (buf[ve - 1u64] == 32u64 orelse buf[ve - 1u64] == 9u64) {
             ve -= 1u64
         },
-        for vi in vs..ve {
-            vc = buf[vi],
-            if vc == 0u64 orelse vc == 13u64 orelse vc == 10u64 ->
-                return ParseHeadResult::Error({400u64, <<"Control Character In Header Value">>})
-            end
-        },
+        if has_ctl_value_byte(clone(buf), vs, ve) ->
+            return ParseHeadResult::Error({400u64, <<"Control Character In Header Value">>})
+        end,
         v = binary_slice(buf, vs, ve),
         klen = k.len(),
         if klen == 4u64 andalso bin_eq(clone(k), <<"host">>) ->
@@ -742,7 +782,7 @@ parse_h1_head(
             if ci_eq(clone(v), <<"chunked">>) ->
                 is_chunked = true;
             _ ->
-                return ParseHeadResult::Error({400u64, <<"Unsupported Transfer-Encoding">>})
+                return ParseHeadResult::Error({501u64, <<"Unsupported Transfer-Encoding">>})
             end;
         klen == 7u64 andalso bin_eq(clone(k), <<"upgrade">>) ->
             if ci_has_csv_token(clone(v), <<"websocket">>) -> upgrade_ws = true end;
@@ -751,8 +791,10 @@ parse_h1_head(
         klen == 21u64 andalso bin_eq(clone(k), <<"sec-websocket-version">>) ->
             ws_ver = clone(v);
         klen == 6u64 andalso bin_eq(clone(k), <<"expect">>) ->
-            if ci_eq(clone(v), <<"100-continue">>) -> expect_100 = true;
-               _ -> expect_other = true
+            if version == 11u64 ->
+                if ci_eq(clone(v), <<"100-continue">>) -> expect_100 = true;
+                   _ -> expect_other = true
+                end
             end
         end,
         headers.push({k, v}),
@@ -816,7 +858,37 @@ wcUrl_bad_host(h: Binary): bool ->
     },
     false.
 
-/// 在已有缓冲区上尝试完整解码一个 Chunked 请求体（采用减法防 `total + chunk_sz` 算术溢出 trap）。
+/// 严格校验 Chunked 尾部 Trailer 行（拒绝 obs-fold、非法头名及任何 C0/DEL 控制字节）。
+validate_chunk_trailers(buf: Binary, start: u64, stop: u64): bool ->
+    tpos = start,
+    tcnt: u64 = 0u64,
+    while tpos < stop {
+        tcnt += 1u64,
+        if tcnt > 128u64 -> return false end,
+        le = case binary:find_from(clone(buf), <<13, 10>>, tpos) of
+            Some(p) -> if p <= stop -> p; _ -> return false end;
+            None -> return false
+        end,
+        if le == tpos -> return false end,
+        c0 = buf[tpos],
+        if c0 == 32u64 orelse c0 == 9u64 -> return false end,
+        colon = le,
+        ci = tpos,
+        while ci < le {
+            if buf[ci] == 58u64 ->
+                colon = ci,
+                break
+            end,
+            ci += 1u64
+        },
+        if colon >= le orelse colon == tpos -> return false end,
+        if not is_valid_tchar_range(clone(buf), tpos, colon) -> return false end,
+        if has_ctl_value_byte(clone(buf), colon + 1u64, le) -> return false end,
+        tpos = le + 2u64
+    },
+    true.
+
+/// 在已有缓冲区上尝试完整解码一个 Chunked 请求体（采用减法防 `total + chunk_sz` 算术溢出 trap，并校验扩展与 Trailer 控制字符）。
 try_decode_chunked(buf: Binary, max_body_bytes: u64): ParseChunkResult ->
     blen = buf.len(),
     pos: u64 = 0u64,
@@ -846,10 +918,14 @@ try_decode_chunked(buf: Binary, max_body_bytes: u64): ParseChunkResult ->
             end,
             return case binary:find_from(clone(buf), <<13, 10, 13, 10>>, pos) of
                 Some(tend_abs) ->
-                    pos = tend_abs + 4u64,
-                    case binary:concat_parts(parts) of
-                        Ok(body) -> ParseChunkResult::Complete({body, pos});
-                        Err(e) -> ParseChunkResult::Error(e)
+                    if not validate_chunk_trailers(clone(buf), pos, tend_abs + 2u64) ->
+                        ParseChunkResult::Error("invalid chunk trailer field");
+                    _ ->
+                        pos = tend_abs + 4u64,
+                        case binary:concat_parts(parts) of
+                            Ok(body) -> ParseChunkResult::Complete({body, pos});
+                            Err(e) -> ParseChunkResult::Error(e)
+                        end
                     end;
                 None ->
                     if blen - pos > 32768u64 -> ParseChunkResult::Error("chunk trailers too large");
@@ -894,6 +970,7 @@ status_line_h1(status: u64): Binary ->
         404u64 -> <<"HTTP/1.1 404 Not Found\r\n">>;
         405u64 -> <<"HTTP/1.1 405 Method Not Allowed\r\n">>;
         408u64 -> <<"HTTP/1.1 408 Request Timeout\r\n">>;
+        411u64 -> <<"HTTP/1.1 411 Length Required\r\n">>;
         413u64 -> <<"HTTP/1.1 413 Payload Too Large\r\n">>;
         414u64 -> <<"HTTP/1.1 414 URI Too Long\r\n">>;
         416u64 -> <<"HTTP/1.1 416 Range Not Satisfiable\r\n">>;
@@ -902,21 +979,19 @@ status_line_h1(status: u64): Binary ->
         429u64 -> <<"HTTP/1.1 429 Too Many Requests\r\n">>;
         431u64 -> <<"HTTP/1.1 431 Request Header Fields Too Large\r\n">>;
         500u64 -> <<"HTTP/1.1 500 Internal Server Error\r\n">>;
+        501u64 -> <<"HTTP/1.1 501 Not Implemented\r\n">>;
         502u64 -> <<"HTTP/1.1 502 Bad Gateway\r\n">>;
         503u64 -> <<"HTTP/1.1 503 Service Unavailable\r\n">>;
         504u64 -> <<"HTTP/1.1 504 Gateway Timeout\r\n">>;
+        505u64 -> <<"HTTP/1.1 505 HTTP Version Not Supported\r\n">>;
         _ ->
             parts: Vec<Binary> = [<<"HTTP/1.1 ">>, u64_to_bin(status), <<" Response\r\n">>],
             unwrap_bin_or(binary:concat_parts(parts), <<"HTTP/1.1 200 OK\r\n">>)
     end.
 
-/// 防止 CRLF/NUL 响应头注入。
+/// 防止 CRLF / NUL / C0 / DEL 响应头注入。
 header_safe(b: Binary): bool ->
-    for i in 0u64..b.len() {
-        c = b[i],
-        if c == 13u64 orelse c == 10u64 orelse c == 0u64 -> return false end
-    },
-    true.
+    not has_ctl_value_byte(b, 0u64, b.len()).
 
 strip_header_key_ci(headers_in: Vec<{Binary, Binary}>, target_lower: Binary): Vec<{Binary, Binary}> ->
     out: Vec<{Binary, Binary}> = vec:with_capacity(headers_in.len()),
@@ -927,6 +1002,124 @@ strip_header_key_ci(headers_in: Vec<{Binary, Binary}>, target_lower: Binary): Ve
         end
     },
     out.
+
+/// 判断响应 `Content-Type` 是否属于适合 Gzip 压缩的文本/结构化/WASM MIME（跳过无类型、图片、音视频与已压缩归档，避免白烧 CPU）。
+is_compressible_response(headers: Vec<{Binary, Binary}>): bool ->
+    ct_raw = case find_header_ci(headers, <<"content-type">>) of
+        Some(v) -> v;
+        None -> return false
+    end,
+    clen = ct_raw.len(),
+    semi = clen,
+    for i in 0u64..clen {
+        if ct_raw[i] == 59u64 ->
+            semi = i,
+            break
+        end
+    },
+    mime_part = if semi == clen -> ct_raw; _ -> binary_slice(ct_raw, 0u64, semi) end,
+    mime = ascii_lower(trim_ows(mime_part)),
+    mlen = mime.len(),
+    if mlen == 0u64 -> return false end,
+    if std::binary::starts_with(clone(mime), <<"text/">>) -> return true end,
+    if bin_eq(clone(mime), <<"application/json">>)
+        orelse bin_eq(clone(mime), <<"application/javascript">>)
+        orelse bin_eq(clone(mime), <<"application/x-javascript">>)
+        orelse bin_eq(clone(mime), <<"application/xml">>)
+        orelse bin_eq(clone(mime), <<"application/wasm">>)
+        orelse bin_eq(clone(mime), <<"image/svg+xml">>) ->
+        return true
+    end,
+    if mlen > 5u64 andalso bin_eq(binary_slice(clone(mime), mlen - 5u64, mlen), <<"+json">>) ->
+        return true
+    end,
+    if mlen > 4u64 andalso bin_eq(binary_slice(mime, mlen - 4u64, mlen), <<"+xml">>) ->
+        return true
+    end,
+    false.
+
+/// 解析单条 `Accept-Encoding` 参数串中的 `q=` 权重，判断是否允许（无 `q=` 默认 `1.0` 允许；`q=0` / `q=0.000` 或非法 `q` 拒绝）。
+encoding_params_allow(params: Binary): bool ->
+    plen = params.len(),
+    pos: u64 = 0u64,
+    while pos < plen {
+        semi = pos,
+        while semi < plen andalso params[semi] != 59u64 {
+            semi += 1u64
+        },
+        seg = trim_ows(binary_slice(clone(params), pos, semi)),
+        slen = seg.len(),
+        if slen >= 2u64 andalso (seg[0u64] == 113u64 orelse seg[0u64] == 81u64) ->
+            after_q = trim_ows(binary_slice(seg, 1u64, slen)),
+            if after_q.len() > 0u64 andalso after_q[0u64] == 61u64 ->
+                qval = trim_ows(binary_slice(after_q, 1u64, after_q.len())),
+                qlen = qval.len(),
+                if qlen == 0u64 -> return false end,
+                if qval[0u64] == 48u64 ->
+                    if qlen == 1u64 -> return false end,
+                    if qval[1u64] != 46u64 orelse qlen > 5u64 -> return false end,
+                    non_zero = false,
+                    for qi in 2u64..qlen {
+                        qc = qval[qi],
+                        if qc < 48u64 orelse qc > 57u64 -> return false end,
+                        if qc != 48u64 -> non_zero = true end
+                    },
+                    return non_zero
+                end,
+                if qval[0u64] == 49u64 ->
+                    if qlen == 1u64 -> return true end,
+                    if qval[1u64] != 46u64 orelse qlen > 5u64 -> return false end,
+                    for qi2 in 2u64..qlen {
+                        if qval[qi2] != 48u64 -> return false end
+                    },
+                    return true
+                end,
+                return false
+            end
+        end,
+        pos = semi + 1u64
+    },
+    true.
+
+/// RFC 9110 §12.5.3 解析 `Accept-Encoding` 是否允许 `gzip`（支持 `gzip;q=0` 显式拒绝与 `*;q=...` 通配回退）。
+accepts_gzip_encoding(ae: Binary): bool ->
+    n = ae.len(),
+    pos: u64 = 0u64,
+    gzip_seen = false,
+    gzip_allow = false,
+    star_seen = false,
+    star_allow = false,
+    while pos < n {
+        comma = pos,
+        while comma < n andalso ae[comma] != 44u64 {
+            comma += 1u64
+        },
+        item = trim_ows(binary_slice(clone(ae), pos, comma)),
+        ilen = item.len(),
+        if ilen > 0u64 ->
+            semi = ilen,
+            for si in 0u64..ilen {
+                if item[si] == 59u64 ->
+                    semi = si,
+                    break
+                end
+            },
+            coding = trim_ows(if semi == ilen -> clone(item); _ -> binary_slice(clone(item), 0u64, semi) end),
+            params = if semi < ilen -> binary_slice(item, semi + 1u64, ilen); _ -> <<>> end,
+            if not gzip_seen andalso (ci_eq(clone(coding), <<"gzip">>) orelse ci_eq(clone(coding), <<"x-gzip">>)) ->
+                gzip_seen = true,
+                gzip_allow = encoding_params_allow(params);
+            not star_seen andalso bin_eq(coding, <<"*">>) ->
+                star_seen = true,
+                star_allow = encoding_params_allow(params)
+            end
+        end,
+        pos = comma + 1u64
+    },
+    if gzip_seen -> gzip_allow;
+       star_seen -> star_allow;
+       _ -> false
+    end.
 
 /// 根据 RFC 9110 规范归一化最终状态码及响应体：当 `auto_gzip` 压缩生效或正文非空时，自动剥离调用方旧 `content-length` 防走私错位。
 normalize_final_response(
@@ -945,11 +1138,11 @@ normalize_final_response(
     body = body_in,
     gzipped = false,
     if auto_gzip andalso body.len() >= 1024u64 andalso status != 204u64 andalso status != 205u64 andalso status != 304u64 ->
-        already_enc = option:is_some(find_header(clone(headers), <<"content-encoding">>)),
-        if not already_enc ->
+        already_enc = option:is_some(find_header_ci(clone(headers), <<"content-encoding">>)),
+        if not already_enc andalso is_compressible_response(clone(headers)) ->
             case find_header(req_headers, <<"accept-encoding">>) of
                 Some(ae) ->
-                    if ci_contains(ae, <<"gzip">>) ->
+                    if accepts_gzip_encoding(ae) ->
                         case zlib:gzip(clone(body)) of
                             Ok(gz) ->
                                 if gz.len() < body.len() ->
@@ -967,7 +1160,13 @@ normalize_final_response(
     if gzipped ->
         headers = strip_header_key_ci(headers, <<"content-length">>),
         headers.push({<<"content-encoding">>, <<"gzip">>}),
-        headers.push({<<"vary">>, <<"Accept-Encoding">>});
+        has_vary_ae = case find_header_ci(clone(headers), <<"vary">>) of
+            Some(vv) -> ci_has_csv_token(vv, <<"accept-encoding">>) orelse ci_has_csv_token(vv, <<"*">>);
+            None -> false
+        end,
+        if not has_vary_ae ->
+            headers.push({<<"vary">>, <<"Accept-Encoding">>})
+        end;
     not is_head ->
         // 非 HEAD 请求一律以真实 wire_body 长度为准，剥离业务回调手填的错误 Content-Length 防响应走私！
         headers = strip_header_key_ci(headers, <<"content-length">>)
@@ -1214,9 +1413,8 @@ guess_mime(path: String): Binary ->
        _ -> <<"application/octet-stream">>
     end.
 
-/// 解析单区间 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`。
+/// 解析单区间 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`（对 `0` 字节文件上的非零后缀 `bytes=-N` 按 RFC 9110 §14.1.2 退回 `0` 忽略区间返回 `200`）。
 parse_byte_range(range_hdr: Binary, file_size: u64): {u64, u64, u64} ->
-    if file_size == 0u64 -> return {2u64, 0u64, 0u64} end,
     trimmed = trim_ows(range_hdr),
     if trimmed.len() < 6u64 orelse not ci_eq_range(clone(trimmed), 0u64, 6u64, <<"bytes=">>) ->
         return {0u64, 0u64, 0u64}
@@ -1236,6 +1434,7 @@ parse_byte_range(range_hdr: Binary, file_size: u64): {u64, u64, u64} ->
             None -> return {2u64, 0u64, 0u64};
             Some(suf) ->
                 if suf == 0u64 -> return {2u64, 0u64, 0u64} end,
+                if file_size == 0u64 -> return {0u64, 0u64, 0u64} end,
                 start: u64 = if suf >= file_size -> 0u64; _ -> file_size - suf end,
                 return {1u64, start, file_size - 1u64}
         end
@@ -1260,7 +1459,6 @@ parse_byte_range(range_hdr: Binary, file_size: u64): {u64, u64, u64} ->
 sanitize_static_rel_path(rel_path: String): Option<String> ->
     b = binary:from_utf8(rel_path),
     n = b.len(),
-    // 拦截任意双斜杠 `//`（如 `GET //etc/hosts` 绝对路径逃逸企图）与非法字节
     for i in 0u64..n {
         c = b[i],
         if c < 32u64 orelse c == 127u64 orelse c == 92u64 orelse c == 58u64 ->
@@ -1269,7 +1467,6 @@ sanitize_static_rel_path(rel_path: String): Option<String> ->
         if c == 47u64 andalso i + 1u64 < n andalso b[i + 1u64] == 47u64 ->
             return None
         end,
-        // 拦截百分号编码的路径分隔或点号逃逸（%2e / %2f / %5c / %00）
         if c == 37u64 ->
             if i + 2u64 >= n -> return None end,
             h1 = b[i + 1u64],

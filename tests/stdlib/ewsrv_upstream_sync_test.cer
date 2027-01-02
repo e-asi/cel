@@ -1,0 +1,420 @@
+//! `eWSrv` 上游 `ErlGameWorld/eWSrv @ e66bd1f` 精选同步对抗测试套件：
+//! 覆盖 HPACK `0001xxxx` `never-indexed` / 高频头 `noIndex`、HTTP/1.1 全量 C0/DEL 控制字符拦截、`505`/`501` 状态码、
+//! 前置空 CRLF 容忍、`auto_gzip` MIME 白名单与 `gzip;q=0`、空文件后缀 `Range`、HTTP/2 同步与异步双循环 4 项 CVE 防洪
+//! （Rapid Reset / MadeYouReset / Empty DATA / Small WINDOW_UPDATE）、`SETTINGS_ENABLE_PUSH`、多段 `cookie` 拼接、
+//! `GOAWAY` 优雅排空、以及 WebSocket `64/s` Ping 限流与分片文本帧增量 UTF-8 立即失败。
+module ewsrv_upstream_sync_test.
+import eWSrv.
+import wsHpack.
+import wsHttp2.
+import wsProto.
+import wsWebSocket.
+
+bin_eq(a: Binary, b: Binary): bool ->
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
+
+/// 构造客户端带掩码（mask = 0x11223344）的 WebSocket 帧。
+build_masked_ws_frame(fin: bool, opcode: u64, payload: Binary): Binary ->
+    b0: u64 = (if fin -> 128u64; _ -> 0u64 end) + (opcode band 15u64),
+    plen = payload.len(),
+    b1: u64 = 128u64 + plen,
+    m0: u64 = 17u64,
+    m1: u64 = 34u64,
+    m2: u64 = 51u64,
+    m3: u64 = 68u64,
+    mask32 = (m0 bsl 24) bor (m1 bsl 16) bor (m2 bsl 8) bor m3,
+    masked = case binary:xor_mask4(payload, mask32) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end,
+    hdr = <<b0:8, b1:8, m0:8, m1:8, m2:8, m3:8>>,
+    wsProto:unwrap_bin_or(binary:concat(hdr, masked), <<>>).
+
+/// 从原始 HTTP/2 响应字节流中扫描首个 `GOAWAY` (type=7) 帧的 `error_code`，同时统计 `RST_STREAM` (type=3) 与 `HEADERS` (type=1) 帧数。
+scan_h2_wire(wire: Binary): {Option<u64>, u64, u64} ->
+    n = wire.len(),
+    pos: u64 = 0u64,
+    goaway_err: Option<u64> = None,
+    rst_cnt: u64 = 0u64,
+    hdr_cnt: u64 = 0u64,
+    while pos + 9u64 <= n {
+        flen = wire[pos] * 65536u64 + wire[pos + 1u64] * 256u64 + wire[pos + 2u64],
+        ftype = wire[pos + 3u64],
+        if pos + 9u64 + flen > n ->
+            break
+        end,
+        if ftype == 1u64 ->
+            hdr_cnt += 1u64;
+        ftype == 3u64 ->
+            rst_cnt += 1u64;
+        ftype == 7u64 andalso flen >= 8u64 ->
+            p = pos + 9u64,
+            ec = wire[p + 4u64] * 16777216u64 + wire[p + 5u64] * 65536u64 + wire[p + 6u64] * 256u64 + wire[p + 7u64],
+            if option:is_none(clone(goaway_err)) ->
+                goaway_err = Some(ec)
+            end
+        end,
+        pos += 9u64 + flen
+    },
+    {goaway_err, rst_cnt, hdr_cnt}.
+
+recv_until_eof(sock: u64, timeout_ms: u64): Binary ->
+    parts: Vec<Binary> = [],
+    looping = true,
+    while looping {
+        r: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, timeout_ms),
+        case r of
+            Ok(c) ->
+                if c.len() == 0u64 -> looping = false; _ -> parts.push(c) end;
+            Err(_) ->
+                looping = false
+        end
+    },
+    wsProto:unwrap_bin_or(binary:concat_parts(parts), <<>>).
+
+test_hpack_and_h1_proto_units(): bool ->
+    // 1. HPACK never-indexed (`0001xxxx`) 与高频变动头 `noIndex`
+    ctx0 = wsHpack:new_ctx(4096u64),
+    sens_hdrs: Vec<{Binary, Binary}> = [
+        {<<"authorization">>, <<"Bearer secret-token">>},
+        {<<"set-cookie">>, <<"sid=xyz; HttpOnly">>},
+        {<<"cookie">>, <<"a=1">>},
+        {<<"proxy-authorization">>, <<"Basic abc">>}
+    ],
+    {sblock, ctx1} = case wsHpack:encode_headers(ctx0, clone(sens_hdrs), false) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    // 首字节高 4 bit 必须为 0001 (16)，且动态表绝不插入任何敏感条目
+    assert((sblock[0u64] band 240u64) == 16u64),
+    assert(ctx1.cur_bytes == 0u64 andalso ctx1.entries.len() == 0u64),
+    {dec_sens, dec_ctx1} = case wsHpack:decode_headers(wsHpack:new_ctx(4096u64), sblock, 32u64) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    assert(dec_sens.len() == 4u64 andalso dec_ctx1.cur_bytes == 0u64),
+
+    churn_hdrs: Vec<{Binary, Binary}> = [
+        {<<"date">>, <<"Fri, 02 Jan 2027 03:00:00 GMT">>},
+        {<<"etag">>, <<"\"v1-hash\"">>},
+        {<<"last-modified">>, <<"Fri, 02 Jan 2027 02:00:00 GMT">>},
+        {<<"expires">>, <<"Fri, 02 Jan 2027 04:00:00 GMT">>},
+        {<<"age">>, <<"12">>},
+        {<<"content-range">>, <<"bytes 0-99/200">>},
+        {<<"x-custom-tenant">>, <<"e-asi-core">>}
+    ],
+    {_cblock, ctx2} = case wsHpack:encode_headers(ctx1, churn_hdrs, false) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    // 6 个高频变动头均不入动态表，仅 `x-custom-tenant` 1 条入表
+    assert(ctx2.entries.len() == 1u64 andalso ctx2.cur_bytes > 0u64),
+
+    // 2. H1 C0 / DEL 控制字符拦截（允许 HTAB 9，拒绝 BEL 7 与 DEL 127）
+    bad_bel = <<"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\x07b\r\n\r\n">>,
+    assert(case wsProto:parse_h1_head(bad_bel, true, 8192u64, 32768u64, 128u64) of
+        wsProto::ParseHeadResult::Error({ec, _}) -> ec == 400u64;
+        _ -> false
+    end),
+    bad_del = <<"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\x7fb\r\n\r\n">>,
+    assert(case wsProto:parse_h1_head(bad_del, true, 8192u64, 32768u64, 128u64) of
+        wsProto::ParseHeadResult::Error({ec, _}) -> ec == 400u64;
+        _ -> false
+    end),
+    good_htab = <<"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tab: a\tb\r\n\r\n">>,
+    assert(case wsProto:parse_h1_head(good_htab, true, 8192u64, 32768u64, 128u64) of
+        wsProto::ParseHeadResult::Parsed(_) -> true;
+        _ -> false
+    end),
+
+    // 3. Chunk extension 与 Chunk trailer 的 C0/DEL 拦截
+    bad_chunk_ext = <<"5;ext=ok\x1bbad\r\nhello\r\n0\r\n\r\n">>,
+    assert(case wsProto:try_decode_chunked(bad_chunk_ext, 65536u64) of
+        wsProto::ParseChunkResult::Error(_) -> true;
+        _ -> false
+    end),
+    bad_chunk_tr = <<"5\r\nhello\r\n0\r\nX-Tr: bad\x7fval\r\n\r\n">>,
+    assert(case wsProto:try_decode_chunked(bad_chunk_tr, 65536u64) of
+        wsProto::ParseChunkResult::Error(_) -> true;
+        _ -> false
+    end),
+    good_chunk_tr = <<"5;ext=clean\r\nhello\r\n0\r\nX-Tr: clean-val\r\n\r\n">>,
+    assert(case wsProto:try_decode_chunked(good_chunk_tr, 65536u64) of
+        wsProto::ParseChunkResult::Complete({b, _}) -> bin_eq(b, <<"hello">>);
+        _ -> false
+    end),
+
+    // 4. H1 505 / 501 状态码与前置 CRLF 容忍
+    bad_ver = <<"GET / HTTP/1.2\r\nHost: 127.0.0.1\r\n\r\n">>,
+    assert(case wsProto:parse_h1_head(bad_ver, false, 8192u64, 32768u64, 128u64) of
+        wsProto::ParseHeadResult::Error({ec, _}) -> ec == 505u64;
+        _ -> false
+    end),
+    bad_te = <<"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n">>,
+    assert(case wsProto:parse_h1_head(bad_te, false, 8192u64, 32768u64, 128u64) of
+        wsProto::ParseHeadResult::Error({ec, _}) -> ec == 501u64;
+        _ -> false
+    end),
+    assert(bin_eq(wsProto:status_line_h1(501u64), <<"HTTP/1.1 501 Not Implemented\r\n">>)),
+    assert(bin_eq(wsProto:status_line_h1(505u64), <<"HTTP/1.1 505 HTTP Version Not Supported\r\n">>)),
+
+    lead_crlf = <<"\r\n\r\nGET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nTAIL">>,
+    assert(case wsProto:parse_h1_head(clone(lead_crlf), true, 8192u64, 32768u64, 128u64) of
+        wsProto::ParseHeadResult::Parsed(ph) ->
+            bin_eq(ph.method, <<"GET">>)
+                andalso bin_eq(ph.path, <<"/ping">>)
+                andalso bin_eq(binary_slice(lead_crlf, ph.head_end, lead_crlf.len()), <<"TAIL">>);
+        _ -> false
+    end),
+
+    // 5. auto_gzip MIME 白名单与 Accept-Encoding q=0 权重解析
+    big_txt = binary:from_utf8(string:repeat("CompressiblePayloadLine-0123456789\n", 64u64)),
+    // PNG 二进制 MIME 不压缩
+    {_, png_hdrs, png_wire, _} = wsProto:normalize_final_response(
+        <<"GET">>, 200u64, [{<<"Content-Type">>, <<"image/png">>}], clone(big_txt), true,
+        [{<<"accept-encoding">>, <<"gzip, deflate">>}]
+    ),
+    assert(option:is_none(wsProto:find_header_ci(png_hdrs, <<"content-encoding">>)) andalso png_wire.len() == clone(big_txt).len()),
+    // gzip;q=0 显式拒绝（即便后面跟 *;q=0.8）
+    {_, q0_hdrs, q0_wire, _} = wsProto:normalize_final_response(
+        <<"GET">>, 200u64, [{<<"Content-Type">>, <<"text/plain; charset=utf-8">>}], clone(big_txt), true,
+        [{<<"accept-encoding">>, <<"gzip;q=0.00, *;q=0.8">>}]
+    ),
+    assert(option:is_none(wsProto:find_header_ci(q0_hdrs, <<"content-encoding">>)) andalso q0_wire.len() == clone(big_txt).len()),
+    // application/problem+json 允许压缩
+    {_, pj_hdrs, pj_wire, _} = wsProto:normalize_final_response(
+        <<"GET">>, 200u64, [{<<"Content-Type">>, <<"application/problem+json">>}], clone(big_txt), true,
+        [{<<"accept-encoding">>, <<"br, gzip;q=0.9">>}]
+    ),
+    assert(option:is_some(wsProto:find_header_ci(pj_hdrs, <<"content-encoding">>)) andalso pj_wire.len() < big_txt.len()),
+
+    // 6. 0 字节文件上的非零后缀 Range (`bytes=-64`) 忽略区间（返回 0 -> 200 OK），偏移区间返回 2 -> 416
+    {rm_suf, _, _} = wsProto:parse_byte_range(<<"bytes=-64">>, 0u64),
+    {rm_off, _, _} = wsProto:parse_byte_range(<<"bytes=0-10">>, 0u64),
+    {rm_zero_suf, _, _} = wsProto:parse_byte_range(<<"bytes=-0">>, 0u64),
+    assert(rm_suf == 0u64 andalso rm_off == 2u64 andalso rm_zero_suf == 2u64),
+    true.
+
+/// 对单个运行中的 eWSrv 端口（覆盖同步内联 H2 与并发异步 H2 双循环）执行全部 HTTP/2 CVE 与协议互操作验证。
+run_h2_adversarial_checks(port: u64): bool ->
+    pref = wsProto:h2_preface(),
+    empty_settings = case wsHttp2:encode_frame(4u64, 0u64, 0u64, <<>>) of Ok(f) -> f; Err(_) -> return false end,
+
+    // A. SETTINGS_ENABLE_PUSH = 2 必须立即触发 GOAWAY(PROTOCOL_ERROR = 1)
+    s_push = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    bad_push_set = case wsHttp2:encode_frame(4u64, 0u64, 0u64, <<2:16, 2:32>>) of Ok(f) -> f; Err(_) -> return false end,
+    _ = tcp:write_vectored_timeout(s_push, [clone(pref), bad_push_set], 2000u64),
+    wire_push = recv_until_eof(s_push, 1000u64),
+    _ = tcp:close(s_push),
+    {ga_push, _, _} = scan_h2_wire(wire_push),
+    assert((ga_push ?? 999u64) == 1u64),
+
+    // B. 多段 cookie 首部自动按 `; ` 拼接 + GOAWAY(NO_ERROR) 在途请求优雅排空
+    s_ck = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    enc0 = wsHpack:new_ctx(4096u64),
+    {ck_hblock, _} = case wsHpack:encode_headers(enc0, [
+        {<<":method">>, <<"GET">>},
+        {<<":path">>, <<"/cookie_echo">>},
+        {<<":scheme">>, <<"http">>},
+        {<<":authority">>, <<"127.0.0.1">>},
+        {<<"cookie">>, <<"uid=42">>},
+        {<<"cookie">>, <<"lang=zh">>},
+        {<<"cookie">>, <<"theme=dark">>}
+    ], false) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    ck_hdr_frame = case wsHttp2:encode_frame(1u64, 5u64, 1u64, ck_hblock) of Ok(f) -> f; Err(_) -> return false end,
+    client_goaway = case wsHttp2:build_goaway(0u64, 0u64) of Ok(f) -> f; Err(_) -> return false end,
+    // 同一批次同时发业务请求与客户端 GOAWAY(NO_ERROR)，服务端必须排空并回齐业务响应后再优雅关连接
+    _ = tcp:write_vectored_timeout(s_ck, [clone(pref), clone(empty_settings), ck_hdr_frame, client_goaway], 2000u64),
+    wire_ck = recv_until_eof(s_ck, 2000u64),
+    _ = tcp:close(s_ck),
+    assert(option:is_some(std::binary::find(wire_ck, <<"uid=42; lang=zh; theme=dark">>))),
+
+    // C. Rapid Reset (CVE-2023-44487): 连续 105 对 HEADERS + RST_STREAM 触发 GOAWAY(ENHANCE_YOUR_CALM = 11)
+    s_rr = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    {get_hb, _} = case wsHpack:encode_headers(wsHpack:new_ctx(4096u64), [
+        {<<":method">>, <<"GET">>},
+        {<<":path">>, <<"/slow_or_fast">>},
+        {<<":scheme">>, <<"http">>}
+    ], false) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    rr_batch: Vec<Binary> = [clone(pref), clone(empty_settings)],
+    for i in 0u64..105u64 {
+        sid = i * 2u64 + 1u64,
+        hf = case wsHttp2:encode_frame(1u64, 4u64, sid, clone(get_hb)) of Ok(f) -> f; Err(_) -> return false end,
+        rf = case wsHttp2:build_rst_stream(sid, 8u64) of Ok(f) -> f; Err(_) -> return false end,
+        rr_batch.push(hf),
+        rr_batch.push(rf)
+    },
+    _ = wsHttp2:flush_h2_frames(s_rr, rr_batch, 2000u64),
+    wire_rr = recv_until_eof(s_rr, 2000u64),
+    _ = tcp:close(s_rr),
+    {ga_rr, _, _} = scan_h2_wire(wire_rr),
+    assert((ga_rr ?? 999u64) == 11u64),
+
+    // D. MadeYouReset (CVE-2025-8671) + 迟到 DATA 不重复放大 RST_STREAM
+    s_myr = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    // 缺少 :path 的非法伪首部触发服务端 peerStreamError，且紧跟一帧迟到 DATA 验证 reset_sids 抑制二次 RST
+    {bad_hb, _} = case wsHpack:encode_headers(wsHpack:new_ctx(4096u64), [
+        {<<":method">>, <<"POST">>},
+        {<<":scheme">>, <<"http">>}
+    ], false) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    myr_batch: Vec<Binary> = [clone(pref), clone(empty_settings)],
+    for j in 0u64..105u64 {
+        sid = j * 2u64 + 1u64,
+        hf = case wsHttp2:encode_frame(1u64, 4u64, sid, clone(bad_hb)) of Ok(f) -> f; Err(_) -> return false end,
+        late_df = case wsHttp2:encode_frame(0u64, 1u64, sid, <<"x">>) of Ok(f) -> f; Err(_) -> return false end,
+        myr_batch.push(hf),
+        myr_batch.push(late_df)
+    },
+    _ = wsHttp2:flush_h2_frames(s_myr, myr_batch, 2000u64),
+    wire_myr = recv_until_eof(s_myr, 2000u64),
+    _ = tcp:close(s_myr),
+    {ga_myr, rst_myr, _} = scan_h2_wire(wire_myr),
+    // 100 次预算耗尽后第 101 次升级为 GOAWAY(11)，且迟到 DATA 被 reset_sids 吞掉故总 RST 帧数严格 <= 100
+    assert((ga_myr ?? 999u64) == 11u64 andalso rst_myr == 100u64),
+
+    // E. Empty DATA Flood (CVE-2019-9518): 单流连续 105 帧 0B 非 END_STREAM DATA -> GOAWAY(11)
+    s_ed = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    open_post = case wsHttp2:encode_frame(1u64, 4u64, 1u64, get_hb) of Ok(f) -> f; Err(_) -> return false end,
+    ed_batch: Vec<Binary> = [clone(pref), clone(empty_settings), clone(open_post)],
+    empty_df = case wsHttp2:encode_frame(0u64, 0u64, 1u64, <<>>) of Ok(f) -> f; Err(_) -> return false end,
+    for _k in 0u64..105u64 {
+        ed_batch.push(clone(empty_df))
+    },
+    _ = wsHttp2:flush_h2_frames(s_ed, ed_batch, 2000u64),
+    wire_ed = recv_until_eof(s_ed, 2000u64),
+    _ = tcp:close(s_ed),
+    {ga_ed, _, _} = scan_h2_wire(wire_ed),
+    assert((ga_ed ?? 999u64) == 11u64),
+
+    // F. Small WINDOW_UPDATE Flood (CVE-2019-9511): 1005 帧 1-byte WINDOW_UPDATE -> GOAWAY(11)
+    s_wu = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    wu_batch: Vec<Binary> = [pref, empty_settings, open_post],
+    wu1 = case wsHttp2:build_window_update(0u64, 1u64) of Ok(f) -> f; Err(_) -> return false end,
+    for _m in 0u64..1005u64 {
+        wu_batch.push(clone(wu1))
+    },
+    _ = wsHttp2:flush_h2_frames(s_wu, wu_batch, 2000u64),
+    wire_wu = recv_until_eof(s_wu, 2000u64),
+    _ = tcp:close(s_wu),
+    {ga_wu, _, _} = scan_h2_wire(wire_wu),
+    assert((ga_wu ?? 999u64) == 11u64),
+    true.
+
+test_ws_ping_limit_and_frag_utf8(port: u64): bool ->
+    ws_req = <<"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n">>,
+
+    // 1. Ping 洪泛限流：突发 90 帧 Ping + 1 帧 Text("after_ping") + 1 帧 Close，收到的 Pong (opcode=10) 必须严格 == 64 且 Text 回显正常
+    s1 = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    _ = tcp:write_timeout(s1, clone(ws_req), 2000u64),
+    hs1 = case tcp:recv_timeout(s1, 4096u64, 2000u64) of Ok(b) -> b; Err(_) -> return false end,
+    assert(std::binary::starts_with(hs1, <<"HTTP/1.1 101">>)),
+    burst: Vec<Binary> = [],
+    ping_f = build_masked_ws_frame(true, 9u64, <<"p">>),
+    for _i in 0u64..90u64 {
+        burst.push(clone(ping_f))
+    },
+    burst.push(build_masked_ws_frame(true, 1u64, <<"ok_after_flood">>)),
+    burst.push(build_masked_ws_frame(true, 8u64, <<1000:16>>)),
+    _ = tcp:write_vectored_timeout(s1, burst, 2000u64),
+    ws_wire1 = recv_until_eof(s1, 2000u64),
+    _ = tcp:close(s1),
+    pos: u64 = 0u64,
+    pong_cnt: u64 = 0u64,
+    saw_echo = false,
+    close_cnt: u64 = 0u64,
+    while pos + 2u64 <= ws_wire1.len() {
+        op = ws_wire1[pos] band 15u64,
+        plen = ws_wire1[pos + 1u64] band 127u64,
+        if pos + 2u64 + plen > ws_wire1.len() -> break end,
+        pay = binary_slice(clone(ws_wire1), pos + 2u64, pos + 2u64 + plen),
+        if op == 10u64 -> pong_cnt += 1u64 end,
+        if op == 1u64 andalso bin_eq(pay, <<"echo:ok_after_flood">>) -> saw_echo = true end,
+        if op == 8u64 -> close_cnt += 1u64 end,
+        pos += 2u64 + plen
+    },
+    assert(pong_cnt == 64u64 andalso saw_echo andalso close_cnt == 1u64),
+
+    // 2. 分片文本帧增量 UTF-8 快检：首片非 FIN (`fin=false, opcode=1`) 含非法 `0xFF`，不发后续片即立即收到服务端 Close(1007)
+    s2 = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    _ = tcp:write_timeout(s2, clone(ws_req), 2000u64),
+    _ = tcp:recv_timeout(s2, 4096u64, 2000u64),
+    bad_frag1 = build_masked_ws_frame(false, 1u64, <<65, 255>>),
+    _ = tcp:write_timeout(s2, bad_frag1, 2000u64),
+    ws_wire2 = recv_until_eof(s2, 1500u64),
+    _ = tcp:close(s2),
+    assert(ws_wire2.len() >= 4u64 andalso (ws_wire2[0u64] band 15u64) == 8u64),
+    close_code2 = ws_wire2[2u64] * 256u64 + ws_wire2[3u64],
+    assert(close_code2 == 1007u64),
+
+    // 3. 合法 3 字节汉字 "中" (`<<228, 184, 173>>`) 跨两帧切割（2B + 1B）正常拼装回显
+    s3 = case tcp:connect_timeout("127.0.0.1:${port}", 2000u64) of Ok(s) -> s; Err(_) -> return false end,
+    _ = tcp:write_timeout(s3, ws_req, 2000u64),
+    _ = tcp:recv_timeout(s3, 4096u64, 2000u64),
+    f_cjk1 = build_masked_ws_frame(false, 1u64, <<228, 184>>),
+    f_cjk2 = build_masked_ws_frame(true, 0u64, <<173>>),
+    f_cls3 = build_masked_ws_frame(true, 8u64, <<1000:16>>),
+    _ = tcp:write_vectored_timeout(s3, [f_cjk1, f_cjk2, f_cls3], 2000u64),
+    ws_wire3 = recv_until_eof(s3, 1500u64),
+    _ = tcp:close(s3),
+    assert(option:is_some(std::binary::find(ws_wire3, <<"echo:", 228, 184, 173>>))),
+    true.
+
+http_cb(req: eWSrv::Req): eWSrv::Resp ->
+    if bin_eq(clone(req.path), <<"/cookie_echo">>) ->
+        ck = eWSrv:header(req, <<"cookie">>) ?? <<"none">>,
+        return eWSrv:ok(ck)
+    end,
+    eWSrv:text(200u64, "ok").
+
+ws_cb(sock: u64, _req: eWSrv::Req, msg: eWSrv::WsMessage): bool ->
+    case msg of
+        eWSrv::WsMessage::Text(t) ->
+            _ = eWSrv:ws_send_text(sock, "echo:${t}"),
+            true;
+        _ ->
+            true
+    end.
+
+main(): bool ->
+    assert(test_hpack_and_h1_proto_units()),
+
+    cfg_sync = eWSrv::ServerConfig {
+        port: 0u64,
+        acceptors: 2u64,
+        enable_h2: true,
+        auto_gzip: true,
+        idle_timeout_ms: 2000u64
+    },
+    srv_sync = case eWSrv:start_full(cfg_sync, fn(r: eWSrv::Req) -> http_cb(r) end, fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage) -> ws_cb(s, r, m) end) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    p_sync = eWSrv:bound_port(clone(srv_sync)),
+    assert(run_h2_adversarial_checks(p_sync)),
+    assert(test_ws_ping_limit_and_frag_utf8(p_sync)),
+    eWSrv:shutdown(srv_sync),
+
+    cfg_async = eWSrv::ServerConfig {
+        port: 0u64,
+        acceptors: 2u64,
+        enable_h2: true,
+        auto_gzip: true,
+        idle_timeout_ms: 2000u64
+    },
+    srv_async = case eWSrv:start_h2_concurrent(cfg_async, 32u64, fn(r: eWSrv::Req) -> http_cb(r) end, fn(s: u64, r: eWSrv::Req, m: eWSrv::WsMessage) -> ws_cb(s, r, m) end) of
+        Ok(s) -> s;
+        Err(_) -> return false
+    end,
+    p_async = eWSrv:bound_port(clone(srv_async)),
+    assert(run_h2_adversarial_checks(p_async)),
+    eWSrv:shutdown(srv_async),
+    true.

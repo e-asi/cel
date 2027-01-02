@@ -1,8 +1,8 @@
 //! RFC 9113 HTTP/2 服务端双模多路复用引擎：
 //! - 同时提供零派生内联快路径与无队头阻塞异步并发流工作池。
 //! - 完整实现连接级与流级双向 `WINDOW_UPDATE` 流控发送队列（支持 `> 64 KiB` 任意大响应面向标准 65,535 窗口客户端无损传输）。
-//! - 修复 `HEADERS(END_STREAM) + CONTINUATION(END_HEADERS)` 挂起、`SETTINGS_HEADER_TABLE_SIZE` 同步、客户端请求 Trailer、
-//!   `MAX_CONCURRENT_STREAMS = 256` 准入控制、O(1) 非 COW 流接收缓冲原地追加以及业务回调异常 `500` 隔离。
+//! - 内置 Rapid Reset (`CVE-2023-44487`) + MadeYouReset (`CVE-2025-8671`) 共享滑动窗口重置预算、空 `DATA` (`CVE-2019-9518`) 与
+//!   小 `WINDOW_UPDATE` (`CVE-2019-9511`) 防洪预算、`SETTINGS_ENABLE_PUSH` 校验、已重置流迟到帧抑制、多段 `cookie` 拼接及 `GOAWAY` 优雅排空。
 module wsHttp2.
 import wsHpack.
 import wsProto.
@@ -63,6 +63,175 @@ enum H2MuxEvent {
     StreamDone(H2AsyncStreamReply),
     IdleTimeout
 }
+
+/// 每条 HTTP/2 连接的零回退 DoS 防洪与 `GOAWAY` 优雅排空状态（同步与异步双循环共用）。
+struct H2DosGuard {
+    reset_win_ms: u64,
+    reset_cnt: u64,
+    empty_data_win_ms: u64,
+    empty_data_cnt: u64,
+    small_wu_win_ms: u64,
+    small_wu_cnt: u64,
+    reset_sids: Vec<u64>,
+    peer_goaway: bool
+}
+
+new_dos_guard(): H2DosGuard ->
+    H2DosGuard {
+        reset_win_ms: 0u64,
+        reset_cnt: 0u64,
+        empty_data_win_ms: 0u64,
+        empty_data_cnt: 0u64,
+        small_wu_win_ms: 0u64,
+        small_wu_cnt: 0u64,
+        reset_sids: [],
+        peer_goaway: false
+    }.
+
+vec_has_sid(sids: Vec<u64>, sid: u64): bool ->
+    n = sids.len(),
+    i = n,
+    while i > 0u64 {
+        i -= 1u64,
+        if sids[i] == sid -> return true end
+    },
+    false.
+
+is_recently_reset_sid(g: H2DosGuard, sid: u64): bool ->
+    vec_has_sid(g.reset_sids, sid).
+
+mark_peer_goaway(g: H2DosGuard): H2DosGuard ->
+    rw = g.reset_win_ms,
+    rc = g.reset_cnt,
+    ew = g.empty_data_win_ms,
+    ec = g.empty_data_cnt,
+    sw = g.small_wu_win_ms,
+    sc = g.small_wu_cnt,
+    rs = g.reset_sids,
+    H2DosGuard {
+        reset_win_ms: rw,
+        reset_cnt: rc,
+        empty_data_win_ms: ew,
+        empty_data_cnt: ec,
+        small_wu_win_ms: sw,
+        small_wu_cnt: sc,
+        reset_sids: rs,
+        peer_goaway: true
+    }.
+
+/// 扣减共享流重置预算（`RAPID_RESET_LIMIT = 100 / 1000ms`，同时覆盖入站 `RST_STREAM` 与对端触发的 `peerStreamError`）。
+/// 同时将 `sid` 记入有界 `reset_sids`（上限 `1024`），用于静默吞掉在途迟到帧，避免二次 `RST_STREAM` 放大。
+charge_reset_budget(g_in: H2DosGuard, sid: u64): {H2DosGuard, bool} ->
+    now_ms = time:monotonic_ms(),
+    win_ms = g_in.reset_win_ms,
+    cnt = g_in.reset_cnt,
+    ew = g_in.empty_data_win_ms,
+    ec = g_in.empty_data_cnt,
+    sw = g_in.small_wu_win_ms,
+    sc = g_in.small_wu_cnt,
+    pg = g_in.peer_goaway,
+    rs = g_in.reset_sids,
+    if win_ms == 0u64 orelse now_ms >= win_ms + 1000u64 ->
+        win_ms = now_ms,
+        cnt = 0u64
+    end,
+    cnt += 1u64,
+    if sid > 0u64 andalso not vec_has_sid(clone(rs), sid) ->
+        if rs.len() >= 1024u64 ->
+            rs = []
+        end,
+        rs.push(sid)
+    end,
+    exceeded = cnt > 100u64,
+    {H2DosGuard {
+        reset_win_ms: win_ms,
+        reset_cnt: cnt,
+        empty_data_win_ms: ew,
+        empty_data_cnt: ec,
+        small_wu_win_ms: sw,
+        small_wu_cnt: sc,
+        reset_sids: rs,
+        peer_goaway: pg
+    }, exceeded}.
+
+/// 扣减 `0` 字节非 `END_STREAM` `DATA` 帧预算（`EMPTY_DATA_LIMIT = 100 / 1000ms`，防御 `CVE-2019-9518`）。
+charge_empty_data_budget(g_in: H2DosGuard): {H2DosGuard, bool} ->
+    now_ms = time:monotonic_ms(),
+    rw = g_in.reset_win_ms,
+    rc = g_in.reset_cnt,
+    win_ms = g_in.empty_data_win_ms,
+    cnt = g_in.empty_data_cnt,
+    sw = g_in.small_wu_win_ms,
+    sc = g_in.small_wu_cnt,
+    pg = g_in.peer_goaway,
+    rs = g_in.reset_sids,
+    if win_ms == 0u64 orelse now_ms >= win_ms + 1000u64 ->
+        win_ms = now_ms,
+        cnt = 0u64
+    end,
+    cnt += 1u64,
+    exceeded = cnt > 100u64,
+    {H2DosGuard {
+        reset_win_ms: rw,
+        reset_cnt: rc,
+        empty_data_win_ms: win_ms,
+        empty_data_cnt: cnt,
+        small_wu_win_ms: sw,
+        small_wu_cnt: sc,
+        reset_sids: rs,
+        peer_goaway: pg
+    }, exceeded}.
+
+/// 扣减小增量（`< 1024` 字节）`WINDOW_UPDATE` 帧预算（`SMALL_WINDOW_UPDATE_LIMIT = 1000 / 1000ms`，防御 `CVE-2019-9511`）。
+charge_small_wu_budget(g_in: H2DosGuard): {H2DosGuard, bool} ->
+    now_ms = time:monotonic_ms(),
+    rw = g_in.reset_win_ms,
+    rc = g_in.reset_cnt,
+    ew = g_in.empty_data_win_ms,
+    ec = g_in.empty_data_cnt,
+    win_ms = g_in.small_wu_win_ms,
+    cnt = g_in.small_wu_cnt,
+    pg = g_in.peer_goaway,
+    rs = g_in.reset_sids,
+    if win_ms == 0u64 orelse now_ms >= win_ms + 1000u64 ->
+        win_ms = now_ms,
+        cnt = 0u64
+    end,
+    cnt += 1u64,
+    exceeded = cnt > 1000u64,
+    {H2DosGuard {
+        reset_win_ms: rw,
+        reset_cnt: rc,
+        empty_data_win_ms: ew,
+        empty_data_cnt: ec,
+        small_wu_win_ms: win_ms,
+        small_wu_cnt: cnt,
+        reset_sids: rs,
+        peer_goaway: pg
+    }, exceeded}.
+
+/// 对端触发流级错误时的统一响应辅助：扣减共享重置预算，超限升级为连接级 `GOAWAY(ENHANCE_YOUR_CALM, 11)`，否则回 `RST_STREAM(err_code)`。
+emit_peer_stream_error(
+    out_frames_in: Vec<Binary>,
+    dos_in: H2DosGuard,
+    last_sid: u64,
+    sid: u64,
+    err_code: u64
+): {Vec<Binary>, H2DosGuard, bool} ->
+    out_frames = out_frames_in,
+    {ndos, flood} = charge_reset_budget(dos_in, sid),
+    if flood ->
+        case build_goaway(last_sid, 11u64) of
+            Ok(gf) -> out_frames.push(gf);
+            Err(_) -> _ = 0u64
+        end,
+        return {out_frames, ndos, false}
+    end,
+    case build_rst_stream(sid, err_code) of
+        Ok(rf) -> out_frames.push(rf);
+        Err(_) -> _ = 0u64
+    end,
+    {out_frames, ndos, true}.
 
 win_bias(): u64 ->
     4294967296u64.
@@ -201,6 +370,14 @@ take_out_win_by_sid(entries_in: Vec<H2OutWinEntry>, sid: u64): {Vec<H2OutWinEntr
 
 set_out_win_at(entries_in: Vec<H2OutWinEntry>, idx: u64, val: H2OutWinEntry): Vec<H2OutWinEntry> ->
     v = entries_in,
+    last = v.len(),
+    v.push(val),
+    vec:swap(v, idx, last),
+    _ = vec:pop(v),
+    v.
+
+set_pair_at(v_in: Vec<{Binary, Binary}>, idx: u64, val: {Binary, Binary}): Vec<{Binary, Binary}> ->
+    v = v_in,
     last = v.len(),
     v.push(val),
     vec:swap(v, idx, last),
@@ -379,7 +556,7 @@ strip_frame_padding_and_priority(payload: Binary, flags: u64, is_headers: bool):
     end,
     Ok(binary_slice(payload, pos, plen - pad_len)).
 
-/// 从解码后的 HPACK 首部列表提取 HTTP/2 伪首部与普通首部（严格校验 RFC 9113 伪首部唯一性与合法性）。
+/// 从解码后的 HPACK 首部列表提取 HTTP/2 伪首部与普通首部（严格校验伪首部唯一性、拦截 C0/DEL 控制字符，并按 RFC 9113 §8.2.3 用 `"; "` 合并多段 `cookie`）。
 extract_pseudo_headers(
     decoded: Vec<{Binary, Binary}>
 ): Result<{Binary, Binary, Binary, Binary, Vec<{Binary, Binary}>}, String> ->
@@ -394,9 +571,14 @@ extract_pseudo_headers(
     n = decoded.len(),
     regular: Vec<{Binary, Binary}> = vec:with_capacity(n),
     seen_regular = false,
+    cookie_slot: u64 = n + 1u64,
+    cookie_parts: Vec<Binary> = [],
     for i in 0u64..n {
         {k, v} = clone(decoded[i]),
         if k.len() == 0u64 -> return Err("empty header name") end,
+        if wsProto:has_ctl_value_byte(clone(v), 0u64, v.len()) ->
+            return Err("control character in HTTP/2 header value")
+        end,
         if k[0u64] == 58u64 ->
             if seen_regular -> return Err("pseudo-header after regular header") end,
             if bin_eq(clone(k), <<":method">>) ->
@@ -422,8 +604,8 @@ extract_pseudo_headers(
             seen_regular = true,
             for ki in 0u64..k.len() {
                 kc = k[ki],
-                if kc >= 65u64 andalso kc <= 90u64 ->
-                    return Err("uppercase character in HTTP/2 header name")
+                if kc >= 65u64 andalso kc <= 90u64 orelse kc <= 32u64 orelse kc >= 127u64 ->
+                    return Err("invalid character in HTTP/2 header name")
                 end
             },
             if bin_eq(clone(k), <<"connection">>) orelse bin_eq(clone(k), <<"keep-alive">>)
@@ -437,9 +619,24 @@ extract_pseudo_headers(
             if bin_eq(clone(k), <<"host">>) andalso authority.len() == 0u64 ->
                 authority = clone(v)
             end,
-            regular.push({k, v})
+            if bin_eq(clone(k), <<"cookie">>) ->
+                if cookie_slot > n ->
+                    cookie_slot = regular.len(),
+                    cookie_parts.push(clone(v)),
+                    regular.push({k, v});
+                _ ->
+                    cookie_parts.push(<<"; ">>),
+                    cookie_parts.push(v)
+                end;
+            _ ->
+                regular.push({k, v})
+            end
         end
     },
+    if cookie_parts.len() > 1u64 ->
+        joined_cookie = wsProto:unwrap_bin_or(binary:concat_parts(cookie_parts), <<>>),
+        regular = set_pair_at(regular, cookie_slot, {<<"cookie">>, joined_cookie})
+    end,
     if method.len() == 0u64 ->
         return Err("missing :method pseudo-header")
     end,
@@ -450,7 +647,7 @@ extract_pseudo_headers(
     eff_path = if raw_path.len() == 0u64 -> <<"/">>; _ -> raw_path end,
     Ok({method, eff_path, eff_scheme, authority, regular}).
 
-/// 校验并追加客户端请求 Trailer 首部（禁止伪首部与大写键名）。
+/// 校验并追加客户端请求 Trailer 首部（禁止伪首部、大写键名与 C0/DEL 控制字符）。
 append_trailer_headers(
     base_in: Vec<{Binary, Binary}>,
     decoded: Vec<{Binary, Binary}>
@@ -461,10 +658,13 @@ append_trailer_headers(
         if k.len() == 0u64 orelse k[0u64] == 58u64 ->
             return Err("pseudo-header forbidden in HTTP/2 trailers")
         end,
+        if wsProto:has_ctl_value_byte(clone(v), 0u64, v.len()) ->
+            return Err("control character forbidden in HTTP/2 trailers")
+        end,
         for ki in 0u64..k.len() {
             kc = k[ki],
-            if kc >= 65u64 andalso kc <= 90u64 ->
-                return Err("uppercase header forbidden in HTTP/2 trailers")
+            if kc >= 65u64 andalso kc <= 90u64 orelse kc <= 32u64 orelse kc >= 127u64 ->
+                return Err("invalid header name in HTTP/2 trailers")
             end
         },
         hdrs.push({k, v})
@@ -745,7 +945,7 @@ flush_h2_frames(sock: u64, out_frames: Vec<Binary>, write_timeout_ms: u64): bool
     },
     true.
 
-/// 运行 HTTP/2 服务端内联快路径主循环（含双向流控、大帧单次 `recv_exact` O(N) 组装与 `CONTINUATION`/Trailer 合规处理）。
+/// 运行 HTTP/2 服务端内联快路径主循环（含双向流控、CVE 防洪预算、大帧单次 `recv_exact` O(N) 组装与 `GOAWAY` 优雅排空）。
 serve_h2_conn(
     sock: u64,
     peer_addr: String,
@@ -795,6 +995,7 @@ serve_h2_conn(
     max_wb = max_win_biased(),
     dec_ctx = wsHpack:new_ctx(4096u64),
     enc_ctx = wsHpack:new_ctx(4096u64),
+    dos = new_dos_guard(),
     streams: Vec<H2Stream> = [],
     sending: Vec<H2SendStream> = [],
     peer_max_frame_size: u64 = 16384u64,
@@ -810,143 +1011,108 @@ serve_h2_conn(
         out_bytes: u64 = 0u64,
         need_recv = false,
         exact_missing: u64 = 0u64,
+
         while running andalso not need_recv {
-            if out_frames.len() >= 192u64 orelse out_bytes >= 262144u64 ->
-                mid_send = out_frames,
+            if out_bytes >= 65536u64 ->
+                to_flush = out_frames,
                 out_frames = [],
                 out_bytes = 0u64,
-                if not flush_h2_frames(sock, mid_send, write_timeout_ms) ->
+                if not flush_h2_frames(sock, to_flush, write_timeout_ms) ->
                     running = false
                 end
             end,
-            blen = buf.len(),
-            if blen < 9u64 ->
-                need_recv = true;
+            if not running ->
+                need_recv = false;
             _ ->
-                flen = buf[0u64] * 65536u64 + buf[1u64] * 256u64 + buf[2u64],
-                if flen > 1048576u64 ->
-                    case build_goaway(last_sid, 6u64) of
-                        Ok(gf) -> out_frames.push(gf);
-                        Err(_) -> _ = 0u64
-                    end,
-                    running = false;
-                blen < 9u64 + flen ->
-                    need_recv = true,
-                    exact_missing = (9u64 + flen) - blen;
+                blen = buf.len(),
+                if blen < 9u64 ->
+                    need_recv = true;
                 _ ->
-                    ftype = buf[3u64],
-                    flags = buf[4u64],
-                    sid = ((buf[5u64] band 127u64) * 16777216u64) + buf[6u64] * 65536u64 + buf[7u64] * 256u64 + buf[8u64],
-                    fpayload = binary_slice(clone(buf), 9u64, 9u64 + flen),
-                    buf = if 9u64 + flen >= blen -> <<>>; _ -> binary_slice(buf, 9u64 + flen, blen) end,
-
-                    if continuation_sid != 0u64 andalso (ftype != 9u64 orelse sid != continuation_sid) ->
-                        case build_goaway(last_sid, 1u64) of
+                    flen = buf[0u64] * 65536u64 + buf[1u64] * 256u64 + buf[2u64],
+                    if flen > 1048576u64 ->
+                        case build_goaway(last_sid, 6u64) of
                             Ok(gf) -> out_frames.push(gf);
                             Err(_) -> _ = 0u64
                         end,
                         running = false;
-                    ftype == 4u64 ->
-                        if sid != 0u64 ->
-                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                    blen < 9u64 + flen ->
+                        need_recv = true,
+                        exact_missing = (9u64 + flen) - blen;
+                    _ ->
+                        ftype = buf[3u64],
+                        flags = buf[4u64],
+                        sid = ((buf[5u64] band 127u64) * 16777216u64) + buf[6u64] * 65536u64 + buf[7u64] * 256u64 + buf[8u64],
+                        fpayload = binary_slice(clone(buf), 9u64, 9u64 + flen),
+                        buf = if 9u64 + flen >= blen -> <<>>; _ -> binary_slice(buf, 9u64 + flen, blen) end,
+
+                        if continuation_sid != 0u64 andalso (ftype != 9u64 orelse sid != continuation_sid) ->
+                            case build_goaway(last_sid, 1u64) of
+                                Ok(gf) -> out_frames.push(gf);
+                                Err(_) -> _ = 0u64
+                            end,
                             running = false;
-                        (flags band 1u64) != 0u64 ->
-                            if flen != 0u64 ->
-                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                running = false
-                            end;
-                        (flen % 6u64) != 0u64 ->
-                            case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false;
-                        _ ->
-                            soff: u64 = 0u64,
-                            win_changed = false,
-                            while running andalso soff + 6u64 <= flen {
-                                id = fpayload[soff] * 256u64 + fpayload[soff + 1u64],
-                                sval = fpayload[soff + 2u64] * 16777216u64 + fpayload[soff + 3u64] * 65536u64 + fpayload[soff + 4u64] * 256u64 + fpayload[soff + 5u64],
-                                if id == 4u64 ->
-                                    if sval > 2147483647u64 ->
-                                        case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                        running = false;
-                                    _ ->
-                                        old_iw = peer_init_window,
-                                        peer_init_window = sval,
-                                        cur_s = streams,
-                                        streams = [],
-                                        cur_q = sending,
-                                        sending = [],
-                                        case apply_initial_window_delta(old_iw, sval, cur_s, cur_q, []) of
-                                            Ok({ns, nq, _}) ->
-                                                streams = ns,
-                                                sending = nq,
-                                                win_changed = true;
-                                            Err(_) ->
-                                                case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                running = false
-                                        end
-                                    end;
-                                id == 5u64 ->
-                                    if sval < 16384u64 orelse sval > 16777215u64 ->
-                                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                        running = false;
-                                    _ ->
-                                        peer_max_frame_size = sval
-                                    end;
-                                id == 1u64 ->
-                                    enc_ctx = wsHpack:apply_peer_table_size(enc_ctx, sval)
-                                end,
-                                soff += 6u64
-                            },
-                            if running ->
-                                case encode_frame(4u64, 1u64, 0u64, <<>>) of
-                                    Ok(ack) -> out_frames.push(ack);
-                                    Err(_) -> running = false
-                                end,
-                                if win_changed andalso sending.len() > 0u64 ->
-                                    cur_of = out_frames,
-                                    out_frames = [],
-                                    cur_sq = sending,
-                                    sending = [],
-                                    {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
-                                    out_frames = nof,
-                                    out_bytes = nbytes,
-                                    conn_send_win_b = ncw,
-                                    sending = nsq
-                                end
-                            end
-                        end;
-                    ftype == 6u64 ->
-                        if sid != 0u64 orelse flen != 8u64 ->
-                            case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false;
-                        (flags band 1u64) == 0u64 ->
-                            case encode_frame(6u64, 1u64, 0u64, fpayload) of
-                                Ok(pack) -> out_frames.push(pack);
-                                Err(_) -> running = false
-                            end
-                        end;
-                    ftype == 8u64 ->
-                        if flen != 4u64 ->
-                            case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false;
-                        _ ->
-                            inc = ((fpayload[0u64] band 127u64) * 16777216u64) + fpayload[1u64] * 65536u64 + fpayload[2u64] * 256u64 + fpayload[3u64],
-                            if inc == 0u64 ->
-                                if sid == 0u64 ->
-                                    case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                    running = false;
-                                _ ->
-                                    case find_stream_idx(clone(streams), sid) of Some(ri) -> streams = remove_stream_at(streams, ri); None -> _ = 0u64 end,
-                                    case find_sending_idx(clone(sending), sid) of Some(qi) -> sending = remove_sending_at(sending, qi); None -> _ = 0u64 end,
-                                    case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end
+                        ftype == 4u64 ->
+                            if sid != 0u64 ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            (flags band 1u64) != 0u64 ->
+                                if flen != 0u64 ->
+                                    case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                    running = false
                                 end;
-                            sid == 0u64 ->
-                                if conn_send_win_b + inc > max_wb ->
-                                    case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                    running = false;
-                                _ ->
-                                    conn_send_win_b += inc,
-                                    if sending.len() > 0u64 ->
+                            (flen % 6u64) != 0u64 ->
+                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
+                                soff: u64 = 0u64,
+                                win_changed = false,
+                                while running andalso soff + 6u64 <= flen {
+                                    id = fpayload[soff] * 256u64 + fpayload[soff + 1u64],
+                                    sval = fpayload[soff + 2u64] * 16777216u64 + fpayload[soff + 3u64] * 65536u64 + fpayload[soff + 4u64] * 256u64 + fpayload[soff + 5u64],
+                                    if id == 2u64 ->
+                                        if sval > 1u64 ->
+                                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                            running = false
+                                        end;
+                                    id == 4u64 ->
+                                        if sval > 2147483647u64 ->
+                                            case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                            running = false;
+                                        _ ->
+                                            old_iw = peer_init_window,
+                                            peer_init_window = sval,
+                                            cur_s = streams,
+                                            streams = [],
+                                            cur_q = sending,
+                                            sending = [],
+                                            case apply_initial_window_delta(old_iw, sval, cur_s, cur_q, []) of
+                                                Ok({ns, nq, _}) ->
+                                                    streams = ns,
+                                                    sending = nq,
+                                                    win_changed = true;
+                                                Err(_) ->
+                                                    case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                    running = false
+                                            end
+                                        end;
+                                    id == 5u64 ->
+                                        if sval < 16384u64 orelse sval > 16777215u64 ->
+                                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                            running = false;
+                                        _ ->
+                                            peer_max_frame_size = sval
+                                        end;
+                                    id == 1u64 ->
+                                        enc_ctx = wsHpack:apply_peer_table_size(enc_ctx, sval)
+                                    end,
+                                    soff += 6u64
+                                },
+                                if running ->
+                                    case encode_frame(4u64, 1u64, 0u64, <<>>) of
+                                        Ok(ack) -> out_frames.push(ack);
+                                        Err(_) -> running = false
+                                    end,
+                                    if win_changed andalso sending.len() > 0u64 ->
                                         cur_of = out_frames,
                                         out_frames = [],
                                         cur_sq = sending,
@@ -957,338 +1123,207 @@ serve_h2_conn(
                                         conn_send_win_b = ncw,
                                         sending = nsq
                                     end
-                                end;
-                            _ ->
-                                cur_s = streams,
-                                streams = [],
-                                cur_q = sending,
-                                sending = [],
-                                {ns, nq, _, ovf} = apply_stream_window_update(sid, inc, cur_s, cur_q, []),
-                                streams = ns,
-                                sending = nq,
-                                if ovf ->
-                                    case build_rst_stream(sid, 3u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                sending.len() > 0u64 ->
-                                    cur_of = out_frames,
-                                    out_frames = [],
-                                    cur_sq = sending,
-                                    sending = [],
-                                    {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
-                                    out_frames = nof,
-                                    out_bytes = nbytes,
-                                    conn_send_win_b = ncw,
-                                    sending = nsq
                                 end
-                            end
-                        end;
-                    ftype == 2u64 ->
-                        if sid == 0u64 orelse flen != 5u64 ->
-                            case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false
-                        end;
-                    ftype == 3u64 ->
-                        if sid == 0u64 orelse flen != 4u64 ->
-                            case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false;
-                        _ ->
-                            case find_stream_idx(clone(streams), sid) of
-                                Some(idx) -> streams = remove_stream_at(streams, idx);
-                                None -> _ = 0u64
-                            end,
-                            case find_sending_idx(clone(sending), sid) of
-                                Some(qidx) -> sending = remove_sending_at(sending, qidx);
-                                None -> _ = 0u64
-                            end
-                        end;
-                    ftype == 7u64 ->
-                        running = false;
-                    ftype == 1u64 ->
-                        if sid == 0u64 orelse (sid % 2u64) == 0u64 ->
-                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false;
-                        _ ->
-                            case strip_frame_padding_and_priority(fpayload, flags, true) of
-                                Err(_) ->
-                                    case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                    running = false;
-                                Ok(hfrag) ->
-                                    end_headers = (flags band 4u64) != 0u64,
-                                    end_stream = (flags band 1u64) != 0u64,
-                                    existing_opt = find_stream_idx(clone(streams), sid),
-                                    case existing_opt of
-                                        Some(tidx) ->
-                                            // 已存在流上的 HEADERS 必须是客户端请求 Trailer（headers_done == true 且携带 END_STREAM）
-                                            {s_rest, st_opt} = take_stream_at(streams, tidx),
-                                            streams = s_rest,
-                                            case st_opt of
-                                                None -> running = false;
-                                                Some(st) ->
-                                                    if not st.headers_done orelse not end_stream ->
-                                                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                        running = false;
-                                                    not end_headers ->
-                                                        continuation_sid = sid,
-                                                        hfrag_len = hfrag.len(),
-                                                        streams.push(H2Stream {
-                                                            stream_id: st.stream_id,
-                                                            header_fragments: [hfrag],
-                                                            header_bytes: hfrag_len,
-                                                            headers_done: false,
-                                                            end_stream_seen: true,
-                                                            is_trailer: true,
-                                                            refused: false,
-                                                            headers: st.headers,
-                                                            method: st.method,
-                                                            raw_path: st.raw_path,
-                                                            scheme: st.scheme,
-                                                            authority: st.authority,
-                                                            data_chunks: st.data_chunks,
-                                                            data_bytes: st.data_bytes,
-                                                            recv_unacked: st.recv_unacked,
-                                                            send_win_b: st.send_win_b
-                                                        });
-                                                    _ ->
-                                                        case wsHpack:decode_headers(clone(dec_ctx), hfrag, max_headers) of
-                                                            Err(_) ->
-                                                                case build_goaway(last_sid, 9u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                                running = false;
-                                                            Ok({t_dec, ndec}) ->
-                                                                dec_ctx = ndec,
-                                                                case append_trailer_headers(st.headers, t_dec) of
-                                                                    Err(_) ->
-                                                                        case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                                                    Ok(merged_hdrs) ->
-                                                                        body = case binary:concat_parts(st.data_chunks) of Ok(b) -> b; Err(_) -> <<>> end,
-                                                                        {path, query} = wsProto:split_path_query(clone(st.raw_path)),
-                                                                        hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(merged_hdrs); _ -> [] end,
-                                                                        req = wsProto::WsReq {
-                                                                            method: clone(st.method),
-                                                                            raw_path: st.raw_path,
-                                                                            path,
-                                                                            query,
-                                                                            scheme: st.scheme,
-                                                                            authority: st.authority,
-                                                                            version: 20u64,
-                                                                            headers: merged_hdrs,
-                                                                            body,
-                                                                            peer_addr: clone(peer_addr),
-                                                                            sock,
-                                                                            stream_id: sid,
-                                                                            keep_alive: true
-                                                                        },
-                                                                        {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
-                                                                        cur_of = out_frames,
-                                                                        out_frames = [],
-                                                                        cur_sq = sending,
-                                                                        sending = [],
-                                                                        case push_h2_response_flow(
-                                                                            cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st.send_win_b, cur_sq,
-                                                                            sid, st.method, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
-                                                                        ) of
-                                                                            Ok({nof, nbytes, nenc, ncw, nsq}) ->
-                                                                                out_frames = nof,
-                                                                                out_bytes = nbytes,
-                                                                                enc_ctx = nenc,
-                                                                                conn_send_win_b = ncw,
-                                                                                sending = nsq;
-                                                                            Err(_) -> running = false
-                                                                        end
-                                                                end
-                                                        end
-                                                    end
-                                            end;
-                                        None ->
-                                            if sid <= last_sid ->
-                                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                running = false;
-                                            _ ->
-                                                last_sid = sid,
-                                                over_limit = (streams.len() + sending.len()) >= 256u64,
-                                                if not end_headers ->
-                                                    if hfrag.len() > 65536u64 ->
-                                                        case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                        running = false;
-                                                    _ ->
-                                                        continuation_sid = sid,
-                                                        hfrag_len = hfrag.len(),
-                                                        streams.push(H2Stream {
-                                                            stream_id: sid,
-                                                            header_fragments: [hfrag],
-                                                            header_bytes: hfrag_len,
-                                                            headers_done: false,
-                                                            end_stream_seen: end_stream,
-                                                            is_trailer: false,
-                                                            refused: over_limit,
-                                                            headers: [],
-                                                            method: <<>>,
-                                                            raw_path: <<>>,
-                                                            scheme: <<"http">>,
-                                                            authority: <<>>,
-                                                            data_chunks: [],
-                                                            data_bytes: 0u64,
-                                                            recv_unacked: 0u64,
-                                                            send_win_b: bias + peer_init_window
-                                                        })
-                                                    end;
-                                                _ ->
-                                                    case wsHpack:decode_headers(clone(dec_ctx), hfrag, max_headers) of
-                                                        Err(_) ->
-                                                            case build_goaway(last_sid, 9u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                            running = false;
-                                                        Ok({decoded, ndec}) ->
-                                                            dec_ctx = ndec,
-                                                            if over_limit ->
-                                                                case build_rst_stream(sid, 7u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                                            _ ->
-                                                                case extract_pseudo_headers(decoded) of
-                                                                    Err(_) ->
-                                                                        case build_rst_stream(sid, 1u64) of
-                                                                            Ok(rf) -> out_frames.push(rf);
-                                                                            Err(_) -> _ = 0u64
-                                                                        end;
-                                                                    Ok({m, rp, sch, auth, reg_hdrs}) ->
-                                                                        if end_stream ->
-                                                                            {path, query} = wsProto:split_path_query(clone(rp)),
-                                                                            hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(reg_hdrs); _ -> [] end,
-                                                                            req = wsProto::WsReq {
-                                                                                method: clone(m),
-                                                                                raw_path: rp,
-                                                                                path,
-                                                                                query,
-                                                                                scheme: sch,
-                                                                                authority: auth,
-                                                                                version: 20u64,
-                                                                                headers: reg_hdrs,
-                                                                                body: <<>>,
-                                                                                peer_addr: clone(peer_addr),
-                                                                                sock,
-                                                                                stream_id: sid,
-                                                                                keep_alive: true
-                                                                            },
-                                                                            {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
-                                                                            cur_out = out_frames,
-                                                                            out_frames = [],
-                                                                            cur_sq = sending,
-                                                                            sending = [],
-                                                                            case push_h2_response_flow(
-                                                                                cur_out, out_bytes, clone(enc_ctx), conn_send_win_b, bias + peer_init_window, cur_sq,
-                                                                                sid, m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
-                                                                            ) of
-                                                                                Ok({nof, nbytes, nenc, ncw, nsq}) ->
-                                                                                    out_frames = nof,
-                                                                                    out_bytes = nbytes,
-                                                                                    enc_ctx = nenc,
-                                                                                    conn_send_win_b = ncw,
-                                                                                    sending = nsq;
-                                                                                Err(_) -> running = false
-                                                                            end;
-                                                                        _ ->
-                                                                            streams.push(H2Stream {
-                                                                                stream_id: sid,
-                                                                                header_fragments: [],
-                                                                                header_bytes: 0u64,
-                                                                                headers_done: true,
-                                                                                end_stream_seen: false,
-                                                                                is_trailer: false,
-                                                                                refused: false,
-                                                                                headers: reg_hdrs,
-                                                                                method: m,
-                                                                                raw_path: rp,
-                                                                                scheme: sch,
-                                                                                authority: auth,
-                                                                                data_chunks: [],
-                                                                                data_bytes: 0u64,
-                                                                                recv_unacked: 0u64,
-                                                                                send_win_b: bias + peer_init_window
-                                                                            })
-                                                                        end
-                                                                end
-                                                            end
-                                                    end
-                                                end
-                                            end
-                                    end
-                            end
-                        end;
-                    ftype == 9u64 ->
-                        case find_stream_idx(clone(streams), sid) of
-                            None ->
+                            end;
+                        ftype == 6u64 ->
+                            if sid != 0u64 ->
                                 case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                 running = false;
-                            Some(sidx) ->
-                                {s_rest, st_opt} = take_stream_at(streams, sidx),
-                                streams = s_rest,
-                                case st_opt of
-                                    None -> running = false;
-                                    Some(st) ->
-                                        new_hbytes = st.header_bytes + flen,
-                                        if new_hbytes > 65536u64 ->
+                            flen != 8u64 ->
+                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            (flags band 1u64) == 0u64 ->
+                                case encode_frame(6u64, 1u64, 0u64, fpayload) of
+                                    Ok(pack) -> out_frames.push(pack);
+                                    Err(_) -> running = false
+                                end
+                            end;
+                        ftype == 8u64 ->
+                            if flen != 4u64 ->
+                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            sid > last_sid ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
+                                inc = ((fpayload[0u64] band 127u64) * 16777216u64) + fpayload[1u64] * 65536u64 + fpayload[2u64] * 256u64 + fpayload[3u64],
+                                if inc == 0u64 ->
+                                    if sid == 0u64 ->
+                                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                        running = false;
+                                    not is_recently_reset_sid(clone(dos), sid) ->
+                                        case find_stream_idx(clone(streams), sid) of Some(ri) -> streams = remove_stream_at(streams, ri); None -> _ = 0u64 end,
+                                        case find_sending_idx(clone(sending), sid) of Some(qi) -> sending = remove_sending_at(sending, qi); None -> _ = 0u64 end,
+                                        {nof_e, ndos_e, keep_e} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                        out_frames = nof_e,
+                                        dos = ndos_e,
+                                        running = keep_e
+                                    end;
+                                _ ->
+                                    if inc < 1024u64 ->
+                                        {ndos_w, wu_flood} = charge_small_wu_budget(dos),
+                                        dos = ndos_w,
+                                        if wu_flood ->
                                             case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                            running = false;
-                                        _ ->
-                                            st_sid = st.stream_id,
-                                            st_es = st.end_stream_seen,
-                                            st_tr = st.is_trailer,
-                                            st_ref = st.refused,
-                                            st_hdrs = st.headers,
-                                            st_m = st.method,
-                                            st_rp = st.raw_path,
-                                            st_sch = st.scheme,
-                                            st_auth = st.authority,
-                                            st_dchunks = st.data_chunks,
-                                            st_dbytes = st.data_bytes,
-                                            st_unacked = st.recv_unacked,
-                                            st_swin = st.send_win_b,
-                                            frags = st.header_fragments,
-                                            frags.push(fpayload),
-                                            end_headers = (flags band 4u64) != 0u64,
-                                            if not end_headers ->
-                                                streams.push(H2Stream {
-                                                    stream_id: st_sid,
-                                                    header_fragments: frags,
-                                                    header_bytes: new_hbytes,
-                                                    headers_done: false,
-                                                    end_stream_seen: st_es,
-                                                    is_trailer: st_tr,
-                                                    refused: st_ref,
-                                                    headers: st_hdrs,
-                                                    method: st_m,
-                                                    raw_path: st_rp,
-                                                    scheme: st_sch,
-                                                    authority: st_auth,
-                                                    data_chunks: st_dchunks,
-                                                    data_bytes: st_dbytes,
-                                                    recv_unacked: st_unacked,
-                                                    send_win_b: st_swin
-                                                });
+                                            running = false
+                                        end
+                                    end,
+                                    if running ->
+                                        if sid == 0u64 ->
+                                            if conn_send_win_b + inc > max_wb ->
+                                                case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                running = false;
                                             _ ->
-                                                continuation_sid = 0u64,
-                                                case binary:concat_parts(frags) of
-                                                    Err(_) -> running = false;
-                                                    Ok(full_hblock) ->
-                                                        case wsHpack:decode_headers(clone(dec_ctx), full_hblock, max_headers) of
-                                                            Err(_) ->
-                                                                case build_goaway(last_sid, 9u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                                                running = false;
-                                                            Ok({decoded, ndec}) ->
-                                                                dec_ctx = ndec,
-                                                                if st_ref ->
-                                                                    case build_rst_stream(sid, 7u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                                                st_tr ->
-                                                                    case append_trailer_headers(st_hdrs, decoded) of
+                                                conn_send_win_b += inc,
+                                                if sending.len() > 0u64 ->
+                                                    cur_of = out_frames,
+                                                    out_frames = [],
+                                                    cur_sq = sending,
+                                                    sending = [],
+                                                    {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
+                                                    out_frames = nof,
+                                                    out_bytes = nbytes,
+                                                    conn_send_win_b = ncw,
+                                                    sending = nsq
+                                                end
+                                            end;
+                                        not is_recently_reset_sid(clone(dos), sid) ->
+                                            cur_s = streams,
+                                            streams = [],
+                                            cur_q = sending,
+                                            sending = [],
+                                            {ns, nq, _, ovf} = apply_stream_window_update(sid, inc, cur_s, cur_q, []),
+                                            streams = ns,
+                                            sending = nq,
+                                            if ovf ->
+                                                {nof_o, ndos_o, keep_o} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 3u64),
+                                                out_frames = nof_o,
+                                                dos = ndos_o,
+                                                running = keep_o;
+                                            sending.len() > 0u64 ->
+                                                cur_of = out_frames,
+                                                out_frames = [],
+                                                cur_sq = sending,
+                                                sending = [],
+                                                {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
+                                                out_frames = nof,
+                                                out_bytes = nbytes,
+                                                conn_send_win_b = ncw,
+                                                sending = nsq
+                                            end
+                                        end
+                                    end
+                                end
+                            end;
+                        ftype == 2u64 ->
+                            if sid == 0u64 ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            flen != 5u64 ->
+                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false
+                            end;
+                        ftype == 3u64 ->
+                            if sid == 0u64 orelse sid > last_sid ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            flen != 4u64 ->
+                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
+                                case find_stream_idx(clone(streams), sid) of
+                                    Some(idx) -> streams = remove_stream_at(streams, idx);
+                                    None -> _ = 0u64
+                                end,
+                                case find_sending_idx(clone(sending), sid) of
+                                    Some(qidx) -> sending = remove_sending_at(sending, qidx);
+                                    None -> _ = 0u64
+                                end,
+                                {ndos_r, r_flood} = charge_reset_budget(dos, sid),
+                                dos = ndos_r,
+                                if r_flood ->
+                                    case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                    running = false
+                                end
+                            end;
+                        ftype == 7u64 ->
+                            if sid != 0u64 ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            flen < 8u64 ->
+                                case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
+                                dos = mark_peer_goaway(dos)
+                            end;
+                        ftype == 1u64 ->
+                            if sid == 0u64 orelse (sid % 2u64) == 0u64 ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
+                                case strip_frame_padding_and_priority(fpayload, flags, true) of
+                                    Err(_) ->
+                                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                        running = false;
+                                    Ok(hfrag) ->
+                                        end_headers = (flags band 4u64) != 0u64,
+                                        end_stream = (flags band 1u64) != 0u64,
+                                        existing_opt = find_stream_idx(clone(streams), sid),
+                                        case existing_opt of
+                                            Some(tidx) ->
+                                                {s_rest, st_opt} = take_stream_at(streams, tidx),
+                                                streams = s_rest,
+                                                case st_opt of
+                                                    None -> running = false;
+                                                    Some(st) ->
+                                                        if not st.headers_done orelse not end_stream ->
+                                                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                            running = false;
+                                                        not end_headers ->
+                                                            continuation_sid = sid,
+                                                            hfrag_len = hfrag.len(),
+                                                            streams.push(H2Stream {
+                                                                stream_id: st.stream_id,
+                                                                header_fragments: [hfrag],
+                                                                header_bytes: hfrag_len,
+                                                                headers_done: false,
+                                                                end_stream_seen: true,
+                                                                is_trailer: true,
+                                                                refused: false,
+                                                                headers: st.headers,
+                                                                method: st.method,
+                                                                raw_path: st.raw_path,
+                                                                scheme: st.scheme,
+                                                                authority: st.authority,
+                                                                data_chunks: st.data_chunks,
+                                                                data_bytes: st.data_bytes,
+                                                                recv_unacked: st.recv_unacked,
+                                                                send_win_b: st.send_win_b
+                                                            });
+                                                        _ ->
+                                                            case wsHpack:decode_headers(clone(dec_ctx), hfrag, max_headers) of
+                                                                Err(_) ->
+                                                                    case build_goaway(last_sid, 9u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                                    running = false;
+                                                                Ok({t_dec, ndec}) ->
+                                                                    dec_ctx = ndec,
+                                                                    case append_trailer_headers(st.headers, t_dec) of
                                                                         Err(_) ->
-                                                                            case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
+                                                                            {nof_t, ndos_t, keep_t} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                            out_frames = nof_t,
+                                                                            dos = ndos_t,
+                                                                            running = keep_t;
                                                                         Ok(merged_hdrs) ->
-                                                                            body = case binary:concat_parts(st_dchunks) of Ok(b) -> b; Err(_) -> <<>> end,
-                                                                            {path, query} = wsProto:split_path_query(clone(st_rp)),
+                                                                            body = case binary:concat_parts(st.data_chunks) of Ok(b) -> b; Err(_) -> <<>> end,
+                                                                            {path, query} = wsProto:split_path_query(clone(st.raw_path)),
                                                                             hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(merged_hdrs); _ -> [] end,
                                                                             req = wsProto::WsReq {
-                                                                                method: clone(st_m),
-                                                                                raw_path: st_rp,
+                                                                                method: clone(st.method),
+                                                                                raw_path: st.raw_path,
                                                                                 path,
                                                                                 query,
-                                                                                scheme: st_sch,
-                                                                                authority: st_auth,
+                                                                                scheme: st.scheme,
+                                                                                authority: st.authority,
                                                                                 version: 20u64,
                                                                                 headers: merged_hdrs,
                                                                                 body,
@@ -1303,8 +1338,8 @@ serve_h2_conn(
                                                                             cur_sq = sending,
                                                                             sending = [],
                                                                             case push_h2_response_flow(
-                                                                                cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st_swin, cur_sq,
-                                                                                sid, st_m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                                                cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st.send_win_b, cur_sq,
+                                                                                sid, st.method, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
                                                                             ) of
                                                                                 Ok({nof, nbytes, nenc, ncw, nsq}) ->
                                                                                     out_frames = nof,
@@ -1314,17 +1349,64 @@ serve_h2_conn(
                                                                                     sending = nsq;
                                                                                 Err(_) -> running = false
                                                                             end
-                                                                    end;
+                                                                    end
+                                                            end
+                                                        end
+                                                end;
+                                            None ->
+                                                if sid <= last_sid ->
+                                                    case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                    running = false;
+                                                _ ->
+                                                    last_sid = sid,
+                                                    over_limit = dos.peer_goaway orelse ((streams.len() + sending.len()) >= 256u64),
+                                                    if not end_headers ->
+                                                        if hfrag.len() > 65536u64 ->
+                                                            case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                            running = false;
+                                                        _ ->
+                                                            continuation_sid = sid,
+                                                            hfrag_len = hfrag.len(),
+                                                            streams.push(H2Stream {
+                                                                stream_id: sid,
+                                                                header_fragments: [hfrag],
+                                                                header_bytes: hfrag_len,
+                                                                headers_done: false,
+                                                                end_stream_seen: end_stream,
+                                                                is_trailer: false,
+                                                                refused: over_limit,
+                                                                headers: [],
+                                                                method: <<>>,
+                                                                raw_path: <<>>,
+                                                                scheme: <<"http">>,
+                                                                authority: <<>>,
+                                                                data_chunks: [],
+                                                                data_bytes: 0u64,
+                                                                recv_unacked: 0u64,
+                                                                send_win_b: bias + peer_init_window
+                                                            })
+                                                        end;
+                                                    _ ->
+                                                        case wsHpack:decode_headers(clone(dec_ctx), hfrag, max_headers) of
+                                                            Err(_) ->
+                                                                case build_goaway(last_sid, 9u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                                running = false;
+                                                            Ok({decoded, ndec}) ->
+                                                                dec_ctx = ndec,
+                                                                if over_limit ->
+                                                                    {nof_r, ndos_r2, keep_r} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 7u64),
+                                                                    out_frames = nof_r,
+                                                                    dos = ndos_r2,
+                                                                    running = keep_r;
                                                                 _ ->
                                                                     case extract_pseudo_headers(decoded) of
                                                                         Err(_) ->
-                                                                            case build_rst_stream(sid, 1u64) of
-                                                                                Ok(rf) -> out_frames.push(rf);
-                                                                                Err(_) -> _ = 0u64
-                                                                            end;
+                                                                            {nof_p, ndos_p, keep_p} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                            out_frames = nof_p,
+                                                                            dos = ndos_p,
+                                                                            running = keep_p;
                                                                         Ok({m, rp, sch, auth, reg_hdrs}) ->
-                                                                            if st_es ->
-                                                                                // 初始 HEADERS 已带 END_STREAM：CONTINUATION(END_HEADERS) 收齐后立即派发！
+                                                                            if end_stream ->
                                                                                 {path, query} = wsProto:split_path_query(clone(rp)),
                                                                                 hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(reg_hdrs); _ -> [] end,
                                                                                 req = wsProto::WsReq {
@@ -1343,12 +1425,12 @@ serve_h2_conn(
                                                                                     keep_alive: true
                                                                                 },
                                                                                 {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
-                                                                                cur_of = out_frames,
+                                                                                cur_out = out_frames,
                                                                                 out_frames = [],
                                                                                 cur_sq = sending,
                                                                                 sending = [],
                                                                                 case push_h2_response_flow(
-                                                                                    cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st_swin, cur_sq,
+                                                                                    cur_out, out_bytes, clone(enc_ctx), conn_send_win_b, bias + peer_init_window, cur_sq,
                                                                                     sid, m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
                                                                                 ) of
                                                                                     Ok({nof, nbytes, nenc, ncw, nsq}) ->
@@ -1361,7 +1443,7 @@ serve_h2_conn(
                                                                                 end;
                                                                             _ ->
                                                                                 streams.push(H2Stream {
-                                                                                    stream_id: st_sid,
+                                                                                    stream_id: sid,
                                                                                     header_fragments: [],
                                                                                     header_bytes: 0u64,
                                                                                     headers_done: true,
@@ -1373,149 +1455,347 @@ serve_h2_conn(
                                                                                     raw_path: rp,
                                                                                     scheme: sch,
                                                                                     authority: auth,
-                                                                                    data_chunks: st_dchunks,
-                                                                                    data_bytes: st_dbytes,
-                                                                                    recv_unacked: st_unacked,
-                                                                                    send_win_b: st_swin
+                                                                                    data_chunks: [],
+                                                                                    data_bytes: 0u64,
+                                                                                    recv_unacked: 0u64,
+                                                                                    send_win_b: bias + peer_init_window
                                                                                 })
                                                                             end
                                                                     end
                                                                 end
                                                         end
+                                                    end
                                                 end
+                                        end
+                                end
+                            end;
+                        ftype == 9u64 ->
+                            case find_stream_idx(clone(streams), sid) of
+                                None ->
+                                    case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                    running = false;
+                                Some(sidx) ->
+                                    {s_rest, st_opt} = take_stream_at(streams, sidx),
+                                    streams = s_rest,
+                                    case st_opt of
+                                        None -> running = false;
+                                        Some(st) ->
+                                            new_hbytes = st.header_bytes + flen,
+                                            if new_hbytes > 65536u64 ->
+                                                case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                running = false;
+                                            _ ->
+                                                st_sid = st.stream_id,
+                                                st_es = st.end_stream_seen,
+                                                st_tr = st.is_trailer,
+                                                st_ref = st.refused,
+                                                st_hdrs = st.headers,
+                                                st_m = st.method,
+                                                st_rp = st.raw_path,
+                                                st_sch = st.scheme,
+                                                st_auth = st.authority,
+                                                st_dchunks = st.data_chunks,
+                                                st_dbytes = st.data_bytes,
+                                                st_unacked = st.recv_unacked,
+                                                st_swin = st.send_win_b,
+                                                frags = st.header_fragments,
+                                                frags.push(fpayload),
+                                                end_headers = (flags band 4u64) != 0u64,
+                                                if not end_headers ->
+                                                    streams.push(H2Stream {
+                                                        stream_id: st_sid,
+                                                        header_fragments: frags,
+                                                        header_bytes: new_hbytes,
+                                                        headers_done: false,
+                                                        end_stream_seen: st_es,
+                                                        is_trailer: st_tr,
+                                                        refused: st_ref,
+                                                        headers: st_hdrs,
+                                                        method: st_m,
+                                                        raw_path: st_rp,
+                                                        scheme: st_sch,
+                                                        authority: st_auth,
+                                                        data_chunks: st_dchunks,
+                                                        data_bytes: st_dbytes,
+                                                        recv_unacked: st_unacked,
+                                                        send_win_b: st_swin
+                                                    });
+                                                _ ->
+                                                    continuation_sid = 0u64,
+                                                    case binary:concat_parts(frags) of
+                                                        Err(_) -> running = false;
+                                                        Ok(full_hblock) ->
+                                                            case wsHpack:decode_headers(clone(dec_ctx), full_hblock, max_headers) of
+                                                                Err(_) ->
+                                                                    case build_goaway(last_sid, 9u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                                    running = false;
+                                                                Ok({decoded, ndec}) ->
+                                                                    dec_ctx = ndec,
+                                                                    if st_ref ->
+                                                                        {nof_cr, ndos_cr, keep_cr} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 7u64),
+                                                                        out_frames = nof_cr,
+                                                                        dos = ndos_cr,
+                                                                        running = keep_cr;
+                                                                    st_tr ->
+                                                                        case append_trailer_headers(st_hdrs, decoded) of
+                                                                            Err(_) ->
+                                                                                {nof_ct, ndos_ct, keep_ct} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                                out_frames = nof_ct,
+                                                                                dos = ndos_ct,
+                                                                                running = keep_ct;
+                                                                            Ok(merged_hdrs) ->
+                                                                                body = case binary:concat_parts(st_dchunks) of Ok(b) -> b; Err(_) -> <<>> end,
+                                                                                {path, query} = wsProto:split_path_query(clone(st_rp)),
+                                                                                hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(merged_hdrs); _ -> [] end,
+                                                                                req = wsProto::WsReq {
+                                                                                    method: clone(st_m),
+                                                                                    raw_path: st_rp,
+                                                                                    path,
+                                                                                    query,
+                                                                                    scheme: st_sch,
+                                                                                    authority: st_auth,
+                                                                                    version: 20u64,
+                                                                                    headers: merged_hdrs,
+                                                                                    body,
+                                                                                    peer_addr: clone(peer_addr),
+                                                                                    sock,
+                                                                                    stream_id: sid,
+                                                                                    keep_alive: true
+                                                                                },
+                                                                                {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
+                                                                                cur_of = out_frames,
+                                                                                out_frames = [],
+                                                                                cur_sq = sending,
+                                                                                sending = [],
+                                                                                case push_h2_response_flow(
+                                                                                    cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st_swin, cur_sq,
+                                                                                    sid, st_m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                                                ) of
+                                                                                    Ok({nof, nbytes, nenc, ncw, nsq}) ->
+                                                                                        out_frames = nof,
+                                                                                        out_bytes = nbytes,
+                                                                                        enc_ctx = nenc,
+                                                                                        conn_send_win_b = ncw,
+                                                                                        sending = nsq;
+                                                                                    Err(_) -> running = false
+                                                                                end
+                                                                        end;
+                                                                    _ ->
+                                                                        case extract_pseudo_headers(decoded) of
+                                                                            Err(_) ->
+                                                                                {nof_cp, ndos_cp, keep_cp} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                                out_frames = nof_cp,
+                                                                                dos = ndos_cp,
+                                                                                running = keep_cp;
+                                                                            Ok({m, rp, sch, auth, reg_hdrs}) ->
+                                                                                if st_es ->
+                                                                                    {path, query} = wsProto:split_path_query(clone(rp)),
+                                                                                    hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(reg_hdrs); _ -> [] end,
+                                                                                    req = wsProto::WsReq {
+                                                                                        method: clone(m),
+                                                                                        raw_path: rp,
+                                                                                        path,
+                                                                                        query,
+                                                                                        scheme: sch,
+                                                                                        authority: auth,
+                                                                                        version: 20u64,
+                                                                                        headers: reg_hdrs,
+                                                                                        body: <<>>,
+                                                                                        peer_addr: clone(peer_addr),
+                                                                                        sock,
+                                                                                        stream_id: sid,
+                                                                                        keep_alive: true
+                                                                                    },
+                                                                                    {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
+                                                                                    cur_of = out_frames,
+                                                                                    out_frames = [],
+                                                                                    cur_sq = sending,
+                                                                                    sending = [],
+                                                                                    case push_h2_response_flow(
+                                                                                        cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st_swin, cur_sq,
+                                                                                        sid, m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                                                    ) of
+                                                                                        Ok({nof, nbytes, nenc, ncw, nsq}) ->
+                                                                                            out_frames = nof,
+                                                                                            out_bytes = nbytes,
+                                                                                            enc_ctx = nenc,
+                                                                                            conn_send_win_b = ncw,
+                                                                                            sending = nsq;
+                                                                                        Err(_) -> running = false
+                                                                                    end;
+                                                                                _ ->
+                                                                                    streams.push(H2Stream {
+                                                                                        stream_id: st_sid,
+                                                                                        header_fragments: [],
+                                                                                        header_bytes: 0u64,
+                                                                                        headers_done: true,
+                                                                                        end_stream_seen: false,
+                                                                                        is_trailer: false,
+                                                                                        refused: false,
+                                                                                        headers: reg_hdrs,
+                                                                                        method: m,
+                                                                                        raw_path: rp,
+                                                                                        scheme: sch,
+                                                                                        authority: auth,
+                                                                                        data_chunks: st_dchunks,
+                                                                                        data_bytes: st_dbytes,
+                                                                                        recv_unacked: st_unacked,
+                                                                                        send_win_b: st_swin
+                                                                                    })
+                                                                                end
+                                                                        end
+                                                                    end
+                                                            end
+                                                    end
+                                                end
+                                            end
+                                    end
+                            end;
+                        ftype == 0u64 ->
+                            if sid == 0u64 orelse sid > last_sid ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
+                                if flen > 0u64 ->
+                                    conn_recv_consumed += flen,
+                                    if conn_recv_consumed >= 262144u64 ->
+                                        case build_window_update(0u64, conn_recv_consumed) of
+                                            Ok(wu) -> out_frames.push(wu);
+                                            Err(_) -> _ = 0u64
+                                        end,
+                                        conn_recv_consumed = 0u64
+                                    end
+                                end,
+                                case strip_frame_padding_and_priority(fpayload, flags, false) of
+                                    Err(_) ->
+                                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                        running = false;
+                                    Ok(dchunk) ->
+                                        end_stream = (flags band 1u64) != 0u64,
+                                        if not end_stream andalso dchunk.len() == 0u64 ->
+                                            {ndos_ed, ed_flood} = charge_empty_data_budget(dos),
+                                            dos = ndos_ed,
+                                            if ed_flood ->
+                                                case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                                running = false
+                                            end
+                                        end,
+                                        if running ->
+                                            case find_stream_idx(clone(streams), sid) of
+                                                None ->
+                                                    if not is_recently_reset_sid(clone(dos), sid) ->
+                                                        {nof_dc, ndos_dc, keep_dc} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 5u64),
+                                                        out_frames = nof_dc,
+                                                        dos = ndos_dc,
+                                                        running = keep_dc
+                                                    end;
+                                                Some(sidx) ->
+                                                    {s_rest, st_opt} = take_stream_at(streams, sidx),
+                                                    streams = s_rest,
+                                                    case st_opt of
+                                                        None -> running = false;
+                                                        Some(st) ->
+                                                            dlen = dchunk.len(),
+                                                            if not st.headers_done orelse st.end_stream_seen ->
+                                                                {nof_ds, ndos_ds, keep_ds} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                out_frames = nof_ds,
+                                                                dos = ndos_ds,
+                                                                running = keep_ds;
+                                                            dlen > max_body_bytes orelse st.data_bytes > max_body_bytes - dlen ->
+                                                                {nof_db, ndos_db, keep_db} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 11u64),
+                                                                out_frames = nof_db,
+                                                                dos = ndos_db,
+                                                                running = keep_db;
+                                                            _ ->
+                                                                new_total = st.data_bytes + dlen,
+                                                                new_unacked = st.recv_unacked + flen,
+                                                                rem_unacked = if not end_stream andalso new_unacked >= 32768u64 ->
+                                                                    case build_window_update(sid, new_unacked) of
+                                                                        Ok(swu) -> out_frames.push(swu);
+                                                                        Err(_) -> _ = 0u64
+                                                                    end,
+                                                                    0u64;
+                                                                _ ->
+                                                                    new_unacked
+                                                                end,
+                                                                st_sid = st.stream_id,
+                                                                st_hdrs = st.headers,
+                                                                st_m = st.method,
+                                                                st_rp = st.raw_path,
+                                                                st_sch = st.scheme,
+                                                                st_auth = st.authority,
+                                                                st_swin = st.send_win_b,
+                                                                dchunks = st.data_chunks,
+                                                                if dlen > 0u64 -> dchunks.push(dchunk) end,
+                                                                if not end_stream ->
+                                                                    streams.push(H2Stream {
+                                                                        stream_id: st_sid,
+                                                                        header_fragments: [],
+                                                                        header_bytes: 0u64,
+                                                                        headers_done: true,
+                                                                        end_stream_seen: false,
+                                                                        is_trailer: false,
+                                                                        refused: false,
+                                                                        headers: st_hdrs,
+                                                                        method: st_m,
+                                                                        raw_path: st_rp,
+                                                                        scheme: st_sch,
+                                                                        authority: st_auth,
+                                                                        data_chunks: dchunks,
+                                                                        data_bytes: new_total,
+                                                                        recv_unacked: rem_unacked,
+                                                                        send_win_b: st_swin
+                                                                    });
+                                                                _ ->
+                                                                    body = case binary:concat_parts(dchunks) of
+                                                                        Ok(b) -> b;
+                                                                        Err(_) -> <<>>
+                                                                    end,
+                                                                    {path, query} = wsProto:split_path_query(clone(st_rp)),
+                                                                    hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(st_hdrs); _ -> [] end,
+                                                                    req = wsProto::WsReq {
+                                                                        method: clone(st_m),
+                                                                        raw_path: st_rp,
+                                                                        path,
+                                                                        query,
+                                                                        scheme: st_sch,
+                                                                        authority: st_auth,
+                                                                        version: 20u64,
+                                                                        headers: st_hdrs,
+                                                                        body,
+                                                                        peer_addr: clone(peer_addr),
+                                                                        sock,
+                                                                        stream_id: sid,
+                                                                        keep_alive: true
+                                                                    },
+                                                                    {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
+                                                                    cur_out2 = out_frames,
+                                                                    out_frames = [],
+                                                                    cur_sq2 = sending,
+                                                                    sending = [],
+                                                                    case push_h2_response_flow(
+                                                                        cur_out2, out_bytes, clone(enc_ctx), conn_send_win_b, st_swin, cur_sq2,
+                                                                        sid, st_m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                                    ) of
+                                                                        Ok({nof, nbytes, nenc, ncw, nsq}) ->
+                                                                            out_frames = nof,
+                                                                            out_bytes = nbytes,
+                                                                            enc_ctx = nenc,
+                                                                            conn_send_win_b = ncw,
+                                                                            sending = nsq;
+                                                                        Err(_) -> running = false
+                                                                    end
+                                                                end
+                                                            end
+                                                    end
                                             end
                                         end
                                 end
-                        end;
-                    ftype == 0u64 ->
-                        if sid == 0u64 ->
-                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                            running = false;
+                            end;
                         _ ->
-                            if flen > 0u64 ->
-                                conn_recv_consumed += flen,
-                                if conn_recv_consumed >= 262144u64 ->
-                                    case build_window_update(0u64, conn_recv_consumed) of
-                                        Ok(wu) -> out_frames.push(wu);
-                                        Err(_) -> _ = 0u64
-                                    end,
-                                    conn_recv_consumed = 0u64
-                                end
-                            end,
-                            case strip_frame_padding_and_priority(fpayload, flags, false) of
-                                Err(_) ->
-                                    case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                    running = false;
-                                Ok(dchunk) ->
-                                    case find_stream_idx(clone(streams), sid) of
-                                        None ->
-                                            case build_rst_stream(sid, 5u64) of
-                                                Ok(rf) -> out_frames.push(rf);
-                                                Err(_) -> _ = 0u64
-                                            end;
-                                        Some(sidx) ->
-                                            {s_rest, st_opt} = take_stream_at(streams, sidx),
-                                            streams = s_rest,
-                                            case st_opt of
-                                                None -> running = false;
-                                                Some(st) ->
-                                                    dlen = dchunk.len(),
-                                                    if not st.headers_done orelse st.end_stream_seen ->
-                                                        case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                                    dlen > max_body_bytes orelse st.data_bytes > max_body_bytes - dlen ->
-                                                        case build_rst_stream(sid, 11u64) of
-                                                            Ok(rf) -> out_frames.push(rf);
-                                                            Err(_) -> _ = 0u64
-                                                        end;
-                                                    _ ->
-                                                        new_total = st.data_bytes + dlen,
-                                                        end_stream = (flags band 1u64) != 0u64,
-                                                        new_unacked = st.recv_unacked + flen,
-                                                        rem_unacked = if not end_stream andalso new_unacked >= 32768u64 ->
-                                                            case build_window_update(sid, new_unacked) of
-                                                                Ok(swu) -> out_frames.push(swu);
-                                                                Err(_) -> _ = 0u64
-                                                            end,
-                                                            0u64;
-                                                        _ ->
-                                                            new_unacked
-                                                        end,
-                                                        st_sid = st.stream_id,
-                                                        st_hdrs = st.headers,
-                                                        st_m = st.method,
-                                                        st_rp = st.raw_path,
-                                                        st_sch = st.scheme,
-                                                        st_auth = st.authority,
-                                                        st_swin = st.send_win_b,
-                                                        dchunks = st.data_chunks,
-                                                        if dlen > 0u64 -> dchunks.push(dchunk) end,
-                                                        if not end_stream ->
-                                                            streams.push(H2Stream {
-                                                                stream_id: st_sid,
-                                                                header_fragments: [],
-                                                                header_bytes: 0u64,
-                                                                headers_done: true,
-                                                                end_stream_seen: false,
-                                                                is_trailer: false,
-                                                                refused: false,
-                                                                headers: st_hdrs,
-                                                                method: st_m,
-                                                                raw_path: st_rp,
-                                                                scheme: st_sch,
-                                                                authority: st_auth,
-                                                                data_chunks: dchunks,
-                                                                data_bytes: new_total,
-                                                                recv_unacked: rem_unacked,
-                                                                send_win_b: st_swin
-                                                            });
-                                                        _ ->
-                                                            body = case binary:concat_parts(dchunks) of
-                                                                Ok(b) -> b;
-                                                                Err(_) -> <<>>
-                                                            end,
-                                                            {path, query} = wsProto:split_path_query(clone(st_rp)),
-                                                            hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(st_hdrs); _ -> [] end,
-                                                            req = wsProto::WsReq {
-                                                                method: clone(st_m),
-                                                                raw_path: st_rp,
-                                                                path,
-                                                                query,
-                                                                scheme: st_sch,
-                                                                authority: st_auth,
-                                                                version: 20u64,
-                                                                headers: st_hdrs,
-                                                                body,
-                                                                peer_addr: clone(peer_addr),
-                                                                sock,
-                                                                stream_id: sid,
-                                                                keep_alive: true
-                                                            },
-                                                            {st_code, resp_hdrs, resp_body} = safe_call_h2_handler(clone(on_req), req),
-                                                            cur_out2 = out_frames,
-                                                            out_frames = [],
-                                                            cur_sq2 = sending,
-                                                            sending = [],
-                                                            case push_h2_response_flow(
-                                                                cur_out2, out_bytes, clone(enc_ctx), conn_send_win_b, st_swin, cur_sq2,
-                                                                sid, st_m, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
-                                                            ) of
-                                                                Ok({nof, nbytes, nenc, ncw, nsq}) ->
-                                                                    out_frames = nof,
-                                                                    out_bytes = nbytes,
-                                                                    enc_ctx = nenc,
-                                                                    conn_send_win_b = ncw,
-                                                                    sending = nsq;
-                                                                Err(_) -> running = false
-                                                            end
-                                                        end
-                                                    end
-                                            end
-                                    end
-                            end
-                        end;
-                    _ ->
-                        // RFC 9113 §4.1：忽略未知扩展帧类型
-                        _ = 0u64
+                            // RFC 9113 §4.1：忽略未知扩展帧类型
+                            _ = 0u64
+                        end
                     end
                 end
             end
@@ -1524,6 +1804,9 @@ serve_h2_conn(
             if not flush_h2_frames(sock, out_frames, write_timeout_ms) ->
                 running = false
             end
+        end,
+        if dos.peer_goaway andalso streams.len() == 0u64 andalso sending.len() == 0u64 ->
+            running = false
         end,
         if running andalso need_recv ->
             if exact_missing > 16384u64 ->
@@ -1580,7 +1863,7 @@ spawn_h2_stream_worker(
         })
     end).
 
-/// 运行无队头阻塞的并发异步流 HTTP/2 连接引擎（含双向流控队列、O(1) 接收拼帧与异常不泄漏 `in_flight` 保护）。
+/// 运行无队头阻塞的并发异步流 HTTP/2 连接引擎（含双向流控队列、CVE 防洪预算、O(1) 接收拼帧、`GOAWAY` 优雅排空与异常不泄漏 `in_flight` 保护）。
 serve_h2_conn_async(
     sock: u64,
     peer_addr: String,
@@ -1638,6 +1921,7 @@ serve_h2_conn_async(
     me = process:self(),
     dec_ctx = wsHpack:new_ctx(4096u64),
     enc_ctx = wsHpack:new_ctx(4096u64),
+    dos = new_dos_guard(),
     streams: Vec<H2Stream> = [],
     sending: Vec<H2SendStream> = [],
     out_wins: Vec<H2OutWinEntry> = [],
@@ -1731,7 +2015,12 @@ serve_h2_conn_async(
                             while running andalso soff + 6u64 <= flen {
                                 id = fpayload[soff] * 256u64 + fpayload[soff + 1u64],
                                 sval = fpayload[soff + 2u64] * 16777216u64 + fpayload[soff + 3u64] * 65536u64 + fpayload[soff + 4u64] * 256u64 + fpayload[soff + 5u64],
-                                if id == 4u64 ->
+                                if id == 2u64 ->
+                                    if sval > 1u64 ->
+                                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                        running = false
+                                    end;
+                                id == 4u64 ->
                                     if sval > 2147483647u64 ->
                                         case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                         running = false;
@@ -1786,7 +2075,10 @@ serve_h2_conn_async(
                             end
                         end;
                     ftype == 6u64 ->
-                        if sid != 0u64 orelse flen != 8u64 ->
+                        if sid != 0u64 ->
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
+                        flen != 8u64 ->
                             case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                             running = false;
                         (flags band 1u64) == 0u64 ->
@@ -1799,70 +2091,97 @@ serve_h2_conn_async(
                         if flen != 4u64 ->
                             case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                             running = false;
+                        sid > last_sid ->
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
                         _ ->
                             inc = ((fpayload[0u64] band 127u64) * 16777216u64) + fpayload[1u64] * 65536u64 + fpayload[2u64] * 256u64 + fpayload[3u64],
                             if inc == 0u64 ->
                                 if sid == 0u64 ->
                                     case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                     running = false;
-                                _ ->
+                                not is_recently_reset_sid(clone(dos), sid) ->
                                     case find_stream_idx(clone(streams), sid) of Some(ri) -> streams = remove_stream_at(streams, ri); None -> _ = 0u64 end,
                                     case find_sending_idx(clone(sending), sid) of Some(qi) -> sending = remove_sending_at(sending, qi); None -> _ = 0u64 end,
                                     {ow_rest, _} = take_out_win_by_sid(out_wins, sid),
                                     out_wins = ow_rest,
-                                    case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end
-                                end;
-                            sid == 0u64 ->
-                                if conn_send_win_b + inc > max_wb ->
-                                    case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
-                                    running = false;
-                                _ ->
-                                    conn_send_win_b += inc,
-                                    if sending.len() > 0u64 ->
-                                        cur_of = out_frames,
-                                        out_frames = [],
-                                        cur_sq = sending,
-                                        sending = [],
-                                        {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
-                                        out_frames = nof,
-                                        out_bytes = nbytes,
-                                        conn_send_win_b = ncw,
-                                        sending = nsq
-                                    end
+                                    {nof_e, ndos_e, keep_e} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                    out_frames = nof_e,
+                                    dos = ndos_e,
+                                    running = keep_e
                                 end;
                             _ ->
-                                cur_s = streams,
-                                streams = [],
-                                cur_q = sending,
-                                sending = [],
-                                cur_ow = out_wins,
-                                out_wins = [],
-                                {ns, nq, now, ovf} = apply_stream_window_update(sid, inc, cur_s, cur_q, cur_ow),
-                                streams = ns,
-                                sending = nq,
-                                out_wins = now,
-                                if ovf ->
-                                    case build_rst_stream(sid, 3u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                sending.len() > 0u64 ->
-                                    cur_of = out_frames,
-                                    out_frames = [],
-                                    cur_sq = sending,
-                                    sending = [],
-                                    {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
-                                    out_frames = nof,
-                                    out_bytes = nbytes,
-                                    conn_send_win_b = ncw,
-                                    sending = nsq
+                                if inc < 1024u64 ->
+                                    {ndos_w, wu_flood} = charge_small_wu_budget(dos),
+                                    dos = ndos_w,
+                                    if wu_flood ->
+                                        case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                        running = false
+                                    end
+                                end,
+                                if running ->
+                                    if sid == 0u64 ->
+                                        if conn_send_win_b + inc > max_wb ->
+                                            case build_goaway(last_sid, 3u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                            running = false;
+                                        _ ->
+                                            conn_send_win_b += inc,
+                                            if sending.len() > 0u64 ->
+                                                cur_of = out_frames,
+                                                out_frames = [],
+                                                cur_sq = sending,
+                                                sending = [],
+                                                {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
+                                                out_frames = nof,
+                                                out_bytes = nbytes,
+                                                conn_send_win_b = ncw,
+                                                sending = nsq
+                                            end
+                                        end;
+                                    not is_recently_reset_sid(clone(dos), sid) ->
+                                        cur_s = streams,
+                                        streams = [],
+                                        cur_q = sending,
+                                        sending = [],
+                                        cur_ow = out_wins,
+                                        out_wins = [],
+                                        {ns, nq, now, ovf} = apply_stream_window_update(sid, inc, cur_s, cur_q, cur_ow),
+                                        streams = ns,
+                                        sending = nq,
+                                        out_wins = now,
+                                        if ovf ->
+                                            {nof_o, ndos_o, keep_o} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 3u64),
+                                            out_frames = nof_o,
+                                            dos = ndos_o,
+                                            running = keep_o;
+                                        sending.len() > 0u64 ->
+                                            cur_of = out_frames,
+                                            out_frames = [],
+                                            cur_sq = sending,
+                                            sending = [],
+                                            {nof, nbytes, ncw, nsq} = drain_h2_sending(cur_of, out_bytes, conn_send_win_b, cur_sq, peer_max_frame_size),
+                                            out_frames = nof,
+                                            out_bytes = nbytes,
+                                            conn_send_win_b = ncw,
+                                            sending = nsq
+                                        end
+                                    end
                                 end
                             end
                         end;
                     ftype == 2u64 ->
-                        if sid == 0u64 orelse flen != 5u64 ->
+                        if sid == 0u64 ->
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
+                        flen != 5u64 ->
                             case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                             running = false
                         end;
                     ftype == 3u64 ->
-                        if sid == 0u64 orelse flen != 4u64 ->
+                        if sid == 0u64 orelse sid > last_sid ->
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
+                        flen != 4u64 ->
                             case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                             running = false;
                         _ ->
@@ -1875,10 +2194,24 @@ serve_h2_conn_async(
                                 None -> _ = 0u64
                             end,
                             {ow_rest, _} = take_out_win_by_sid(out_wins, sid),
-                            out_wins = ow_rest
+                            out_wins = ow_rest,
+                            {ndos_r, r_flood} = charge_reset_budget(dos, sid),
+                            dos = ndos_r,
+                            if r_flood ->
+                                case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false
+                            end
                         end;
                     ftype == 7u64 ->
-                        peer_closed = true;
+                        if sid != 0u64 ->
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
+                        flen < 8u64 ->
+                            case build_goaway(last_sid, 6u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
+                        _ ->
+                            dos = mark_peer_goaway(dos)
+                        end;
                     ftype == 1u64 ->
                         if sid == 0u64 orelse (sid % 2u64) == 0u64 ->
                             case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
@@ -1932,7 +2265,10 @@ serve_h2_conn_async(
                                                                 dec_ctx = ndec,
                                                                 case append_trailer_headers(st.headers, t_dec) of
                                                                     Err(_) ->
-                                                                        case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
+                                                                        {nof_t, ndos_t, keep_t} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                        out_frames = nof_t,
+                                                                        dos = ndos_t,
+                                                                        running = keep_t;
                                                                     Ok(merged_hdrs) ->
                                                                         body = case binary:concat_parts(st.data_chunks) of Ok(b) -> b; Err(_) -> <<>> end,
                                                                         {path, query} = wsProto:split_path_query(clone(st.raw_path)),
@@ -1969,7 +2305,7 @@ serve_h2_conn_async(
                                             _ ->
                                                 last_sid = sid,
                                                 q_pending = queued_reqs.len() - q_head,
-                                                over_limit = (streams.len() + in_flight + q_pending + sending.len()) >= 256u64,
+                                                over_limit = dos.peer_goaway orelse ((streams.len() + in_flight + q_pending + sending.len()) >= 256u64),
                                                 if not end_headers ->
                                                     if hfrag.len() > 65536u64 ->
                                                         case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
@@ -2004,14 +2340,17 @@ serve_h2_conn_async(
                                                         Ok({decoded, ndec}) ->
                                                             dec_ctx = ndec,
                                                             if over_limit ->
-                                                                case build_rst_stream(sid, 7u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
+                                                                {nof_r, ndos_r2, keep_r} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 7u64),
+                                                                out_frames = nof_r,
+                                                                dos = ndos_r2,
+                                                                running = keep_r;
                                                             _ ->
                                                                 case extract_pseudo_headers(decoded) of
                                                                     Err(_) ->
-                                                                        case build_rst_stream(sid, 1u64) of
-                                                                            Ok(rf) -> out_frames.push(rf);
-                                                                            Err(_) -> _ = 0u64
-                                                                        end;
+                                                                        {nof_p, ndos_p, keep_p} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                        out_frames = nof_p,
+                                                                        dos = ndos_p,
+                                                                        running = keep_p;
                                                                     Ok({m, rp, sch, auth, reg_hdrs}) ->
                                                                         if end_stream ->
                                                                             {path, query} = wsProto:split_path_query(clone(rp)),
@@ -2128,11 +2467,17 @@ serve_h2_conn_async(
                                                             Ok({decoded, ndec}) ->
                                                                 dec_ctx = ndec,
                                                                 if st_ref ->
-                                                                    case build_rst_stream(sid, 7u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
+                                                                    {nof_cr, ndos_cr, keep_cr} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 7u64),
+                                                                    out_frames = nof_cr,
+                                                                    dos = ndos_cr,
+                                                                    running = keep_cr;
                                                                 st_tr ->
                                                                     case append_trailer_headers(st_hdrs, decoded) of
                                                                         Err(_) ->
-                                                                            case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
+                                                                            {nof_ct, ndos_ct, keep_ct} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                            out_frames = nof_ct,
+                                                                            dos = ndos_ct,
+                                                                            running = keep_ct;
                                                                         Ok(merged_hdrs) ->
                                                                             body = case binary:concat_parts(st_dchunks) of Ok(b) -> b; Err(_) -> <<>> end,
                                                                             {path, query} = wsProto:split_path_query(clone(st_rp)),
@@ -2162,10 +2507,10 @@ serve_h2_conn_async(
                                                                 _ ->
                                                                     case extract_pseudo_headers(decoded) of
                                                                         Err(_) ->
-                                                                            case build_rst_stream(sid, 1u64) of
-                                                                                Ok(rf) -> out_frames.push(rf);
-                                                                                Err(_) -> _ = 0u64
-                                                                            end;
+                                                                            {nof_cp, ndos_cp, keep_cp} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                                            out_frames = nof_cp,
+                                                                            dos = ndos_cp,
+                                                                            running = keep_cp;
                                                                         Ok({m, rp, sch, auth, reg_hdrs}) ->
                                                                             if st_es ->
                                                                                 {path, query} = wsProto:split_path_query(clone(rp)),
@@ -2220,7 +2565,7 @@ serve_h2_conn_async(
                                 end
                         end;
                     ftype == 0u64 ->
-                        if sid == 0u64 ->
+                        if sid == 0u64 orelse sid > last_sid ->
                             case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                             running = false;
                         _ ->
@@ -2239,98 +2584,113 @@ serve_h2_conn_async(
                                     case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                     running = false;
                                 Ok(dchunk) ->
-                                    case find_stream_idx(clone(streams), sid) of
-                                        None ->
-                                            case build_rst_stream(sid, 5u64) of
-                                                Ok(rf) -> out_frames.push(rf);
-                                                Err(_) -> _ = 0u64
-                                            end;
-                                        Some(sidx) ->
-                                            {s_rest, st_opt} = take_stream_at(streams, sidx),
-                                            streams = s_rest,
-                                            case st_opt of
-                                                None -> running = false;
-                                                Some(st) ->
-                                                    dlen = dchunk.len(),
-                                                    if not st.headers_done orelse st.end_stream_seen ->
-                                                        case build_rst_stream(sid, 1u64) of Ok(rf) -> out_frames.push(rf); Err(_) -> _ = 0u64 end;
-                                                    dlen > max_body_bytes orelse st.data_bytes > max_body_bytes - dlen ->
-                                                        case build_rst_stream(sid, 11u64) of
-                                                            Ok(rf) -> out_frames.push(rf);
-                                                            Err(_) -> _ = 0u64
-                                                        end;
-                                                    _ ->
-                                                        new_total = st.data_bytes + dlen,
-                                                        end_stream = (flags band 1u64) != 0u64,
-                                                        new_unacked = st.recv_unacked + flen,
-                                                        rem_unacked = if not end_stream andalso new_unacked >= 32768u64 ->
-                                                            case build_window_update(sid, new_unacked) of
-                                                                Ok(swu) -> out_frames.push(swu);
-                                                                Err(_) -> _ = 0u64
-                                                            end,
-                                                            0u64;
+                                    end_stream = (flags band 1u64) != 0u64,
+                                    if not end_stream andalso dchunk.len() == 0u64 ->
+                                        {ndos_ed, ed_flood} = charge_empty_data_budget(dos),
+                                        dos = ndos_ed,
+                                        if ed_flood ->
+                                            case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                            running = false
+                                        end
+                                    end,
+                                    if running ->
+                                        case find_stream_idx(clone(streams), sid) of
+                                            None ->
+                                                if not is_recently_reset_sid(clone(dos), sid) ->
+                                                    {nof_dc, ndos_dc, keep_dc} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 5u64),
+                                                    out_frames = nof_dc,
+                                                    dos = ndos_dc,
+                                                    running = keep_dc
+                                                end;
+                                            Some(sidx) ->
+                                                {s_rest, st_opt} = take_stream_at(streams, sidx),
+                                                streams = s_rest,
+                                                case st_opt of
+                                                    None -> running = false;
+                                                    Some(st) ->
+                                                        dlen = dchunk.len(),
+                                                        if not st.headers_done orelse st.end_stream_seen ->
+                                                            {nof_ds, ndos_ds, keep_ds} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
+                                                            out_frames = nof_ds,
+                                                            dos = ndos_ds,
+                                                            running = keep_ds;
+                                                        dlen > max_body_bytes orelse st.data_bytes > max_body_bytes - dlen ->
+                                                            {nof_db, ndos_db, keep_db} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 11u64),
+                                                            out_frames = nof_db,
+                                                            dos = ndos_db,
+                                                            running = keep_db;
                                                         _ ->
-                                                            new_unacked
-                                                        end,
-                                                        st_sid = st.stream_id,
-                                                        st_hdrs = st.headers,
-                                                        st_m = st.method,
-                                                        st_rp = st.raw_path,
-                                                        st_sch = st.scheme,
-                                                        st_auth = st.authority,
-                                                        st_swin = st.send_win_b,
-                                                        dchunks = st.data_chunks,
-                                                        if dlen > 0u64 -> dchunks.push(dchunk) end,
-                                                        if not end_stream ->
-                                                            streams.push(H2Stream {
-                                                                stream_id: st_sid,
-                                                                header_fragments: [],
-                                                                header_bytes: 0u64,
-                                                                headers_done: true,
-                                                                end_stream_seen: false,
-                                                                is_trailer: false,
-                                                                refused: false,
-                                                                headers: st_hdrs,
-                                                                method: st_m,
-                                                                raw_path: st_rp,
-                                                                scheme: st_sch,
-                                                                authority: st_auth,
-                                                                data_chunks: dchunks,
-                                                                data_bytes: new_total,
-                                                                recv_unacked: rem_unacked,
-                                                                send_win_b: st_swin
-                                                            });
-                                                        _ ->
-                                                            body = case binary:concat_parts(dchunks) of
-                                                                Ok(b) -> b;
-                                                                Err(_) -> <<>>
-                                                            end,
-                                                            {path, query} = wsProto:split_path_query(clone(st_rp)),
-                                                            out_wins.push(H2OutWinEntry { stream_id: sid, send_win_b: st_swin }),
-                                                            req = wsProto::WsReq {
-                                                                method: st_m,
-                                                                raw_path: st_rp,
-                                                                path,
-                                                                query,
-                                                                scheme: st_sch,
-                                                                authority: st_auth,
-                                                                version: 20u64,
-                                                                headers: st_hdrs,
-                                                                body,
-                                                                peer_addr: clone(peer_addr),
-                                                                sock,
-                                                                stream_id: sid,
-                                                                keep_alive: true
-                                                            },
-                                                            if in_flight < eff_conc ->
-                                                                in_flight += 1u64,
-                                                                spawn_h2_stream_worker(clone(me), req, auto_gzip, clone(on_req));
+                                                            new_total = st.data_bytes + dlen,
+                                                            new_unacked = st.recv_unacked + flen,
+                                                            rem_unacked = if not end_stream andalso new_unacked >= 32768u64 ->
+                                                                case build_window_update(sid, new_unacked) of
+                                                                    Ok(swu) -> out_frames.push(swu);
+                                                                    Err(_) -> _ = 0u64
+                                                                end,
+                                                                0u64;
                                                             _ ->
-                                                                queued_reqs.push(req)
+                                                                new_unacked
+                                                            end,
+                                                            st_sid = st.stream_id,
+                                                            st_hdrs = st.headers,
+                                                            st_m = st.method,
+                                                            st_rp = st.raw_path,
+                                                            st_sch = st.scheme,
+                                                            st_auth = st.authority,
+                                                            st_swin = st.send_win_b,
+                                                            dchunks = st.data_chunks,
+                                                            if dlen > 0u64 -> dchunks.push(dchunk) end,
+                                                            if not end_stream ->
+                                                                streams.push(H2Stream {
+                                                                    stream_id: st_sid,
+                                                                    header_fragments: [],
+                                                                    header_bytes: 0u64,
+                                                                    headers_done: true,
+                                                                    end_stream_seen: false,
+                                                                    is_trailer: false,
+                                                                    refused: false,
+                                                                    headers: st_hdrs,
+                                                                    method: st_m,
+                                                                    raw_path: st_rp,
+                                                                    scheme: st_sch,
+                                                                    authority: st_auth,
+                                                                    data_chunks: dchunks,
+                                                                    data_bytes: new_total,
+                                                                    recv_unacked: rem_unacked,
+                                                                    send_win_b: st_swin
+                                                                });
+                                                            _ ->
+                                                                body = case binary:concat_parts(dchunks) of
+                                                                    Ok(b) -> b;
+                                                                    Err(_) -> <<>>
+                                                                end,
+                                                                {path, query} = wsProto:split_path_query(clone(st_rp)),
+                                                                out_wins.push(H2OutWinEntry { stream_id: sid, send_win_b: st_swin }),
+                                                                req = wsProto::WsReq {
+                                                                    method: st_m,
+                                                                    raw_path: st_rp,
+                                                                    path,
+                                                                    query,
+                                                                    scheme: st_sch,
+                                                                    authority: st_auth,
+                                                                    version: 20u64,
+                                                                    headers: st_hdrs,
+                                                                    body,
+                                                                    peer_addr: clone(peer_addr),
+                                                                    sock,
+                                                                    stream_id: sid,
+                                                                    keep_alive: true
+                                                                },
+                                                                if in_flight < eff_conc ->
+                                                                    in_flight += 1u64,
+                                                                    spawn_h2_stream_worker(clone(me), req, auto_gzip, clone(on_req));
+                                                                _ ->
+                                                                    queued_reqs.push(req)
+                                                                end
                                                             end
                                                         end
-                                                    end
-                                            end
+                                                end
+                                        end
                                     end
                             end
                         end;
@@ -2413,7 +2773,11 @@ serve_h2_conn_async(
             end
         end,
 
-        if peer_closed andalso in_flight == 0u64 ->
+        if peer_closed andalso in_flight == 0u64 andalso q_head >= queued_reqs.len() ->
+            running = false
+        end,
+        if dos.peer_goaway andalso streams.len() == 0u64 andalso sending.len() == 0u64
+            andalso in_flight == 0u64 andalso q_head >= queued_reqs.len() ->
             running = false
         end,
 
@@ -2465,9 +2829,9 @@ serve_h2_conn_async(
                     end;
                 H2MuxEvent::NetClosed ->
                     peer_closed = true,
-                    if in_flight == 0u64 -> running = false end;
+                    if in_flight == 0u64 andalso q_head >= queued_reqs.len() -> running = false end;
                 H2MuxEvent::IdleTimeout ->
-                    if in_flight == 0u64 -> running = false end;
+                    if in_flight == 0u64 andalso q_head >= queued_reqs.len() -> running = false end;
                 H2MuxEvent::StreamDone(rep) ->
                     if in_flight > 0u64 -> in_flight -= 1u64 end,
                     if q_head < queued_reqs.len() andalso in_flight < eff_conc ->

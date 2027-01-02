@@ -35,6 +35,39 @@ fn ewsrv_and_ewcli_zero_config_full_stack_zero_c1m_fallback() {
 }
 
 #[test]
+fn ewsrv_upstream_sync_cve_and_rfc_adversarial_zero_c1m_fallback() {
+    std::thread::Builder::new()
+        .name("ewsrv-upstream-sync-gate".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let test_file = manifest_dir.join("../../tests/stdlib/ewsrv_upstream_sync_test.cer");
+            let src = std::fs::read_to_string(&test_file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", test_file.display()));
+
+            let rt = Runtime {
+                io: Some(cel_nested_vm::std_io::Config { root: ".".into(), ..Default::default() }),
+                ..Default::default()
+            };
+            let exec = evaluate_with_runtime(&src, Mode::Program, Options::default(), rt)
+                .unwrap_or_else(|errs| {
+                    panic!("ewsrv_upstream_sync_test failed to compile/run: {errs:?}")
+                });
+
+            assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
+            assert_eq!(exec.outcome.reply, Some(Value::Bool(true)));
+            assert_eq!(
+                cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+                (0, 0),
+                "eWSrv upstream CVE/RFC sync suite (sync + async H2, HPACK never-indexed, H1 CTL/505/501/auto_gzip, WS Ping budget & fragment UTF-8) must execute with (0, 0) zero C1M fallbacks"
+            );
+        })
+        .expect("spawn ewsrv-upstream-sync-gate thread")
+        .join()
+        .expect("ewsrv-upstream-sync-gate panicked");
+}
+
+#[test]
 fn binary_compiled_pattern_cp_semantics_and_zero_c1m_fallback() {
     let src = r#"
 module binary_cp_gate_test.

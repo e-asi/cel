@@ -1,4 +1,5 @@
-//! RFC 7541 HPACK 服务端首部压缩与规范 Huffman 编解码器（含对端 `SETTINGS_HEADER_TABLE_SIZE` 动态表容量更新前缀与无溢出解码）。
+//! RFC 7541 HPACK 服务端首部压缩与规范 Huffman 编解码器（含对端 `SETTINGS_HEADER_TABLE_SIZE` 动态表容量更新前缀、
+//! 敏感首部 `0001xxxx` `never-indexed` 防代理重索引保护、高频变动首部 `noIndex` 免驱逐与无溢出解码）。
 module wsHpack.
 export_all.
 
@@ -279,6 +280,23 @@ decode_str(buf: Binary, pos: u64): Result<{Binary, u64}, String> ->
     end,
     Ok({raw, p1 + slen}).
 
+/// RFC 7541 §6.2.3 / §7.1.3 敏感凭据首部（必须以 `0001xxxx` `never-indexed` 编码，严禁被本端或任何下游代理写入动态表）。
+is_never_indexed_name(name: Binary): bool ->
+    bin_eq(clone(name), <<"authorization">>)
+        orelse bin_eq(clone(name), <<"proxy-authorization">>)
+        orelse bin_eq(clone(name), <<"cookie">>)
+        orelse bin_eq(name, <<"set-cookie">>).
+
+/// 高频变化首部（写入动态表只会无谓驱逐热点静态/业务首部，直接以 `0000xxxx` 不索引字面量发送）。
+is_no_index_name(name: Binary): bool ->
+    bin_eq(clone(name), <<"content-length">>)
+        orelse bin_eq(clone(name), <<"content-range">>)
+        orelse bin_eq(clone(name), <<"date">>)
+        orelse bin_eq(clone(name), <<"etag">>)
+        orelse bin_eq(clone(name), <<"last-modified">>)
+        orelse bin_eq(clone(name), <<"expires">>)
+        orelse bin_eq(name, <<"age">>).
+
 find_match(ctx: HpackCtx, name: Binary, val: Binary): {u64, u64} ->
     name_hit: u64 = 0u64,
     if bin_eq(clone(name), <<":status">>) ->
@@ -308,6 +326,26 @@ find_match(ctx: HpackCtx, name: Binary, val: Binary): {u64, u64} ->
         name_hit = 31u64;
     bin_eq(clone(name), <<"content-length">>) ->
         return {0u64, 28u64};
+    bin_eq(clone(name), <<"content-range">>) ->
+        return {0u64, 30u64};
+    bin_eq(clone(name), <<"date">>) ->
+        return {0u64, 33u64};
+    bin_eq(clone(name), <<"etag">>) ->
+        return {0u64, 34u64};
+    bin_eq(clone(name), <<"last-modified">>) ->
+        return {0u64, 44u64};
+    bin_eq(clone(name), <<"expires">>) ->
+        return {0u64, 36u64};
+    bin_eq(clone(name), <<"age">>) ->
+        return {0u64, 21u64};
+    bin_eq(clone(name), <<"authorization">>) ->
+        return {0u64, 23u64};
+    bin_eq(clone(name), <<"proxy-authorization">>) ->
+        return {0u64, 49u64};
+    bin_eq(clone(name), <<"cookie">>) ->
+        return {0u64, 32u64};
+    bin_eq(clone(name), <<"set-cookie">>) ->
+        return {0u64, 55u64};
     bin_eq(clone(name), <<"accept-encoding">>) ->
         if bin_eq(clone(val), <<"gzip, deflate">>) -> return {16u64, 16u64} end,
         name_hit = 16u64;
@@ -317,8 +355,6 @@ find_match(ctx: HpackCtx, name: Binary, val: Binary): {u64, u64} ->
         name_hit = 58u64;
     bin_eq(clone(name), <<"server">>) ->
         name_hit = 54u64;
-    bin_eq(clone(name), <<"authorization">>) ->
-        name_hit = 23u64;
     bin_eq(clone(name), <<"cache-control">>) ->
         name_hit = 24u64;
     bin_eq(clone(name), <<"location">>) ->
@@ -356,11 +392,7 @@ find_match(ctx: HpackCtx, name: Binary, val: Binary): {u64, u64} ->
 should_index_field(ctx: HpackCtx, name: Binary, val: Binary): bool ->
     if ctx.max_bytes < 64u64 -> return false end,
     if name.len() + val.len() > 512u64 -> return false end,
-    if bin_eq(clone(name), <<"content-length">>)
-        orelse bin_eq(clone(name), <<"authorization">>)
-        orelse bin_eq(clone(name), <<"proxy-authorization">>)
-        orelse bin_eq(clone(name), <<"cookie">>)
-        orelse bin_eq(name, <<"set-cookie">>) ->
+    if is_never_indexed_name(clone(name)) orelse is_no_index_name(name) ->
         return false
     end,
     true.
@@ -387,7 +419,17 @@ encode_headers(ctx_in: HpackCtx, headers: Vec<{Binary, Binary}>, use_huffman: bo
     for i in 0u64..n {
         {k, v} = clone(headers[i]),
         {exact_idx, name_idx} = find_match(clone(ctx), clone(k), clone(v)),
-        if exact_idx > 0u64 ->
+        if is_never_indexed_name(clone(k)) ->
+            eff_name_idx = if name_idx > 0u64 -> name_idx; exact_idx > 0u64 -> exact_idx; _ -> 0u64 end,
+            if eff_name_idx > 0u64 ->
+                out.push(encode_int(4u64, 16u64, eff_name_idx)?),
+                out.push(encode_str(v, use_huffman)?);
+            _ ->
+                out.push(<<16:8>>),
+                out.push(encode_str(k, use_huffman)?),
+                out.push(encode_str(v, use_huffman)?)
+            end;
+        exact_idx > 0u64 ->
             out.push(encode_int(7u64, 128u64, exact_idx)?);
         should_index_field(clone(ctx), clone(k), clone(v)) ->
             if name_idx > 0u64 ->

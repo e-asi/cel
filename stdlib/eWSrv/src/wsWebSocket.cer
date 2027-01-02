@@ -1,5 +1,5 @@
-//! RFC 6455 WebSocket 服务端原地升级、SHA-1 Accept 计算、64-bit/SIMD 掩码解帧、Close 状态码/UTF-8 强校验、
-//! 以及全双工 `tcp:active_n` 跨 Actor 异步推送网关支持（本 Actor 0-hop 直写，外部 Actor 自动经邮箱串行无交错推送）。
+//! RFC 6455 WebSocket 服务端原地升级、SHA-1 Accept 计算、64-bit/SIMD 掩码解帧、Close 状态码/增量分片 UTF-8 强校验、
+//! Ping 洪泛限流（64/s）以及全双工 `tcp:active_n` 跨 Actor 异步推送网关支持（本 Actor 0-hop 直写，外部 Actor 自动经邮箱串行无交错推送）。
 module wsWebSocket.
 export_all.
 
@@ -195,6 +195,60 @@ is_valid_close_code(code: u64): bool ->
         return false
     end,
     true.
+
+/// RFC 6455 §5.6 / RFC 3629 分片文本帧增量 UTF-8 前缀快检（非法前导/过长编码/UTF-16 代理项在首个坏分片立即失败）。
+step_utf8_fragment(carry: Binary, chunk: Binary, is_final: bool): Result<Binary, bool> ->
+    data = if carry.len() == 0u64 -> chunk;
+              chunk.len() == 0u64 -> carry;
+              _ -> case binary:concat(carry, chunk) of Ok(b) -> b; Err(_) -> return Err(false) end
+           end,
+    n = data.len(),
+    if n == 0u64 -> return Ok(<<>>) end,
+    if is_final ->
+        return if result:is_err(binary:to_utf8(data)) -> Err(false); _ -> Ok(<<>>) end
+    end,
+    cont_cnt: u64 = 0u64,
+    while cont_cnt < 2u64 andalso cont_cnt < n andalso (data[n - 1u64 - cont_cnt] band 192u64) == 128u64 {
+        cont_cnt += 1u64
+    },
+    if cont_cnt == n ->
+        // 仅有悬空续字节而无前导字节，必非法
+        return Err(false)
+    end,
+    lead_pos = n - 1u64 - cont_cnt,
+    lead = data[lead_pos],
+    cut = n,
+    if lead < 128u64 ->
+        if cont_cnt > 0u64 -> return Err(false) end;
+    (lead band 192u64) == 128u64 ->
+        // 连续 3 个以上续字节：完整 4 字节序列或非法续字节均直接交给全段 `binary:to_utf8` 裁决
+        cut = n;
+    _ ->
+        seq_len: u64 = if lead >= 194u64 andalso lead <= 223u64 -> 2u64;
+                          lead >= 224u64 andalso lead <= 239u64 -> 3u64;
+                          lead >= 240u64 andalso lead <= 244u64 -> 4u64;
+                          _ -> 0u64
+                       end,
+        if seq_len == 0u64 -> return Err(false) end,
+        have = cont_cnt + 1u64,
+        if have < seq_len ->
+            if have >= 2u64 ->
+                b1 = data[lead_pos + 1u64],
+                if lead == 224u64 andalso b1 < 160u64 -> return Err(false) end,
+                if lead == 237u64 andalso b1 >= 160u64 -> return Err(false) end,
+                if lead == 240u64 andalso b1 < 144u64 -> return Err(false) end,
+                if lead == 244u64 andalso b1 >= 144u64 -> return Err(false) end
+            end,
+            cut = lead_pos
+        end
+    end,
+    if cut > 0u64 ->
+        prefix = if cut == n -> clone(data); _ -> binary_slice(clone(data), 0u64, cut) end,
+        if result:is_err(binary:to_utf8(prefix)) ->
+            return Err(false)
+        end
+    end,
+    if cut >= n -> Ok(<<>>); _ -> Ok(binary_slice(data, cut, n)) end.
 
 /// 计算 RFC 6455 `Sec-WebSocket-Accept = Base64(SHA-1(Key + GUID))`。
 compute_accept_key(sec_ws_key: Binary): Result<Binary, String> ->
@@ -471,6 +525,10 @@ serve_ws_loop(
     frag_opcode: u64 = 0u64,
     frag_parts: Vec<Binary> = [],
     frag_bytes: u64 = 0u64,
+    frag_utf8_carry = <<>>,
+    ping_win_ms: u64 = 0u64,
+    ping_cnt: u64 = 0u64,
+    close_sent = false,
     running = true,
 
     while running {
@@ -527,13 +585,19 @@ serve_ws_loop(
                     running = false;
                 Some(WsConnEv::Push(psh)) ->
                     drain_cnt += 1u64,
-                    case write_server_frame_direct(sock, psh.opcode, psh.payload, write_timeout_ms) of
-                        Ok(_) ->
-                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
-                            if psh.close_after -> running = false end;
-                        Err(we) ->
-                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: false, err: we }),
-                            running = false
+                    if psh.opcode == 8u64 andalso close_sent ->
+                        process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
+                        if psh.close_after -> running = false end;
+                    _ ->
+                        if psh.opcode == 8u64 -> close_sent = true end,
+                        case write_server_frame_direct(sock, psh.opcode, psh.payload, write_timeout_ms) of
+                            Ok(_) ->
+                                process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
+                                if psh.close_after -> running = false end;
+                            Err(we) ->
+                                process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: false, err: we }),
+                                running = false
+                        end
                     end
             end
         },
@@ -560,7 +624,10 @@ serve_ws_loop(
             if step.status == 0u64 ->
                 decoding = false;
             step.status == 2u64 ->
-                _ = write_server_frame_direct(sock, 8u64, <<1002:16, "protocol error">>, write_timeout_ms),
+                if not close_sent ->
+                    close_sent = true,
+                    _ = write_server_frame_direct(sock, 8u64, <<1002:16, "protocol error">>, write_timeout_ms)
+                end,
                 running = false;
             _ ->
                 blen_now = buf.len(),
@@ -569,74 +636,151 @@ serve_ws_loop(
                 fin = step.fin,
                 payload = step.payload,
                 if opcode == 9u64 ->
-                    _ = write_server_frame_direct(sock, 10u64, clone(payload), write_timeout_ms),
+                    // RFC 6455 §5.5.3：每连接每秒至多回复 64 帧 Pong，防御小帧 Ping 洪泛写放大
+                    now_p = time:monotonic_ms(),
+                    if ping_win_ms == 0u64 orelse now_p >= ping_win_ms + 1000u64 ->
+                        ping_win_ms = now_p,
+                        ping_cnt = 0u64
+                    end,
+                    if ping_cnt < 64u64 andalso not close_sent ->
+                        ping_cnt += 1u64,
+                        _ = write_server_frame_direct(sock, 10u64, clone(payload), write_timeout_ms)
+                    end,
                     running = safe_call_ws_cb(sock, WsMsg::Ping(payload), clone(on_msg));
                 opcode == 10u64 ->
                     running = safe_call_ws_cb(sock, WsMsg::Pong(payload), clone(on_msg));
                 opcode == 8u64 ->
                     plen = payload.len(),
                     if plen == 1u64 ->
-                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "invalid 1-byte close">>, write_timeout_ms);
+                        if not close_sent ->
+                            close_sent = true,
+                            _ = write_server_frame_direct(sock, 8u64, <<1002:16, "invalid 1-byte close">>, write_timeout_ms)
+                        end;
                     plen == 0u64 ->
                         _ = safe_call_ws_cb(sock, WsMsg::Close({1000u64, <<>>}), clone(on_msg)),
-                        _ = write_server_frame_direct(sock, 8u64, <<1000:16>>, write_timeout_ms);
+                        if not close_sent ->
+                            close_sent = true,
+                            _ = write_server_frame_direct(sock, 8u64, <<1000:16>>, write_timeout_ms)
+                        end;
                     _ ->
                         code = payload[0u64] * 256u64 + payload[1u64],
                         reason = if plen > 2u64 -> binary_slice(clone(payload), 2u64, plen); _ -> <<>> end,
                         if not is_valid_close_code(code) ->
-                            _ = write_server_frame_direct(sock, 8u64, <<1002:16, "invalid close code">>, write_timeout_ms);
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, <<1002:16, "invalid close code">>, write_timeout_ms)
+                            end;
                         plen > 2u64 andalso result:is_err(binary:to_utf8(clone(reason))) ->
-                            _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid close utf8">>, write_timeout_ms);
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid close utf8">>, write_timeout_ms)
+                            end;
                         _ ->
                             _ = safe_call_ws_cb(sock, WsMsg::Close({code, clone(reason)}), clone(on_msg)),
-                            _ = write_server_frame_direct(sock, 8u64, payload, write_timeout_ms)
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, payload, write_timeout_ms)
+                            end
                         end
                     end,
                     running = false;
                 opcode == 0u64 ->
                     if frag_opcode == 0u64 ->
-                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "unexpected continuation">>, write_timeout_ms),
+                        if not close_sent ->
+                            close_sent = true,
+                            _ = write_server_frame_direct(sock, 8u64, <<1002:16, "unexpected continuation">>, write_timeout_ms)
+                        end,
                         running = false;
                     payload.len() > max_frame_bytes - frag_bytes ->
-                        _ = write_server_frame_direct(sock, 8u64, <<1009:16, "message too big">>, write_timeout_ms),
+                        if not close_sent ->
+                            close_sent = true,
+                            _ = write_server_frame_direct(sock, 8u64, <<1009:16, "message too big">>, write_timeout_ms)
+                        end,
                         running = false;
                     _ ->
-                        frag_bytes += payload.len(),
-                        frag_parts.push(payload),
-                        if fin ->
-                            full_op = frag_opcode,
-                            frag_opcode = 0u64,
-                            frag_bytes = 0u64,
-                            assembled = case binary:concat_parts(frag_parts) of Ok(b) -> b; Err(_) -> <<>> end,
-                            frag_parts = [],
-                            {utf8_ok, keep} = dispatch_data_msg(full_op == 1u64, assembled, sock, clone(on_msg)),
-                            if not utf8_ok ->
-                                _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms),
-                                running = false;
-                            _ ->
-                                running = keep
+                        utf8_step_ok = true,
+                        if frag_opcode == 1u64 ->
+                            case step_utf8_fragment(frag_utf8_carry, clone(payload), fin) of
+                                Ok(nc) -> frag_utf8_carry = nc;
+                                Err(_) ->
+                                    frag_utf8_carry = <<>>,
+                                    utf8_step_ok = false
+                            end
+                        end,
+                        if not utf8_step_ok ->
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms)
+                            end,
+                            running = false;
+                        _ ->
+                            frag_bytes += payload.len(),
+                            frag_parts.push(payload),
+                            if fin ->
+                                full_op = frag_opcode,
+                                frag_opcode = 0u64,
+                                frag_bytes = 0u64,
+                                frag_utf8_carry = <<>>,
+                                assembled = case binary:concat_parts(frag_parts) of Ok(b) -> b; Err(_) -> <<>> end,
+                                frag_parts = [],
+                                {utf8_ok, keep} = dispatch_data_msg(full_op == 1u64, assembled, sock, clone(on_msg)),
+                                if not utf8_ok ->
+                                    if not close_sent ->
+                                        close_sent = true,
+                                        _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms)
+                                    end,
+                                    running = false;
+                                _ ->
+                                    running = keep
+                                end
                             end
                         end
                     end;
                 opcode == 1u64 orelse opcode == 2u64 ->
                     if frag_opcode != 0u64 ->
-                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "interleaved data frame">>, write_timeout_ms),
+                        if not close_sent ->
+                            close_sent = true,
+                            _ = write_server_frame_direct(sock, 8u64, <<1002:16, "interleaved data frame">>, write_timeout_ms)
+                        end,
                         running = false;
                     fin ->
                         {utf8_ok, keep} = dispatch_data_msg(opcode == 1u64, payload, sock, clone(on_msg)),
                         if not utf8_ok ->
-                            _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms),
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms)
+                            end,
                             running = false;
                         _ ->
                             running = keep
                         end;
                     _ ->
-                        frag_opcode = opcode,
-                        frag_bytes = payload.len(),
-                        frag_parts = [payload]
+                        init_utf8_ok = true,
+                        if opcode == 1u64 ->
+                            case step_utf8_fragment(<<>>, clone(payload), false) of
+                                Ok(nc) -> frag_utf8_carry = nc;
+                                Err(_) ->
+                                    frag_utf8_carry = <<>>,
+                                    init_utf8_ok = false
+                            end
+                        end,
+                        if not init_utf8_ok ->
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms)
+                            end,
+                            running = false;
+                        _ ->
+                            frag_opcode = opcode,
+                            frag_bytes = payload.len(),
+                            frag_parts = [payload]
+                        end
                     end;
                 _ ->
-                    _ = write_server_frame_direct(sock, 8u64, <<1002:16, "unsupported opcode">>, write_timeout_ms),
+                    if not close_sent ->
+                        close_sent = true,
+                        _ = write_server_frame_direct(sock, 8u64, <<1002:16, "unsupported opcode">>, write_timeout_ms)
+                    end,
                     running = false
                 end,
                 if buf.len() == 0u64 ->
@@ -692,13 +836,19 @@ serve_ws_loop(
                 WsConnEv::IdleTimeout ->
                     running = false;
                 WsConnEv::Push(psh) ->
-                    case write_server_frame_direct(sock, psh.opcode, psh.payload, write_timeout_ms) of
-                        Ok(_) ->
-                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
-                            if psh.close_after -> running = false end;
-                        Err(we) ->
-                            process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: false, err: we }),
-                            running = false
+                    if psh.opcode == 8u64 andalso close_sent ->
+                        process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
+                        if psh.close_after -> running = false end;
+                    _ ->
+                        if psh.opcode == 8u64 -> close_sent = true end,
+                        case write_server_frame_direct(sock, psh.opcode, psh.payload, write_timeout_ms) of
+                            Ok(_) ->
+                                process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: true, err: "" }),
+                                if psh.close_after -> running = false end;
+                            Err(we) ->
+                                process:send(psh.caller, WsAsyncPushAck { req_id: psh.req_id, ok: false, err: we }),
+                                running = false
+                        end
                     end
             end
         end
