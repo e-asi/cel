@@ -91,14 +91,18 @@ impl OwnedProgram{
  }
 }
 pub fn lower_program(program:&Program,entry:&str)->Result<OwnedProgram>{lower_program_external(program,entry,&[])}
-/// Lower point table operations as synchronous calls for a managed host.
+/// Lower point table operations as synchronous calls for a managed Actor host.
 pub fn lower_managed_program(program:&Program,entry:&str)->Result<OwnedProgram>{
- lower_program_impl(program,entry,&[],true)
+ lower_program_impl(program,entry,&[],true,false)
+}
+/// Lower point table, Packet4, and C1M process operations as inline host calls for `proc_engine`.
+pub fn lower_managed_proc_program(program:&Program,entry:&str)->Result<OwnedProgram>{
+ lower_program_impl(program,entry,&[],true,true)
 }
 pub fn lower_program_external(program:&Program,entry:&str,external:&[&str])->Result<OwnedProgram>{
- lower_program_impl(program,entry,external,false)
+ lower_program_impl(program,entry,external,false,false)
 }
-fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)->Result<OwnedProgram>{
+fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool,allow_proc_inline:bool)->Result<OwnedProgram>{
  let specialized=(program.items.iter().any(|item|matches!(item,Item::Function(function) if !function.type_params.is_empty()))||celc_mir::monomorphize::nominal::needed(program))
   .then(||celc_mir::monomorphize::specialize(program).map_err(|error|Error(error.0))).transpose()?;
  let program=specialized.as_ref().unwrap_or(program);
@@ -112,7 +116,7 @@ fn lower_program_impl(program:&Program,entry:&str,external:&[&str],managed:bool)
  if fn_map.keys().any(|name|name.starts_with(PREFIX)){return fail("reserved Owned async function prefix");}
  let mut queue=VecDeque::from([entry.to_owned()]);let mut selected=HashSet::from([entry.to_owned()]);let mut functions=BTreeMap::new();
  while let Some(name)=queue.pop_front(){
-  let plan=lower_prepared_function(&builtin_program,&fn_map,&name,managed)?;
+  let plan=lower_prepared_function(&builtin_program,&fn_map,&name,managed,allow_proc_inline)?;
   for segment in plan.segments(){
    if let SegmentExit::Await{callee,..}=&segment.exit{
     if crate::builtins::is_builtin(callee)||crate::builtins::is_local_actor(callee)||crate::builtins::is_proc_intrinsic(callee)||external.contains(callee.as_str()){continue;}
@@ -359,7 +363,7 @@ pub fn lower(program:&Program,function:&str)->Result<OwnedPlan>{
  let builtin_program=prepare_owned_program(program)?;
  let functions=builtin_program.items.iter().filter_map(|item|if let Item::Function(f)=item{Some((f.name.as_str(),f))}else{None}).collect::<HashMap<_,_>>();
  if functions.keys().any(|name|name.starts_with(PREFIX)){return fail("reserved Owned async function prefix");}
- lower_prepared_function(&builtin_program,&functions,function,false)
+ lower_prepared_function(&builtin_program,&functions,function,false,false)
 }
 fn prepare_owned_program(program:&Program)->Result<Program>{
  let builtin_program=crate::builtins::inject(program)?;
@@ -370,7 +374,7 @@ fn prepare_owned_program(program:&Program)->Result<Program>{
  if !diagnostics.is_empty(){return fail(diagnostics.join("; "));}
  Ok(builtin_program)
 }
-fn lower_prepared_function(program:&Program,functions:&HashMap<&str,&ast::Function>,function:&str,managed:bool)->Result<OwnedPlan>{
+fn lower_prepared_function(program:&Program,functions:&HashMap<&str,&ast::Function>,function:&str,managed:bool,allow_proc_inline:bool)->Result<OwnedPlan>{
  if crate::builtins::is_builtin(function)||crate::builtins::is_local_actor(function)||crate::builtins::is_proc_intrinsic(function){return fail("compiler-owned async operation must be awaited through an effect driver");}
  let source=functions.get(function).copied().ok_or_else(||Error(format!("unknown Owned async function {function}")))?;
  if !source.is_async||!source.type_params.is_empty(){return fail("Owned async requires a concrete async function");}
@@ -380,7 +384,7 @@ fn lower_prepared_function(program:&Program,functions:&HashMap<&str,&ast::Functi
  // await budgets. A legal plan still runs if ordinary MIR cannot represent a region.
  let canonical=lower_validated(program,&inferred,functions,false)?;
  if managed && canonical.segments.iter().any(|seg|matches!(&seg.exit,SegmentExit::Await{..})) {
-  if let Some(rewritten)=table_points::rewrite(program,&inferred) {
+  if let Some(rewritten)=table_points::rewrite(program,&inferred,allow_proc_inline) {
    if let Some(source)=rewritten.items.iter().find_map(|item|match item{
     Item::Function(f) if f.name==function=>Some(f),_=>None,
    }){

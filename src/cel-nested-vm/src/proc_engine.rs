@@ -325,7 +325,7 @@ impl PreparedProcProgram {
             Vec::with_capacity(entries.len());
         for entry in entries {
             let main_owned =
-                celc_async_mir::owned::lower_managed_program(&ast, entry).map_err(|e| e.0)?;
+                celc_async_mir::owned::lower_managed_proc_program(&ast, entry).map_err(|e| e.0)?;
             validate_executable(&main_owned)?;
             let result_shape = main_owned.entry().result().cloned();
             let main_exec =
@@ -339,7 +339,7 @@ impl PreparedProcProgram {
             .any(|i| matches!(i, Item::Function(f) if f.name == pl::RUN_SPAWNED_ENTRY));
         let spawn_exec = if has_spawn_entry {
             let spawn_owned =
-                celc_async_mir::owned::lower_managed_program(&ast, pl::RUN_SPAWNED_ENTRY)
+                celc_async_mir::owned::lower_managed_proc_program(&ast, pl::RUN_SPAWNED_ENTRY)
                     .map_err(|e| e.0)?;
             validate_executable(&spawn_owned)?;
             Some(Executable::prepare(Arc::new(spawn_owned)).map_err(|e| format!("{e:?}"))?)

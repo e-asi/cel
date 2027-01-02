@@ -918,12 +918,13 @@ fn reify_inlined_await_trys_in_block(stmts: &mut Vec<Statement>, counter: &mut u
     }
 }
 
-pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
-    let has_c1m_proc = program.types.iter().any(|td| {
-        matches!(td, ast::TypeDecl::Struct(s) if s.name == ast::proc_syntax::PROC_PID_TYPE)
-    }) || program.items.iter().any(|i| {
-        matches!(i, Item::Function(f) if ast::proc_syntax::is_proc_intrinsic(&f.name) && !f.name.starts_with("__cel_proc_void_entry_"))
-    });
+pub(super) fn rewrite(program: &Program, source: &Function, allow_proc_inline: bool) -> Option<Program> {
+    let has_c1m_proc = allow_proc_inline
+        && (program.types.iter().any(|td| {
+            matches!(td, ast::TypeDecl::Struct(s) if s.name == ast::proc_syntax::PROC_PID_TYPE)
+        }) || program.items.iter().any(|i| {
+            matches!(i, Item::Function(f) if ast::proc_syntax::is_proc_intrinsic(&f.name) && !f.name.starts_with("__cel_proc_void_entry_"))
+        }));
 
     let mut proc_points = HashSet::<String>::new();
     if has_c1m_proc {
@@ -1464,5 +1465,52 @@ mod tests {
         assert_eq!(plan.segments().len(), 1);
         assert_eq!(plan.segments()[0].exit, SegmentExit::Complete);
         assert!(plan.helpers().iter().any(|h| h.name == "run_table"));
+    }
+
+    #[test]
+    fn managed_actor_lowering_keeps_pg_as_await_even_with_pid_type_present() {
+        let mut source = ast::parse(r#"
+            async entry(): Result<bool, String> ->
+                return await std::pg::start('bench')
+            .
+        "#).unwrap();
+        source.types.push(ast::TypeDecl::Struct(ast::StructDecl {
+            type_params: Vec::new(),
+            type_bounds: Vec::new(),
+            where_clause: Vec::new(),
+            name: ast::proc_syntax::PROC_PID_TYPE.to_owned(),
+            fields: vec![ast::Parameter {
+                name: "raw".to_owned(),
+                ty: ast::Type { name: "u64".to_owned(), arguments: Vec::new() },
+            }],
+            public: false,
+        }));
+        let actor_managed = lower_managed_program(&source, "entry").unwrap();
+        let actor_waits: Vec<_> = actor_managed
+            .entry()
+            .segments()
+            .iter()
+            .filter_map(|s| match &s.exit {
+                SegmentExit::Await { callee, .. } => Some(callee.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actor_waits, ["std::pg::start"]);
+
+        let proc_managed = crate::owned::lower_managed_proc_program(&source, "entry").unwrap();
+        let proc_plan = proc_managed.entry();
+        assert_eq!(proc_plan.segments().len(), 1);
+        assert_eq!(proc_plan.segments()[0].exit, SegmentExit::Complete);
+        let proc_calls: Vec<_> = proc_plan.segments()[0]
+            .function
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .filter_map(|op| match op {
+                Op::Call { name, .. } => inline_proc_callee(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(proc_calls, ["std::pg::start"]);
     }
 }
