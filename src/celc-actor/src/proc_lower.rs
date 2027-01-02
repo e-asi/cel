@@ -5921,8 +5921,12 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::net::tcp_write_vectored"
         | ps::PROC_UDP_OPEN
         | ps::PROC_UDP_SEND
+        | ps::PROC_FS_WATCH_OPEN
+        | ps::PROC_FS_WATCH_WATCHED_COUNT
         | "std::udp::open"
         | "std::udp::send"
+        | "std::fs_watch::open"
+        | "std::fs_watch::watched_count"
         | "std::net::tcp_write_frame"
         | "std::net::tcp_write_frame2"
         | "std::net::tcp_write_line" => Some(res_ty(plain("u64"))),
@@ -5942,8 +5946,10 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         })),
         ps::PROC_H3_READ_REQUEST
         | ps::PROC_H3_REQUEST
+        | ps::PROC_FS_WATCH_RECV
         | "std::http3::read_request"
-        | "std::http3::request" => Some(res_ty(Type {
+        | "std::http3::request"
+        | "std::fs_watch::recv" => Some(res_ty(Type {
             name: "Vec".into(),
             arguments: vec![plain("Binary")],
         })),
@@ -5969,7 +5975,17 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::http3::close"
         | "std::net::tcp_close"
         | ps::PROC_UDP_CLOSE
+        | ps::PROC_FS_WATCH_SET_FILTER
+        | ps::PROC_FS_WATCH_WATCH
+        | ps::PROC_FS_WATCH_UNWATCH
+        | ps::PROC_FS_WATCH_INJECT_OVERFLOW
+        | ps::PROC_FS_WATCH_CLOSE
         | "std::udp::close"
+        | "std::fs_watch::set_filter"
+        | "std::fs_watch::watch"
+        | "std::fs_watch::unwatch"
+        | "std::fs_watch::inject_overflow"
+        | "std::fs_watch::close"
         | "std::net::tcp_nodelay"
         | "std::net::tcp_set_nodelay"
         | "std::net::tcp_set_active" => Some(res_ty(plain("bool"))),
@@ -5978,6 +5994,10 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | ps::PROC_TLS_ALPN_PROTOCOL
         | ps::PROC_H3_LOCAL_ADDR
         | ps::PROC_H3_PEER_ADDR
+        | ps::PROC_FS_WATCH_BACKEND
+        | ps::PROC_FS_WATCH_PLATFORM_INFO
+        | "std::fs_watch::backend"
+        | "std::fs_watch::platform_info"
         | "std::http3::local_addr"
         | "std::net::tcp_local_addr"
         | "std::net::tcp_peer_addr" => Some(res_ty(plain("String"))),
@@ -6171,6 +6191,90 @@ fn try_specialize_proc_tcp_call(
         register_sig(
             ps::PROC_UDP_CLOSE,
             vec![param("socket", "u64")],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    let vec_str_ty = || Type {
+        name: "Vec".into(),
+        arguments: vec![plain("String")],
+    };
+    let vec_bin_ty = || Type {
+        name: "Vec".into(),
+        arguments: vec![plain("Binary")],
+    };
+    if callee_name == ps::PROC_FS_WATCH_OPEN && arguments.len() == 3 {
+        register_sig(
+            ps::PROC_FS_WATCH_OPEN,
+            vec![param("mode", "String"), param("debounce_ms", "u64"), param("poll_interval_ms", "u64")],
+            res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_SET_FILTER && arguments.len() == 3 {
+        register_sig(
+            ps::PROC_FS_WATCH_SET_FILTER,
+            vec![param("handle", "u64"), Parameter { name: "flags".into(), ty: plain("u64") }, Parameter { name: "rules".into(), ty: vec_str_ty() }],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_WATCH && arguments.len() == 3 {
+        register_sig(
+            ps::PROC_FS_WATCH_WATCH,
+            vec![param("handle", "u64"), param("path", "String"), param("recursive", "bool")],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_UNWATCH && arguments.len() == 2 {
+        register_sig(
+            ps::PROC_FS_WATCH_UNWATCH,
+            vec![param("handle", "u64"), param("path", "String")],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_RECV && arguments.len() == 2 {
+        register_sig(
+            ps::PROC_FS_WATCH_RECV,
+            vec![param("handle", "u64"), param("timeout_ms", "u64")],
+            res_ty(vec_bin_ty()),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_BACKEND && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_FS_WATCH_BACKEND,
+            vec![param("handle", "u64")],
+            res_ty(plain("String")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_PLATFORM_INFO && arguments.is_empty() {
+        register_sig(ps::PROC_FS_WATCH_PLATFORM_INFO, vec![], res_ty(plain("String")));
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_WATCHED_COUNT && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_FS_WATCH_WATCHED_COUNT,
+            vec![param("handle", "u64")],
+            res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_INJECT_OVERFLOW && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_FS_WATCH_INJECT_OVERFLOW,
+            vec![param("handle", "u64")],
+            res_ty(plain("bool")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_FS_WATCH_CLOSE && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_FS_WATCH_CLOSE,
+            vec![param("handle", "u64")],
             res_ty(plain("bool")),
         );
         return;
@@ -6735,6 +6839,94 @@ fn try_specialize_proc_tcp_call(
                 res_ty(plain("bool")),
             );
             **callee = Expr::Variable(ps::PROC_UDP_CLOSE.into());
+        }
+        "std::fs_watch::open" if arguments.len() >= 3 => {
+            arguments.truncate(3);
+            register_sig(
+                ps::PROC_FS_WATCH_OPEN,
+                vec![param("mode", "String"), param("debounce_ms", "u64"), param("poll_interval_ms", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_OPEN.into());
+        }
+        "std::fs_watch::set_filter" if arguments.len() >= 3 => {
+            arguments.truncate(3);
+            register_sig(
+                ps::PROC_FS_WATCH_SET_FILTER,
+                vec![param("handle", "u64"), param("flags", "u64"), Parameter { name: "rules".into(), ty: vec_str_ty() }],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_SET_FILTER.into());
+        }
+        "std::fs_watch::watch" if arguments.len() >= 3 => {
+            arguments.truncate(3);
+            register_sig(
+                ps::PROC_FS_WATCH_WATCH,
+                vec![param("handle", "u64"), param("path", "String"), param("recursive", "bool")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_WATCH.into());
+        }
+        "std::fs_watch::unwatch" if arguments.len() >= 2 => {
+            arguments.truncate(2);
+            register_sig(
+                ps::PROC_FS_WATCH_UNWATCH,
+                vec![param("handle", "u64"), param("path", "String")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_UNWATCH.into());
+        }
+        "std::fs_watch::recv" if !arguments.is_empty() => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_FS_WATCH_RECV,
+                vec![param("handle", "u64"), param("timeout_ms", "u64")],
+                res_ty(vec_bin_ty()),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_RECV.into());
+        }
+        "std::fs_watch::backend" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_FS_WATCH_BACKEND,
+                vec![param("handle", "u64")],
+                res_ty(plain("String")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_BACKEND.into());
+        }
+        "std::fs_watch::platform_info" => {
+            arguments.clear();
+            register_sig(ps::PROC_FS_WATCH_PLATFORM_INFO, vec![], res_ty(plain("String")));
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_PLATFORM_INFO.into());
+        }
+        "std::fs_watch::watched_count" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_FS_WATCH_WATCHED_COUNT,
+                vec![param("handle", "u64")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_WATCHED_COUNT.into());
+        }
+        "std::fs_watch::inject_overflow" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_FS_WATCH_INJECT_OVERFLOW,
+                vec![param("handle", "u64")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_INJECT_OVERFLOW.into());
+        }
+        "std::fs_watch::close" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_FS_WATCH_CLOSE,
+                vec![param("handle", "u64")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_FS_WATCH_CLOSE.into());
         }
         _ => {}
     }

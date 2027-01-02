@@ -10,11 +10,11 @@ Cel separates foundational primitives, zero-fallback production frameworks, and 
 
 | Tier | Location & Distribution | Scope | Role & Boundary |
 | :--- | :--- | :--- | :--- |
-| **Tier-1 Built-In Standard Library** | `stdlib/std/` (precompiled inside the single `cel` binary) | **89 public modules** (1,358 exported APIs) | Zero-config and zero-install; invoke `mod:func()` directly in any `.cer` file or `cel shell` across containers, OTP, sharded tables, networking primitives, crypto, and codecs |
-| **Tier-2 Zero-Fallback Production Libraries** | `stdlib/{eWSrv,eWCli,eNet,eLog,gTimer}` | **5 production frameworks** (28 core modules) | Verified under the C1M stackless JIT `(0, 0)` zero-fallback gate: L7 full-protocol gateway, domain-isolated connection pool, L4 TCP/UDP/PROXY ingress, storm-proof rotating logger, and sharded timers |
-| **Tier-3 Official `e-asi` Ecosystem** | `github.com/e-asi/*` (declared via `cel.config` `{deps, [...]}`) | **11 pure-`.cer` repositories** | Official zero-C-dependency engineering suites: 5-language wire protocol compiler, 9-target Excel config compiler, native MySQL & PostgreSQL drivers, multi-key ACID write-back cache, live hot-sync, and gameplay engines |
+| **Tier-1 Built-In Standard Library** | `stdlib/std/` (precompiled inside the single `cel` binary) | **90 public modules** (1,381 exported APIs) | Zero-config and zero-install; invoke `mod:func()` directly in any `.cer` file or `cel shell` across containers, OTP, sharded tables, kernel-pruned filesystem watching, networking primitives, crypto, and codecs |
+| **Tier-2 Zero-Fallback Production Libraries** | `stdlib/{eWSrv,eWCli,eNet,eLog,gTimer,eSync}` | **6 production frameworks** (34 core modules) | Verified under the C1M stackless JIT `(0, 0)` zero-fallback gate: L7 full-protocol gateway, domain-isolated connection pool, L4 TCP/UDP/PROXY ingress, storm-proof rotating logger, sharded timers, and zero-Port live hot-reload/cluster sync |
+| **Tier-3 Official `e-asi` Ecosystem** | `github.com/e-asi/*` (declared via `cel.config` `{deps, [...]}`) | **10 pure-`.cer` repositories** | Official zero-C-dependency engineering suites: 5-language wire protocol compiler, 9-target Excel config compiler, native MySQL & PostgreSQL drivers, multi-key ACID write-back cache, topological build engine, worker pools, and gameplay engines (`eSync` is now built into Tier-2 `stdlib/eSync`) |
 
-## 2. Tier-1 Built-In Standard Library (89 Modules by Domain)
+## 2. Tier-1 Built-In Standard Library (90 Modules by Domain)
 
 The built-in library groups everyday backend building blocks into four domains (every public type, signature, and runnable example is searchable in the **Library** tab):
 
@@ -34,7 +34,7 @@ The built-in library groups everyday backend building blocks into four domains (
 
 - **Six adaptive sharded off-heap table engines**: `ets` (`set` / `ordered_set` / `bag` with typed column schemas, 4-slot `u64` inline fast paths, and cursor-paginated queries), `ordered_set_table`, `cache_table` (millisecond TTL + sampled approximate LRU), `zset_table` (56-byte parent-linked Order-Statistic Treap leaderboards), `bag_table`, and `duplicate_bag_table` (plus compatibility facade `table`).
 - **Fast state and concurrency primitives**: `persistent_term` (zero-copy global read-mostly configuration), `process_dict` (per-Actor dictionary), `atomic` (sequentially consistent scalars and fixed-size `u64`/`i64` atomic arrays), `mutex` (timed turn mutexes), and `glock` (deadlock-free sorted slot locks and multi-key table `txn`).
-- **Sandboxed local persistence and timers**: `dets` (on-disk key-value tables), `disk_log` (recoverable append-only logs), `fs` / `file` / `filelib` / `filename` (strictly confined to `--io-root` via `cap_std`), `time`, and `timer` (`send_after` / `cancel` / `read_timer` backed by per-worker 96-byte timing wheels).
+- **Sandboxed local persistence, filesystem watching, and timers**: `dets` (on-disk key-value tables), `disk_log` (recoverable append-only logs), `fs` / `file` / `filelib` / `filename` (strictly confined to `--io-root` via `cap_std`), `fs_watch` (non-blocking native `inotify` / `FSEvents` / `ReadDirectoryChangesW` / `kqueue` and container `PollWatcher` fallback with kernel-level `.git`/`.svn`/`.idea` directory pruning and sliding debounce), `time`, and `timer` (`send_after` / `cancel` / `read_timer` backed by per-worker 96-byte timing wheels).
 
 ### 4. Native Networking, Cryptography, and Multi-Format Codecs
 
@@ -42,9 +42,9 @@ The built-in library groups everyday backend building blocks into four domains (
 - **Cryptography and compression**: `crypto` (SHA-256/384/512, HMAC, PBKDF2, AES-128/256-GCM, ChaCha20-Poly1305 AEAD, and OS CSPRNG), `zlib` (zlib/gzip/raw deflate, CRC-32, Adler-32), `zip` (in-memory archives), `base64`, and `hex`.
 - **Multi-format configuration, templates, and isolated OS ports**: `json`, `toml`, `yaml`, `xml`, `csv` (RFC 4180 zero-alloc scanner), `config`, `template` (single-pass zero-copy Mustache renderer), `uri_string` (RFC 3986), `re` (linear-time regex), `term` (UCT v1 wire serialization with atom allowlists), `port` (`--allow-port` isolated external subprocesses with `line` / `packet4` framing and tree cleanup), `os`, `io` / `io_lib`, `logger` (structured JSON + W3C `traceparent` context), `test` (unit + shrinking property tests), and `utTc` (nanosecond latency percentile & memory delta harness).
 
-## 3. Tier-2 Zero-Fallback Production Libraries (Five Flagship Components)
+## 3. Tier-2 Zero-Fallback Production Libraries (Six Flagship Components)
 
-Built in pure `.cer` inside `stdlib/`, five production frameworks provide high-throughput networking and operations out of the box—every module precompiled to `.ccm` and verified for `(0, 0)` C1M stackless JIT zero-fallback execution:
+Built in pure `.cer` inside `stdlib/`, six production frameworks provide high-throughput networking, live hot-reloading, and operations out of the box—every module precompiled to `.ccm` and verified for `(0, 0)` C1M stackless JIT zero-fallback execution:
 
 ### 1. eWSrv: Unified Full-Protocol Server Gateway
 
@@ -78,9 +78,16 @@ A high-concurrency Layer-4 server substrate for game servers, custom binary gate
   - Layered over per-worker lock-free 96-byte timing wheels (`3.34M wheel_ops/s` raw set+cancel), offering both **zero-ETS raw `TimerRef` timers** and **sharded ETS timers keyed by `u64` entity ID or `String` name**;
   - Re-arming an existing name or ID atomically replaces the entry via versioned CAS, cancels the old `TimerRef` in $O(1)$, and uses a **64-bit monotonic Token to prevent ABA races** if an expiring message was already enqueued; supports both `ExecStrategy::Inline` (strict per-entity FIFO ordering with `Bind`/`ByKey`) and `ExecStrategy::Spawn` (isolating heavy callbacks).
 
-## 4. Tier-3 Official e-asi Pure-.cer Ecosystem (11 Repositories)
+### 5. eSync: Zero-Port Kernel-Pruned Live Hot-Reload and Cluster Sync
 
-Under [`github.com/e-asi`](https://github.com/e-asi), 11 official pure-`.cer` packages provide zero-C-dependency domain engines ready to declare in `cel.config`:
+Bundled directly in `stdlib/eSync` with precompiled `.ccm` modules, `eSync` delivers zero-external-binary live incremental compilation, cascading hot-reload, and cluster sync without requiring `--allow-port`:
+
+- **Kernel-level noise-directory pruning and policy pushdown**: Pushes monitored extensions (`.cer` / `.ccm` / `.config`), VCS and IDE noise directories (`.git`, `.svn`, `.idea`, `node_modules`, etc.), `del` blacklisted subtrees, `only` allowlisted roots, and `addOnly` `NonRecursive` mounts directly into `std.fs_watch` at OS watch registration time—consuming zero watch descriptors on excluded trees and causing zero spurious wakeups;
+- **Reverse-DAG cascading reload, live config refresh, and two-hop cluster broadcast**: Automatically recompiles modified `.cer` sources (including editor `.tmp -> rename` atomic saves) and reverse `import` / `?mod::MACRO` dependents via in-process `compile:files_batch` + all-or-nothing `code:atomic_load`, refreshes `.config` files into `esCfgSync:getv/1`, self-heals from event queue overflow via content-hash rescanning, reports container `PollWatcher` fallback diagnostics, and broadcasts `.ccm` updates across `swSyncNode` clusters.
+
+## 4. Tier-3 Official e-asi Pure-.cer Ecosystem (10 External Repositories)
+
+Alongside [`e-asi/eSync`](https://github.com/e-asi/eSync) (now promoted directly into Tier-2 `stdlib/eSync`), 10 external pure-`.cer` packages under [`github.com/e-asi`](https://github.com/e-asi) provide zero-C-dependency domain engines ready to declare in `cel.config`:
 
 ### 1. Cross-Language Protocol and Config Compilers (genProto / genCfgs)
 
@@ -93,10 +100,9 @@ Under [`github.com/e-asi`](https://github.com/e-asi), 11 official pure-`.cer` pa
 - **[`e-asi/ePgdb`](https://github.com/e-asi/ePgdb)**: Pure-`.cer` **PostgreSQL v3 Wire Protocol** async client and connection pool supporting `SCRAM-SHA-256` authentication, Extended Query pipelining, and typed parameter binding.
 - **[`e-asi/eCas`](https://github.com/e-asi/eCas)**: High-concurrency **multi-tier write-back cache and multi-key ACID transaction engine** with dirty-field bitmask coalescing to dramatically reduce relational database write IOPS.
 
-### 3. Incremental Builds, Live Hot-Sync, and Worker Orchestration (eMake / eSync / eFaw)
+### 3. Incremental Builds and Worker Orchestration (eMake / eFaw)
 
-- **[`e-asi/eMake`](https://github.com/e-asi/eMake)**: Multi-Actor topological incremental `.ccm` compiler and atomic hot-reload builder powered by `compile` and all-or-nothing `code:atomic_load`.
-- **[`e-asi/eSync`](https://github.com/e-asi/eSync)**: `fsnotify`-driven **live hot-reload and cluster sync engine** watching source files, `.ccm` bytecode, and configs for instant local reload and connected-cluster broadcast.
+- **[`e-asi/eMake`](https://github.com/e-asi/eMake)**: Multi-Actor topological incremental `.ccm` compiler and atomic hot-reload builder powered by `compile` and all-or-nothing `code:atomic_load` (pairs seamlessly with built-in Tier-2 `stdlib/eSync` for continuous build + cluster hot-sync workflows).
 - **[`e-asi/eFaw`](https://github.com/e-asi/eFaw)**: Three-mode (**Worker / Factory / Pool**) high-concurrency orchestration framework with bounded leases, backpressure, and fault isolation.
 
 ### 4. Real-Time Gameplay and Domain Engines (ranks / pathfinder / eAcs)
@@ -121,7 +127,7 @@ Declare Tier-2 source paths and Tier-3 Git dependencies directly in your project
 ```erlang
 {app, my_realtime_service}.
 {entry, "main"}.
-{src_dirs, ["src", "../../stdlib/eWSrv/src", "../../stdlib/eWCli/src", "../../stdlib/eNet/src", "../../stdlib/eLog/src", "../../stdlib/gTimer/src"]}.
+{src_dirs, ["src", "../../stdlib/eWSrv/src", "../../stdlib/eWCli/src", "../../stdlib/eNet/src", "../../stdlib/eLog/src", "../../stdlib/gTimer/src", "../../stdlib/eSync/src"]}.
 {deps, [
     {genProto, {git, "https://github.com/e-asi/genProto.git", {branch, "main"}}},
     {ePgdb,    {git, "https://github.com/e-asi/ePgdb.git",    {branch, "main"}}},

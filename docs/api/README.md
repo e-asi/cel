@@ -32,6 +32,7 @@
 | [`filelib`](filelib.md) | 0 | 4 | 基于 fs 受控根目录的路径查询和目录准备。 |
 | [`filename`](filename.md) | 0 | 14 | 仿 Erlang `filename` 的纯 `.cer` 路径处理模块（`byte_at` 零分配扫描 + 单趟 `join_list` 构建器，零 I/O，100% 走 Cranelift JIT）。 |
 | [`fs`](fs.md) | 1 | 29 | 受控异步文件 I/O 模块。CLI 默认启用 I/O，可用 `--io-root DIR` 限定文件根目录。 |
+| [`fs_watch`](fs_watch.md) | 3 | 23 | 跨平台非阻塞文件系统监听标准库（内置内核级目录剪枝过滤、滑动防抖合并与 Docker/NFS 轮询回退）。 |
 | [`gb_trees`](gb_trees.md) | 3 | 13 | 按键升序的平衡二叉搜索树（AVL），采用 16B 双字位打包拓扑 SoA（`topo + keys + vals`），查找、插入、原地更新与删除均为 O(log n)。 |
 | [`gen_server`](gen_server.md) | 11 | 26 | OTP `GenServer` 通用有状态服务契约与编译期单态化辅助模块。 |
 | [`gen_statem`](gen_statem.md) | 1 | 7 | 类型化 Actor 状态机辅助函数。Handler 使用 gen_statem:call/2,3 或 cast/2 收发事件。 |

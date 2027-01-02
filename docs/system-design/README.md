@@ -39,6 +39,7 @@
 | [共享表与资源槽目录底层实现](shared-tables-and-slot-dir.md) | 64K 分页代次 `SlotDirectory`、24B `SmallBytes`、`OrderedSet` 动态分区、`CacheTable` 采样 LRU、`ZSet` 56B 父链 Treap、`Bag` 三态自晋升 |
 | [内存分配、逻辑内存计量与代码映像生命周期](memory-and-code-lifetime.md) | 512 KiB MiMalloc/System 分流、`BufferPool`、原生段 `Meter` 与失败防泄漏、`CodeImage` 钉住与 `epoch` 防 ABA 热更新卸载 |
 | [分布式 Wire 协议、Reactor 向量写与信用流控](distributed-wire-and-flow-control.md) | `CELVAL01/02` 逻辑值编码、`CELACT06` 零新分配编解码、`CELPHL03` 握手、`mio` Reactor 空闲直写、双向累积信用流控 |
+| [内置跨平台文件监听（`std.fs_watch`）与 `stdlib/eSync` 标准库化设计与实现](fs-watch-and-esync-design.md) | C1M 零阻塞文件监听协议与 `ProcFsWatchBridge`、内核级 `.git`/`.svn`/`.idea` 噪声目录剪枝与多维文件过滤、不支持平台/受限容器启动诊断与 `PollWatcher` 内容比对回退、零 `--allow-port` 原生热更引擎 `stdlib/eSync` |
 
 ## 五、全栈自举旗舰应用与生态参考架构
 

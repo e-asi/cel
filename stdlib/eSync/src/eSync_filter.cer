@@ -1,0 +1,986 @@
+//! `eSync` 文件监听过滤规则、内核级目录剪枝映射、目录策略（`addExtra` / `addOnly` / `only` / `del`）
+//! 及 `descendant`（`fix` / `allow` / `ignore`）路径迁移修复模块。
+//!
+//! 结合 `std.fs_watch` 将高频噪声目录（`.git`、`.svn`、`.hg`、`.idea`、`.vscode`、`node_modules` 等）
+//! 与 `del` 黑名单子树直接下沉至操作系统内核监听注册层剪枝，零无效 watch 句柄占用、零无用唤醒。
+module eSync_filter.
+import std.filelib.
+import std.filename.
+import std.fs.
+import std.fs_watch.
+import std.option.
+import std.string.
+import std.vec.
+export [
+    DirOpts,
+    ExtraDirRule,
+    MergedExtraDirs,
+    WatchTarget,
+    default_monitor_exts/0,
+    default_exclude_dirs/0,
+    default_dir_opts/1,
+    dir_opts_with_outdir/2,
+    normalize_slashes/1,
+    normalize_rel_path/1,
+    is_windows_host/1,
+    to_nativename/2,
+    to_abs_slash/2,
+    to_abs_native/2,
+    normalize_ext_dot/1,
+    normalize_ext_list/1,
+    file_ext_dot/1,
+    matches_monitor_ext/2,
+    is_hidden_path/1,
+    is_excluded_by_dirs/3,
+    is_only_dir/2,
+    is_del_dir/2,
+    merge_extra_dirs/2,
+    compute_watch_targets/3,
+    build_kernel_watch_filter/9,
+    is_descendant/2,
+    fix_descendant_source/1,
+    resolve_source_by_descendant/3,
+    to_io_rel_path/3,
+    classify_monitored_file/2,
+    is_path_allowed_by_rules/5,
+    is_path_allowed_by_rules/7,
+    coll_files_by_rules/4,
+    coll_files_by_rules/6,
+    coalesce_unique_paths/1,
+    get_root_src_dir/1
+].
+
+/// 单个目录及其编译选项描述（对应 `eSync.erl` 中的 `{Dir, Opts}`）。
+struct DirOpts codec {
+    dir: String,
+    outdir: Option<String>,
+    include_dirs: Vec<String>,
+    debug_info: bool,
+    deterministic: bool,
+}
+
+/// `extraDirs` 单条策略规则：`strategy` 取值为 `'addExtra' | 'addOnly' | 'only' | 'del'`。
+struct ExtraDirRule codec {
+    strategy: atom,
+    dirs: Vec<DirOpts>,
+}
+
+/// 合并后的四类绝对路径（统一正斜杠用于跨平台逻辑比对）。
+struct MergedExtraDirs codec {
+    add_extra_abs: Vec<String>,
+    add_only_abs: Vec<String>,
+    only_abs: Vec<String>,
+    del_abs: Vec<String>,
+    outdirs_rel: Vec<String>,
+}
+
+/// 原生 `std.fs_watch` 挂载目标点（区分递归目录树与 `addOnly` 单层目录）。
+struct WatchTarget codec {
+    rel_path: String,
+    recursive: bool,
+}
+
+default_monitor_exts(): Vec<String> ->
+    vec:from([".cer", ".ccm", ".config", ".json", ".toml", ".cfg"]).
+
+default_exclude_dirs(): Vec<String> ->
+    fs_watch:default_exclude_dirs().
+
+default_dir_opts(dir: String): DirOpts ->
+    inc: Vec<String> = vec:new(),
+    DirOpts {
+        dir,
+        outdir: None,
+        include_dirs: inc,
+        debug_info: false,
+        deterministic: true
+    }.
+
+dir_opts_with_outdir(dir: String, outdir: String): DirOpts ->
+    inc: Vec<String> = vec:new(),
+    DirOpts {
+        dir,
+        outdir: Some(outdir),
+        include_dirs: inc,
+        debug_info: false,
+        deterministic: true
+    }.
+
+/// 将所有反斜杠统一为正斜杠并去除首尾空白。
+normalize_slashes(raw: String): String ->
+    p = string:replace(string:trim(raw), "\\", "/", 'all'),
+    filename:trim_trailing_seps(p).
+
+/// 归一化相对路径（剥离前导 `./`，空串或 `.` 统一为 `"."`）。
+normalize_rel_path(raw: String): String ->
+    p = normalize_slashes(raw),
+    while string:starts_with(clone(p), "./") {
+        p = string:slice(clone(p), 2, string:len(p))
+    },
+    if string:is_empty(clone(p)) -> "."; _ -> filename:trim_trailing_seps(p) end.
+
+/// 根据 `filename:absname(".")` 返回值检测当前宿主是否为 Windows（盘符根如 `C:/` 或包含 `\`）。
+is_windows_host(cwd_abs_raw: String): bool ->
+    n = string:len(clone(cwd_abs_raw)),
+    if n >= 2 andalso string:byte_at(clone(cwd_abs_raw), 1) == 58 ->
+        return true
+    end,
+    string:contains(cwd_abs_raw, "\\").
+
+/// 对应 Erlang `filename:nativename/1`：Windows 下使用 `\`，Unix 下使用 `/`。
+to_nativename(path: String, is_win: bool): String ->
+    norm = normalize_slashes(path),
+    if is_win ->
+        string:replace(norm, "/", "\\", 'all');
+    _ ->
+        norm
+    end.
+
+/// 将任意相对或绝对路径解析为统一正斜杠的宿主绝对路径。
+to_abs_slash(path: String, cwd_abs_raw: String): String ->
+    cwd = normalize_slashes(cwd_abs_raw),
+    norm = normalize_slashes(path),
+    if string:is_empty(clone(norm)) orelse norm == "." orelse norm == "./" ->
+        return cwd
+    end,
+    if filename:is_abs_str(clone(norm)) ->
+        return norm
+    end,
+    rel = normalize_rel_path(norm),
+    abs_res: Result<String, String> = filename:absname(clone(rel)),
+    case abs_res of
+        Ok(host_abs) -> normalize_slashes(host_abs);
+        Err(_) -> filename:join(cwd, rel)
+    end.
+
+/// 转换为宿主原生绝对路径。
+to_abs_native(path: String, cwd_abs_raw: String): String ->
+    is_win = is_windows_host(clone(cwd_abs_raw)),
+    abs_s = to_abs_slash(path, cwd_abs_raw),
+    to_nativename(abs_s, is_win).
+
+/// 确保扩展名以 `.` 开头并转为小写（如 `"cer"` -> `".cer"`，`".CCM"` -> `".ccm"`）。
+normalize_ext_dot(ext: String): String ->
+    t = string:lower_ascii(string:trim(ext)),
+    if string:is_empty(clone(t)) ->
+        return ""
+    end,
+    if string:byte_at(clone(t), 0) == 46 ->
+        t;
+    _ ->
+        string:concat(".", t)
+    end.
+
+normalize_ext_list(exts: Vec<String>): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    n = len(clone(exts)),
+    i: u64 = 0,
+    while i < n {
+        e = normalize_ext_dot(clone(exts[i])),
+        if not string:is_empty(clone(e)) andalso not vec:contains(clone(out), clone(e)) ->
+            vec:push(out, e)
+        end,
+        i += 1
+    },
+    out.
+
+/// 提取路径的小写带点扩展名（如 `"src/a.cer"` -> `".cer"`，无后缀返回 `""`）。
+file_ext_dot(path: String): String ->
+    ext = filename:extension(normalize_slashes(path)),
+    if string:is_empty(clone(ext)) -> ""; _ -> string:lower_ascii(ext) end.
+
+/// 判断文件路径后缀是否命中 `monitorExt` 列表。
+matches_monitor_ext(path: String, monitor_ext: Vec<String>): bool ->
+    ext = file_ext_dot(path),
+    if string:is_empty(clone(ext)) ->
+        return false
+    end,
+    norm_exts = normalize_ext_list(monitor_ext),
+    vec:contains(norm_exts, ext).
+
+is_temp_file_name(p: String): bool ->
+    lower = string:lower_ascii(clone(p)),
+    base = filename:basename(clone(p)),
+    if string:is_empty(clone(base)) -> return false end,
+    if string:ends_with(clone(lower), "~")
+        orelse string:ends_with(clone(lower), ".swp")
+        orelse string:ends_with(clone(lower), ".swo")
+        orelse string:ends_with(clone(lower), ".swx")
+        orelse string:ends_with(clone(lower), ".swn")
+        orelse string:ends_with(clone(lower), ".tmp")
+        orelse string:ends_with(clone(lower), ".temp")
+        orelse string:ends_with(clone(lower), ".bak")
+        orelse string:ends_with(clone(lower), ".orig")
+        orelse string:ends_with(clone(lower), ".jb_tmp___")
+        orelse string:ends_with(clone(lower), ".jb_old___")
+        orelse string:starts_with(clone(base), ".#")
+        orelse (string:len(clone(base)) >= 2 andalso string:starts_with(clone(base), "#") andalso string:ends_with(clone(base), "#"))
+        orelse base == "4913" ->
+        return true
+    end,
+    false.
+
+is_hidden_path_with_opts(raw_path: String, ignore_hidden: bool, ignore_temp: bool, allow_hidden: Vec<String>): bool ->
+    p = normalize_slashes(raw_path),
+    if string:is_empty(clone(p)) -> return true end,
+    if ignore_temp andalso is_temp_file_name(clone(p)) ->
+        return true
+    end,
+    if not ignore_hidden ->
+        return false
+    end,
+    parts = string:split(p, "/", 'all'),
+    n = len(clone(parts)),
+    i: u64 = 0,
+    while i < n {
+        seg = clone(parts[i]),
+        if not string:is_empty(clone(seg)) andalso seg != "." andalso seg != ".." ->
+            if string:byte_at(clone(seg), 0) == 46 andalso not vec:contains(clone(allow_hidden), seg) ->
+                return true
+            end
+        end,
+        i += 1
+    },
+    false.
+
+/// 默认隐藏项与临时交换文件检测（保留旧版导出签名 100% 兼容）。
+is_hidden_path(raw_path: String): bool ->
+    empty_allow: Vec<String> = vec:new(),
+    is_hidden_path_with_opts(raw_path, true, true, empty_allow).
+
+/// 检查相对路径是否命中 `exclude_dirs`（同时支持目录名匹配如 `".git"`、`".svn"`、`".idea"` 与相对子树前缀如 `"src/generated"`）。
+is_excluded_by_dirs(rel_path: String, exclude_dirs: Vec<String>, is_dir_path: bool): bool ->
+    norm = normalize_rel_path(rel_path),
+    if norm == "." ->
+        return false
+    end,
+    parts = string:split(clone(norm), "/", 'all'),
+    n_parts = len(clone(parts)),
+    dir_limit = if is_dir_path ->
+        n_parts;
+    _ ->
+        if n_parts > 0 -> n_parts - 1; _ -> 0 end
+    end,
+    ne = len(clone(exclude_dirs)),
+    ei: u64 = 0,
+    while ei < ne {
+        raw_rule = string:trim(clone(exclude_dirs[ei])),
+        if not string:is_empty(clone(raw_rule)) ->
+            rule_s = normalize_slashes(clone(raw_rule)),
+            anchored = string:starts_with(clone(rule_s), "./") orelse string:contains(clone(rule_s), "/"),
+            clean_rule = normalize_rel_path(rule_s),
+            if clean_rule != "." andalso not string:is_empty(clone(clean_rule)) ->
+                if anchored ->
+                    if norm == clean_rule orelse string:starts_with(clone(norm), "${clean_rule}/") ->
+                        return true
+                    end;
+                _ ->
+                    pi: u64 = 0,
+                    while pi < dir_limit {
+                        if clone(parts[pi]) == clean_rule ->
+                            return true
+                        end,
+                        pi += 1
+                    }
+                end
+            end
+        end,
+        ei += 1
+    },
+    false.
+
+dir_prefix_matches(rule_dir_abs: String, target_abs: String): bool ->
+    r = normalize_slashes(rule_dir_abs),
+    t = normalize_slashes(target_abs),
+    nr = string:len(clone(r)),
+    nt = string:len(clone(t)),
+    if nr == 0 orelse nt == 0 -> return false end,
+    r_tail = if nr > 1 -> string:slice(clone(r), 1, nr); _ -> clone(r) end,
+    t_tail = if nt > 1 -> string:slice(clone(t), 1, nt); _ -> clone(t) end,
+    if t_tail == r_tail ->
+        return true
+    end,
+    r_slash = if string:ends_with(clone(r_tail), "/") ->
+        r_tail;
+    _ ->
+        string:concat(r_tail, "/")
+    end,
+    string:starts_with(t_tail, r_slash).
+
+is_only_dir(only_abs_dirs: Vec<String>, target_abs: String): bool ->
+    n = len(clone(only_abs_dirs)),
+    if n == 0 ->
+        return true
+    end,
+    has_non_empty = false,
+    i: u64 = 0,
+    while i < n {
+        d = clone(only_abs_dirs[i]),
+        if not string:is_empty(clone(d)) ->
+            has_non_empty = true,
+            if dir_prefix_matches(d, clone(target_abs)) ->
+                return true
+            end
+        end,
+        i += 1
+    },
+    not has_non_empty.
+
+is_del_dir(del_abs_dirs: Vec<String>, target_abs: String): bool ->
+    n = len(clone(del_abs_dirs)),
+    i: u64 = 0,
+    while i < n {
+        d = clone(del_abs_dirs[i]),
+        if not string:is_empty(clone(d)) andalso dir_prefix_matches(d, clone(target_abs)) ->
+            return true
+        end,
+        i += 1
+    },
+    false.
+
+/// 合并 `extraDirs` 四类策略（对应 `eSync.erl:mergeExtraDirs`）。
+merge_extra_dirs(rules: Vec<ExtraDirRule>, cwd_abs: String): MergedExtraDirs ->
+    add_extra: Vec<String> = vec:new(),
+    add_only: Vec<String> = vec:new(),
+    only_d: Vec<String> = vec:new(),
+    del_d: Vec<String> = vec:new(),
+    outdirs: Vec<String> = vec:new(),
+
+    nr = len(clone(rules)),
+    ri: u64 = 0,
+    while ri < nr {
+        rule = clone(rules[ri]),
+        st = rule.strategy,
+        nd = len(clone(rule.dirs)),
+        di: u64 = 0,
+        while di < nd {
+            item = clone(rule.dirs[di]),
+            abs_d = to_abs_slash(clone(item.dir), clone(cwd_abs)),
+            if st == 'addExtra' orelse st == 'add_extra' orelse st == 'add' ->
+                if not vec:contains(clone(add_extra), clone(abs_d)) ->
+                    vec:push(add_extra, abs_d)
+                end,
+                case item.outdir of
+                    Some(od) ->
+                        rod = normalize_rel_path(od),
+                        if not vec:contains(clone(outdirs), clone(rod)) -> vec:push(outdirs, rod) end;
+                    None -> _ = false
+                end;
+            _ ->
+                if st == 'addOnly' orelse st == 'add_only' ->
+                    if not vec:contains(clone(add_only), clone(abs_d)) ->
+                        vec:push(add_only, abs_d)
+                    end,
+                    case item.outdir of
+                        Some(od) ->
+                            rod = normalize_rel_path(od),
+                            if not vec:contains(clone(outdirs), clone(rod)) -> vec:push(outdirs, rod) end;
+                        None -> _ = false
+                    end;
+                _ ->
+                    if st == 'only' ->
+                        if not vec:contains(clone(only_d), clone(abs_d)) ->
+                            vec:push(only_d, abs_d)
+                        end,
+                        case item.outdir of
+                            Some(od) ->
+                                rod = normalize_rel_path(od),
+                                if not vec:contains(clone(outdirs), clone(rod)) -> vec:push(outdirs, rod) end;
+                            None -> _ = false
+                        end;
+                    _ ->
+                        if st == 'del' ->
+                            if not vec:contains(clone(del_d), clone(abs_d)) ->
+                                vec:push(del_d, abs_d)
+                            end
+                        end
+                    end
+                end
+            end,
+            di += 1
+        },
+        ri += 1
+    },
+    MergedExtraDirs {
+        add_extra_abs: add_extra,
+        add_only_abs: add_only,
+        only_abs: only_d,
+        del_abs: del_d,
+        outdirs_rel: outdirs
+    }.
+
+push_watch_target_unique(targets: Vec<WatchTarget>, rel: String, rec: bool): Vec<WatchTarget> ->
+    out = targets,
+    norm = normalize_rel_path(rel),
+    n = len(clone(out)),
+    i: u64 = 0,
+    while i < n {
+        cur = clone(out[i]),
+        if cur.rel_path == norm ->
+            if rec andalso not cur.recursive ->
+                out[i] = WatchTarget { rel_path: norm, recursive: true }
+            end,
+            return out
+        end,
+        i += 1
+    },
+    id_res: Result<bool, String> = filelib:is_dir(clone(norm)),
+    is_d = case id_res of Ok(b) -> b; Err(_) -> false end,
+    ir_res: Result<bool, String> = filelib:is_regular(clone(norm)),
+    is_f = case ir_res of Ok(b) -> b; Err(_) -> false end,
+    if is_d orelse is_f ->
+        vec:push(out, WatchTarget { rel_path: norm, recursive: rec })
+    end,
+    out.
+
+/// 计算需要注册到 `std.fs_watch` 的精确目录集合：
+/// - 若配置了 `only` 白名单且对应目录均已存在，直接仅挂载 `only` 子目录树（节省大仓无关子树 watch）；否则挂载 `baseDir`；
+/// - `addExtra` 目录使用 `recursive = true`；
+/// - `addOnly` 目录使用 `recursive = false`（在内核层直接阻断子目录递归）。
+compute_watch_targets(
+    base_dir: String,
+    extra_dirs: Vec<ExtraDirRule>,
+    cwd_abs: String
+): Vec<WatchTarget> ->
+    merged = merge_extra_dirs(extra_dirs, clone(cwd_abs)),
+    targets: Vec<WatchTarget> = vec:new(),
+
+    n_only = len(clone(merged.only_abs)),
+    used_only_opt = false,
+    if n_only > 0 ->
+        only_rels: Vec<String> = vec:new(),
+        all_exist = true,
+        oi: u64 = 0,
+        while oi < n_only {
+            o_abs = clone(merged.only_abs[oi]),
+            if not is_del_dir(clone(merged.del_abs), clone(o_abs)) ->
+                case to_io_rel_path(o_abs, clone(cwd_abs), 'ignore') of
+                    Some(orel) ->
+                        id_res: Result<bool, String> = filelib:is_dir(clone(orel)),
+                        case id_res of
+                            Ok(true) -> vec:push(only_rels, orel);
+                            _ -> all_exist = false
+                        end;
+                    None ->
+                        all_exist = false
+                end
+            end,
+            oi += 1
+        },
+        if all_exist andalso len(clone(only_rels)) > 0 ->
+            used_only_opt = true,
+            ri: u64 = 0,
+            nr = len(clone(only_rels)),
+            while ri < nr {
+                targets = push_watch_target_unique(targets, clone(only_rels[ri]), true),
+                ri += 1
+            }
+        end
+    end,
+
+    if not used_only_opt ->
+        case to_io_rel_path(base_dir, clone(cwd_abs), 'ignore') of
+            Some(brel) ->
+                targets = push_watch_target_unique(targets, brel, true);
+            None -> _ = false
+        end
+    end,
+
+    nae = len(clone(merged.add_extra_abs)),
+    ae_i: u64 = 0,
+    while ae_i < nae {
+        case to_io_rel_path(clone(merged.add_extra_abs[ae_i]), clone(cwd_abs), 'ignore') of
+            Some(ae_rel) ->
+                targets = push_watch_target_unique(targets, ae_rel, true);
+            None -> _ = false
+        end,
+        ae_i += 1
+    },
+
+    nao = len(clone(merged.add_only_abs)),
+    ao_i: u64 = 0,
+    while ao_i < nao {
+        case to_io_rel_path(clone(merged.add_only_abs[ao_i]), clone(cwd_abs), 'ignore') of
+            Some(ao_rel) ->
+                targets = push_watch_target_unique(targets, ao_rel, false);
+            None -> _ = false
+        end,
+        ao_i += 1
+    },
+
+    targets.
+
+any_dir_overlaps(candidates_abs: Vec<String>, del_dir_abs: String): bool ->
+    n = len(clone(candidates_abs)),
+    i: u64 = 0,
+    while i < n {
+        c = clone(candidates_abs[i]),
+        if dir_prefix_matches(clone(del_dir_abs), clone(c)) orelse dir_prefix_matches(c, clone(del_dir_abs)) ->
+            return true
+        end,
+        i += 1
+    },
+    false.
+
+/// 构建下沉至 `std.fs_watch` Rust/OS 层的 `FilterOpts`：
+/// 将 `.git`、`.svn`、`.idea` 等 `exclude_dirs`、无 `addExtra`/`addOnly` 冲突的 `del` 黑名单目录、
+/// `monitorExt` 后缀白名单以及用户自定义 Glob 规则一次性下发到底层监听器。
+build_kernel_watch_filter(
+    monitor_ext: Vec<String>,
+    extra_dirs: Vec<ExtraDirRule>,
+    exclude_dirs: Vec<String>,
+    include_globs: Vec<String>,
+    exclude_globs: Vec<String>,
+    ignore_hidden: bool,
+    ignore_temp: bool,
+    allow_hidden: Vec<String>,
+    cwd_abs: String
+): fs_watch::FilterOpts ->
+    merged = merge_extra_dirs(extra_dirs, clone(cwd_abs)),
+    kernel_ex_dirs: Vec<String> = clone(exclude_dirs),
+
+    ndel = len(clone(merged.del_abs)),
+    di: u64 = 0,
+    while di < ndel {
+        d_abs = clone(merged.del_abs[di]),
+        if not any_dir_overlaps(clone(merged.add_extra_abs), clone(d_abs))
+            andalso not any_dir_overlaps(clone(merged.add_only_abs), clone(d_abs)) ->
+            case to_io_rel_path(d_abs, clone(cwd_abs), 'ignore') of
+                Some(d_rel) ->
+                    if d_rel != "." ->
+                        anchored_rel = "./${d_rel}",
+                        if not vec:contains(clone(kernel_ex_dirs), clone(anchored_rel)) ->
+                            vec:push(kernel_ex_dirs, anchored_rel)
+                        end
+                    end;
+                None -> _ = false
+            end
+        end,
+        di += 1
+    },
+
+    empty_ex_exts: Vec<String> = vec:new(),
+    fs_watch::FilterOpts {
+        ignore_hidden: ignore_hidden,
+        ignore_temp: ignore_temp,
+        case_insensitive_ext: true,
+        exclude_dirs: kernel_ex_dirs,
+        include_exts: normalize_ext_list(monitor_ext),
+        exclude_exts: empty_ex_exts,
+        include_globs: include_globs,
+        exclude_globs: exclude_globs,
+        allow_hidden: allow_hidden
+    }.
+
+/// 对应 `eSync.erl:isDescendent/1`：检查路径是否位于当前工作目录 `cwd_abs` 子树下。
+is_descendant(raw_path: String, cwd_abs: String): bool ->
+    p = normalize_slashes(raw_path),
+    if not filename:is_abs_str(clone(p)) ->
+        return not string:starts_with(p, "..")
+    end,
+    dir_prefix_matches(cwd_abs, p).
+
+/// 对应 `eSync.erl:fixDescendantSource/2` 与 `makeDescendantSource/2`：
+/// 当部署目录迁移导致模块记录的绝对源路径不在当前 `cwd` 下时，
+/// 从左向右逐段剥离路径前缀并在当前工作目录下探测 `filelib:is_regular`，直到找到匹配文件。
+fix_descendant_source(raw_path: String): Option<String> ->
+    p = normalize_slashes(raw_path),
+    parts = string:split(p, "/", 'all'),
+    n = len(clone(parts)),
+    idx: u64 = 0,
+    while idx < n {
+        tail: Vec<String> = vec:new(),
+        j = idx,
+        while j < n {
+            seg = clone(parts[j]),
+            if not string:is_empty(clone(seg)) andalso seg != "." andalso seg != ".." ->
+                vec:push(tail, seg)
+            end,
+            j += 1
+        },
+        if len(clone(tail)) > 0 ->
+            cand = string:join(tail, "/"),
+            ir: Result<bool, String> = filelib:is_regular(clone(cand)),
+            case ir of
+                Ok(true) -> return Some(cand);
+                _ -> _ = false
+            end
+        end,
+        idx += 1
+    },
+    None.
+
+/// 按 `descendant` 配置（`'fix' | 'allow' | 'ignore'`）解析模块源文件路径为当前 I/O 根内的可访问相对路径。
+resolve_source_by_descendant(raw_source: String, cwd_abs: String, descendant_mode: atom): Option<String> ->
+    to_io_rel_path(raw_source, cwd_abs, descendant_mode).
+
+/// 将上报路径或用户传入路径转换为当前 `std::fs` 可读写的相对路径。
+to_io_rel_path(raw_path: String, cwd_abs_raw: String, descendant_mode: atom): Option<String> ->
+    p = normalize_slashes(raw_path),
+    if string:is_empty(clone(p)) ->
+        return None
+    end,
+    if not filename:is_abs_str(clone(p)) ->
+        if string:starts_with(clone(p), "..") ->
+            if descendant_mode == 'fix' -> return fix_descendant_source(p); _ -> return None end
+        end,
+        return Some(normalize_rel_path(p))
+    end,
+    cwd = normalize_slashes(cwd_abs_raw),
+    nc = string:len(clone(cwd)),
+    np = string:len(clone(p)),
+    if dir_prefix_matches(clone(cwd), clone(p)) ->
+        if np <= nc ->
+            return Some(".")
+        end,
+        rest = string:slice(p, nc, np),
+        trimmed = if string:starts_with(clone(rest), "/") ->
+            string:slice(rest, 1, string:len(rest));
+        _ ->
+            rest
+        end,
+        return Some(normalize_rel_path(trimmed))
+    end,
+    if descendant_mode == 'ignore' ->
+        return None
+    end,
+    if descendant_mode == 'fix' ->
+        return fix_descendant_source(p)
+    end,
+    if descendant_mode == 'allow' ->
+        ir: Result<bool, String> = filelib:is_regular(clone(p)),
+        case ir of
+            Ok(true) -> return Some(p);
+            _ -> return None
+        end
+    end,
+    None.
+
+/// 向上查找 `"src"` 根目录的父级工程根路径（对应 `eSync.erl:getRootSrcDirFromSrcDir`）。
+get_root_src_dir(file_rel: String): String ->
+    cur = normalize_rel_path(file_rel),
+    steps: u64 = 0,
+    while steps < 16 {
+        parent = filename:dirname(clone(cur)),
+        base = filename:basename(clone(cur)),
+        if base == "src" ->
+            return parent
+        end,
+        if parent == cur orelse parent == "." orelse parent == "/" ->
+            return filename:dirname(normalize_rel_path(file_rel))
+        end,
+        cur = parent,
+        steps += 1
+    },
+    ".".
+
+/// 将受监听文件按后缀归类为 `'ccm'`、`'cer'`、`'config'` 或 `'ignore'`。
+classify_monitored_file(rel_path: String, monitor_ext: Vec<String>): atom ->
+    if not matches_monitor_ext(clone(rel_path), monitor_ext) ->
+        return 'ignore'
+    end,
+    ext = file_ext_dot(rel_path),
+    if ext == ".ccm" ->
+        return 'ccm'
+    end,
+    if ext == ".cer" ->
+        return 'cer'
+    end,
+    'config'.
+
+/// 扫描单个目录（`recursive == false` 时仅扫单层普通文件，同时直接跳过 `exclude_dirs` 噪声目录树）。
+scan_dir_entries(
+    start_rel: String,
+    recursive: bool,
+    monitor_ext: Vec<String>,
+    apply_only_del: bool,
+    only_abs: Vec<String>,
+    del_abs: Vec<String>,
+    exclude_dirs: Vec<String>,
+    ignore_hidden: bool,
+    ignore_temp: bool,
+    allow_hidden: Vec<String>,
+    cwd_abs: String
+): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    norm_start = normalize_rel_path(start_rel),
+    if norm_start != "." andalso is_hidden_path_with_opts(clone(norm_start), ignore_hidden, ignore_temp, clone(allow_hidden)) ->
+        return out
+    end,
+    is_f: Result<bool, String> = filelib:is_regular(clone(norm_start)),
+    case is_f of
+        Ok(true) ->
+            f_abs = to_abs_slash(clone(norm_start), cwd_abs),
+            allowed = if apply_only_del ->
+                is_only_dir(only_abs, clone(f_abs)) andalso not is_del_dir(del_abs, f_abs);
+            _ ->
+                true
+            end,
+            if allowed
+                andalso not is_excluded_by_dirs(clone(norm_start), exclude_dirs, false)
+                andalso matches_monitor_ext(clone(norm_start), monitor_ext) ->
+                vec:push(out, norm_start)
+            end,
+            return out;
+        _ -> _ = false
+    end,
+
+    stack: Vec<String> = vec:from([norm_start]),
+    while len(clone(stack)) > 0 {
+        top_idx = len(clone(stack)) - 1,
+        cur_dir = clone(stack[top_idx]),
+        _ = vec:pop(stack),
+        ld: Result<Vec<String>, String> = fs:list_dir(clone(cur_dir)),
+        case ld of
+            Ok(entries) ->
+                ne = len(clone(entries)),
+                ei: u64 = 0,
+                while ei < ne {
+                    name = clone(entries[ei]),
+                    if not string:is_empty(clone(name)) ->
+                        child_rel = if cur_dir == "." ->
+                            name;
+                        _ ->
+                            "${cur_dir}/${name}"
+                        end,
+                        if not is_hidden_path_with_opts(clone(child_rel), ignore_hidden, ignore_temp, clone(allow_hidden)) ->
+                            id_res: Result<bool, String> = filelib:is_dir(clone(child_rel)),
+                            case id_res of
+                                Ok(true) ->
+                                    if recursive andalso not is_excluded_by_dirs(clone(child_rel), clone(exclude_dirs), true) ->
+                                        d_abs = to_abs_slash(clone(child_rel), clone(cwd_abs)),
+                                        skip_del = apply_only_del andalso is_del_dir(clone(del_abs), d_abs),
+                                        if not skip_del ->
+                                            vec:push(stack, child_rel)
+                                        end
+                                    end;
+                                _ ->
+                                    ir_res: Result<bool, String> = filelib:is_regular(clone(child_rel)),
+                                    case ir_res of
+                                        Ok(true) ->
+                                            if not is_excluded_by_dirs(clone(child_rel), clone(exclude_dirs), false)
+                                                andalso matches_monitor_ext(clone(child_rel), clone(monitor_ext)) ->
+                                                f_abs = to_abs_slash(clone(child_rel), clone(cwd_abs)),
+                                                allowed = if apply_only_del ->
+                                                    is_only_dir(clone(only_abs), clone(f_abs))
+                                                        andalso not is_del_dir(clone(del_abs), f_abs);
+                                                _ ->
+                                                    true
+                                                end,
+                                                if allowed ->
+                                                    vec:push(out, child_rel)
+                                                end
+                                            end;
+                                        _ -> _ = false
+                                    end
+                            end
+                        end
+                    end,
+                    ei += 1
+                };
+            Err(_) -> _ = false
+        end
+    },
+    out.
+
+coalesce_unique_paths(paths: Vec<String>): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    n = len(clone(paths)),
+    i: u64 = 0,
+    while i < n {
+        norm = normalize_rel_path(clone(paths[i])),
+        if not string:is_empty(clone(norm))
+            andalso norm != "."
+            andalso not vec:contains(clone(out), clone(norm)) ->
+            vec:push(out, norm)
+        end,
+        i += 1
+    },
+    out.
+
+/// 三阶段基线/增量文件收集（自动跳过 `.git`、`.svn`、`.idea` 等 `exclude_dirs` 目录树）：
+/// 1. `baseDir` 递归收集（受 `only` 白名单与 `del` 黑名单约束）；
+/// 2. `addExtra` 递归收集；
+/// 3. `addOnly` 单层非递归收集。
+coll_files_by_rules(
+    base_dir: String,
+    monitor_ext: Vec<String>,
+    extra_dirs: Vec<ExtraDirRule>,
+    exclude_dirs: Vec<String>,
+     filter_flags: {bool, bool, Vec<String>},
+    cwd_abs: String
+): Vec<String> ->
+    {ignore_hidden, ignore_temp, allow_hidden} = filter_flags,
+    merged = merge_extra_dirs(extra_dirs, clone(cwd_abs)),
+    collected: Vec<String> = vec:new(),
+
+    base_rel_opt = to_io_rel_path(base_dir, clone(cwd_abs), 'allow'),
+    case base_rel_opt of
+        Some(base_rel) ->
+            vec:extend(
+                collected,
+                scan_dir_entries(
+                    base_rel,
+                    true,
+                    clone(monitor_ext),
+                    true,
+                    clone(merged.only_abs),
+                    clone(merged.del_abs),
+                    clone(exclude_dirs),
+                    ignore_hidden,
+                    ignore_temp,
+                    clone(allow_hidden),
+                    clone(cwd_abs)
+                )
+            );
+        None -> _ = false
+    end,
+
+    nae = len(clone(merged.add_extra_abs)),
+    ae_i: u64 = 0,
+    while ae_i < nae {
+        case to_io_rel_path(clone(merged.add_extra_abs[ae_i]), clone(cwd_abs), 'allow') of
+            Some(ae_rel) ->
+                vec:extend(
+                    collected,
+                    scan_dir_entries(
+                        ae_rel,
+                        true,
+                        clone(monitor_ext),
+                        false,
+                        vec:new(),
+                        vec:new(),
+                        clone(exclude_dirs),
+                        ignore_hidden,
+                        ignore_temp,
+                        clone(allow_hidden),
+                        clone(cwd_abs)
+                    )
+                );
+            None -> _ = false
+        end,
+        ae_i += 1
+    },
+
+    nao = len(clone(merged.add_only_abs)),
+    ao_i: u64 = 0,
+    while ao_i < nao {
+        case to_io_rel_path(clone(merged.add_only_abs[ao_i]), clone(cwd_abs), 'allow') of
+            Some(ao_rel) ->
+                vec:extend(
+                    collected,
+                    scan_dir_entries(
+                        ao_rel,
+                        false,
+                        clone(monitor_ext),
+                        false,
+                        vec:new(),
+                        vec:new(),
+                        clone(exclude_dirs),
+                        ignore_hidden,
+                        ignore_temp,
+                        clone(allow_hidden),
+                        clone(cwd_abs)
+                    )
+                );
+            None -> _ = false
+        end,
+        ao_i += 1
+    },
+
+    coalesce_unique_paths(collected).
+
+/// 校验单个相对路径是否满足当前 `baseDir` + `monitorExt` + `exclude_dirs` + `extraDirs` 过滤规则。
+is_path_allowed_by_rules(
+    rel_path: String,
+    base_dir: String,
+    monitor_ext: Vec<String>,
+    extra_dirs: Vec<ExtraDirRule>,
+    exclude_dirs: Vec<String>,
+    filter_flags: {bool, bool, Vec<String>},
+    cwd_abs: String
+): bool ->
+    {ignore_hidden, ignore_temp, allow_hidden} = filter_flags,
+    norm_rel = normalize_rel_path(rel_path),
+    if string:is_empty(clone(norm_rel)) orelse norm_rel == "." ->
+        return false
+    end,
+    if is_hidden_path_with_opts(clone(norm_rel), ignore_hidden, ignore_temp, allow_hidden) ->
+        return false
+    end,
+    if is_excluded_by_dirs(clone(norm_rel), exclude_dirs, false) ->
+        return false
+    end,
+    if not matches_monitor_ext(clone(norm_rel), monitor_ext) ->
+        return false
+    end,
+    f_abs = to_abs_slash(norm_rel, clone(cwd_abs)),
+    parent_abs = normalize_slashes(filename:dirname(clone(f_abs))),
+    merged = merge_extra_dirs(extra_dirs, clone(cwd_abs)),
+
+    // 1. addExtra：无条件递归命中
+    nae = len(clone(merged.add_extra_abs)),
+    i: u64 = 0,
+    while i < nae {
+        if dir_prefix_matches(clone(merged.add_extra_abs[i]), clone(f_abs)) ->
+            return true
+        end,
+        i += 1
+    },
+
+    // 2. addOnly：无条件单层直属命中（不含任何子目录）
+    nao = len(clone(merged.add_only_abs)),
+    j: u64 = 0,
+    while j < nao {
+        ao_dir = normalize_slashes(clone(merged.add_only_abs[j])),
+        if ao_dir == parent_abs ->
+            return true
+        end,
+        j += 1
+    },
+
+    // 3. baseDir：递归命中且通过 only 白名单与 del 黑名单
+    base_abs = to_abs_slash(base_dir, cwd_abs),
+    if dir_prefix_matches(base_abs, clone(f_abs)) ->
+        if is_only_dir(merged.only_abs, clone(f_abs)) andalso not is_del_dir(merged.del_abs, f_abs) ->
+            return true
+        end
+    end,
+    false.
+
+
+/// 向后兼容四参数重载：默认应用 `default_exclude_dirs()` 与隐藏/临时文件过滤。
+coll_files_by_rules(
+    base_dir: String,
+    monitor_ext: Vec<String>,
+    extra_dirs: Vec<ExtraDirRule>,
+    cwd_abs: String
+): Vec<String> ->
+    empty_allow: Vec<String> = vec:new(),
+    coll_files_by_rules(
+        base_dir,
+        monitor_ext,
+        extra_dirs,
+        default_exclude_dirs(),
+        {true, true, empty_allow},
+        cwd_abs
+    ).
+
+/// 向后兼容五参数重载：默认应用 `default_exclude_dirs()` 与隐藏/临时文件过滤。
+is_path_allowed_by_rules(
+    rel_path: String,
+    base_dir: String,
+    monitor_ext: Vec<String>,
+    extra_dirs: Vec<ExtraDirRule>,
+    cwd_abs: String
+): bool ->
+    empty_allow: Vec<String> = vec:new(),
+    is_path_allowed_by_rules(
+        rel_path,
+        base_dir,
+        monitor_ext,
+        extra_dirs,
+        default_exclude_dirs(),
+        {true, true, empty_allow},
+        cwd_abs
+    ).

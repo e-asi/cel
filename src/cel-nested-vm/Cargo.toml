@@ -30,6 +30,8 @@ bytes = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 cap-std = "3"
+notify = "8.2"
+walkdir = "2.5"
 celc-parser = { path = "../celc-parser" }
 celc-mir = { path = "../celc-mir" }
 cel-code-lifetime = { path = "../cel-code-lifetime" }

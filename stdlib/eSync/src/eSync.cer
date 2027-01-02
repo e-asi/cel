@@ -1,0 +1,2327 @@
+//! `eSync` — Cel Tier-2 官方内置跨平台实时增量热编译、级联原子热加载与配表热刷引擎。
+//!
+//! 核心能力与运行时语义：
+//! - **原生零阻塞监听（`std.fs_watch`）**：完全移除旧版外置 `priv/fileSync*` Go 子进程与 `--allow-port` 依赖，
+//!   直接基于内置 `std.fs_watch` 驱动 Linux `inotify`、macOS `FSEvents`、Windows `ReadDirectoryChangesW`、
+//!   BSD `kqueue` 及 Docker/NFS `PollWatcher` 回退，等待期 `0 µs` C1M 调度器阻塞；
+//! - **内核级高频噪声目录剪枝**：默认在操作系统 watch 注册层直接剪枝跳过 `.git`、`.svn`、`.hg`、`.idea`、
+//!   `.vscode`、`node_modules`、隐藏目录、`del` 黑名单子树以及编辑器临时文件（`*.swp`、`*~`、`.#*`、`#*#`、`4913`），
+//!   并支持 `setExcludeDirs`、`addExcludeDirs`、`setExcludeGlobs`、`setIncludeGlobs` 灵活扩展；
+//! - **平台与容器自适应诊断**：`'native'` 模式在不支持原生内核事件或受限沙箱环境启动时返回明确修复提示；
+//!   `'auto'` 模式在受限容器或 `inotify` 配额耗尽时自动降级 `PollWatcher` 并输出告警诊断；
+//! - **溢出自愈（Overflow Rescan）**：遇到极端事件洪峰（`IN_Q_OVERFLOW`）自动触发基于内容哈希的增量 `rescan`；
+//! - **双通道原子热更**：`.ccm` 预编译产物直载 + `.cer` 源码 `import` 与 `?mod::MACRO` 反向依赖拓扑级联重编
+//!   （`compile:files_batch/1` + `code:atomic_load/1` 单锁原子切换，支持 `isJustMem` 与 `swSyncNode` 集群同步）。
+module eSync.
+import eSync_config.
+import eSync_deps.
+import eSync_filter.
+import eSync_remote.
+import std.code.
+import std.compile.
+import std.distributed.
+import std.erpc.
+import std.filelib.
+import std.filename.
+import std.fs.
+import std.fs_watch.
+import std.io.
+import std.maps.
+import std.option.
+import std.port.
+import std.string.
+import std.term.
+import std.vec.
+export [
+    HookItem,
+    SyncHook,
+    SyncInfo,
+    SyncReport,
+    HookStore,
+    FileSyncWatcher,
+    Engine,
+    run/0,
+    start/0,
+    start/2,
+    start_link/0,
+    startManual/0,
+    stop_sync/0,
+    shutdown/0,
+    kill/0,
+    restart/0,
+    rescan/0,
+    notifyFiles/1,
+    pause/0,
+    unpause/0,
+    curInfo/0,
+    setLog/1,
+    setLogList/1,
+    getLog/0,
+    canLog/1,
+    swSyncNode/1,
+    getNodes/0,
+    getOnMSync/0,
+    setOnMSync/1,
+    setOnMSyncFun/1,
+    setOnMSyncMF/2,
+    getOnCSync/0,
+    setOnCSync/1,
+    setOnCSyncFun/1,
+    setOnCSyncMF/2,
+    setBaseDir/1,
+    setMonitorExt/1,
+    setExtraDirs/1,
+    setExcludeDirs/1,
+    addExcludeDirs/1,
+    getExcludeDirs/0,
+    setIncludeGlobs/1,
+    setExcludeGlobs/1,
+    setIgnoreHidden/1,
+    setIgnoreTemp/1,
+    setAllowHidden/1,
+    setWatchMode/1,
+    getWatchMode/0,
+    setDebounceMs/1,
+    setPollIntervalMs/1,
+    watchBackend/0,
+    watchedCount/0,
+    platformInfo/0,
+    injectOverflow/0,
+    setCompileCmd/1,
+    setDescendant/1,
+    setIsJustMem/1,
+    setCelBin/1,
+    setFileSyncBin/1,
+    setConfigKvModule/2,
+    resolveModuleSource/1,
+    setOpts/2,
+    getOpts/1,
+    getCelConfigOpts/1,
+    getRebarOpts/1,
+    forms/2,
+    load/2
+].
+
+/// 单条热更完成回调项：支持 `{Mod, Fun}` 动态调用或匿名闭包 `Fn<Vec<String>, bool>`。
+enum HookItem {
+    MF({atom, atom}),
+    Fun(Fn<Vec<String>, bool>)
+}
+
+/// 热更钩子配置：支持 `Undefined`、单个回调或混合回调列表（对齐 `eSync.erl:fireOnMSync/fireOnCSync`）。
+enum SyncHook {
+    Undefined,
+    One(HookItem),
+    List(Vec<HookItem>)
+}
+
+/// `eSync:curInfo/0` 返回的运行期状态快照（保持既有结构字段 100% 兼容：
+/// `port_path` 填入 `"native:inotify"` / `"native:fsevents"` / `"native:windows"` / `"native:poll"` 等实际后端标识，`port_os_pid` 固定为 `0`）。
+struct SyncInfo codec {
+    status: atom,
+    base_dir: String,
+    monitor_ext: Vec<String>,
+    extra_dirs_count: u64,
+    compile_cmd: String,
+    descendant: atom,
+    sw_sync_node: bool,
+    is_just_mem: bool,
+    log_mode: String,
+    port_path: String,
+    port_os_pid: u64,
+    tracked_modules: u64,
+    tracked_ccms: u64,
+    tracked_configs: u64,
+    reload_batches: u64,
+    reloaded_modules: u64,
+    reloaded_configs: u64,
+    compile_errors: u64,
+    last_error: String,
+}
+
+/// 单批次热更执行报告。
+struct SyncReport codec {
+    reloaded_modules: Vec<String>,
+    reloaded_configs: Vec<String>,
+    failed_modules: Vec<String>,
+    errors: Vec<String>,
+}
+
+/// 专职托管内置 `std.fs_watch` 监听句柄的异步事件泵 Actor。
+/// 独立于主 `Engine` Actor，使 `Engine` 在零文件变更静默期仍能即时响应控制查询，
+/// 且 `stop(watcher, FileSyncWatcher)` 或 `fs_watch:close(h)` 可在微秒级释放底层操作系统监听描述符。
+actor FileSyncWatcher {
+    state {
+        engine: Option<ActorRef<Engine>> = None,
+        handle: Option<u64> = None,
+        active: bool = false,
+    }
+
+    Connect(
+        eng: ActorRef<Engine>,
+        watch_opts: fs_watch::WatchOpts,
+        targets: Vec<eSync_filter::WatchTarget>
+    ): Result<{u64, String, u64}, String> ->
+        case state.handle of
+            Some(old_h) ->
+                _ = await fs_watch:close(old_h),
+                state.handle = None;
+            None -> _ = false
+        end,
+        r_open: Result<u64, String> = await fs_watch:open_with(watch_opts),
+        h = r_open?,
+        nt = len(clone(targets)),
+        ti: u64 = 0,
+        while ti < nt {
+            tgt = clone(targets[ti]),
+            r_w: Result<bool, String> = await fs_watch:watch(h, tgt.rel_path, tgt.recursive),
+            case r_w of
+                Ok(_) -> _ = false;
+                Err(we) ->
+                    _ = await fs_watch:close(h),
+                    return Err(we)
+            end,
+            ti += 1
+        },
+        b_res: Result<String, String> = await fs_watch:backend(h),
+        backend_str = case b_res of
+            Ok(b) -> b;
+            Err(_) -> "unknown"
+        end,
+        c_res: Result<u64, String> = await fs_watch:watched_count(h),
+        w_cnt = case c_res of
+            Ok(c) -> c;
+            Err(_) -> 0
+        end,
+        state.engine = Some(eng),
+        state.handle = Some(h),
+        state.active = true,
+        send(self(FileSyncWatcher), FileSyncWatcher::Pump()),
+        Ok({h, backend_str, w_cnt}).
+
+    Pump(): void ->
+        if not state.active ->
+            return
+        end,
+        case state.handle of
+            Some(h) ->
+                r_recv: Result<Vec<fs_watch::WatchEvent>, String> = await fs_watch:recv(h),
+                case r_recv of
+                    Ok(events) ->
+                        if not state.active ->
+                            return
+                        end,
+                        batch: Vec<String> = vec:new(),
+                        saw_overflow = false,
+                        ne = len(clone(events)),
+                        i: u64 = 0,
+                        while i < ne {
+                            ev = clone(events[i]),
+                            if ev.kind == 'overflow' ->
+                                saw_overflow = true;
+                            _ ->
+                                if not string:is_empty(clone(ev.path)) ->
+                                    vec:push(batch, ev.path)
+                                end
+                            end,
+                            i += 1
+                        },
+                        case state.engine of
+                            Some(eng) ->
+                                if saw_overflow ->
+                                    ov_files = call(eng, Engine::PrepareOverflowScan()),
+                                    if len(clone(ov_files)) > 0 ->
+                                        _ = call(eng, Engine::ProcessFiles(ov_files, false))
+                                    end;
+                                _ ->
+                                    if len(clone(batch)) > 0 ->
+                                        _ = call(eng, Engine::ProcessFiles(batch, false))
+                                    end
+                                end;
+                            None -> _ = false
+                        end,
+                        if state.active ->
+                            send(self(FileSyncWatcher), FileSyncWatcher::Pump())
+                        end;
+                    Err(reason) ->
+                        was_active = state.active,
+                        state.active = false,
+                        state.handle = None,
+                        if was_active ->
+                            case state.engine of
+                                Some(eng) -> send(eng, Engine::OnWatcherClosed(h, reason));
+                                None -> _ = false
+                            end
+                        end
+                end;
+            None -> _ = false
+        end.
+}
+
+current_cwd_abs(): String ->
+    case filename:absname(".") of
+        Ok(a) -> eSync_filter:normalize_slashes(a);
+        Err(_) -> "."
+    end.
+
+log_atom_name(a: atom): String ->
+    if a == 'all' orelse a == 'true' -> return "all" end,
+    if a == 'none' orelse a == 'false' -> return "none" end,
+    if a == 'skip_success' -> return "skip_success" end,
+    if a == 'errors' orelse a == 'error' -> return "list:errors" end,
+    if a == 'warnings' orelse a == 'warning' -> return "list:warnings" end,
+    if a == 'success' -> return "list:success" end,
+    "all".
+
+log_list_to_spec(modes: Vec<atom>): String ->
+    n = len(clone(modes)),
+    if n == 0 ->
+        return "none"
+    end,
+    tags: Vec<String> = vec:new(),
+    i: u64 = 0,
+    while i < n {
+        m = modes[i],
+        if m == 'all' orelse m == 'true' ->
+            return "all"
+        end,
+        if m == 'none' orelse m == 'false' ->
+            return "none"
+        end,
+        if m == 'skip_success' ->
+            if not vec:contains(clone(tags), "errors") -> vec:push(tags, "errors") end,
+            if not vec:contains(clone(tags), "warnings") -> vec:push(tags, "warnings") end
+        end,
+        if m == 'errors' orelse m == 'error' ->
+            if not vec:contains(clone(tags), "errors") -> vec:push(tags, "errors") end
+        end,
+        if m == 'warnings' orelse m == 'warning' ->
+            if not vec:contains(clone(tags), "warnings") -> vec:push(tags, "warnings") end
+        end,
+        if m == 'success' ->
+            if not vec:contains(clone(tags), "success") -> vec:push(tags, "success") end
+        end,
+        i += 1
+    },
+    if len(clone(tags)) == 0 ->
+        "none";
+    _ ->
+        string:concat("list:", string:join(tags, ","))
+    end.
+
+descendant_atom_name(d: atom): String ->
+    if d == 'allow' -> return "allow" end,
+    if d == 'ignore' -> return "ignore" end,
+    "fix".
+
+watch_mode_atom_name(m: atom): String ->
+    if m == 'native' -> return "native" end,
+    if m == 'poll' -> return "poll" end,
+    "auto".
+
+bool_to_str(b: bool): String ->
+    if b -> "true"; _ -> "false" end.
+
+/// 对标 `eSync.erl:loadCfg()`：将当前 `eSync` 核心配置动态编译进内存模块 `esCfgSync:getv/1`。
+async sync_es_cfg_module(
+    log_spec: String,
+    base_dir: String,
+    monitor_ext: Vec<String>,
+    compile_cmd: Option<String>,
+    descendant: atom,
+    sw_sync_node: bool,
+    is_just_mem: bool,
+    default_outdir: String,
+    watch_mode: atom
+): bool ->
+    cmd_val = case compile_cmd of
+        Some(c) -> c;
+        None -> "undefined"
+    end,
+    kvs: Vec<{String, String}> = vec:from([
+        {"log", log_spec},
+        {"baseDir", base_dir},
+        {"monitorExt", string:join(monitor_ext, "|")},
+        {"compileCmd", cmd_val},
+        {"descendant", descendant_atom_name(descendant)},
+        {"swSyncNode", bool_to_str(sw_sync_node)},
+        {"isJustMem", bool_to_str(is_just_mem)},
+        {"outdir", default_outdir},
+        {"watchMode", watch_mode_atom_name(watch_mode)}
+    ]),
+    _ = await eSync_config:load("esCfgSync", kvs),
+    true.
+
+log_spec_allows(spec: String, level: atom): bool ->
+    if spec == "all" orelse spec == "true" ->
+        return true
+    end,
+    if spec == "none" orelse spec == "false" ->
+        return false
+    end,
+    if spec == "skip_success" ->
+        return level == 'warnings' orelse level == 'errors'
+    end,
+    if string:starts_with(clone(spec), "list:") ->
+        body = string:slice(clone(spec), 5, string:len(spec)),
+        parts = string:split(body, ",", 'all'),
+        lvl_str = if level == 'errors' ->
+            "errors";
+        _ ->
+            if level == 'warnings' -> "warnings"; _ -> "success" end
+        end,
+        return vec:contains(parts, lvl_str)
+    end,
+    true.
+
+emit_log(spec: String, level: atom, msg: String): void ->
+    if log_spec_allows(spec, level) ->
+        tag = if level == 'errors' ->
+            "ERROR";
+        _ ->
+            if level == 'warnings' -> "WARN"; _ -> "INFO" end
+        end,
+        io:println("[eSync][${tag}] ${msg}")
+    end.
+
+strings_to_term_list(items: Vec<String>): Term ->
+    cells: Vec<Heap<Term>> = vec:new(),
+    n = len(clone(items)),
+    i: u64 = 0,
+    while i < n {
+        case term:box_term(term:str(clone(items[i]))) of
+            Ok(boxed) -> vec:push(cells, boxed);
+            Err(_) -> _ = false
+        end,
+        i += 1
+    },
+    Term::List(cells).
+
+apply_hook_fn(f: Fn<Vec<String>, bool>, payload: Vec<String>): bool ->
+    f(payload).
+
+/// 专职无挂起钩子存储 Actor：持有含匿名闭包 `Fn<Vec<String>, bool>` 与 `{Mod, Fun}` 的混合钩子列表。
+actor HookStore {
+    state {
+        on_msync: SyncHook = SyncHook::Undefined,
+        on_csync: SyncHook = SyncHook::Undefined,
+    }
+
+    Get(is_cfg: bool): SyncHook ->
+        if is_cfg -> clone(state.on_csync); _ -> clone(state.on_msync) end.
+
+    Set(is_cfg: bool, hook: SyncHook): bool ->
+        if is_cfg ->
+            state.on_csync = hook;
+        _ ->
+            state.on_msync = hook
+        end,
+        true.
+
+    Count(is_cfg: bool): u64 ->
+        h = if is_cfg -> clone(state.on_csync); _ -> clone(state.on_msync) end,
+        case h of
+            SyncHook::Undefined -> 0;
+            SyncHook::One(_) -> 1;
+            SyncHook::List(items) -> len(items)
+        end.
+
+    StepAt(is_cfg: bool, idx: u64, payload: Vec<String>): Option<{atom, atom}> ->
+        h = if is_cfg -> clone(state.on_csync); _ -> clone(state.on_msync) end,
+        item_opt: Option<HookItem> = case h of
+            SyncHook::Undefined -> None;
+            SyncHook::One(it) -> if idx == 0 -> Some(it); _ -> None end;
+            SyncHook::List(items) ->
+                if idx < len(clone(items)) -> Some(clone(items[idx])); _ -> None end
+        end,
+        case item_opt of
+            Some(HookItem::Fun(cb)) ->
+                _ = apply_hook_fn(cb, payload),
+                None;
+            Some(HookItem::MF(pair)) ->
+                Some(pair);
+            None ->
+                None
+        end.
+}
+
+/// 发现两跳可达集群节点（对齐 `eSync.erl:getNodes/0`）。
+discover_cluster_nodes(): Vec<String> ->
+    self_n = distributed:self_node(),
+    direct = distributed:peers(),
+    all_nodes: Vec<String> = vec:new(),
+    nd = len(clone(direct)),
+    i: u64 = 0,
+    while i < nd {
+        p = clone(direct[i]),
+        if not string:is_empty(clone(p)) andalso p != self_n andalso not vec:contains(clone(all_nodes), clone(p)) ->
+            vec:push(all_nodes, clone(p))
+        end,
+        empty_args: Vec<Term> = vec:new(),
+        rpc_res: Result<Term, String> = erpc:call(p, 'eSync_remote', 'remote_peers', empty_args, 2000),
+        case rpc_res of
+            Ok(Term::List(cells)) ->
+                nc = len(clone(cells)),
+                ci: u64 = 0,
+                while ci < nc {
+                    case term:unbox_term(clone(cells[ci])) of
+                        Ok(t) ->
+                            case term:as_str(t) of
+                                Some(hop) ->
+                                    if not string:is_empty(clone(hop))
+                                        andalso hop != self_n
+                                        andalso not vec:contains(clone(all_nodes), clone(hop)) ->
+                                        vec:push(all_nodes, hop)
+                                    end;
+                                None -> _ = false
+                            end;
+                        Err(_) -> _ = false
+                    end,
+                    ci += 1
+                };
+            _ -> _ = false
+        end,
+        i += 1
+    },
+    all_nodes.
+
+split_command_tokens(cmd_line: String): Vec<String> ->
+    trimmed = string:trim(cmd_line),
+    out: Vec<String> = vec:new(),
+    if string:is_empty(clone(trimmed)) ->
+        return out
+    end,
+    raw_parts = string:split(trimmed, " ", 'all'),
+    n = len(clone(raw_parts)),
+    i: u64 = 0,
+    while i < n {
+        tok = string:trim(clone(raw_parts[i])),
+        if not string:is_empty(clone(tok)) ->
+            vec:push(out, tok)
+        end,
+        i += 1
+    },
+    out.
+
+extract_quoted_after_key(text: String, key: String): Option<String> ->
+    lines = string:split(text, "\n", 'all'),
+    n = len(clone(lines)),
+    i: u64 = 0,
+    while i < n {
+        line = string:trim(clone(lines[i])),
+        if not string:starts_with(clone(line), "%") andalso string:contains(clone(line), clone(key)) ->
+            parts = string:split(line, "\"", 'all'),
+            if len(clone(parts)) >= 3 ->
+                val = string:trim(clone(parts[1])),
+                if not string:is_empty(clone(val)) ->
+                    return Some(val)
+                end
+            end
+        end,
+        i += 1
+    },
+    None.
+
+parse_project_config_opts(config_path: String): eSync_filter::DirOpts ->
+    norm = eSync_filter:normalize_rel_path(config_path),
+    proj_dir = filename:dirname(clone(norm)),
+    base_opts = eSync_filter:default_dir_opts(clone(proj_dir)),
+    case fs:read_text(norm) of
+        Ok(txt) ->
+            od_opt = case extract_quoted_after_key(clone(txt), "out_dir") of
+                Some(od) -> Some(od);
+                None -> extract_quoted_after_key(clone(txt), "outdir")
+            end,
+            resolved_od = case od_opt of
+                Some(raw_od) ->
+                    if proj_dir == "." ->
+                        eSync_filter:normalize_rel_path(raw_od);
+                    _ ->
+                        eSync_filter:normalize_rel_path("${proj_dir}/${raw_od}")
+                    end;
+                None ->
+                    if proj_dir == "." -> "cbin"; _ -> "${proj_dir}/cbin" end
+            end,
+            dbg = string:contains(clone(txt), "debug_info"),
+            det = not string:contains(txt, "{deterministic, false}"),
+            eSync_filter::DirOpts {
+                dir: proj_dir,
+                outdir: Some(resolved_od),
+                include_dirs: base_opts.include_dirs,
+                debug_info: dbg,
+                deterministic: det
+            };
+        Err(_) ->
+            default_od = if proj_dir == "." -> "cbin"; _ -> "${proj_dir}/cbin" end,
+            eSync_filter:dir_opts_with_outdir(proj_dir, default_od)
+    end.
+
+/// 在单后台线程内按顺序联合编译 `ordered_mods` 并执行 `code:atomic_load/1` 单锁原子切换。
+async try_compile_and_atomic_load_cer(
+    ordered_mods: Vec<String>,
+    mod_to_path: Map<String, String>,
+    dir_opts_map: Map<String, eSync_filter::DirOpts>,
+    default_outdir: String,
+    is_just_mem: bool,
+    cluster_peers: Vec<String>
+): Result<{Vec<String>, Vec<{String, Binary}>}, {String, Vec<{String, String}>}> ->
+    tracked_dirs: Vec<String> = vec:new(),
+    tracked_paths = maps:values(clone(mod_to_path)),
+    ntp = len(clone(tracked_paths)),
+    tdi: u64 = 0,
+    while tdi < ntp {
+        pdir = filename:dirname(clone(tracked_paths[tdi])),
+        if not vec:contains(clone(tracked_dirs), clone(pdir)) ->
+            vec:push(tracked_dirs, pdir)
+        end,
+        tdi += 1
+    },
+    batch_entries: Vec<{String, Vec<compile::OptionItem>}> = vec:new(),
+    batch_meta: Vec<{String, String, String}> = vec:new(),
+    attempted: Vec<{String, String}> = vec:new(),
+    oi: u64 = 0,
+    no = len(clone(ordered_mods)),
+    while oi < no {
+        m = clone(ordered_mods[oi]),
+        case maps:get(clone(mod_to_path), clone(m)) of
+            Some(m_rel) ->
+                proj_root = eSync_filter:get_root_src_dir(clone(m_rel)),
+                dopts = case maps:get(clone(dir_opts_map), clone(proj_root)) of
+                    Some(o) -> o;
+                    None ->
+                        def_od = if proj_root == "." -> clone(default_outdir); _ -> "${proj_root}/cbin" end,
+                        eSync_filter:dir_opts_with_outdir(clone(proj_root), def_od)
+                end,
+                od = option:unwrap_or(clone(dopts.outdir), clone(default_outdir)),
+                c_opts: Vec<compile::OptionItem> = vec:new(),
+                inc_list = clone(dopts.include_dirs),
+                ninc = len(clone(inc_list)),
+                ii: u64 = 0,
+                while ii < ninc {
+                    vec:push(c_opts, compile::OptionItem::IncludeDir(clone(inc_list[ii]))),
+                    ii += 1
+                },
+                ntd = len(clone(tracked_dirs)),
+                ti2: u64 = 0,
+                while ti2 < ntd {
+                    vec:push(c_opts, compile::OptionItem::IncludeDir(clone(tracked_dirs[ti2]))),
+                    ti2 += 1
+                },
+                if dopts.debug_info ->
+                    vec:push(c_opts, compile::OptionItem::DebugInfo)
+                end,
+                if dopts.deterministic ->
+                    vec:push(c_opts, compile::OptionItem::Deterministic)
+                end,
+                if is_just_mem ->
+                    vec:push(c_opts, compile::OptionItem::Binary);
+                _ ->
+                    vec:push(c_opts, compile::OptionItem::Outdir(clone(od)))
+                end,
+                vec:push(batch_entries, {clone(m_rel), c_opts}),
+                vec:push(attempted, {clone(m), clone(m_rel)}),
+                vec:push(batch_meta, {m, m_rel, od});
+            None -> _ = false
+        end,
+        oi += 1
+    },
+    if len(clone(batch_entries)) == 0 ->
+        empty_loaded: Vec<String> = vec:new(),
+        empty_ccms: Vec<{String, Binary}> = vec:new(),
+        return Ok({empty_loaded, empty_ccms})
+    end,
+    r_cbatch: Result<Vec<compile::Artifact>, String> = await compile:files_batch(batch_entries),
+    case r_cbatch of
+        Err(ce) ->
+            return Err({ce, attempted});
+        Ok(arts) ->
+            atomic_batch: Vec<{String, String, Binary}> = vec:new(),
+            remote_batch: Vec<{String, Binary}> = vec:new(),
+            written_ccm_hashes: Vec<{String, Binary}> = vec:new(),
+            outdirs_to_add: Vec<String> = vec:new(),
+            na = len(clone(arts)),
+            ai: u64 = 0,
+            while ai < na {
+                art = clone(arts[ai]),
+                {m, m_rel, od} = clone(batch_meta[ai]),
+                loaded_loc = if is_just_mem ->
+                    m_rel;
+                _ ->
+                    vec:push(written_ccm_hashes, {clone(art.output_path), eSync_deps:binary_hash(clone(art.ccm_bytes))}),
+                    if not vec:contains(clone(outdirs_to_add), clone(od)) ->
+                        vec:push(outdirs_to_add, od)
+                    end,
+                    clone(art.output_path)
+                end,
+                vec:push(atomic_batch, {clone(m), loaded_loc, clone(art.ccm_bytes)}),
+                vec:push(remote_batch, {m, art.ccm_bytes}),
+                ai += 1
+            },
+            nod_add = len(clone(outdirs_to_add)),
+            odi: u64 = 0,
+            while odi < nod_add {
+                _ = await code:add_patha(clone(outdirs_to_add[odi])),
+                odi += 1
+            },
+            r_al: Result<Vec<String>, String> = await code:atomic_load(atomic_batch),
+            case r_al of
+                Err(le) ->
+                    return Err({le, attempted});
+                Ok(loaded_names) ->
+                    nl = len(clone(loaded_names)),
+                    li: u64 = 0,
+                    while li < nl {
+                        _ = await code:soft_purge(clone(loaded_names[li])),
+                        li += 1
+                    },
+                    np = len(clone(cluster_peers)),
+                    pi: u64 = 0,
+                    write_remote_disk = not is_just_mem,
+                    while pi < np {
+                        peer = clone(cluster_peers[pi]),
+                        _ = eSync_remote:push_modules_batch_to_peer(peer, clone(remote_batch), write_remote_disk, 5000),
+                        pi += 1
+                    },
+                    Ok({loaded_names, written_ccm_hashes})
+            end
+    end.
+
+/// 尝试将一批 `.ccm` 相对路径联合原子加载（`code:atomic_load/1`）。
+async try_atomic_load_ccm_paths(
+    ccm_paths: Vec<String>,
+    already_reloaded: Vec<String>,
+    cluster_peers: Vec<String>
+): Result<{Vec<String>, Vec<{String, Binary}>}, {String, Vec<String>}> ->
+    n = len(clone(ccm_paths)),
+    ccm_atomic_batch: Vec<{String, String, Binary}> = vec:new(),
+    ccm_remote_batch: Vec<{String, Binary}> = vec:new(),
+    ccm_hashes_out: Vec<{String, Binary}> = vec:new(),
+    used_paths: Vec<String> = vec:new(),
+    ccm_dirs: Vec<String> = vec:new(),
+    i: u64 = 0,
+    while i < n {
+        ccm_rel = clone(ccm_paths[i]),
+        m = eSync_deps:ccm_module_name(clone(ccm_rel)),
+        if not vec:contains(clone(already_reloaded), clone(m)) ->
+            case fs:read(clone(ccm_rel)) of
+                Ok(ccm_bytes) ->
+                    ccm_dir = filename:dirname(clone(ccm_rel)),
+                    if not vec:contains(clone(ccm_dirs), clone(ccm_dir)) ->
+                        vec:push(ccm_dirs, ccm_dir)
+                    end,
+                    vec:push(ccm_hashes_out, {clone(ccm_rel), eSync_deps:binary_hash(clone(ccm_bytes))}),
+                    vec:push(ccm_atomic_batch, {clone(m), clone(ccm_rel), clone(ccm_bytes)}),
+                    vec:push(ccm_remote_batch, {m, ccm_bytes}),
+                    vec:push(used_paths, ccm_rel);
+                Err(re) ->
+                    return Err({re, vec:from([ccm_rel])})
+            end
+        end,
+        i += 1
+    },
+    if len(clone(ccm_atomic_batch)) == 0 ->
+        empty_mods: Vec<String> = vec:new(),
+        empty_h: Vec<{String, Binary}> = vec:new(),
+        return Ok({empty_mods, empty_h})
+    end,
+    ncd = len(clone(ccm_dirs)),
+    cdi: u64 = 0,
+    while cdi < ncd {
+        _ = await code:add_patha(clone(ccm_dirs[cdi])),
+        cdi += 1
+    },
+    r_al: Result<Vec<String>, String> = await code:atomic_load(ccm_atomic_batch),
+    case r_al of
+        Err(le) ->
+            Err({le, used_paths});
+        Ok(loaded_ccms) ->
+            nlc = len(clone(loaded_ccms)),
+            lci: u64 = 0,
+            while lci < nlc {
+                _ = await code:soft_purge(clone(loaded_ccms[lci])),
+                lci += 1
+            },
+            np = len(clone(cluster_peers)),
+            pi: u64 = 0,
+            while pi < np {
+                peer = clone(cluster_peers[pi]),
+                _ = eSync_remote:push_modules_batch_to_peer(peer, clone(ccm_remote_batch), true, 5000),
+                pi += 1
+            },
+            Ok({loaded_ccms, ccm_hashes_out})
+    end.
+
+/// `eSync` 核心状态机 Actor（注册名为 `"eSync"`）。
+actor Engine {
+    state {
+        status: atom = 'wait',
+        base_dir: String = ".",
+        monitor_ext: Vec<String> = vec:from([".cer", ".ccm", ".config", ".json", ".toml", ".cfg"]),
+        extra_dirs: Vec<eSync_filter::ExtraDirRule> = vec:new(),
+        exclude_dirs: Vec<String> = vec:from([".git", ".svn", ".hg", ".bzr", ".jj", ".idea", ".vscode", ".vs", ".fleet", ".cursor", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".gradle", ".cache"]),
+        include_globs: Vec<String> = vec:new(),
+        exclude_globs: Vec<String> = vec:new(),
+        ignore_hidden: bool = true,
+        ignore_temp: bool = true,
+        allow_hidden: Vec<String> = vec:new(),
+        watch_mode: atom = 'auto',
+        debounce_ms: u64 = 80,
+        poll_interval_ms: u64 = 500,
+        compile_cmd: Option<String> = None,
+        descendant: atom = 'fix',
+        sw_sync_node: bool = false,
+        is_just_mem: bool = false,
+        default_outdir: String = "cbin",
+        log_spec: String = "all",
+        cel_bin: Option<String> = None,
+        filesync_bin: Option<String> = None,
+        port_path: String = "",
+        port_os_pid: u64 = 0,
+        manual_only: bool = false,
+        watcher: Option<ActorRef<FileSyncWatcher>> = None,
+        watcher_handle: Option<u64> = None,
+        hooks: Option<ActorRef<HookStore>> = None,
+        dir_opts_map: Map<String, eSync_filter::DirOpts> = maps:new(),
+        cfg_kv_modules: Map<String, String> = maps:new(),
+        mod_to_path: Map<String, String> = maps:new(),
+        path_to_mod: Map<String, String> = maps:new(),
+        cer_hashes: Map<String, Binary> = maps:new(),
+        dep_graph: Map<String, Vec<String>> = maps:new(),
+        ccm_hashes: Map<String, Binary> = maps:new(),
+        cfg_hashes: Map<String, Binary> = maps:new(),
+        pending_retry_cer: Vec<String> = vec:new(),
+        pending_retry_ccm: Vec<String> = vec:new(),
+        reload_batches: u64 = 0,
+        reloaded_modules: u64 = 0,
+        reloaded_configs: u64 = 0,
+        compile_errors: u64 = 0,
+        last_error: String = "",
+    }
+
+    AttachHooks(hs: ActorRef<HookStore>): bool ->
+        state.hooks = Some(hs),
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    InitConfig(): bool ->
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    StartPort(manual_mode: bool): Result<bool, String> ->
+        state.manual_only = manual_mode,
+        _ = eSync_remote:start_endpoint(),
+        _ = await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ),
+        cwd_abs = current_cwd_abs(),
+        merged = eSync_filter:merge_extra_dirs(clone(state.extra_dirs), clone(cwd_abs)),
+        nod = len(clone(merged.outdirs_rel)),
+        oi: u64 = 0,
+        while oi < nod {
+            od = clone(merged.outdirs_rel[oi]),
+            _ = filelib:ensure_dir("${od}/.keep"),
+            _ = await code:add_pathz(od),
+            oi += 1
+        },
+
+        case state.watcher_handle of
+            Some(old_h) ->
+                state.watcher_handle = None,
+                _ = await fs_watch:close(old_h);
+            None -> _ = false
+        end,
+        case state.watcher of
+            Some(old_w) ->
+                stop(old_w, FileSyncWatcher),
+                state.watcher = None,
+                state.port_path = "",
+                state.port_os_pid = 0;
+            None -> _ = false
+        end,
+
+        if not manual_mode ->
+            // 平台支持度前置自检：当用户强制要求 'native' 模式但目标平台无原生内核事件后端时立即给出可操作提示
+            if state.watch_mode == 'native' ->
+                native_ok = await fs_watch:is_native_supported(),
+                if not native_ok ->
+                    pinfo = case await fs_watch:platform_info() of
+                        Ok(s) -> s;
+                        Err(_) -> "native=unsupported"
+                    end,
+                    unsupported_msg = "eSync native filesystem watch is unsupported on current platform (${pinfo}); call eSync:setWatchMode('auto') or eSync:setWatchMode('poll') (or set CEL_FS_WATCH_POLL_MS=500)",
+                    state.status = 'wait',
+                    state.last_error = clone(unsupported_msg),
+                    emit_log(clone(state.log_spec), 'errors', clone(unsupported_msg)),
+                    return Err(unsupported_msg)
+                end
+            end,
+
+            kernel_filter = eSync_filter:build_kernel_watch_filter(
+                clone(state.monitor_ext),
+                clone(state.extra_dirs),
+                clone(state.exclude_dirs),
+                clone(state.include_globs),
+                clone(state.exclude_globs),
+                state.ignore_hidden,
+                state.ignore_temp,
+                clone(state.allow_hidden),
+                clone(cwd_abs)
+            ),
+            w_opts = fs_watch::WatchOpts {
+                mode: state.watch_mode,
+                debounce_ms: state.debounce_ms,
+                poll_interval_ms: state.poll_interval_ms,
+                filter: kernel_filter
+            },
+            targets = eSync_filter:compute_watch_targets(
+                clone(state.base_dir),
+                clone(state.extra_dirs),
+                clone(cwd_abs)
+            ),
+            w = spawn(FileSyncWatcher),
+            conn_res: Result<{u64, String, u64}, String> = call(
+                w,
+                FileSyncWatcher::Connect(
+                    self(Engine),
+                    w_opts,
+                    targets
+                )
+            ),
+            case conn_res of
+                Ok({h, backend_str, w_cnt}) ->
+                    state.watcher = Some(w),
+                    state.watcher_handle = Some(h),
+                    state.port_path = "native:${backend_str}",
+                    state.port_os_pid = 0,
+                    if string:starts_with(clone(backend_str), "poll(fallback:") ->
+                        emit_log(
+                            clone(state.log_spec),
+                            'warnings',
+                            "native kernel watcher degraded on current platform/container (${backend_str}); running PollWatcher fallback (${state.poll_interval_ms}ms, watched_dirs=${w_cnt})"
+                        );
+                    _ ->
+                        if string:starts_with(clone(backend_str), "poll(env:") ->
+                            emit_log(
+                                clone(state.log_spec),
+                                'warnings',
+                                "CEL_FS_WATCH_POLL_MS active (${backend_str}); running PollWatcher for Docker/network volume compatibility (watched_dirs=${w_cnt})"
+                            )
+                        end
+                    end;
+                Err(err) ->
+                    stop(w, FileSyncWatcher),
+                    state.status = 'wait',
+                    state.last_error = clone(err),
+                    emit_log(clone(state.log_spec), 'errors', clone(err)),
+                    return Err(err)
+            end
+        end,
+
+        vec:clear(state.pending_retry_cer),
+        vec:clear(state.pending_retry_ccm),
+        // 执行初始基线索引扫描（自动跳过 `.git` / `.svn` / `.idea` 等 `exclude_dirs` 目录树）
+        initial_files = eSync_filter:coll_files_by_rules(
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.extra_dirs),
+            clone(state.exclude_dirs),
+            {state.ignore_hidden, state.ignore_temp, clone(state.allow_hidden)},
+            cwd_abs
+        ),
+        nf = len(clone(initial_files)),
+        fi: u64 = 0,
+        while fi < nf {
+            rel = clone(initial_files[fi]),
+            kind = eSync_filter:classify_monitored_file(clone(rel), clone(state.monitor_ext)),
+            if kind == 'cer' ->
+                case fs:read_text(clone(rel)) of
+                    Ok(src) ->
+                        deps_info = eSync_deps:parse_source_deps(clone(src)),
+                        mod_name = case deps_info.module_name of
+                            Some(m) -> m;
+                            None -> eSync_deps:module_name_from_rel_path(clone(rel))
+                        end,
+                        maps:put(state.mod_to_path, clone(mod_name), clone(rel)),
+                        maps:put(state.path_to_mod, clone(rel), clone(mod_name)),
+                        maps:put(state.cer_hashes, rel, eSync_deps:content_hash(src)),
+                        maps:put(state.dep_graph, mod_name, deps_info.all_deps);
+                    Err(_) -> _ = false
+                end;
+            _ ->
+                if kind == 'ccm' ->
+                    case fs:read(clone(rel)) of
+                        Ok(bytes) ->
+                            maps:put(state.ccm_hashes, rel, eSync_deps:binary_hash(bytes));
+                        Err(_) -> _ = false
+                    end;
+                _ ->
+                    if kind == 'config' ->
+                        case fs:read_text(clone(rel)) of
+                            Ok(txt) ->
+                                maps:put(state.cfg_hashes, clone(rel), eSync_deps:content_hash(clone(txt))),
+                                ext = eSync_filter:file_ext_dot(clone(rel)),
+                                kv_opt = maps:get(clone(state.cfg_kv_modules), clone(rel)),
+                                _ = await eSync_config:reload_config_text(rel, ext, txt, kv_opt);
+                            Err(_) -> _ = false
+                        end
+                    end
+                end
+            end,
+            fi += 1
+        },
+
+        state.status = 'running',
+        Ok(true).
+
+    KillPort(): bool ->
+        case state.watcher_handle of
+            Some(h) ->
+                state.watcher_handle = None,
+                _ = await fs_watch:close(h);
+            None -> _ = false
+        end,
+        case state.watcher of
+            Some(w) ->
+                stop(w, FileSyncWatcher),
+                state.watcher = None;
+            None -> _ = false
+        end,
+        state.port_path = "",
+        state.port_os_pid = 0,
+        state.status = 'wait',
+        true.
+
+    Shutdown(): bool ->
+        case state.watcher_handle of
+            Some(h) ->
+                state.watcher_handle = None,
+                _ = await fs_watch:close(h);
+            None -> _ = false
+        end,
+        case state.watcher of
+            Some(w) ->
+                stop(w, FileSyncWatcher),
+                state.watcher = None;
+            None -> _ = false
+        end,
+        case state.hooks of
+            Some(hs) ->
+                stop(hs, HookStore),
+                state.hooks = None;
+            None -> _ = false
+        end,
+        state.port_path = "",
+        state.port_os_pid = 0,
+        state.status = 'wait',
+        _ = unregister(self(Engine), Engine, "eSync"),
+        true.
+
+    SetPause(paused: bool): bool ->
+        if paused ->
+            state.status = 'pause';
+        _ ->
+            if state.status == 'pause' ->
+                state.status = 'running'
+            end
+        end,
+        true.
+
+    OnWatcherClosed(closed_handle: u64, reason: String): void ->
+        is_current = case state.watcher_handle of
+            Some(cur_h) -> cur_h == closed_handle;
+            None -> false
+        end,
+        if not is_current ->
+            return
+        end,
+        state.watcher = None,
+        state.watcher_handle = None,
+        state.port_path = "",
+        state.port_os_pid = 0,
+        if state.status == 'running' andalso not state.manual_only ->
+            emit_log(clone(state.log_spec), 'warnings', "fs_watch stream closed (${reason}), restarting..."),
+            cwd_abs = current_cwd_abs(),
+            kernel_filter = eSync_filter:build_kernel_watch_filter(
+                clone(state.monitor_ext),
+                clone(state.extra_dirs),
+                clone(state.exclude_dirs),
+                clone(state.include_globs),
+                clone(state.exclude_globs),
+                state.ignore_hidden,
+                state.ignore_temp,
+                clone(state.allow_hidden),
+                clone(cwd_abs)
+            ),
+            w_opts = fs_watch::WatchOpts {
+                mode: state.watch_mode,
+                debounce_ms: state.debounce_ms,
+                poll_interval_ms: state.poll_interval_ms,
+                filter: kernel_filter
+            },
+            targets = eSync_filter:compute_watch_targets(
+                clone(state.base_dir),
+                clone(state.extra_dirs),
+                cwd_abs
+            ),
+            w = spawn(FileSyncWatcher),
+            rc_conn: Result<{u64, String, u64}, String> = call(w, FileSyncWatcher::Connect(self(Engine), w_opts, targets)),
+            case rc_conn of
+                Ok({h, backend_str, _}) ->
+                    state.watcher = Some(w),
+                    state.watcher_handle = Some(h),
+                    state.port_path = "native:${backend_str}",
+                    state.port_os_pid = 0;
+                Err(err) ->
+                    stop(w, FileSyncWatcher),
+                    state.status = 'wait',
+                    state.last_error = err
+            end
+        end.
+
+    PrepareOverflowScan(): Vec<String> ->
+        if state.status == 'pause' ->
+            empty_f: Vec<String> = vec:new(),
+            return empty_f
+        end,
+        emit_log(clone(state.log_spec), 'warnings', "fs_watch overflow signal received; running incremental content-hash rescan..."),
+        cwd_abs = current_cwd_abs(),
+        eSync_filter:coll_files_by_rules(
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.extra_dirs),
+            clone(state.exclude_dirs),
+            {state.ignore_hidden, state.ignore_temp, clone(state.allow_hidden)},
+            cwd_abs
+        ).
+
+    CollectScanFiles(): Vec<String> ->
+        cwd_abs = current_cwd_abs(),
+        eSync_filter:coll_files_by_rules(
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.extra_dirs),
+            clone(state.exclude_dirs),
+            {state.ignore_hidden, state.ignore_temp, clone(state.allow_hidden)},
+            cwd_abs
+        ).
+
+    ProcessFiles(raw_paths: Vec<String>, force_scan: bool): Result<SyncReport, String> ->
+        reloaded_mods: Vec<String> = vec:new(),
+        reloaded_cfgs: Vec<String> = vec:new(),
+        failed_mods: Vec<String> = vec:new(),
+        errors: Vec<String> = vec:new(),
+
+        if not force_scan andalso state.status == 'pause' ->
+            return Ok(SyncReport {
+                reloaded_modules: reloaded_mods,
+                reloaded_configs: reloaded_cfgs,
+                failed_modules: failed_mods,
+                errors
+            })
+        end,
+
+        cwd_abs = current_cwd_abs(),
+        cand_rels: Vec<String> = vec:new(),
+        nr = len(clone(raw_paths)),
+        ri: u64 = 0,
+        while ri < nr {
+            raw_p = clone(raw_paths[ri]),
+            case eSync_filter:to_io_rel_path(raw_p, clone(cwd_abs), state.descendant) of
+                Some(rel_p) ->
+                    if eSync_filter:is_path_allowed_by_rules(
+                        clone(rel_p),
+                        clone(state.base_dir),
+                        clone(state.monitor_ext),
+                        clone(state.extra_dirs),
+                        clone(state.exclude_dirs),
+                        {state.ignore_hidden, state.ignore_temp, clone(state.allow_hidden)},
+                        clone(cwd_abs)
+                    ) ->
+                        if not vec:contains(clone(cand_rels), clone(rel_p)) ->
+                            vec:push(cand_rels, rel_p)
+                        end
+                    end;
+                None -> _ = false
+            end,
+            ri += 1
+        },
+
+        changed_cer_seeds: Vec<String> = vec:new(),
+        changed_ccm_paths: Vec<String> = vec:new(),
+        changed_cfg_paths: Vec<String> = vec:new(),
+
+        nc = len(clone(cand_rels)),
+        ci: u64 = 0,
+        while ci < nc {
+            rel = clone(cand_rels[ci]),
+            kind = eSync_filter:classify_monitored_file(clone(rel), clone(state.monitor_ext)),
+            if kind == 'cer' ->
+                case fs:read_text(clone(rel)) of
+                    Ok(src) ->
+                        new_h = eSync_deps:content_hash(clone(src)),
+                        is_changed = case maps:get(clone(state.cer_hashes), clone(rel)) of
+                            Some(old_h) -> not eSync_deps:hash_equals(old_h, clone(new_h));
+                            None -> true
+                        end,
+                        if is_changed ->
+                            deps_info = eSync_deps:parse_source_deps(clone(src)),
+                            mod_name = case deps_info.module_name of
+                                Some(m) -> m;
+                                None -> eSync_deps:module_name_from_rel_path(clone(rel))
+                            end,
+                            maps:put(state.mod_to_path, clone(mod_name), clone(rel)),
+                            maps:put(state.path_to_mod, clone(rel), clone(mod_name)),
+                            maps:put(state.dep_graph, clone(mod_name), deps_info.all_deps),
+                            maps:put(state.cer_hashes, rel, new_h),
+                            if not vec:contains(clone(changed_cer_seeds), clone(mod_name)) ->
+                                vec:push(changed_cer_seeds, mod_name)
+                            end
+                        end;
+                    Err(_) ->
+                        case maps:get(clone(state.path_to_mod), clone(rel)) of
+                            Some(old_m) ->
+                                _ = maps:remove(state.mod_to_path, clone(old_m)),
+                                _ = maps:remove(state.dep_graph, old_m);
+                            None -> _ = false
+                        end,
+                        _ = maps:remove(state.path_to_mod, clone(rel)),
+                        _ = maps:remove(state.cer_hashes, rel)
+                end;
+            _ ->
+                if kind == 'ccm' ->
+                    case fs:read(clone(rel)) of
+                        Ok(bytes) ->
+                            new_h = eSync_deps:binary_hash(bytes),
+                            is_changed = case maps:get(clone(state.ccm_hashes), clone(rel)) of
+                                Some(old_h) -> not eSync_deps:hash_equals(old_h, clone(new_h));
+                                None -> true
+                            end,
+                            if is_changed ->
+                                maps:put(state.ccm_hashes, clone(rel), new_h),
+                                vec:push(changed_ccm_paths, rel)
+                            end;
+                        Err(_) ->
+                            _ = maps:remove(state.ccm_hashes, rel)
+                    end;
+                _ ->
+                    if kind == 'config' ->
+                        case fs:read_text(clone(rel)) of
+                            Ok(txt) ->
+                                new_h = eSync_deps:content_hash(txt),
+                                is_changed = case maps:get(clone(state.cfg_hashes), clone(rel)) of
+                                    Some(old_h) -> not eSync_deps:hash_equals(old_h, clone(new_h));
+                                    None -> true
+                                end,
+                                if is_changed ->
+                                    maps:put(state.cfg_hashes, clone(rel), new_h),
+                                    vec:push(changed_cfg_paths, rel)
+                                end;
+                            Err(_) ->
+                                _ = maps:remove(state.cfg_hashes, clone(rel)),
+                                _ = eSync_config:erase_config(rel)
+                        end
+                    end
+                end
+            end,
+            ci += 1
+        },
+
+        cluster_peers = if state.sw_sync_node -> discover_cluster_nodes(); _ -> vec:new() end,
+
+        retry_cer_paths: Vec<String> = vec:new(),
+        retry_cer_seeds: Vec<String> = vec:new(),
+        if len(clone(changed_cer_seeds)) > 0 orelse force_scan ->
+            npr_cer = len(clone(state.pending_retry_cer)),
+            pri: u64 = 0,
+            while pri < npr_cer {
+                rp = clone(state.pending_retry_cer[pri]),
+                case fs:read_text(clone(rp)) of
+                    Ok(rsrc) ->
+                        rdeps = eSync_deps:parse_source_deps(rsrc),
+                        rmod = case rdeps.module_name of
+                            Some(m) -> m;
+                            None -> eSync_deps:module_name_from_rel_path(clone(rp))
+                        end,
+                        maps:put(state.mod_to_path, clone(rmod), clone(rp)),
+                        maps:put(state.path_to_mod, clone(rp), clone(rmod)),
+                        maps:put(state.dep_graph, clone(rmod), rdeps.all_deps),
+                        if not vec:contains(clone(retry_cer_paths), clone(rp)) ->
+                            vec:push(retry_cer_paths, rp)
+                        end,
+                        if not vec:contains(clone(changed_cer_seeds), clone(rmod))
+                            andalso not vec:contains(clone(retry_cer_seeds), clone(rmod)) ->
+                            vec:push(retry_cer_seeds, rmod)
+                        end;
+                    Err(_) -> _ = false
+                end,
+                pri += 1
+            },
+            vec:clear(state.pending_retry_cer)
+        end,
+
+        merged_cer_seeds = clone(changed_cer_seeds),
+        nrs = len(clone(retry_cer_seeds)),
+        rsi: u64 = 0,
+        while rsi < nrs {
+            vec:push(merged_cer_seeds, clone(retry_cer_seeds[rsi])),
+            rsi += 1
+        },
+
+        if len(clone(merged_cer_seeds)) > 0 ->
+            ordered_mods = eSync_deps:cascade_order(clone(state.dep_graph), merged_cer_seeds),
+            case state.compile_cmd of
+                Some(ext_cmd) ->
+                    tokens = split_command_tokens(ext_cmd),
+                    if len(clone(tokens)) > 0 ->
+                        exe = clone(tokens[0]),
+                        cmd_args: Vec<String> = vec:new(),
+                        ti: u64 = 1,
+                        nt = len(clone(tokens)),
+                        while ti < nt {
+                            vec:push(cmd_args, clone(tokens[ti])),
+                            ti += 1
+                        },
+                        r_ext: Result<port::RunResult, String> = await port:run(exe, cmd_args),
+                        case r_ext of
+                            Ok(rr) ->
+                                if rr.exit_code != 0 ->
+                                    err_msg = "compileCmd failed (exit ${rr.exit_code}): ${rr.stderr}",
+                                    state.compile_errors += 1,
+                                    state.last_error = clone(err_msg),
+                                    vec:push(errors, clone(err_msg)),
+                                    emit_log(clone(state.log_spec), 'errors', err_msg);
+                                _ ->
+                                    oi: u64 = 0,
+                                    no = len(clone(ordered_mods)),
+                                    while oi < no {
+                                        m = clone(ordered_mods[oi]),
+                                        case maps:get(clone(state.mod_to_path), clone(m)) of
+                                            Some(m_rel) ->
+                                                proj_root = eSync_filter:get_root_src_dir(clone(m_rel)),
+                                                od = case maps:get(clone(state.dir_opts_map), clone(proj_root)) of
+                                                    Some(dopts) -> option:unwrap_or(clone(dopts.outdir), clone(state.default_outdir));
+                                                    None ->
+                                                        if proj_root == "." -> clone(state.default_outdir); _ -> "${proj_root}/cbin" end
+                                                end,
+                                                ccm_rel = "${od}/${m}.ccm",
+                                                _ = filelib:ensure_dir("${od}/.keep"),
+                                                _ = await code:add_patha(clone(od)),
+                                                ccm_bytes: Binary = case fs:read(clone(ccm_rel)) of
+                                                    Ok(b) ->
+                                                        maps:put(state.ccm_hashes, clone(ccm_rel), eSync_deps:binary_hash(clone(b))),
+                                                        b;
+                                                    Err(_) -> <<>>
+                                                end,
+                                                load_res: Result<String, String> = if len(clone(ccm_bytes)) > 0 ->
+                                                    await code:load_file(clone(m));
+                                                _ ->
+                                                    case fs:read_text(clone(m_rel)) of
+                                                        Ok(s) -> await code:load_source(clone(m), s);
+                                                        Err(e) -> Err(e)
+                                                    end
+                                                end,
+                                                case load_res of
+                                                    Ok(_) ->
+                                                        _ = await code:soft_purge(clone(m)),
+                                                        vec:push(reloaded_mods, clone(m)),
+                                                        emit_log(clone(state.log_spec), 'success', "reloaded module ${m} via compileCmd");
+                                                    Err(le) ->
+                                                        state.compile_errors += 1,
+                                                        state.last_error = clone(le),
+                                                        vec:push(failed_mods, clone(m)),
+                                                        vec:push(errors, le)
+                                                end;
+                                            None -> _ = false
+                                        end,
+                                        oi += 1
+                                    }
+                                end;
+                            Err(pe) ->
+                                state.compile_errors += 1,
+                                state.last_error = clone(pe),
+                                vec:push(errors, clone(pe)),
+                                emit_log(clone(state.log_spec), 'errors', pe)
+                        end
+                    end;
+                None ->
+                    r_merged_cer = await try_compile_and_atomic_load_cer(
+                        ordered_mods,
+                        clone(state.mod_to_path),
+                        clone(state.dir_opts_map),
+                        clone(state.default_outdir),
+                        state.is_just_mem,
+                        clone(cluster_peers)
+                    ),
+                    case r_merged_cer of
+                        Ok({loaded_names, written_hashes}) ->
+                            nwh = len(clone(written_hashes)),
+                            whi: u64 = 0,
+                            while whi < nwh {
+                                {out_p, h_bin} = clone(written_hashes[whi]),
+                                maps:put(state.ccm_hashes, out_p, h_bin),
+                                whi += 1
+                            },
+                            nln = len(clone(loaded_names)),
+                            lni: u64 = 0,
+                            while lni < nln {
+                                vec:push(reloaded_mods, clone(loaded_names[lni])),
+                                lni += 1
+                            },
+                            if nln > 0 ->
+                                joined_mods = string:join(loaded_names, ","),
+                                emit_log(clone(state.log_spec), 'success', "atomically compiled & reloaded [${joined_mods}]")
+                            end;
+                        Err({merged_err, merged_attempted}) ->
+                            if len(clone(retry_cer_seeds)) > 0 andalso len(clone(changed_cer_seeds)) > 0 ->
+                                fresh_ordered = eSync_deps:cascade_order(clone(state.dep_graph), changed_cer_seeds),
+                                r_fresh_cer = await try_compile_and_atomic_load_cer(
+                                    fresh_ordered,
+                                    clone(state.mod_to_path),
+                                    clone(state.dir_opts_map),
+                                    clone(state.default_outdir),
+                                    state.is_just_mem,
+                                    clone(cluster_peers)
+                                ),
+                                case r_fresh_cer of
+                                    Ok({fresh_loaded, fresh_hashes}) ->
+                                        nfh = len(clone(fresh_hashes)),
+                                        fhi: u64 = 0,
+                                        while fhi < nfh {
+                                            {out_p, h_bin} = clone(fresh_hashes[fhi]),
+                                            maps:put(state.ccm_hashes, out_p, h_bin),
+                                            fhi += 1
+                                        },
+                                        nfl = len(clone(fresh_loaded)),
+                                        fli: u64 = 0,
+                                        while fli < nfl {
+                                            vec:push(reloaded_mods, clone(fresh_loaded[fli])),
+                                            fli += 1
+                                        },
+                                        nrp = len(clone(retry_cer_paths)),
+                                        rpi: u64 = 0,
+                                        while rpi < nrp {
+                                            rp = clone(retry_cer_paths[rpi]),
+                                            _ = maps:remove(state.cer_hashes, clone(rp)),
+                                            if not vec:contains(clone(state.pending_retry_cer), clone(rp)) ->
+                                                vec:push(state.pending_retry_cer, rp)
+                                            end,
+                                            rpi += 1
+                                        },
+                                        if nfl > 0 ->
+                                            joined_fresh = string:join(fresh_loaded, ","),
+                                            emit_log(clone(state.log_spec), 'success', "atomically compiled & reloaded [${joined_fresh}]")
+                                        end;
+                                    Err({fresh_err, _}) ->
+                                        nma = len(clone(merged_attempted)),
+                                        mai: u64 = 0,
+                                        while mai < nma {
+                                            {fm, fm_rel} = clone(merged_attempted[mai]),
+                                            _ = maps:remove(state.cer_hashes, clone(fm_rel)),
+                                            if not vec:contains(clone(state.pending_retry_cer), clone(fm_rel)) ->
+                                                vec:push(state.pending_retry_cer, fm_rel)
+                                            end,
+                                            vec:push(failed_mods, fm),
+                                            mai += 1
+                                        },
+                                        state.compile_errors += 1,
+                                        state.last_error = clone(fresh_err),
+                                        vec:push(errors, clone(fresh_err)),
+                                        emit_log(clone(state.log_spec), 'errors', "batch compile failed: ${fresh_err}")
+                                end;
+                            _ ->
+                                nma = len(clone(merged_attempted)),
+                                mai: u64 = 0,
+                                while mai < nma {
+                                    {fm, fm_rel} = clone(merged_attempted[mai]),
+                                    _ = maps:remove(state.cer_hashes, clone(fm_rel)),
+                                    if not vec:contains(clone(state.pending_retry_cer), clone(fm_rel)) ->
+                                        vec:push(state.pending_retry_cer, fm_rel)
+                                    end,
+                                    vec:push(failed_mods, fm),
+                                    mai += 1
+                                },
+                                state.compile_errors += 1,
+                                state.last_error = clone(merged_err),
+                                vec:push(errors, clone(merged_err)),
+                                emit_log(clone(state.log_spec), 'errors', "batch compile failed: ${merged_err}")
+                            end
+                    end
+            end
+        end,
+
+        retry_ccm_paths: Vec<String> = vec:new(),
+        if len(clone(changed_ccm_paths)) > 0 orelse force_scan ->
+            npr_ccm = len(clone(state.pending_retry_ccm)),
+            pci: u64 = 0,
+            while pci < npr_ccm {
+                cp = clone(state.pending_retry_ccm[pci]),
+                reg_res: Result<bool, String> = filelib:is_regular(clone(cp)),
+                is_reg = case reg_res of Ok(b) -> b; Err(_) -> false end,
+                if is_reg ->
+                    if not vec:contains(clone(changed_ccm_paths), clone(cp))
+                        andalso not vec:contains(clone(retry_ccm_paths), clone(cp)) ->
+                        vec:push(retry_ccm_paths, cp)
+                    end
+                end,
+                pci += 1
+            },
+            vec:clear(state.pending_retry_ccm)
+        end,
+
+        merged_ccm_paths = clone(changed_ccm_paths),
+        nrc = len(clone(retry_ccm_paths)),
+        rci: u64 = 0,
+        while rci < nrc {
+            vec:push(merged_ccm_paths, clone(retry_ccm_paths[rci])),
+            rci += 1
+        },
+
+        if len(clone(merged_ccm_paths)) > 0 ->
+            r_merged_ccm = await try_atomic_load_ccm_paths(
+                clone(merged_ccm_paths),
+                clone(reloaded_mods),
+                clone(cluster_peers)
+            ),
+            case r_merged_ccm of
+                Ok({loaded_ccms, ccm_h_list}) ->
+                    nhl = len(clone(ccm_h_list)),
+                    hli: u64 = 0,
+                    while hli < nhl {
+                        {cp, ch} = clone(ccm_h_list[hli]),
+                        maps:put(state.ccm_hashes, cp, ch),
+                        hli += 1
+                    },
+                    nlc = len(clone(loaded_ccms)),
+                    lci: u64 = 0,
+                    while lci < nlc {
+                        vec:push(reloaded_mods, clone(loaded_ccms[lci])),
+                        lci += 1
+                    },
+                    if nlc > 0 ->
+                        joined_ccms = string:join(loaded_ccms, ","),
+                        emit_log(clone(state.log_spec), 'success', "atomically hot-loaded precompiled .ccm [${joined_ccms}]")
+                    end;
+                Err({ccm_err, failed_ccm_paths}) ->
+                    if len(clone(retry_ccm_paths)) > 0 andalso len(clone(changed_ccm_paths)) > 0 ->
+                        r_fresh_ccm = await try_atomic_load_ccm_paths(
+                            clone(changed_ccm_paths),
+                            clone(reloaded_mods),
+                            clone(cluster_peers)
+                        ),
+                        case r_fresh_ccm of
+                            Ok({fresh_ccms, fresh_h_list}) ->
+                                nfhl = len(clone(fresh_h_list)),
+                                fhli: u64 = 0,
+                                while fhli < nfhl {
+                                    {cp, ch} = clone(fresh_h_list[fhli]),
+                                    maps:put(state.ccm_hashes, cp, ch),
+                                    fhli += 1
+                                },
+                                nfc = len(clone(fresh_ccms)),
+                                fci: u64 = 0,
+                                while fci < nfc {
+                                    vec:push(reloaded_mods, clone(fresh_ccms[fci])),
+                                    fci += 1
+                                },
+                                nr_old = len(clone(retry_ccm_paths)),
+                                roi: u64 = 0,
+                                while roi < nr_old {
+                                    op_rel = clone(retry_ccm_paths[roi]),
+                                    _ = maps:remove(state.ccm_hashes, clone(op_rel)),
+                                    if not vec:contains(clone(state.pending_retry_ccm), clone(op_rel)) ->
+                                        vec:push(state.pending_retry_ccm, op_rel)
+                                    end,
+                                    roi += 1
+                                },
+                                if nfc > 0 ->
+                                    joined_fc = string:join(fresh_ccms, ","),
+                                    emit_log(clone(state.log_spec), 'success', "atomically hot-loaded precompiled .ccm [${joined_fc}]")
+                                end;
+                            Err({fresh_ccm_err, _}) ->
+                                nfp = len(clone(merged_ccm_paths)),
+                                fpi: u64 = 0,
+                                while fpi < nfp {
+                                    fp = clone(merged_ccm_paths[fpi]),
+                                    _ = maps:remove(state.ccm_hashes, clone(fp)),
+                                    if not vec:contains(clone(state.pending_retry_ccm), clone(fp)) ->
+                                        vec:push(state.pending_retry_ccm, clone(fp))
+                                    end,
+                                    vec:push(failed_mods, eSync_deps:ccm_module_name(fp)),
+                                    fpi += 1
+                                },
+                                state.compile_errors += 1,
+                                state.last_error = clone(fresh_ccm_err),
+                                vec:push(errors, clone(fresh_ccm_err)),
+                                emit_log(clone(state.log_spec), 'errors', "atomic reload .ccm failed: ${fresh_ccm_err}")
+                        end;
+                    _ ->
+                        nfp = len(clone(failed_ccm_paths)),
+                        fpi: u64 = 0,
+                        while fpi < nfp {
+                            fp = clone(failed_ccm_paths[fpi]),
+                            _ = maps:remove(state.ccm_hashes, clone(fp)),
+                            if not vec:contains(clone(state.pending_retry_ccm), clone(fp)) ->
+                                vec:push(state.pending_retry_ccm, clone(fp))
+                            end,
+                            vec:push(failed_mods, eSync_deps:ccm_module_name(fp)),
+                            fpi += 1
+                        },
+                        state.compile_errors += 1,
+                        state.last_error = clone(ccm_err),
+                        vec:push(errors, clone(ccm_err)),
+                        emit_log(clone(state.log_spec), 'errors', "atomic reload .ccm failed: ${ccm_err}")
+                    end
+            end
+        end,
+
+        ncfg = len(clone(changed_cfg_paths)),
+        gi: u64 = 0,
+        while gi < ncfg {
+            cfg_rel = clone(changed_cfg_paths[gi]),
+            ext = eSync_filter:file_ext_dot(clone(cfg_rel)),
+            kv_opt = maps:get(clone(state.cfg_kv_modules), clone(cfg_rel)),
+            r_rcfg: Result<bool, String> = await eSync_config:reload_config_file(clone(cfg_rel), clone(ext), clone(kv_opt)),
+            case r_rcfg of
+                Ok(_) ->
+                    vec:push(reloaded_cfgs, clone(cfg_rel)),
+                    emit_log(clone(state.log_spec), 'success', "reloaded config ${cfg_rel}"),
+                    if len(clone(cluster_peers)) > 0 ->
+                        raw_txt = eSync_config:get_text(clone(cfg_rel)) ?? "",
+                        kv_str = kv_opt ?? "",
+                        np = len(clone(cluster_peers)),
+                        pi: u64 = 0,
+                        while pi < np {
+                            peer = clone(cluster_peers[pi]),
+                            _ = eSync_remote:push_config_to_peer(peer, clone(cfg_rel), clone(ext), clone(raw_txt), clone(kv_str)),
+                            pi += 1
+                        }
+                    end;
+                Err(ce) ->
+                    _ = maps:remove(state.cfg_hashes, cfg_rel),
+                    state.compile_errors += 1,
+                    state.last_error = clone(ce),
+                    vec:push(errors, clone(ce)),
+                    emit_log(clone(state.log_spec), 'errors', "reload config failed: ${ce}")
+            end,
+            gi += 1
+        },
+
+        if len(clone(reloaded_mods)) > 0 orelse len(clone(reloaded_cfgs)) > 0 ->
+            state.reload_batches += 1,
+            state.reloaded_modules += len(clone(reloaded_mods)),
+            state.reloaded_configs += len(clone(reloaded_cfgs))
+        end,
+
+        case state.hooks of
+            Some(hs) ->
+                if len(clone(reloaded_mods)) > 0 ->
+                    nm = call(hs, HookStore::Count(false)),
+                    mi: u64 = 0,
+                    while mi < nm {
+                        m_step: Option<{atom, atom}> = call(hs, HookStore::StepAt(false, mi, clone(reloaded_mods))),
+                        case m_step of
+                            Some({m_atom, f_atom}) ->
+                                args: Vec<Term> = vec:from([strings_to_term_list(clone(reloaded_mods))]),
+                                apply_res: Result<Term, String> = code:apply(m_atom, f_atom, args),
+                                case apply_res of
+                                    Ok(_) -> _ = false;
+                                    Err(err) -> emit_log(clone(state.log_spec), 'warnings', "onMSyncFun MF error: ${err}")
+                                end;
+                            None -> _ = false
+                        end,
+                        mi += 1
+                    }
+                end,
+                if len(clone(reloaded_cfgs)) > 0 ->
+                    nc = call(hs, HookStore::Count(true)),
+                    ci: u64 = 0,
+                    while ci < nc {
+                        c_step: Option<{atom, atom}> = call(hs, HookStore::StepAt(true, ci, clone(reloaded_cfgs))),
+                        case c_step of
+                            Some({m_atom, f_atom}) ->
+                                args: Vec<Term> = vec:from([strings_to_term_list(clone(reloaded_cfgs))]),
+                                apply_res: Result<Term, String> = code:apply(m_atom, f_atom, args),
+                                case apply_res of
+                                    Ok(_) -> _ = false;
+                                    Err(err) -> emit_log(clone(state.log_spec), 'warnings', "onCSyncFun MF error: ${err}")
+                                end;
+                            None -> _ = false
+                        end,
+                        ci += 1
+                    }
+                end;
+            None -> _ = false
+        end,
+
+        Ok(SyncReport {
+            reloaded_modules: reloaded_mods,
+            reloaded_configs: reloaded_cfgs,
+            failed_modules: failed_mods,
+            errors
+        }).
+
+    GetInfo(): SyncInfo ->
+        SyncInfo {
+            status: state.status,
+            base_dir: clone(state.base_dir),
+            monitor_ext: clone(state.monitor_ext),
+            extra_dirs_count: len(clone(state.extra_dirs)),
+            compile_cmd: state.compile_cmd ?? "undefined",
+            descendant: state.descendant,
+            sw_sync_node: state.sw_sync_node,
+            is_just_mem: state.is_just_mem,
+            log_mode: clone(state.log_spec),
+            port_path: clone(state.port_path),
+            port_os_pid: state.port_os_pid,
+            tracked_modules: maps:size(clone(state.mod_to_path)),
+            tracked_ccms: maps:size(clone(state.ccm_hashes)),
+            tracked_configs: maps:size(clone(state.cfg_hashes)),
+            reload_batches: state.reload_batches,
+            reloaded_modules: state.reloaded_modules,
+            reloaded_configs: state.reloaded_configs,
+            compile_errors: state.compile_errors,
+            last_error: clone(state.last_error)
+        }.
+
+    PushLiveFilterIfWatching(): void ->
+        case state.watcher_handle of
+            Some(h) ->
+                cwd_abs = current_cwd_abs(),
+                kf = eSync_filter:build_kernel_watch_filter(
+                    clone(state.monitor_ext),
+                    clone(state.extra_dirs),
+                    clone(state.exclude_dirs),
+                    clone(state.include_globs),
+                    clone(state.exclude_globs),
+                    state.ignore_hidden,
+                    state.ignore_temp,
+                    clone(state.allow_hidden),
+                    cwd_abs
+                ),
+                _ = await fs_watch:set_filter(h, kf);
+            None -> _ = false
+        end.
+
+    SetLogSpec(spec: String): bool ->
+        state.log_spec = spec,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    SetSwSyncNode(enable: bool): bool ->
+        state.sw_sync_node = enable,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    GetHooksRef(): Option<ActorRef<HookStore>> ->
+        state.hooks.
+
+    SetBaseDir(dir: String): bool ->
+        state.base_dir = eSync_filter:normalize_rel_path(dir),
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    SetMonitorExt(exts: Vec<String>): bool ->
+        state.monitor_ext = eSync_filter:normalize_ext_list(exts),
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    SetExtraDirs(rules: Vec<eSync_filter::ExtraDirRule>): bool ->
+        state.extra_dirs = rules,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    SetExcludeDirs(dirs: Vec<String>): bool ->
+        state.exclude_dirs = dirs,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    AddExcludeDirs(dirs: Vec<String>): bool ->
+        n = len(clone(dirs)),
+        i: u64 = 0,
+        while i < n {
+            d = string:trim(clone(dirs[i])),
+            if not string:is_empty(clone(d)) andalso not vec:contains(clone(state.exclude_dirs), clone(d)) ->
+                vec:push(state.exclude_dirs, d)
+            end,
+            i += 1
+        },
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    GetExcludeDirs(): Vec<String> ->
+        clone(state.exclude_dirs).
+
+    SetIncludeGlobs(globs: Vec<String>): bool ->
+        state.include_globs = globs,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    SetExcludeGlobs(globs: Vec<String>): bool ->
+        state.exclude_globs = globs,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    SetIgnoreHidden(ignore: bool): bool ->
+        state.ignore_hidden = ignore,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    SetIgnoreTemp(ignore: bool): bool ->
+        state.ignore_temp = ignore,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    SetAllowHidden(items: Vec<String>): bool ->
+        state.allow_hidden = items,
+        send(self(Engine), Engine::PushLiveFilterIfWatching()),
+        true.
+
+    SetWatchMode(mode: atom): bool ->
+        if mode == 'auto' orelse mode == 'native' orelse mode == 'poll' ->
+            state.watch_mode = mode;
+        _ ->
+            state.watch_mode = 'auto'
+        end,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    GetWatchMode(): atom ->
+        state.watch_mode.
+
+    SetDebounceMs(ms: u64): bool ->
+        state.debounce_ms = ms,
+        true.
+
+    SetPollIntervalMs(ms: u64): bool ->
+        state.poll_interval_ms = ms,
+        true.
+
+    GetWatchBackend(): Result<String, String> ->
+        case state.watcher_handle of
+            Some(h) -> await fs_watch:backend(h);
+            None -> Err("eSync watcher is not active")
+        end.
+
+    GetWatchedCount(): Result<u64, String> ->
+        case state.watcher_handle of
+            Some(h) -> await fs_watch:watched_count(h);
+            None -> Err("eSync watcher is not active")
+        end.
+
+    GetPlatformInfo(): Result<String, String> ->
+        await fs_watch:platform_info().
+
+    TriggerInjectOverflow(): Result<bool, String> ->
+        case state.watcher_handle of
+            Some(h) -> await fs_watch:inject_overflow(h);
+            None -> Err("eSync watcher is not active")
+        end.
+
+    SetCompileCmd(cmd_opt: Option<String>): bool ->
+        state.compile_cmd = cmd_opt,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    SetDescendant(mode: atom): bool ->
+        if mode == 'fix' orelse mode == 'allow' orelse mode == 'ignore' ->
+            state.descendant = mode;
+        _ ->
+            state.descendant = 'fix'
+        end,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    GetDescendant(): atom ->
+        state.descendant.
+
+    SetIsJustMem(just_mem: bool): bool ->
+        state.is_just_mem = just_mem,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    SetCelBin(bin_opt: Option<String>): bool ->
+        state.cel_bin = bin_opt,
+        true.
+
+    SetFileSyncBin(bin_opt: Option<String>): bool ->
+        state.filesync_bin = bin_opt,
+        true.
+
+    SetConfigKvMod(cfg_path: String, mod_name: String): bool ->
+        norm = eSync_filter:normalize_rel_path(cfg_path),
+        if string:is_empty(clone(mod_name)) ->
+            _ = maps:remove(state.cfg_kv_modules, norm);
+        _ ->
+            maps:put(state.cfg_kv_modules, norm, mod_name)
+        end,
+        true.
+
+    SetDirOpts(dir: String, opts: eSync_filter::DirOpts): bool ->
+        norm = eSync_filter:normalize_rel_path(dir),
+        maps:put(state.dir_opts_map, norm, clone(opts)),
+        case clone(opts.outdir) of
+            Some(od) ->
+                if norm == "." ->
+                    state.default_outdir = eSync_filter:normalize_rel_path(od)
+                end;
+            None -> _ = false
+        end,
+        await sync_es_cfg_module(
+            clone(state.log_spec),
+            clone(state.base_dir),
+            clone(state.monitor_ext),
+            clone(state.compile_cmd),
+            state.descendant,
+            state.sw_sync_node,
+            state.is_just_mem,
+            clone(state.default_outdir),
+            state.watch_mode
+        ).
+
+    GetDirOpts(dir: String): eSync_filter::DirOpts ->
+        norm = eSync_filter:normalize_rel_path(dir),
+        case maps:get(clone(state.dir_opts_map), clone(norm)) of
+            Some(opts) -> opts;
+            None ->
+                def_od = if norm == "." -> clone(state.default_outdir); _ -> "${norm}/cbin" end,
+                eSync_filter:dir_opts_with_outdir(norm, def_od)
+        end.
+
+    IsManualOnly(): bool ->
+        state.manual_only.
+}
+
+ensure_engine(): ActorRef<Engine> ->
+    w_eng_opt: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+    case w_eng_opt of
+        Some(existing) -> existing;
+        None ->
+            eng = spawn(Engine),
+            if register(eng, Engine, "eSync") ->
+                hs = spawn(HookStore),
+                _ = call(eng, Engine::AttachHooks(hs)),
+                eng;
+            _ ->
+                stop(eng, Engine),
+                w_eng_opt2: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+                case w_eng_opt2 of
+                    Some(winner) -> winner;
+                    None -> spawn(Engine)
+                end
+            end
+    end.
+
+/// 启动 `eSync`（挂载原生 `std.fs_watch` 内核剪枝监听与初始索引扫描；平台不支持或受限时返回明确诊断提示）。
+start(): Result<bool, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::StartPort(false)).
+
+/// `start/0` 别名（对齐 `eSync.erl:run/0`）。
+run(): Result<bool, String> ->
+    start().
+
+/// OTP Application 风格启动入口（对齐 `eSync.erl:start/2`）。
+start(start_type: atom, start_args: Vec<String>): Result<bool, String> ->
+    _ = start_type,
+    _ = start_args,
+    start().
+
+/// 启动并返回已注册的 `"eSync"` `Engine` Actor 引用（对齐 `eSync.erl:start_link/0`）。
+start_link(): Result<ActorRef<Engine>, String> ->
+    eng = ensure_engine(),
+    r_sp: Result<bool, String> = call(eng, Engine::StartPort(false)),
+    _ = r_sp?,
+    Ok(eng).
+
+/// 启动无后台监听器的手动受控增量引擎（用于确定性单步 `notifyFiles` / `rescan` 触发场景）。
+startManual(): Result<bool, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::StartPort(true)).
+
+/// 停止 `eSync` 并立即释放全部 `std.fs_watch` 系统监听句柄。
+stop_sync(): bool ->
+    w_eng_opt: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+    case w_eng_opt of
+        Some(eng) ->
+            _ = call(eng, Engine::Shutdown()),
+            stop(eng, Engine),
+            true;
+        None ->
+            false
+    end.
+
+/// `stop_sync/0` 别名。
+shutdown(): bool ->
+    stop_sync().
+
+/// 关闭当前 `std.fs_watch` 监听器并将状态置为 `'wait'`，保留引擎配置以便后续 `restart/0`。
+kill(): bool ->
+    w_eng_opt: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+    case w_eng_opt of
+        Some(eng) -> call(eng, Engine::KillPort());
+        None -> false
+    end.
+
+/// 使用最新过滤与目录配置重启原生 `std.fs_watch` 监听器。
+restart(): Result<bool, String> ->
+    eng = ensure_engine(),
+    manual = call(eng, Engine::IsManualOnly()),
+    call(eng, Engine::StartPort(manual)).
+
+/// 手动触发一次按过滤规则的全量扫描与增量热更。
+rescan(): Result<SyncReport, String> ->
+    eng = ensure_engine(),
+    all_files = call(eng, Engine::CollectScanFiles()),
+    call(eng, Engine::ProcessFiles(all_files, true)).
+
+/// 显式推送一批变更文件路径经过完整过滤与拓扑热更管线。
+notifyFiles(paths: Vec<String>): Result<SyncReport, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::ProcessFiles(paths, false)).
+
+/// 暂停处理监听上报的变更事件。
+pause(): bool ->
+    w_eng_opt: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+    case w_eng_opt of
+        Some(eng) -> call(eng, Engine::SetPause(true));
+        None -> false
+    end.
+
+/// 恢复处理监听上报的变更事件。
+unpause(): bool ->
+    w_eng_opt: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+    case w_eng_opt of
+        Some(eng) -> call(eng, Engine::SetPause(false));
+        None -> false
+    end.
+
+/// 查看当前 `eSync` 运行期状态与统计信息。
+curInfo(): Result<SyncInfo, String> ->
+    w_eng_opt: Option<ActorRef<Engine>> = whereis(Engine, "eSync"),
+    case w_eng_opt of
+        Some(eng) -> Ok(call(eng, Engine::GetInfo()));
+        None -> Err("eSync is not running")
+    end.
+
+setLog(mode: atom): bool ->
+    spec = log_atom_name(mode),
+    eng = ensure_engine(),
+    call(eng, Engine::SetLogSpec(spec)).
+
+setLogList(modes: Vec<atom>): bool ->
+    spec = log_list_to_spec(modes),
+    eng = ensure_engine(),
+    call(eng, Engine::SetLogSpec(spec)).
+
+getLog(): String ->
+    dyn_log_opt: Option<String> = eSync_config:get_dynamic_val('esCfgSync', "log"),
+    case dyn_log_opt of
+        Some(v) ->
+            if v == "undefined" -> "all"; _ -> v end;
+        None ->
+            "all"
+    end.
+
+canLog(level: atom): bool ->
+    log_spec_allows(getLog(), level).
+
+swSyncNode(enable: bool): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetSwSyncNode(enable)).
+
+getNodes(): Vec<String> ->
+    discover_cluster_nodes().
+
+getOnMSync(): Result<SyncHook, String> ->
+    eng = ensure_engine(),
+    href_opt: Option<ActorRef<HookStore>> = call(eng, Engine::GetHooksRef()),
+    case href_opt of
+        Some(hs) -> Ok(call(hs, HookStore::Get(false)));
+        None -> Ok(SyncHook::Undefined)
+    end.
+
+setOnMSync(hook: SyncHook): bool ->
+    eng = ensure_engine(),
+    href_opt: Option<ActorRef<HookStore>> = call(eng, Engine::GetHooksRef()),
+    case href_opt of
+        Some(hs) -> call(hs, HookStore::Set(false, hook));
+        None -> false
+    end.
+
+setOnMSyncFun(cb: Fn<Vec<String>, bool>): bool ->
+    setOnMSync(SyncHook::One(HookItem::Fun(cb))).
+
+setOnMSyncMF(mod_name: atom, fun_name: atom): bool ->
+    setOnMSync(SyncHook::One(HookItem::MF({mod_name, fun_name}))).
+
+getOnCSync(): Result<SyncHook, String> ->
+    eng = ensure_engine(),
+    href_opt: Option<ActorRef<HookStore>> = call(eng, Engine::GetHooksRef()),
+    case href_opt of
+        Some(hs) -> Ok(call(hs, HookStore::Get(true)));
+        None -> Ok(SyncHook::Undefined)
+    end.
+
+setOnCSync(hook: SyncHook): bool ->
+    eng = ensure_engine(),
+    href_opt: Option<ActorRef<HookStore>> = call(eng, Engine::GetHooksRef()),
+    case href_opt of
+        Some(hs) -> call(hs, HookStore::Set(true, hook));
+        None -> false
+    end.
+
+setOnCSyncFun(cb: Fn<Vec<String>, bool>): bool ->
+    setOnCSync(SyncHook::One(HookItem::Fun(cb))).
+
+setOnCSyncMF(mod_name: atom, fun_name: atom): bool ->
+    setOnCSync(SyncHook::One(HookItem::MF({mod_name, fun_name}))).
+
+setBaseDir(dir: String): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetBaseDir(dir)).
+
+setMonitorExt(exts: Vec<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetMonitorExt(exts)).
+
+setExtraDirs(rules: Vec<eSync_filter::ExtraDirRule>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetExtraDirs(rules)).
+
+/// 替换底层直接跳过监听的噪声目录列表（默认包含 `.git`、`.svn`、`.idea`、`node_modules` 等；运行中自动在线解除被排除目录的内核监听）。
+setExcludeDirs(dirs: Vec<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetExcludeDirs(dirs)).
+
+/// 在现有排除目录列表基础上追加需要底层剪枝的目录名或相对子树路径。
+addExcludeDirs(dirs: Vec<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::AddExcludeDirs(dirs)).
+
+/// 查询当前生效的底层排除目录列表。
+getExcludeDirs(): Vec<String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::GetExcludeDirs()).
+
+/// 设置额外放行的文件名或相对路径 Glob 模式列表。
+setIncludeGlobs(globs: Vec<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetIncludeGlobs(globs)).
+
+/// 设置底层排除的文件或目录 Glob 模式列表（以 `"/"` 结尾如 `"vendor/"` 时直接在内核目录遍历层剪枝）。
+setExcludeGlobs(globs: Vec<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetExcludeGlobs(globs)).
+
+/// 设置是否在底层忽略 `.` 开头的隐藏目录与隐藏文件（默认 `true`）。
+setIgnoreHidden(ignore: bool): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetIgnoreHidden(ignore)).
+
+/// 设置是否在底层忽略编辑器交换/临时/备份锁文件（默认 `true`）。
+setIgnoreTemp(ignore: bool): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetIgnoreTemp(ignore)).
+
+/// 设置开启 `ignoreHidden` 时允许穿透的特定隐藏文件或目录列表。
+setAllowHidden(items: Vec<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetAllowHidden(items)).
+
+/// 设置监听后端模式：`'auto'`（默认）、`'native'`（强制内核事件）或 `'poll'`（Docker/NFS 跨卷轮询）。
+setWatchMode(mode: atom): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetWatchMode(mode)).
+
+getWatchMode(): atom ->
+    eng = ensure_engine(),
+    call(eng, Engine::GetWatchMode()).
+
+/// 设置防抖滑动合并窗口（毫秒，默认 `80 ms`）。
+setDebounceMs(ms: u64): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetDebounceMs(ms)).
+
+/// 设置轮询或降级轮询模式的扫描间隔（毫秒，默认 `500 ms`）。
+setPollIntervalMs(ms: u64): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetPollIntervalMs(ms)).
+
+/// 查询当前活跃监听器的实际后端标识（如 `"inotify"`、`"fsevents"`、`"windows"`、`"poll"`、`"poll(fallback:...)"`）。
+watchBackend(): Result<String, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::GetWatchBackend()).
+
+/// 查询当前在操作系统内核或轮询器中实际挂载的底层目录/文件 watch 描述符数量。
+watchedCount(): Result<u64, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::GetWatchedCount()).
+
+/// 查询宿主平台的文件监听能力摘要。
+platformInfo(): Result<String, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::GetPlatformInfo()).
+
+/// 向当前活跃监听器注入一条 `'overflow'` 信号以触发增量 `rescan` 自愈。
+injectOverflow(): Result<bool, String> ->
+    eng = ensure_engine(),
+    call(eng, Engine::TriggerInjectOverflow()).
+
+setCompileCmd(cmd_opt: Option<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetCompileCmd(cmd_opt)).
+
+setDescendant(mode: atom): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetDescendant(mode)).
+
+setIsJustMem(just_mem: bool): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetIsJustMem(just_mem)).
+
+setCelBin(bin_opt: Option<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetCelBin(bin_opt)).
+
+/// 保留旧版签名作为向后兼容空操作桩（原生 `std.fs_watch` 无需外部 `fileSync` 二进制）。
+setFileSyncBin(bin_opt: Option<String>): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetFileSyncBin(bin_opt)).
+
+setConfigKvModule(cfg_path: String, mod_name: String): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetConfigKvMod(cfg_path, mod_name)).
+
+resolveModuleSource(raw_source: String): Option<String> ->
+    eng = ensure_engine(),
+    mode = call(eng, Engine::GetDescendant()),
+    eSync_filter:resolve_source_by_descendant(raw_source, current_cwd_abs(), mode).
+
+setOpts(dir: String, opts: eSync_filter::DirOpts): bool ->
+    eng = ensure_engine(),
+    call(eng, Engine::SetDirOpts(dir, opts)).
+
+getOpts(dir: String): eSync_filter::DirOpts ->
+    eng = ensure_engine(),
+    call(eng, Engine::GetDirOpts(dir)).
+
+getCelConfigOpts(config_path: String): eSync_filter::DirOpts ->
+    parse_project_config_opts(config_path).
+
+getRebarOpts(config_path: String): eSync_filter::DirOpts ->
+    parse_project_config_opts(config_path).
+
+forms(mod_name: String, kvs: Vec<{String, String}>): String ->
+    eSync_config:forms(mod_name, kvs).
+
+async load(mod_name: String, kvs: Vec<{String, String}>): Result<String, String> ->
+    await eSync_config:load(mod_name, kvs).

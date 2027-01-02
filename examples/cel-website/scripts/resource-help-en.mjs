@@ -501,6 +501,34 @@ modules.port = {
   run_input: 'Execute an allowed external command, feed stdin_text, close stdin, and await completion within timeout_ms.'
 };
 
+modules.fs_watch = {
+  'struct FilterOpts': 'Kernel-level directory pruning and file event filtering rules, including hidden/temp toggles, excluded directory names or relative subtrees, extension lists, and path globs.',
+  'struct WatchOpts': 'Watcher startup configuration specifying backend mode (auto, native, or poll), sliding debounce window in milliseconds, poll interval, and kernel pruning FilterOpts.',
+  'struct WatchEvent': 'A normalized filesystem change event pairing kind (create, modify, remove, rename, or overflow) with a forward-slash path relative to the I/O root.',
+  default_exclude_dirs: 'Return the default VCS, IDE, and build-cache directory names (.git, .svn, .hg, .idea, .vscode, node_modules, etc.) pruned before OS watch registration.',
+  default_filter: 'Return the recommended default FilterOpts that prunes VCS/IDE/hidden directories and ignores editor swap, lock, and backup files.',
+  raw_filter: 'Return an unfiltered pass-through FilterOpts that watches hidden directories, VCS metadata, and temporary files.',
+  ext_filter: 'Build a FilterOpts with default directory pruning that only emits events for files matching the supplied extensions.',
+  default_opts: 'Return the default WatchOpts (auto mode, 100 ms debounce, 500 ms fallback poll interval, and default kernel pruning filter).',
+  poll_opts: 'Return WatchOpts configured for explicit PollWatcher mode, suitable for cross-kernel Docker bind mounts, NFS, SMB, or FUSE volumes.',
+  platform_info: 'Report the host OS, architecture, compiled native filesystem event backend, and PollWatcher support summary.',
+  is_native_supported: 'Test whether the current platform compiles and supports an OS-native filesystem event backend.',
+  open: 'Open a filesystem watcher with default auto mode, 100 ms sliding debounce, and default kernel directory pruning.',
+  open_debounce: 'Open a filesystem watcher in auto mode with a custom sliding debounce window in milliseconds and default kernel pruning.',
+  open_with: 'Open a filesystem watcher with custom WatchOpts (backend mode, debounce window, poll interval, and FilterOpts).',
+  set_filter: 'Update the active FilterOpts on a live watcher, automatically detaching OS watches from newly excluded directories.',
+  watch: 'Register a directory or file under the I/O root; when recursive is true, excluded directories are pruned at the OS watch layer.',
+  watch_recursive: 'Recursively watch a directory tree while pruning excluded VCS, IDE, and hidden subtrees from OS watch registration.',
+  watch_non_recursive: 'Watch only direct child entries of a single directory without descending into subdirectories.',
+  unwatch: 'Remove an active watch registration for the given path.',
+  recv: 'Suspend the calling coroutine without blocking C1M scheduler workers until the next debounced batch of WatchEvent items is ready.',
+  backend: 'Return the active backend identifier (inotify, fsevents, windows, kqueue, poll, or poll(fallback:<reason>)).',
+  is_fallback_poll: 'Report whether an auto-mode watcher degraded to PollWatcher due to CEL_FS_WATCH_POLL_MS or container/OS resource limits.',
+  watched_count: 'Return the exact number of OS or poller directory/file watch descriptors currently attached by this handle.',
+  inject_overflow: 'Inject a synthetic overflow event into the watcher queue to test incremental rescan recovery.',
+  close: 'Close the watcher handle immediately, release all OS watch descriptors, and wake any pending recv.'
+};
+
 export function resourceEnglish(mod, key) {
   const entries = modules[mod];
   if (!entries) return undefined;

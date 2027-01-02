@@ -1,0 +1,118 @@
+//! `eSync` 命令行启动入口。
+//! 支持 `--base-dir DIR`、`--watch-mode auto|native|poll`、`--poll-ms MS`、`--exclude-dir DIR`、
+//! `--just-mem`、`--log LEVEL`、`--once`（执行一次基线检查后退出，否则常驻通过内置 `std.fs_watch` 监听热更）。
+module esync_cli.
+import eSync.
+import std.io.
+import std.os.
+import std.string.
+import std.timer.
+import std.vec.
+export [main/0].
+
+parse_log_atom(raw: String): atom ->
+    v = string:lower_ascii(string:trim(raw)),
+    if v == "none" orelse v == "false" -> return 'none' end,
+    if v == "skip_success" -> return 'skip_success' end,
+    if v == "errors" orelse v == "error" -> return 'errors' end,
+    if v == "warnings" orelse v == "warning" -> return 'warnings' end,
+    'all'.
+
+parse_watch_mode_atom(raw: String): atom ->
+    v = string:lower_ascii(string:trim(raw)),
+    if v == "native" -> return 'native' end,
+    if v == "poll" -> return 'poll' end,
+    'auto'.
+
+main(): i64 ->
+    argv = os:args(),
+    base_dir = ".",
+    just_mem = false,
+    once = false,
+    log_mode = 'all',
+    watch_mode = 'auto',
+    extra_excludes: Vec<String> = vec:new(),
+
+    n = len(clone(argv)),
+    i: u64 = 0,
+    while i < n {
+        arg = clone(argv[i]),
+        if arg == "--base-dir" andalso i + 1 < n ->
+            base_dir = clone(argv[i + 1]),
+            i += 2;
+        _ ->
+            if arg == "--just-mem" ->
+                just_mem = true,
+                i += 1;
+            _ ->
+                if arg == "--once" ->
+                    once = true,
+                    i += 1;
+                _ ->
+                    if arg == "--log" andalso i + 1 < n ->
+                        log_mode = parse_log_atom(clone(argv[i + 1])),
+                        i += 2;
+                    _ ->
+                        if arg == "--watch-mode" andalso i + 1 < n ->
+                            watch_mode = parse_watch_mode_atom(clone(argv[i + 1])),
+                            i += 2;
+                        _ ->
+                            if arg == "--exclude-dir" andalso i + 1 < n ->
+                                vec:push(extra_excludes, clone(argv[i + 1])),
+                                i += 2;
+                            _ ->
+                                i += 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    },
+
+    _ = eSync:setBaseDir(base_dir),
+    _ = eSync:setIsJustMem(just_mem),
+    _ = eSync:setLog(log_mode),
+    _ = eSync:setWatchMode(watch_mode),
+    if len(clone(extra_excludes)) > 0 ->
+        _ = eSync:addExcludeDirs(extra_excludes)
+    end,
+
+    if once ->
+        case eSync:startManual() of
+            Ok(_) ->
+                case eSync:curInfo() of
+                    Ok(info) ->
+                        io:println("[eSync] baseline indexed: ${info.tracked_modules} modules, ${info.tracked_ccms} .ccm, ${info.tracked_configs} configs"),
+                        _ = eSync:stop_sync(),
+                        return 0;
+                    Err(e) ->
+                        io:println("[eSync] curInfo error: ${e}"),
+                        _ = eSync:stop_sync(),
+                        return 1
+                end;
+            Err(e) ->
+                io:println("[eSync] start error: ${e}"),
+                return 1
+        end
+    end,
+
+    case eSync:start() of
+        Ok(_) ->
+            w_cnt = case eSync:watchedCount() of
+                Ok(c) -> c;
+                Err(_) -> 0
+            end,
+            case eSync:curInfo() of
+                Ok(info) ->
+                    io:println("[eSync] watching '${info.base_dir}' via ${info.port_path} (watched_dirs=${w_cnt})");
+                Err(_) -> _ = false
+            end,
+            while true {
+                timer:sleep(60000)
+            },
+            0;
+        Err(err) ->
+            io:println("[eSync] failed to start native fs_watch: ${err}"),
+            1
+    end.

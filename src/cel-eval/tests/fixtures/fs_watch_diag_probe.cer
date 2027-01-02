@@ -1,0 +1,66 @@
+//! Diagnostic & fallback verification probe for `std.fs_watch` under `CEL_FS_WATCH_SIMULATE_NATIVE_ERR`.
+module fs_watch_diag_probe.
+import std.fs.
+import std.fs_watch.
+import std.string.
+import std.vec.
+export [main/0].
+
+main(): i64 ->
+    // 1. Explicit 'native' mode on unsupported/blocked kernel MUST return actionable diagnostic Err
+    native_opts = fs_watch::WatchOpts {
+        mode: 'native',
+        debounce_ms: 20,
+        poll_interval_ms: 40,
+        filter: fs_watch:default_filter()
+    },
+    r_nat = await fs_watch:open_with(native_opts),
+    case r_nat of
+        Ok(h_bad) ->
+            _ = await fs_watch:close(h_bad),
+            assert(false);
+        Err(msg) ->
+            assert(string:contains(clone(msg), "CEL_FS_WATCH_POLL_MS")),
+            assert(string:contains(msg, "'auto'"))
+    end,
+
+    // 2. 'auto' mode under the exact same restriction MUST seamlessly degrade to PollWatcher and deliver events
+    auto_opts = fs_watch::WatchOpts {
+        mode: 'auto',
+        debounce_ms: 20,
+        poll_interval_ms: 40,
+        filter: fs_watch:ext_filter(vec:from([".cer"]))
+    },
+    r_h = await fs_watch:open_with(auto_opts),
+    h: u64 = case r_h of
+        Ok(id) -> id;
+        Err(_) ->
+            assert(false),
+            0
+    end,
+    assert(h > 0),
+
+    r_b = await fs_watch:backend(h),
+    b = case r_b of
+        Ok(s) -> s;
+        Err(_) -> ""
+    end,
+    assert(string:starts_with(b, "poll(fallback:")),
+
+    r_fb = await fs_watch:is_fallback_poll(h),
+    is_fb = case r_fb of
+        Ok(flag) -> flag;
+        Err(_) -> false
+    end,
+    assert(is_fb),
+
+    _ = fs:delete("fallback_probe.cer"),
+    _ = await fs_watch:watch_recursive(h, "."),
+    _ = fs:write_text("fallback_probe.cer", "module fallback_probe.\n"),
+    r_evs = await fs_watch:recv_timeout(h, 1500),
+    case r_evs of
+        Ok(evs) -> assert(len(evs) >= 1);
+        Err(_) -> assert(false)
+    end,
+    _ = await fs_watch:close(h),
+    0.

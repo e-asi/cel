@@ -1,0 +1,384 @@
+//! 动态常量模块热编译（对标 `eSync.erl` 的 `forms/2`、`load/2` 与 `esCfgSync:getv/1`）
+//! 及 `.config` / `.json` / `.toml` / `.cfg` 配表零拷贝热刷模块。
+module eSync_config.
+import std.code.
+import std.compile.
+import std.filename.
+import std.fs.
+import std.json.
+import std.option.
+import std.persistent_term.
+import std.string.
+import std.term.
+import std.vec.
+export [
+    forms/2,
+    load/2,
+    get_dynamic_val/2,
+    config_module_name/1,
+    reload_config_text/4,
+    reload_config_file/3,
+    erase_config/1,
+    get_raw/1,
+    get_text/1,
+    get_json/1,
+    get_field_json/2,
+    get_str/3,
+    get_i64/3,
+    get_bool/3,
+    generate_kv_module_source/2,
+    compile_kv_module/2
+].
+
+escape_cer_string(raw: String): String ->
+    s1 = string:replace(raw, "\\", "\\\\", 'all'),
+    s2 = string:replace(s1, "\"", "\\\"", 'all'),
+    s3 = string:replace(s2, "\n", "\\n", 'all'),
+    s4 = string:replace(s3, "\r", "\\r", 'all'),
+    string:replace(s4, "\t", "\\t", 'all').
+
+/// 对标 `eSync.erl:forms(Module, KVs)`：
+/// 生成导出 `getv/1`（未命中返回 `"undefined"`）、`get_or/2` 与 `keys/0` 的纯 `.cer` 常量查找表模块源码。
+forms(mod_name: String, kvs: Vec<{String, String}>): String ->
+    lines: Vec<String> = vec:new(),
+    vec:push(lines, "module ${mod_name}."),
+    vec:push(lines, "export [getv/1, get_or/2, keys/0]."),
+
+    n = len(clone(kvs)),
+    q_keys: Vec<String> = vec:new(),
+    ki: u64 = 0,
+    while ki < n {
+        {k, _} = clone(kvs[ki]),
+        ek = escape_cer_string(k),
+        vec:push(q_keys, "\"${ek}\""),
+        ki += 1
+    },
+    if n == 0 ->
+        vec:push(lines, "keys(): Vec<String> -> out: Vec<String> = [], return out.");
+    _ ->
+        joined = string:join(q_keys, ", "),
+        vec:push(lines, "keys(): Vec<String> -> return [${joined}].")
+    end,
+
+    vec:push(lines, "getv(key: String): String ->"),
+    if n == 0 ->
+        vec:push(lines, "    _ = key, return \"undefined\".");
+    _ ->
+        i: u64 = 0,
+        while i < n {
+            {k, v} = clone(kvs[i]),
+            ek = escape_cer_string(k),
+            ev = escape_cer_string(v),
+            vec:push(lines, "    if key == \"${ek}\" -> return \"${ev}\" end,"),
+            i += 1
+        },
+        vec:push(lines, "    return \"undefined\".")
+    end,
+
+    vec:push(lines, "get_or(key: String, fallback: String): String ->"),
+    if n == 0 ->
+        vec:push(lines, "    _ = key, return fallback.");
+    _ ->
+        j: u64 = 0,
+        while j < n {
+            {k, v} = clone(kvs[j]),
+            ek = escape_cer_string(k),
+            ev = escape_cer_string(v),
+            vec:push(lines, "    if key == \"${ek}\" -> return \"${ev}\" end,"),
+            j += 1
+        },
+        vec:push(lines, "    return fallback.")
+    end,
+    string:join(lines, "\n").
+
+/// 对标 `eSync.erl:load(Module, KVs)`：
+/// 动态编译 `forms(Module, KVs)` 并热加载到当前 VM，同时执行 `code:soft_purge(Module)`。
+async load(mod_name: String, kvs: Vec<{String, String}>): Result<String, String> ->
+    src = forms(clone(mod_name), kvs),
+    r_cf: Result<compile::Artifact, String> = await compile:forms(clone(mod_name), src),
+    art = r_cf?,
+    r_lb: Result<String, String> = await code:load_binary(clone(mod_name), "", art.ccm_bytes),
+    loaded = r_lb?,
+    _ = await code:soft_purge(mod_name),
+    Ok(loaded).
+
+/// 调用由 `load(mod_atom, kvs)` 编译出的内存模块 `<mod_atom>:getv(key)`。
+get_dynamic_val(mod_atom: atom, key: String): Option<String> ->
+    args: Vec<Term> = vec:from([term:str(key)]),
+    res: Result<Term, String> = code:apply(mod_atom, 'getv', args),
+    case res of
+        Ok(t) -> term:as_str(t);
+        Err(_) -> None
+    end.
+
+/// 对标 `eSync.erl:1369` `CfgMod = list_to_atom(filename:basename(AbsFile, ".config"))`：
+/// 提取配置文件的基础模块名（例如 `"config/sys.config"` -> `"sys"`，`"config/rates.json"` -> `"rates"`）。
+config_module_name(cfg_path: String): String ->
+    filename:rootname(filename:basename(cfg_path)).
+
+raw_store_key(cfg_key: String): Binary ->
+    string:to_binary(string:concat("eSync:cfg:raw:", cfg_key)).
+
+keys_index_store_key(cfg_key: String): Binary ->
+    string:to_binary(string:concat("eSync:cfg:keys:", cfg_key)).
+
+field_store_key(cfg_key: String, field: String): Binary ->
+    string:to_binary("eSync:cfg:field:${cfg_key}:${field}").
+
+json_scalar_to_text(val: Json): String ->
+    case json:as_str(clone(val)) of
+        Some(s) -> s;
+        None -> json:stringify(val)
+    end.
+
+/// 将顶层 JSON 对象编译为强类型 K-V 查找表动态 `.cer` 模块（含 `getv/1`、`get_raw/1`、`get_str/2`、`get_i64/2`、`has_key/1`、`keys/0`）。
+generate_kv_module_source(mod_name: String, json_text: String): Result<String, String> ->
+    doc = json:parse(json_text)?,
+    ks = case json:keys(clone(doc)) of
+        Some(list) -> list;
+        None -> return Err("generate_kv_module_source expects a top-level JSON object")
+    end,
+    lines: Vec<String> = vec:new(),
+    vec:push(lines, "module ${mod_name}."),
+    vec:push(lines, "export [keys/0, has_key/1, getv/1, get_raw/1, get_str/2, get_i64/2]."),
+
+    nk = len(clone(ks)),
+    quoted_keys: Vec<String> = vec:with_capacity(nk),
+    ki: u64 = 0,
+    while ki < nk {
+        ek = escape_cer_string(clone(ks[ki])),
+        vec:push(quoted_keys, "\"${ek}\""),
+        ki += 1
+    },
+    if nk == 0 ->
+        vec:push(lines, "keys(): Vec<String> -> out: Vec<String> = [], return out.");
+    _ ->
+        joined_keys = string:join(quoted_keys, ", "),
+        vec:push(lines, "keys(): Vec<String> -> return [${joined_keys}].")
+    end,
+
+    vec:push(lines, "has_key(key: String): bool ->"),
+    if nk == 0 ->
+        vec:push(lines, "    _ = key, return false.");
+    _ ->
+        hi: u64 = 0,
+        while hi < nk {
+            ek = escape_cer_string(clone(ks[hi])),
+            vec:push(lines, "    if key == \"${ek}\" -> return true end,"),
+            hi += 1
+        },
+        vec:push(lines, "    return false.")
+    end,
+
+    vec:push(lines, "getv(key: String): String ->"),
+    if nk == 0 ->
+        vec:push(lines, "    _ = key, return \"undefined\".");
+    _ ->
+        vi: u64 = 0,
+        while vi < nk {
+            k = clone(ks[vi]),
+            ek = escape_cer_string(clone(k)),
+            sv = case json:get(clone(doc), k) of
+                Some(v) -> escape_cer_string(json_scalar_to_text(v));
+                None -> "undefined"
+            end,
+            vec:push(lines, "    if key == \"${ek}\" -> return \"${sv}\" end,"),
+            vi += 1
+        },
+        vec:push(lines, "    return \"undefined\".")
+    end,
+
+    vec:push(lines, "get_raw(key: String): String ->"),
+    if nk == 0 ->
+        vec:push(lines, "    _ = key, return \"\".");
+    _ ->
+        ri: u64 = 0,
+        while ri < nk {
+            k = clone(ks[ri]),
+            ek = escape_cer_string(clone(k)),
+            raw_v = case json:get(clone(doc), k) of
+                Some(v) -> escape_cer_string(json:stringify(v));
+                None -> ""
+            end,
+            vec:push(lines, "    if key == \"${ek}\" -> return \"${raw_v}\" end,"),
+            ri += 1
+        },
+        vec:push(lines, "    return \"\".")
+    end,
+
+    vec:push(lines, "get_str(key: String, fallback: String): String ->"),
+    if nk == 0 ->
+        vec:push(lines, "    _ = key, return fallback.");
+    _ ->
+        si: u64 = 0,
+        while si < nk {
+            k = clone(ks[si]),
+            ek = escape_cer_string(clone(k)),
+            sv = case json:get(clone(doc), k) of
+                Some(v) -> escape_cer_string(json_scalar_to_text(v));
+                None -> ""
+            end,
+            vec:push(lines, "    if key == \"${ek}\" -> return \"${sv}\" end,"),
+            si += 1
+        },
+        vec:push(lines, "    return fallback.")
+    end,
+
+    vec:push(lines, "get_i64(key: String, fallback: i64): i64 ->"),
+    has_int_branch = false,
+    ii: u64 = 0,
+    while ii < nk {
+        k = clone(ks[ii]),
+        case json:get(clone(doc), clone(k)) |>> option:and_then(|v| json:as_i64(v)) of
+            Some(iv) ->
+                has_int_branch = true,
+                ek = escape_cer_string(k),
+                vec:push(lines, "    if key == \"${ek}\" -> return ${iv} end,");
+            None -> _ = false
+        end,
+        ii += 1
+    },
+    if not has_int_branch ->
+        vec:push(lines, "    _ = key, return fallback.");
+    _ ->
+        vec:push(lines, "    return fallback.")
+    end,
+    Ok(string:join(lines, "\n")).
+
+async compile_kv_module(mod_name: String, json_text: String): Result<String, String> ->
+    cer_src = generate_kv_module_source(clone(mod_name), json_text)?,
+    r_cf: Result<compile::Artifact, String> = await compile:forms(clone(mod_name), cer_src),
+    art = r_cf?,
+    r_lb: Result<String, String> = await code:load_binary(clone(mod_name), "", art.ccm_bytes),
+    loaded = r_lb?,
+    _ = await code:soft_purge(mod_name),
+    Ok(loaded).
+
+clear_previous_fields(cfg_key: String): bool ->
+    case persistent_term:get(keys_index_store_key(clone(cfg_key))) of
+        Ok(Some(prev_bytes)) ->
+            case string:from_binary(prev_bytes) of
+                Ok(prev_json) ->
+                    case json:parse(prev_json) of
+                        Ok(arr) ->
+                            n = json:size(clone(arr)) ?? 0,
+                            i: u64 = 0,
+                            while i < n {
+                                case json:at(clone(arr), i) |>> option:and_then(|v| json:as_str(v)) of
+                                    Some(fk) -> _ = persistent_term:erase(field_store_key(clone(cfg_key), fk));
+                                    None -> _ = false
+                                end,
+                                i += 1
+                            };
+                        Err(_) -> _ = false
+                    end;
+                Err(_) -> _ = false
+            end;
+        _ -> _ = false
+    end,
+    true.
+
+async reload_config_text(cfg_key: String, ext: String, raw_text: String, kv_module_opt: Option<String>): Result<bool, String> ->
+    le = string:lower_ascii(ext),
+    clean_ext = if string:starts_with(clone(le), ".") -> string:slice(clone(le), 1, string:len(le)); _ -> le end,
+    if clean_ext == "json" ->
+        doc = json:parse(clone(raw_text))?,
+        _ = clear_previous_fields(clone(cfg_key)),
+        case json:keys(clone(doc)) of
+            Some(ks) ->
+                j_keys: Vec<Json> = vec:with_capacity(len(clone(ks))),
+                n = len(clone(ks)),
+                i: u64 = 0,
+                while i < n {
+                    fk = clone(ks[i]),
+                    vec:push(j_keys, json:str(clone(fk))),
+                    case json:get(clone(doc), clone(fk)) of
+                        Some(fval) ->
+                            fbytes = string:to_binary(json:stringify(fval)),
+                            _ = persistent_term:put(field_store_key(clone(cfg_key), fk), fbytes)?;
+                        None -> _ = false
+                    end,
+                    i += 1
+                },
+                idx_bytes = string:to_binary(json:stringify(json:array(j_keys))),
+                _ = persistent_term:put(keys_index_store_key(clone(cfg_key)), idx_bytes)?;
+            None -> _ = false
+        end,
+        case kv_module_opt of
+            Some(mod_name) ->
+                if not string:is_empty(clone(mod_name)) ->
+                    r_kv: Result<String, String> = await compile_kv_module(mod_name, clone(raw_text)),
+                    _ = r_kv?
+                end;
+            None -> _ = false
+        end
+    end,
+    _ = persistent_term:put(raw_store_key(cfg_key), string:to_binary(raw_text))?,
+    Ok(true).
+
+async reload_config_file(path: String, ext: String, kv_module_opt: Option<String>): Result<bool, String> ->
+    raw = fs:read_text(clone(path))?,
+    await reload_config_text(path, ext, raw, kv_module_opt).
+
+erase_config(cfg_key: String): bool ->
+    _ = clear_previous_fields(clone(cfg_key)),
+    _ = persistent_term:erase(keys_index_store_key(clone(cfg_key))),
+    _ = persistent_term:erase(raw_store_key(cfg_key)),
+    true.
+
+get_raw(cfg_key: String): Option<Binary> ->
+    case persistent_term:get(raw_store_key(cfg_key)) of
+        Ok(Some(b)) -> Some(b);
+        _ -> None
+    end.
+
+get_text(cfg_key: String): Option<String> ->
+    case get_raw(cfg_key) of
+        Some(b) ->
+            case string:from_binary(b) of
+                Ok(s) -> Some(s);
+                Err(_) -> None
+            end;
+        None -> None
+    end.
+
+get_json(cfg_key: String): Result<Option<Json>, String> ->
+    case get_text(cfg_key) of
+        Some(txt) ->
+            doc = json:parse(txt)?,
+            Ok(Some(doc));
+        None ->
+            Ok(None)
+    end.
+
+get_field_json(cfg_key: String, field: String): Option<Json> ->
+    case persistent_term:get(field_store_key(cfg_key, field)) of
+        Ok(Some(b)) ->
+            case string:from_binary(b) of
+                Ok(txt) ->
+                    case json:parse(txt) of
+                        Ok(doc) -> Some(doc);
+                        Err(_) -> None
+                    end;
+                Err(_) -> None
+            end;
+        _ -> None
+    end.
+
+get_str(cfg_key: String, field: String, fallback: String): String ->
+    case get_field_json(cfg_key, field) |>> option:and_then(|v| json:as_str(v)) of
+        Some(s) -> s;
+        None -> fallback
+    end.
+
+get_i64(cfg_key: String, field: String, fallback: i64): i64 ->
+    case get_field_json(cfg_key, field) |>> option:and_then(|v| json:as_i64(v)) of
+        Some(n) -> n;
+        None -> fallback
+    end.
+
+get_bool(cfg_key: String, field: String, fallback: bool): bool ->
+    case get_field_json(cfg_key, field) |>> option:and_then(|v| json:as_bool(v)) of
+        Some(b) -> b;
+        None -> fallback
+    end.

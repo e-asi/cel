@@ -1,0 +1,282 @@
+//! End-to-end Tier-2 `stdlib/eSync` verification gate with ZERO `--allow-port` permissions.
+//! Verifies:
+//! 1. Native `std.fs_watch` hot-reload in both `'native'` and `'poll'` (Docker/NFS) modes;
+//! 2. Kernel-level directory pruning of `.git`, `.svn`, `.idea`, `node_modules`, and `del` blacklisted subtrees (`watchedCount`);
+//! 3. Reverse-DAG (`.cer` `import` + `?mod::MACRO`) cascade atomic compilation & hot-swap (`compile:files_batch` + `code:atomic_load`);
+//! 4. Editor atomic `.tmp -> rename` save, runtime `mkdir -p` new subdirectory, `addOnly` single-layer isolation, JSON config hot-reload;
+//! 5. Split-batch `.ccm` `pending_retry_ccm` atomic rollback & auto-merge recovery;
+//! 6. `injectOverflow()` incremental content-hash `rescan` self-healing;
+//! 7. 30-cycle `pause -> unpause -> kill -> restart -> stop_sync` zero-leak lifecycle.
+module tier2_esync_gate_test.
+import eSync.
+import eSync_config.
+import eSync_filter.
+import std.code.
+import std.compile.
+import std.filelib.
+import std.fs.
+import std.io.
+import std.string.
+import std.term.
+import std.timer.
+import std.vec.
+export [main/0].
+
+fail_void(msg: String): bool ->
+    io:println("[GATE_FAIL] ${msg}"),
+    assert(false),
+    false.
+
+call_i64_0(mod_atom: atom, fun_atom: atom): i64 ->
+    empty: Vec<Term> = vec:new(),
+    res: Result<Term, String> = code:apply(mod_atom, fun_atom, empty),
+    case res of
+        Ok(t) -> term:as_int(t) ?? -999999;
+        Err(_) -> -999999
+    end.
+
+call_i64_1(mod_atom: atom, fun_atom: atom, arg: i64): i64 ->
+    args: Vec<Term> = vec:from([term:int(arg)]),
+    res: Result<Term, String> = code:apply(mod_atom, fun_atom, args),
+    case res of
+        Ok(t) -> term:as_int(t) ?? -999999;
+        Err(_) -> -999999
+    end.
+
+async run_esync_live_suite(watch_mode: atom, root: String): Result<bool, String> ->
+    _ = eSync:stop_sync(),
+
+    // 1. Seed `.git`, `.svn`, `.idea`, `node_modules`, `blocked_sub` (`del`), external `${root}_flat` (`addOnly`), `src`, and `cfg`
+    _ = filelib:ensure_dir("${root}/.git/objects/ab/1234"),
+    _ = filelib:ensure_dir("${root}/.svn/pristine/a"),
+    _ = filelib:ensure_dir("${root}/.idea/workspace.xml"),
+    _ = filelib:ensure_dir("${root}/node_modules/pkg/bad.cer"),
+    _ = fs:write_text("${root}/.git/objects/ab/1234", "git"),
+    _ = fs:write_text("${root}/.svn/pristine/a", "svn"),
+    _ = fs:write_text("${root}/.idea/workspace.xml", "<idea/>"),
+    _ = fs:write_text("${root}/node_modules/pkg/bad.cer", "module bad_nm.\nexport [v/0].\nv(): i64 -> 1.\n"),
+
+    _ = filelib:ensure_dir("${root}/src/es_base_dep.cer"),
+    s_dep_v1 = "module es_base_dep.\nexport [base/0].\nbase(): i64 -> 10.\n",
+    s_top_v1 = "module es_top_svc.\nimport es_base_dep.\nexport [compute/0].\ncompute(): i64 -> es_base_dep:base() * 2.\n",
+    _ = fs:write_text("${root}/src/es_base_dep.cer", clone(s_dep_v1)),
+    _ = fs:write_text("${root}/src/es_top_svc.cer", clone(s_top_v1)),
+    r_ls1: Result<String, String> = await code:load_source("es_base_dep", s_dep_v1),
+    _ = r_ls1?,
+    r_ls2: Result<String, String> = await code:load_source("es_top_svc", s_top_v1),
+    _ = r_ls2?,
+    assert(call_i64_0('es_top_svc', 'compute') == 20),
+
+    _ = filelib:ensure_dir("${root}/blocked_sub/es_blocked_mod.cer"),
+    _ = fs:write_text("${root}/blocked_sub/es_blocked_mod.cer", "module es_blocked_mod.\nexport [v/0].\nv(): i64 -> 1.\n"),
+
+    _ = filelib:ensure_dir("${root}_flat/es_flat_mod.cer"),
+    _ = fs:write_text("${root}_flat/es_flat_mod.cer", "module es_flat_mod.\nexport [v/0].\nv(): i64 -> 1.\n"),
+    _ = filelib:ensure_dir("${root}_flat/nested_skip/es_nested_skip.cer"),
+    _ = fs:write_text("${root}_flat/nested_skip/es_nested_skip.cer", "module es_nested_skip.\nexport [v/0].\nv(): i64 -> 1.\n"),
+
+    _ = filelib:ensure_dir("${root}/cfg/live.json"),
+    _ = fs:write_text("${root}/cfg/live.json", "{\"open\": false, \"cap\": 100}"),
+
+    rules: Vec<eSync_filter::ExtraDirRule> = vec:from([
+        eSync_filter::ExtraDirRule {
+            strategy: 'del',
+            dirs: vec:from([eSync_filter:default_dir_opts("${root}/blocked_sub")])
+        },
+        eSync_filter::ExtraDirRule {
+            strategy: 'addOnly',
+            dirs: vec:from([eSync_filter:default_dir_opts("${root}_flat")])
+        }
+    ]),
+
+    _ = eSync:setLog('none'),
+    _ = eSync:setBaseDir(clone(root)),
+    _ = eSync:setExtraDirs(rules),
+    _ = eSync:setIsJustMem(true),
+    _ = eSync:setWatchMode(watch_mode),
+    _ = eSync:setDebounceMs(35),
+    _ = eSync:setPollIntervalMs(45),
+
+    ok_started = eSync:start()?,
+    assert(ok_started),
+
+    info = eSync:curInfo()?,
+    assert(info.status == 'running'),
+    assert(info.port_os_pid == 0),
+    assert(string:starts_with(clone(info.port_path), "native:")),
+    if watch_mode == 'poll' ->
+        assert(info.port_path == "native:poll")
+    end,
+
+    // Kernel watch count proof:
+    // Allowed dirs: `root`, `root/src`, `root/cfg`, and external `root_flat` (non-recursive!) = 4 watches!
+    // `.git`, `.svn`, `.idea`, `node_modules`, `blocked_sub` (`del`), and `root_flat/nested_skip` (`addOnly`) ALL have 0 watches!
+    b_str = eSync:watchBackend()?,
+    w_cnt = eSync:watchedCount()?,
+    if b_str == "inotify" orelse b_str == "kqueue" orelse b_str == "poll" ->
+        assert(w_cnt == 4)
+    end,
+
+    timer:sleep(60),
+
+    // 2. Atomic `.tmp -> rename` update on `es_base_dep.cer` -> reverse-DAG cascade recompiles `es_base_dep` + `es_top_svc`!
+    _ = fs:write_text("${root}/.git/objects/ab/1234", "git-churn"),
+    _ = fs:write_text("${root}/.idea/workspace.xml", "<idea churn='1'/>"),
+    _ = fs:write_text("${root}/node_modules/pkg/bad.cer", "module bad_nm.\nexport [v/0].\nv(): i64 -> 99.\n"),
+    _ = fs:write_text("${root}/blocked_sub/es_blocked_mod.cer", "module es_blocked_mod.\nexport [v/0].\nv(): i64 -> 99.\n"),
+    _ = fs:write_text("${root}_flat/nested_skip/es_nested_skip.cer", "module es_nested_skip.\nexport [v/0].\nv(): i64 -> 99.\n"),
+
+    _ = fs:write_text("${root}/src/.es_base_dep.cer.tmp", "module es_base_dep.\nexport [base/0, bonus/0].\nbase(): i64 -> 50.\nbonus(): i64 -> 7.\n"),
+    _ = fs:rename("${root}/src/.es_base_dep.cer.tmp", "${root}/src/es_base_dep.cer"),
+    _ = filelib:ensure_dir("${root}/src/runtime_new_dir/es_new_sub_mod.cer"),
+    _ = fs:write_text("${root}/src/runtime_new_dir/es_new_sub_mod.cer", "module es_new_sub_mod.\nexport [hello/0].\nhello(): i64 -> 88.\n"),
+    _ = fs:write_text("${root}_flat/es_flat_mod.cer", "module es_flat_mod.\nexport [v/0].\nv(): i64 -> 77.\n"),
+    _ = fs:write_text("${root}/cfg/live.json", "{\"open\": true, \"cap\": 999}"),
+
+    waited: u64 = 0,
+    while waited < 4000 andalso (
+        call_i64_0('es_top_svc', 'compute') != 100
+        orelse call_i64_0('es_new_sub_mod', 'hello') != 88
+        orelse call_i64_0('es_flat_mod', 'v') != 77
+        orelse eSync_config:get_i64("${root}/cfg/live.json", "cap", 0) != 999
+    ) {
+        timer:sleep(80),
+        waited += 80
+    },
+
+    assert(call_i64_0('es_top_svc', 'compute') == 100),
+    assert(call_i64_0('es_new_sub_mod', 'hello') == 88),
+    assert(call_i64_0('es_flat_mod', 'v') == 77),
+    assert(eSync_config:get_bool("${root}/cfg/live.json", "open", false)),
+    assert(eSync_config:get_i64("${root}/cfg/live.json", "cap", 0) == 999),
+
+    r_il0: Result<bool, String> = await code:is_loaded("bad_nm"),
+    b0 = r_il0?,
+    assert(not b0),
+    r_il1: Result<bool, String> = await code:is_loaded("es_blocked_mod"),
+    b1 = r_il1?,
+    assert(not b1),
+    r_il2: Result<bool, String> = await code:is_loaded("es_nested_skip"),
+    b2 = r_il2?,
+    assert(not b2),
+
+    // 3. Overflow self-healing test: pause watcher events, write while paused, unpause WITHOUT manual rescan,
+    // and inject `'overflow'` signal -> `eSync` automatically executes incremental `rescan` and hot-loads v3!
+    _ = eSync:pause(),
+    _ = fs:write_text("${root}/src/es_base_dep.cer", "module es_base_dep.\nexport [base/0].\nbase(): i64 -> 300.\n"),
+    timer:sleep(250),
+    assert(call_i64_0('es_top_svc', 'compute') == 100),
+
+    _ = eSync:unpause(),
+    _ = eSync:injectOverflow()?,
+    waited_ov: u64 = 0,
+    while waited_ov < 3000 andalso call_i64_0('es_top_svc', 'compute') != 600 {
+        timer:sleep(80),
+        waited_ov += 80
+    },
+    assert(call_i64_0('es_top_svc', 'compute') == 600),
+
+    _ = eSync:stop_sync(),
+    Ok(true).
+
+async verify_split_batch_ccm_atomic_retry(): Result<bool, String> ->
+    _ = eSync:stop_sync(),
+    prod = "esync_prod_ccm",
+    build = "esync_build_ccm",
+    _ = filelib:ensure_dir("${prod}/cbin/.keep"),
+    _ = filelib:ensure_dir("${build}/sp_prov.cer"),
+
+    // Start manual baseline BEFORE dropping v1 .ccm files into prod/cbin
+    _ = eSync:setLog('none'),
+    _ = eSync:setBaseDir(clone(prod)),
+    empty_rules: Vec<eSync_filter::ExtraDirRule> = vec:new(),
+    _ = eSync:setExtraDirs(empty_rules),
+    _ = eSync:setIsJustMem(false),
+    _ = eSync:startManual()?,
+
+    _ = fs:write_text("${build}/sp_prov.cer", "module sp_prov.\nexport [calc/1].\ncalc(x: i64): i64 -> x + 10.\n"),
+    _ = fs:write_text("${build}/sp_cons.cer", "module sp_cons.\nimport sp_prov.\nexport [entry/1].\nentry(x: i64): i64 -> sp_prov:calc(x) * 2.\n"),
+    r_cf1: Result<Vec<compile::Artifact>, String> = await compile:files(
+        vec:from(["${build}/sp_prov.cer", "${build}/sp_cons.cer"]),
+        vec:from([compile::OptionItem::Outdir("${prod}/cbin"), compile::OptionItem::IncludeDir(clone(build))])
+    ),
+    _ = r_cf1?,
+
+    _ = eSync:notifyFiles(vec:from(["${prod}/cbin/sp_prov.ccm", "${prod}/cbin/sp_cons.ccm"]))?,
+    assert(call_i64_1('sp_cons', 'entry', 5) == 30),
+
+    _ = fs:write_text("${build}/sp_prov.cer", "module sp_prov.\nexport [calc/1, calc_v2/2].\ncalc(x: i64): i64 -> x + 10.\ncalc_v2(x: i64, b: i64): i64 -> x + b.\n"),
+    _ = fs:write_text("${build}/sp_cons.cer", "module sp_cons.\nimport sp_prov.\nexport [entry/1].\nentry(x: i64): i64 -> sp_prov:calc_v2(x, 100) * 3.\n"),
+    r_cf2: Result<Vec<compile::Artifact>, String> = await compile:files(
+        vec:from(["${build}/sp_prov.cer", "${build}/sp_cons.cer"]),
+        vec:from([compile::OptionItem::Outdir(clone(build)), compile::OptionItem::IncludeDir(clone(build))])
+    ),
+    _ = r_cf2?,
+
+    cons_v2 = fs:read("${build}/sp_cons.ccm")?,
+    _ = fs:write("${prod}/cbin/sp_cons.ccm", cons_v2)?,
+    rep1 = eSync:notifyFiles(vec:from(["${prod}/cbin/sp_cons.ccm"]))?,
+    assert(len(rep1.errors) > 0),
+    assert(call_i64_1('sp_cons', 'entry', 5) == 30),
+
+    prov_v2 = fs:read("${build}/sp_prov.ccm")?,
+    _ = fs:write("${prod}/cbin/sp_prov.ccm", prov_v2)?,
+    rep2 = eSync:notifyFiles(vec:from(["${prod}/cbin/sp_prov.ccm"]))?,
+    assert(len(rep2.errors) == 0),
+    assert(call_i64_1('sp_cons', 'entry', 5) == 315),
+
+    _ = eSync:stop_sync(),
+    _ = fs:remove_dir_all("esync_prod_ccm"),
+    _ = fs:remove_dir_all("esync_build_ccm"),
+    Ok(true).
+
+async main(): i64 ->
+    _ = fs:remove_dir_all("esync_native_root"),
+    _ = fs:remove_dir_all("esync_poll_root"),
+    _ = fs:remove_dir_all("esync_native_root_flat"),
+    _ = fs:remove_dir_all("esync_poll_root_flat"),
+    case await run_esync_live_suite('native', "esync_native_root") of
+        Ok(_) -> _ = true;
+        Err(e1) -> _ = fail_void(e1)
+    end,
+
+    case await run_esync_live_suite('poll', "esync_poll_root") of
+        Ok(_) -> _ = true;
+        Err(e2) -> _ = fail_void(e2)
+    end,
+
+    case await verify_split_batch_ccm_atomic_retry() of
+        Ok(_) -> _ = true;
+        Err(e3) -> _ = fail_void(e3)
+    end,
+
+    // 30 lifecycle cycles (`start -> pause -> unpause -> kill -> restart -> stop_sync`)
+    _ = eSync:setBaseDir("esync_native_root"),
+    _ = eSync:setWatchMode('auto'),
+    i: u64 = 0,
+    while i < 30 {
+        case eSync:start() of
+            Ok(ok) -> assert(ok);
+            Err(e) -> _ = fail_void(e)
+        end,
+        assert(eSync:pause()),
+        assert(eSync:unpause()),
+        assert(eSync:kill()),
+        case eSync:curInfo() of
+            Ok(k_info) ->
+                assert(k_info.status == 'wait'),
+                assert(string:is_empty(k_info.port_path));
+            Err(e) -> _ = fail_void(e)
+        end,
+        case eSync:restart() of
+            Ok(rok) -> assert(rok);
+            Err(e) -> _ = fail_void(e)
+        end,
+        assert(eSync:stop_sync()),
+        i += 1
+    },
+    _ = fs:remove_dir_all("esync_native_root"),
+    _ = fs:remove_dir_all("esync_poll_root"),
+    _ = fs:remove_dir_all("esync_native_root_flat"),
+    _ = fs:remove_dir_all("esync_poll_root_flat"),
+    0.

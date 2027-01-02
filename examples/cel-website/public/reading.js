@@ -25,7 +25,7 @@
             id: "ecosystem-overview",
             group: "guides",
             title: text("开发网关、游戏服或有状态服务时，Cel 有哪些标准库与官方生态组件可直接组合？", "Which built-in libraries and official ecosystem packages can I combine for gateways, game servers, and stateful backends?"),
-            summary: text("按三层架构梳理 89 个内置标准库模块、stdlib 下五大零回退高吞吐生产库（eWSrv、eWCli、eNet、eLog、gTimer），以及 e-asi 组织下 11 个纯 .cer 官方工程组件（五语言协议编译器、九目标配表编译器、MySQL/PostgreSQL 异步驱动、ACID 回写缓存、热同步与寻路/排行榜引擎）。", "Navigate Cel’s three-tier stack: 89 built-in standard library modules, five zero-fallback Tier-2 production frameworks (eWSrv, eWCli, eNet, eLog, gTimer), and 11 official pure-.cer e-asi packages covering protocol/config compilers, MySQL/PostgreSQL drivers, ACID write-back caching, live hot-sync, and gameplay engines."),
+            summary: text("按三层架构梳理 90 个内置标准库模块（含跨平台内核剪枝文件监听 fs_watch）、stdlib 下六大零回退高吞吐生产库（eWSrv、eWCli、eNet、eLog、gTimer、eSync），以及 e-asi 组织下 10 大纯 .cer 官方工程组件（五语言协议编译器、九目标配表编译器、MySQL/PostgreSQL 异步驱动、ACID 回写缓存与寻路/排行榜引擎）。", "Navigate Cel’s three-tier stack: 90 built-in standard library modules (including kernel-pruned fs_watch), six zero-fallback Tier-2 production frameworks (eWSrv, eWCli, eNet, eLog, gTimer, eSync), and 10 official pure-.cer e-asi packages covering protocol/config compilers, MySQL/PostgreSQL drivers, ACID write-back caching, and gameplay engines."),
             sources: [
                 source("ecosystem-overview", "Cel 标准库与官方生态全景：三层服务端组件矩阵", "Cel Standard Library and Ecosystem: The Three-Tier Backend Stack")
             ]

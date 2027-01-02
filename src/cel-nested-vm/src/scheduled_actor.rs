@@ -3430,7 +3430,7 @@ impl ScheduledActor{
        (None,Some(o))=>(Some(o),false),
        (None,None)=>(None,false),
       }
-     }else if matches!(proto_callee,"std::http2::accept_request"|"std::http3::accept_request"){
+     }else if matches!(proto_callee,"std::http2::accept_request"|"std::http3::accept_request"|"std::fs_watch::recv"){
       (actor_deadline,actor_deadline.is_some())
      }else{
       let def_d=now.checked_add(self.env.timeout);
@@ -3525,9 +3525,10 @@ impl ScheduledActor{
    let receive=local_actor&&(request.callee.rsplit_once("_receive_").is_some_and(|(_,id)|id.parse::<u32>().is_ok())||request.callee.ends_with("_wait_any_0")||request.callee.ends_with("_wait_any_or_shutdown_0"));
    let control_turn=state.core.current_options().and_then(|options|options.shared).is_some_and(|budget|budget.is_control());
    let service_accept=request.callee==celc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&control_turn;
-   let deadline=if mutex_wait||receive||service_accept||request.callee==celc_async_mir::builtins::WAIT_SHUTDOWN||celc_async_mir::builtins::timeout_base(&request.callee).is_some(){state.core.current_deadline()}else{Some(state.core.current_deadline().map_or(timeout,|at|at.min(timeout)))};
+   let fs_watch_idle=request.callee=="std::fs_watch::recv";
+   let deadline=if mutex_wait||receive||service_accept||fs_watch_idle||request.callee==celc_async_mir::builtins::WAIT_SHUTDOWN||celc_async_mir::builtins::timeout_base(&request.callee).is_some(){state.core.current_deadline()}else{Some(state.core.current_deadline().map_or(timeout,|at|at.min(timeout)))};
    let source=WaitSource::Rpc((0x5543454c41574149u128<<64)|u128::from(id));
-   (self.env.waits.register(source,Arc::clone(&image),runnable,deadline),source,standard_io&&!control_turn)
+   (self.env.waits.register(source,Arc::clone(&image),runnable,deadline),source,standard_io&&!control_turn&&!fs_watch_idle)
   };
   let ticket=ticket.map_err(|error|invalid(format!("await registry: {error:?}")))?;
   let partial_write=state.core.take_partial_write();
@@ -6562,7 +6563,7 @@ impl Effect{
   self.request.callee=base;let at=self.deadline().map_or(at,|deadline|at.min(deadline));self.operation_deadline=Some(at);Ok(at)
  }
  pub(crate) fn unbounded_service_accept(&self)->bool{
-  self.deadline().is_none()&&self.request.callee==celc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control())
+  self.deadline().is_none()&&(self.request.callee=="std::fs_watch::recv"||(self.request.callee==celc_async_mir::builtins::TCP_ACCEPT_SHUTDOWN&&self.options.shared.as_ref().is_some_and(|budget|budget.is_control())))
  }
  pub(crate) fn submission_started(&self)->bool{self.submitted}
  pub(crate) fn transfer_request(&mut self,socket:u64){self.request.callee=crate::std_io::TRANSFER.into();self.request.arguments=vec![Value::U64(socket)];}

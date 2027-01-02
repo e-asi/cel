@@ -936,3 +936,28 @@ cargo test --locked -p cel-nested-vm --lib tcp_wait_resumes_into_a_cranelift_cod
 | `std::port::close_timeout(port: u64, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内关闭端口并回收资源。 |
 | `std::port::run(command: String, args: Vec<String>, stdin: String) -> Result<Vec<String>, String>` | 运行外部子进程并等待完成，返回 `[exit_code, stdout, stderr]` 三元素字符串向量。 |
 | `std::port::run_timeout(command: String, args: Vec<String>, stdin: String, timeout_ms: u64) -> Result<Vec<String>, String>` | 在 `timeout_ms` 毫秒内运行外部子进程并返回 `[exit_code, stdout, stderr]`，超时时自动终止进程组。 |
+
+### 文件系统变更监听原语（`std::fs_watch::*`）
+
+| 签名 | 行为 |
+| --- | --- |
+| `std::fs_watch::open(mode: String, debounce_ms: u64, poll_interval_ms: u64) -> Result<u64, String>` | 按指定后端模式（`auto`、`native`、`poll`）、滑动防抖窗口与轮询间隔打开跨平台文件监听器句柄。 |
+| `std::fs_watch::open_timeout(mode: String, debounce_ms: u64, poll_interval_ms: u64, timeout_ms: u64) -> Result<u64, String>` | 在 `timeout_ms` 毫秒内打开跨平台文件监听器句柄。 |
+| `std::fs_watch::set_filter(handle: u64, flags: u64, rules: Vec<String>) -> Result<bool, String>` | 更新监听器的内核级目录剪枝与文件过滤位掩码及规则集（如 `ed:`、`ie:`、`ee:`、`ig:`、`eg:`、`ah:`）。 |
+| `std::fs_watch::set_filter_timeout(handle: u64, flags: u64, rules: Vec<String>, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内更新监听器的内核级目录剪枝与文件过滤规则。 |
+| `std::fs_watch::watch(handle: u64, path: String, recursive: bool) -> Result<bool, String>` | 在 `--io-root` 沙箱边界内添加目录或单文件监听路径，递归模式下自动在底层剪枝跳过排除目录。 |
+| `std::fs_watch::watch_timeout(handle: u64, path: String, recursive: bool, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内添加目录或单文件监听路径。 |
+| `std::fs_watch::unwatch(handle: u64, path: String) -> Result<bool, String>` | 解除对指定路径及其子树的底层监听。 |
+| `std::fs_watch::unwatch_timeout(handle: u64, path: String, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内解除对指定路径的底层监听。 |
+| `std::fs_watch::recv(handle: u64) -> Result<Vec<Binary>, String>` | 挂起当前协程等待下一批防抖合并后的文件变更事件，返回成对 `[kind, path, ...]` 二进制切片数组。 |
+| `std::fs_watch::recv_timeout(handle: u64, timeout_ms: u64) -> Result<Vec<Binary>, String>` | 在 `timeout_ms` 毫秒内等待下一批防抖合并后的文件变更事件。 |
+| `std::fs_watch::backend(handle: u64) -> Result<String, String>` | 查询当前监听器实际激活的底层后端标识（如 `inotify`、`fsevents`、`windows`、`kqueue`、`poll` 或 `poll(fallback:...)`）。 |
+| `std::fs_watch::backend_timeout(handle: u64, timeout_ms: u64) -> Result<String, String>` | 在 `timeout_ms` 毫秒内查询监听器实际激活的底层后端标识。 |
+| `std::fs_watch::platform_info() -> Result<String, String>` | 返回当前宿主平台的文件监听能力摘要（操作系统、架构、原生内核后端支持度与轮询支持度）。 |
+| `std::fs_watch::platform_info_timeout(timeout_ms: u64) -> Result<String, String>` | 在 `timeout_ms` 毫秒内返回当前宿主平台的文件监听能力摘要。 |
+| `std::fs_watch::watched_count(handle: u64) -> Result<u64, String>` | 返回当前在操作系统内核或轮询器中实际挂载的底层目录与文件监听描述符数量。 |
+| `std::fs_watch::watched_count_timeout(handle: u64, timeout_ms: u64) -> Result<u64, String>` | 在 `timeout_ms` 毫秒内返回当前实际挂载的底层监听描述符数量。 |
+| `std::fs_watch::inject_overflow(handle: u64) -> Result<bool, String>` | 向监听器注入一条合成 `overflow` 队列溢出事件以触发上层增量重扫自愈验证。 |
+| `std::fs_watch::inject_overflow_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内向监听器注入一条合成 `overflow` 事件。 |
+| `std::fs_watch::close(handle: u64) -> Result<bool, String>` | 关闭文件监听器并立即释放全部底层系统监听描述符，同时唤醒挂起中的等待方。 |
+| `std::fs_watch::close_timeout(handle: u64, timeout_ms: u64) -> Result<bool, String>` | 在 `timeout_ms` 毫秒内关闭文件监听器并释放底层系统资源。 |

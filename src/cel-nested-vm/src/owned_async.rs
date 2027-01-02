@@ -503,6 +503,16 @@ pub(crate) enum ProcFastOp{
  UdpSend,
  UdpRecv,
  UdpClose,
+ FsWatchOpen,
+ FsWatchSetFilter,
+ FsWatchWatch,
+ FsWatchUnwatch,
+ FsWatchRecv,
+ FsWatchBackend,
+ FsWatchPlatformInfo,
+ FsWatchWatchedCount,
+ FsWatchInjectOverflow,
+ FsWatchClose,
  Other,
 }
 
@@ -615,6 +625,16 @@ impl ProcFastOp{
    ps::PROC_UDP_SEND=>Self::UdpSend,
    ps::PROC_UDP_RECV=>Self::UdpRecv,
    ps::PROC_UDP_CLOSE=>Self::UdpClose,
+   ps::PROC_FS_WATCH_OPEN=>Self::FsWatchOpen,
+   ps::PROC_FS_WATCH_SET_FILTER=>Self::FsWatchSetFilter,
+   ps::PROC_FS_WATCH_WATCH=>Self::FsWatchWatch,
+   ps::PROC_FS_WATCH_UNWATCH=>Self::FsWatchUnwatch,
+   ps::PROC_FS_WATCH_RECV=>Self::FsWatchRecv,
+   ps::PROC_FS_WATCH_BACKEND=>Self::FsWatchBackend,
+   ps::PROC_FS_WATCH_PLATFORM_INFO=>Self::FsWatchPlatformInfo,
+   ps::PROC_FS_WATCH_WATCHED_COUNT=>Self::FsWatchWatchedCount,
+   ps::PROC_FS_WATCH_INJECT_OVERFLOW=>Self::FsWatchInjectOverflow,
+   ps::PROC_FS_WATCH_CLOSE=>Self::FsWatchClose,
    _=>Self::Other,
   }
  }

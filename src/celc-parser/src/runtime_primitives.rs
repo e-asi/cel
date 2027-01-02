@@ -96,6 +96,7 @@ pub fn protocol_signature(name:&str)->Option<(&'static [(&'static str,&'static s
   "ws"=>WS_OPS,
   "udp"=>UDP_OPS,
   "port"=>PORT_OPS,
+  "fs_watch"=>FS_WATCH_OPS,
   _=>return None,
  }.iter().find(|(key,_,_)|*key==op).map(|(_,args,result)|(*args,*result))
 }
@@ -109,6 +110,18 @@ pub const PORT_OPS:&[ProtocolOp]=&[
  ("os_pid",&[("port","u64")],"u64"),
  ("close",&[("port","u64")],"bool"),
  ("run",&[("command","String"),("args","Vec<String>"),("stdin","String")],"Vec<String>"),
+];
+pub const FS_WATCH_OPS:&[ProtocolOp]=&[
+ ("open",&[("mode","String"),("debounce_ms","u64"),("poll_interval_ms","u64")],"u64"),
+ ("set_filter",&[("handle","u64"),("flags","u64"),("rules","Vec<String>")],"bool"),
+ ("watch",&[("handle","u64"),("path","String"),("recursive","bool")],"bool"),
+ ("unwatch",&[("handle","u64"),("path","String")],"bool"),
+ ("recv",&[("handle","u64")],"Vec<Binary>"),
+ ("backend",&[("handle","u64")],"String"),
+ ("platform_info",&[],"String"),
+ ("watched_count",&[("handle","u64")],"u64"),
+ ("inject_overflow",&[("handle","u64")],"bool"),
+ ("close",&[("handle","u64")],"bool"),
 ];
 pub const UDP_OPS:&[ProtocolOp]=&[
  ("open",&[("port","u64"),("ip","String")],"u64"),

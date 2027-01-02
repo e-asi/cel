@@ -126,6 +126,7 @@ pub fn is_suspending_proc_callee(callee: &str) -> bool {
             | ast::proc_syntax::PROC_H3_REQUEST
             | ast::proc_syntax::PROC_UDP_SEND
             | ast::proc_syntax::PROC_UDP_RECV
+            | ast::proc_syntax::PROC_FS_WATCH_RECV
     ) || callee.starts_with("__cel_proc_gs_call__")
         || callee.starts_with("__cel_proc_recv_wait_take__")
         || callee.starts_with("__cel_proc_recv_wait_take_opt__")

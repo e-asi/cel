@@ -110,6 +110,16 @@ pub const PROC_UDP_LOCAL_ADDR: &str = "__cel_proc_udp_local_addr";
 pub const PROC_UDP_SEND: &str = "__cel_proc_udp_send";
 pub const PROC_UDP_RECV: &str = "__cel_proc_udp_recv";
 pub const PROC_UDP_CLOSE: &str = "__cel_proc_udp_close";
+pub const PROC_FS_WATCH_OPEN: &str = "__cel_proc_fs_watch_open";
+pub const PROC_FS_WATCH_SET_FILTER: &str = "__cel_proc_fs_watch_set_filter";
+pub const PROC_FS_WATCH_WATCH: &str = "__cel_proc_fs_watch_watch";
+pub const PROC_FS_WATCH_UNWATCH: &str = "__cel_proc_fs_watch_unwatch";
+pub const PROC_FS_WATCH_RECV: &str = "__cel_proc_fs_watch_recv";
+pub const PROC_FS_WATCH_BACKEND: &str = "__cel_proc_fs_watch_backend";
+pub const PROC_FS_WATCH_PLATFORM_INFO: &str = "__cel_proc_fs_watch_platform_info";
+pub const PROC_FS_WATCH_WATCHED_COUNT: &str = "__cel_proc_fs_watch_watched_count";
+pub const PROC_FS_WATCH_INJECT_OVERFLOW: &str = "__cel_proc_fs_watch_inject_overflow";
+pub const PROC_FS_WATCH_CLOSE: &str = "__cel_proc_fs_watch_close";
 
 pub fn is_proc_intrinsic(name: &str) -> bool {
     name.starts_with(PROC_PREFIX)

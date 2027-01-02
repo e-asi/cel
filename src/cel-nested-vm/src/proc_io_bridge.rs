@@ -222,6 +222,7 @@ pub(crate) struct ProcIoBridge {
     atom_tcp_passive: u64,
     dns_cache: RwLock<DnsCacheMap>,
     pub(crate) h3: crate::proc_h3_bridge::ProcH3Bridge,
+    pub(crate) fs_watch: crate::fs_watch_core::ProcFsWatchBridge,
 }
 
 static ACTIVE_BRIDGES: OnceLock<RwLock<Vec<Weak<ProcIoBridge>>>> = OnceLock::new();
@@ -465,6 +466,7 @@ pub(crate) enum PendingIoOp {
         limit: usize,
     },
     H3(crate::proc_h3_bridge::PendingH3Op),
+    FsWatchRecv(crate::fs_watch_core::PendingFsWatchRecv),
 }
 
 impl PendingIoOp {
@@ -520,6 +522,7 @@ impl PendingIoOp {
                 udp.cancel_direct_reader();
             }
             Self::H3(h3_op) => h3_op.abort(),
+            Self::FsWatchRecv(fw_op) => fw_op.abort(),
         }
     }
 
@@ -549,6 +552,7 @@ impl ProcIoBridge {
         proc_handle: ProcHandle,
         workers: usize,
         tags: TcpSchemaTags,
+        io_config: Option<crate::std_io::Config>,
     ) -> Result<Arc<Self>, String> {
         let shard_count = if workers <= 1 {
             1
@@ -581,6 +585,7 @@ impl ProcIoBridge {
             atom_tcp_passive: AtomId::from("tcp_passive").raw(),
             dns_cache: RwLock::new(HashMap::new()),
             h3: crate::proc_h3_bridge::ProcH3Bridge::new(proc_handle.clone()),
+            fs_watch: crate::fs_watch_core::ProcFsWatchBridge::new(proc_handle.clone(), io_config),
         });
         {
             let mut guard = active_bridges().write().unwrap_or_else(|e| e.into_inner());
@@ -658,6 +663,7 @@ impl ProcIoBridge {
         self.listener_count.store(0, Ordering::Release);
         self.udp_count.store(0, Ordering::Release);
         self.h3.shutdown_all();
+        self.fs_watch.shutdown_all();
         let mut guard = active_bridges().write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), self as *const Self));
     }
@@ -897,6 +903,9 @@ impl ProcIoBridge {
         if crate::proc_h3_bridge::is_h3_handle(handle) {
             return self.h3.close_if_owned_by(handle, owner);
         }
+        if crate::fs_watch_core::is_proc_fs_watch_handle(handle) {
+            return self.fs_watch.close_if_owned_by(handle, owner);
+        }
         let owner_raw = owner.raw();
         if let Some(entry) = self.get_stream(handle) {
             if entry.owner_pid.load(Ordering::Acquire) == owner_raw {
@@ -1030,6 +1039,9 @@ impl ProcIoBridge {
     }
 
     pub(crate) fn close(&self, _caller: Pid, handle: u64) -> Result<bool, String> {
+        if crate::fs_watch_core::is_proc_fs_watch_handle(handle) {
+            return self.fs_watch.close(_caller, handle);
+        }
         if let Some(entry) = self.take_stream(handle) {
             entry.is_active.store(false, Ordering::Release);
             let prev_owner = entry.owner_pid.load(Ordering::Acquire);
@@ -3158,6 +3170,7 @@ impl ProcIoBridge {
                 self.poll_udp_recv(owner, &udp, limit, timed_out)
             }
             PendingIoOp::H3(h3_op) => self.h3.resume_pending(owner, h3_op, timed_out),
+            PendingIoOp::FsWatchRecv(fw_op) => self.fs_watch.resume_pending(owner, fw_op, timed_out),
         }
     }
 

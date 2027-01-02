@@ -36,6 +36,7 @@
 | `exception`（`exception`） | 进程内异常与堆栈 | `throw/1`、`raise/2`、`stacktrace/0`（配合四段式 `try ... of ... catch ... after ... end` 与 `defer`）[API](../docs/api/exception.md) |
 | `debug`（`debug`） | 调试与堆栈 | `stacktrace`、`print_stacktrace`（含异步 await 链、同步调用链与源码行号） |
 | `fs` | 文件 I/O | 限量读取、按偏移读取、写入、追加、大小查询及超时接口。用 `--io-root DIR` 指定文件根目录。[API](../docs/api/fs.md) |
+| `fs_watch` | 跨平台文件监听 | 原生内核事件（inotify / FSEvents / ReadDirectoryChangesW / kqueue）与 Docker/NFS 轮询回退、内核级 `.git`/`.svn`/`.idea` 噪声目录剪枝过滤、滑动防抖合并与平台诊断。[API](../docs/api/fs_watch.md) |
 | `term`（`term`） | `Term` | 支持各宽度整数和浮点、字符、atom、文本、Binary、列表、元组和 Map。提供构造、查询、按类型提取和 `term_to_binary`、`binary_to_term`、`binary_to_term_with_atoms`。[UCT v1 格式与限制](../docs/language/Term二进制格式.md) |
 | `bigint`（`bigint`） | `BigInt` | `from_u64`、`parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divmod`、`shift_decimal` |
 | `decimal`（`decimal`） | `Decimal` | `parse`、`format`、`compare`、`add`、`subtract`、`multiply`、`divide`、`round` |
@@ -113,3 +114,4 @@ cel doc stdlib/std --out docs/api --json
 | `stdlib/gTimer/` | `gTimer` | 全局多工作协程定时调度器：裸 `TimerRef` 零开销模式 + 防 ABA Token 具名/ID 分片 ETS 托管双模式，`Inline` 同步 FIFO 保序 vs `Spawn` 异步防队头阻塞双执行策略 |
 | `stdlib/eLog/` | `eLog` | 高吞吐异步微批轮转日志库：8 级位掩码 `persistent_term` 零分配快拒、常驻句柄 `64 KiB`/`1s` 聚合刷盘与 `error` 级强制 `fsync`、大小 + `$H/$D/$W/$M` 日期双轮转、外部删除自愈、`trunc_size`/`hwm`/`async_threshold`/`flush_threshold` 四重防爆、多 Sink 与动态 `Trace` |
 | `stdlib/eNet/` | `eNet` | 四层高并发接入网关库：`cel:schedulers() * 4` 动态原地晋升 TCP / TLS / HAProxy PROXY Protocol (v1 & v2 + TLV/SSL) 接入池、C1M `DirectUdp` `{IP, Port}` 会话自动多路解复用与空闲回收、双栈 CIDR 黑白名单与无锁毫秒令牌桶限流 |
+| `stdlib/eSync/` | `eSync` | 免外部子进程（零 `--allow-port`）实时增量热编译、级联热加载、配表热刷与分布式集群两跳 `.ccm` 广播同步引擎：底层将监控后缀、`.git`/`.svn`/`.idea` 剪枝及 `extraDirs` 四策略直推 `std.fs_watch` 内核注册层 |

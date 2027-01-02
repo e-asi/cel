@@ -1,0 +1,377 @@
+//! `.cer` 源码词法依赖扫描（同时提取 `module`、`import` 与跨模块宏引用 `?mod::MACRO`，
+//! 对标 `eSync.erl` 的 `collIncludeCHrls` + `collIncludeCErls` `whoInclude`）、
+//! SHA-256 字节码/源码摘要比对与拓扑级联重编排序模块。
+module eSync_deps.
+import std.binary.
+import std.crypto.
+import std.filename.
+import std.maps.
+import std.string.
+import std.vec.
+export [
+    SourceDeps,
+    is_stdlib_import/1,
+    module_name_from_rel_path/1,
+    ccm_module_name/1,
+    parse_source_deps/1,
+    content_hash/1,
+    binary_hash/1,
+    hash_equals/2,
+    direct_dependents/2,
+    cascade_order/2
+].
+
+struct SourceDeps codec {
+    module_name: Option<String>,
+    imports: Vec<String>,
+    macro_deps: Vec<String>,
+    all_deps: Vec<String>,
+    has_macro_defs: bool,
+}
+
+is_ws_byte(b: u64): bool ->
+    b == 32 orelse b == 9 orelse b == 10 orelse b == 13.
+
+is_ident_byte(b: u64): bool ->
+    (b >= 97 andalso b <= 122)
+        orelse (b >= 65 andalso b <= 90)
+        orelse (b >= 48 andalso b <= 57)
+        orelse b == 95
+        orelse b == 46.
+
+is_stdlib_import(name: String): bool ->
+    if string:starts_with(clone(name), "std.") orelse string:starts_with(clone(name), "std::") ->
+        return true
+    end,
+    builtins = vec:from([
+        "application", "atomic", "bag_table", "base64", "bigint", "binary",
+        "cache_table", "calendar", "cel", "code", "compile", "config", "crypto", "csv",
+        "debug", "decimal", "dets", "disk_log", "distributed", "dns",
+        "duplicate_bag_table", "erpc", "ets", "exception", "file", "filelib",
+        "filename", "fs", "fs_watch", "gb_trees", "gen_server", "gen_statem", "glock",
+        "hex", "http", "http1", "http2", "http3", "http_client", "io", "io_lib",
+        "json", "list", "lists", "logger", "maps", "math", "mutex",
+        "node_message", "observer", "option", "ordered_set_table", "ordsets",
+        "os", "persistent_term", "pg", "port", "process", "process_dict",
+        "proplists", "queue", "rand", "re", "result", "sets", "stack", "string",
+        "supervisor", "sys", "table", "tcp", "template", "term", "test", "time",
+        "timer", "tls", "toml", "tree", "udp", "unicode", "uri_string", "utTc",
+        "vec", "ws", "xml", "yaml", "zip", "zlib", "zset_table"
+    ]),
+    vec:contains(builtins, name).
+
+skip_trivia(src: String, pos: u64, n: u64): u64 ->
+    i = pos,
+    while i < n {
+        b = string:byte_at(clone(src), i),
+        if is_ws_byte(b) ->
+            i += 1;
+        _ ->
+            if b == 47 andalso i + 1 < n ->
+                b2 = string:byte_at(clone(src), i + 1),
+                if b2 == 47 ->
+                    i += 2,
+                    while i < n andalso string:byte_at(clone(src), i) != 10 {
+                        i += 1
+                    };
+                _ ->
+                    if b2 == 42 ->
+                        i += 2,
+                        closed = false,
+                        while i + 1 < n andalso not closed {
+                            if string:byte_at(clone(src), i) == 42 andalso string:byte_at(clone(src), i + 1) == 47 ->
+                                i += 2,
+                                closed = true;
+                            _ ->
+                                i += 1
+                            end
+                        },
+                        if not closed -> i = n end;
+                    _ ->
+                        return i
+                    end
+                end;
+            _ ->
+                return i
+            end
+        end
+    },
+    i.
+
+skip_quoted(src: String, pos: u64, n: u64, quote: u64): u64 ->
+    i = pos + 1,
+    while i < n {
+        b = string:byte_at(clone(src), i),
+        if b == 92 ->
+            i += 2;
+        _ ->
+            if b == quote ->
+                return i + 1;
+            _ ->
+                i += 1
+            end
+        end
+    },
+    n.
+
+trim_trailing_dot(raw: String): String ->
+    n = string:len(clone(raw)),
+    if n > 0 andalso string:byte_at(clone(raw), n - 1) == 46 ->
+        string:slice(raw, 0, n - 1);
+    _ ->
+        raw
+    end.
+
+normalize_mod_name(raw: String): String ->
+    trim_trailing_dot(string:replace(string:trim(raw), "::", ".", 'all')).
+
+/// 从 `.cer` 文件路径推导模块名（对齐 `eSync.erl:getCompileFunAndModuleName`）。
+module_name_from_rel_path(file_path: String): String ->
+    base = filename:basename(file_path),
+    filename:rootname(base).
+
+/// 从 `cbin/<mod>.ccm` 路径提取模块名（对齐 `eSync.erl:filename:basename(OneFile, ".beam")`）。
+ccm_module_name(ccm_path: String): String ->
+    base = filename:basename(ccm_path),
+    if string:ends_with(clone(base), ".ccm") ->
+        string:slice(base, 0, string:len(base) - 4);
+    _ ->
+        filename:rootname(base)
+    end.
+
+/// 全文词法扫描（跳过注释与字符串），同时提取：
+/// 1. `module <name>.`
+/// 2. `import <dep>.`
+/// 3. 顶层 `macro ` 定义标记（相当于 `.hrl` 头文件提供者）
+/// 4. 函数体与表达式中引用的跨模块宏 `?dep_mod::MACRO`（对标 `eSync.erl:whoInclude` 头文件传递闭包！）
+parse_source_deps(src: String): SourceDeps ->
+    n = string:len(clone(src)),
+    mod_name: Option<String> = None,
+    imports: Vec<String> = vec:new(),
+    macro_deps: Vec<String> = vec:new(),
+    all_deps: Vec<String> = vec:new(),
+    has_macro_defs = false,
+    in_header = true,
+    i: u64 = 0,
+
+    while i < n {
+        i = skip_trivia(clone(src), i, n),
+        if i >= n ->
+            break
+        end,
+        b = string:byte_at(clone(src), i),
+        if b == 34 orelse b == 39 ->
+            i = skip_quoted(clone(src), i, n, b);
+        _ ->
+            // 检查跨模块宏调用 `?mod_name::MACRO_NAME`
+            if b == 63 andalso i + 1 < n andalso is_ident_byte(string:byte_at(clone(src), i + 1)) ->
+                q_start = i + 1,
+                j = q_start,
+                while j < n andalso is_ident_byte(string:byte_at(clone(src), j)) {
+                    j += 1
+                },
+                if j + 1 < n andalso string:byte_at(clone(src), j) == 58 andalso string:byte_at(clone(src), j + 1) == 58 ->
+                    mdep = normalize_mod_name(string:slice(clone(src), q_start, j)),
+                    if not string:is_empty(clone(mdep)) andalso not is_stdlib_import(clone(mdep)) ->
+                        if not vec:contains(clone(macro_deps), clone(mdep)) ->
+                            vec:push(macro_deps, clone(mdep))
+                        end,
+                        if not vec:contains(clone(all_deps), clone(mdep)) ->
+                            vec:push(all_deps, mdep)
+                        end
+                    end,
+                    i = j + 2;
+                _ ->
+                    i = j
+                end;
+            _ ->
+                if is_ident_byte(b) andalso b != 46 ->
+                    w_start = i,
+                    while i < n andalso is_ident_byte(string:byte_at(clone(src), i)) {
+                        i += 1
+                    },
+                    kw = trim_trailing_dot(string:slice(clone(src), w_start, i)),
+                    if in_header andalso kw == "module" ->
+                        i = skip_trivia(clone(src), i, n),
+                        m_start = i,
+                        while i < n andalso is_ident_byte(string:byte_at(clone(src), i)) {
+                            i += 1
+                        },
+                        raw_m = normalize_mod_name(string:slice(clone(src), m_start, i)),
+                        if not string:is_empty(clone(raw_m)) ->
+                            mod_name = Some(raw_m)
+                        end;
+                    _ ->
+                        if in_header andalso kw == "import" ->
+                            i = skip_trivia(clone(src), i, n),
+                            d_start = i,
+                            while i < n andalso (is_ident_byte(string:byte_at(clone(src), i)) orelse string:byte_at(clone(src), i) == 58) {
+                                i += 1
+                            },
+                            dep = normalize_mod_name(string:slice(clone(src), d_start, i)),
+                            if not string:is_empty(clone(dep)) andalso not is_stdlib_import(clone(dep)) ->
+                                if not vec:contains(clone(imports), clone(dep)) ->
+                                    vec:push(imports, clone(dep))
+                                end,
+                                if not vec:contains(clone(all_deps), clone(dep)) ->
+                                    vec:push(all_deps, dep)
+                                end
+                            end;
+                        _ ->
+                            if kw == "macro" ->
+                                has_macro_defs = true;
+                            _ ->
+                                if in_header andalso (kw == "struct" orelse kw == "enum" orelse kw == "actor") ->
+                                    in_header = false
+                                end
+                            end
+                        end
+                    end;
+                _ ->
+                    if b == 45 andalso i + 1 < n andalso string:byte_at(clone(src), i + 1) == 62 ->
+                        // 遇到首个 `->` 函数体后结束头部 `import` 识别，继续全文扫描 `?mod::MACRO`
+                        in_header = false,
+                        i += 2;
+                    _ ->
+                        i += 1
+                    end
+                end
+            end
+        end
+    },
+    SourceDeps {
+        module_name: mod_name,
+        imports,
+        macro_deps,
+        all_deps,
+        has_macro_defs
+    }.
+
+binary_hash(data: Binary): Binary ->
+    case crypto:hash("sha256", data) of
+        Ok(digest) -> digest;
+        Err(_) -> data
+    end.
+
+content_hash(text: String): Binary ->
+    binary_hash(string:to_binary(text)).
+
+hash_equals(a: Binary, b: Binary): bool ->
+    na = len(clone(a)),
+    nb = len(clone(b)),
+    if na != nb -> return false end,
+    binary:starts_with(a, b).
+
+/// 查找直接依赖 `target`（`import target` 或 `?target::MACRO`）的所有下游模块。
+direct_dependents(dep_graph: Map<String, Vec<String>>, target: String): Vec<String> ->
+    out: Vec<String> = vec:new(),
+    total = maps:size(clone(dep_graph)),
+    idx: u64 = 0,
+    while idx < total {
+        {m, deps} = maps:at(clone(dep_graph), idx),
+        if m != target andalso vec:contains(deps, clone(target)) ->
+            vec:push(out, m)
+        end,
+        idx += 1
+    },
+    out.
+
+/// 给定发生变更的种子模块列表 `seeds`，计算反向依赖传递闭包并按“上游先于下游”拓扑顺序返回。
+cascade_order(dep_graph: Map<String, Vec<String>>, seeds: Vec<String>): Vec<String> ->
+    affected: Vec<String> = vec:new(),
+    queue: Vec<String> = vec:new(),
+    si: u64 = 0,
+    ns = len(clone(seeds)),
+    while si < ns {
+        s = clone(seeds[si]),
+        if not string:is_empty(clone(s)) andalso not vec:contains(clone(affected), clone(s)) ->
+            vec:push(affected, clone(s)),
+            vec:push(queue, s)
+        end,
+        si += 1
+    },
+
+    q_head: u64 = 0,
+    while q_head < len(clone(queue)) {
+        cur = clone(queue[q_head]),
+        q_head += 1,
+        dependents = direct_dependents(clone(dep_graph), cur),
+        nd = len(clone(dependents)),
+        di: u64 = 0,
+        while di < nd {
+            dep_mod = clone(dependents[di]),
+            if not vec:contains(clone(affected), clone(dep_mod)) ->
+                vec:push(affected, clone(dep_mod)),
+                vec:push(queue, dep_mod)
+            end,
+            di += 1
+        }
+    },
+
+    na = len(clone(affected)),
+    if na <= 1 ->
+        return affected
+    end,
+
+    in_deg: Map<String, u64> = maps:new(),
+    ai: u64 = 0,
+    while ai < na {
+        m = clone(affected[ai]),
+        deps = maps:get_or(clone(dep_graph), clone(m), vec:new()),
+        deg: u64 = 0,
+        bi: u64 = 0,
+        nb = len(clone(deps)),
+        while bi < nb {
+            d = clone(deps[bi]),
+            if d != m andalso vec:contains(clone(affected), d) ->
+                deg += 1
+            end,
+            bi += 1
+        },
+        maps:put(in_deg, m, deg),
+        ai += 1
+    },
+
+    ordered: Vec<String> = vec:new(),
+    placed: Map<String, bool> = maps:new(),
+    progress = true,
+    while len(clone(ordered)) < na andalso progress {
+        progress = false,
+        ci: u64 = 0,
+        while ci < na {
+            cand = clone(affected[ci]),
+            if not maps:get_or(clone(placed), clone(cand), false) ->
+                if maps:get_or(clone(in_deg), clone(cand), 0) == 0 ->
+                    maps:put(placed, clone(cand), true),
+                    vec:push(ordered, clone(cand)),
+                    progress = true,
+                    downs = direct_dependents(clone(dep_graph), cand),
+                    ndi = len(clone(downs)),
+                    k: u64 = 0,
+                    while k < ndi {
+                        dm = clone(downs[k]),
+                        if vec:contains(clone(affected), clone(dm)) andalso not maps:get_or(clone(placed), clone(dm), false) ->
+                            old_d = maps:get_or(clone(in_deg), clone(dm), 0),
+                            if old_d > 0 ->
+                                maps:put(in_deg, dm, old_d - 1)
+                            end
+                        end,
+                        k += 1
+                    }
+                end
+            end,
+            ci += 1
+        }
+    },
+
+    // 若存在环依赖，按发现顺序追加剩余模块以保证不死锁、不丢模块
+    ri: u64 = 0,
+    while ri < na {
+        rem = clone(affected[ri]),
+        if not maps:get_or(clone(placed), clone(rem), false) ->
+            maps:put(placed, clone(rem), true),
+            vec:push(ordered, rem)
+        end,
+        ri += 1
+    },
+    ordered.

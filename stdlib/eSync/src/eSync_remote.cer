@@ -1,0 +1,234 @@
+//! 集群多节点同步热加载远端端点（严格对标 `eSync.erl` 的 `getNodes/0` 两跳节点发现与
+//! `syncLoadModOnAllNodes/4` 远端磁盘 `.ccm` 覆写 + `code:soft_purge` + `code:load_binary` 热加载）。
+module eSync_remote.
+import eSync_config.
+import eSync_filter.
+import std.code.
+import std.distributed.
+import std.filelib.
+import std.filename.
+import std.fs.
+import std.string.
+import std.vec.
+export [
+    RemoteSyncActor,
+    start_endpoint/0,
+    remote_peers/0,
+    sync_load_module/4,
+    sync_load_modules_batch/2,
+    sync_load_config/4,
+    push_module_to_peer/5,
+    push_modules_batch_to_peer/4,
+    push_config_to_peer/5
+].
+
+/// 供 `eSync:getNodes()` 通过 `erpc` 同步查询远端节点已知邻居，构建两跳全集群连通节点集合。
+remote_peers(): Vec<String> ->
+    distributed:peers().
+
+/// 在远端节点执行模块同步热加载（1:1 对齐 `eSync.erl:993-1025`）：
+/// 1. 若传入了非空 `ccm_bytes`：
+///    - 当 `write_disk == true` 时，检查远端 `code:which(mod_name)` 是否指向本地 `.ccm` 文件，若是则先覆写该 `.ccm` 磁盘文件；
+///    - 随后直接调用 `code:load_binary(mod_name, target_file, ccm_bytes)` + `code:soft_purge(mod_name)` 完成零源码重解析热替换；
+/// 2. 若未携带 `ccm_bytes` 但携带了 `source`（兼容外部 `compileCmd` 纯源码模式），则回退至 `code:load_source`。
+async sync_load_module(
+    mod_name: String,
+    source: String,
+    ccm_bytes: Binary,
+    write_disk: bool
+): Result<String, String> ->
+    _ = await code:ensure_loaded(clone(mod_name)),
+    cwd_abs = case filename:absname(".") of
+        Ok(a) -> a;
+        Err(_) -> "."
+    end,
+    if len(clone(ccm_bytes)) > 0 ->
+        w_res: Result<String, String> = await code:which(clone(mod_name)),
+        existing_loc = case w_res of
+            Ok(loc) -> loc;
+            Err(_) -> ""
+        end,
+        recorded_file = clone(existing_loc),
+        if write_disk andalso string:ends_with(clone(existing_loc), ".ccm") ->
+            case eSync_filter:to_io_rel_path(existing_loc, cwd_abs, 'fix') of
+                Some(rel_ccm) ->
+                    _ = filelib:ensure_dir(clone(rel_ccm)),
+                    _ = fs:write(clone(rel_ccm), clone(ccm_bytes))?,
+                    recorded_file = rel_ccm;
+                None -> _ = false
+            end
+        end,
+        r_lb: Result<String, String> = await code:load_binary(clone(mod_name), recorded_file, ccm_bytes),
+        loaded = r_lb?,
+        _ = await code:soft_purge(mod_name),
+        return Ok(loaded)
+    end,
+    if not string:is_empty(clone(source)) ->
+        r_ls: Result<String, String> = await code:load_source(clone(mod_name), source),
+        loaded = r_ls?,
+        _ = await code:soft_purge(mod_name),
+        return Ok(loaded)
+    end,
+    Err("sync_load_module received neither .ccm bytecode nor source").
+
+/// 在远端节点按顺序逐个准备并单次写锁原子切换一批模块（基于 `code:atomic_load/1`）。
+async sync_load_modules_batch(
+    items: Vec<{String, Binary}>,
+    write_disk: bool
+): Result<Vec<String>, String> ->
+    n = len(clone(items)),
+    if n == 0 ->
+        empty_names: Vec<String> = vec:new(),
+        return Ok(empty_names)
+    end,
+    cwd_abs = case filename:absname(".") of
+        Ok(a) -> a;
+        Err(_) -> "."
+    end,
+    atomic_items: Vec<{String, String, Binary}> = vec:new(),
+    disk_writes: Vec<{String, Binary}> = vec:new(),
+    i: u64 = 0,
+    while i < n {
+        {m, ccm} = clone(items[i]),
+        _ = await code:ensure_loaded(clone(m)),
+        w_res: Result<String, String> = await code:which(clone(m)),
+        existing_loc = case w_res of
+            Ok(loc) -> loc;
+            Err(_) -> ""
+        end,
+        recorded_file = clone(existing_loc),
+        if write_disk andalso string:ends_with(clone(existing_loc), ".ccm") ->
+            case eSync_filter:to_io_rel_path(existing_loc, clone(cwd_abs), 'fix') of
+                Some(rel_ccm) ->
+                    recorded_file = clone(rel_ccm),
+                    vec:push(disk_writes, {rel_ccm, clone(ccm)});
+                None -> _ = false
+            end
+        end,
+        vec:push(atomic_items, {m, recorded_file, ccm}),
+        i += 1
+    },
+    al_res: Result<Vec<String>, String> = await code:atomic_load(atomic_items),
+    loaded_list = al_res?,
+    nw = len(clone(disk_writes)),
+    wi: u64 = 0,
+    while wi < nw {
+        {rel_ccm, ccm} = clone(disk_writes[wi]),
+        _ = filelib:ensure_dir(clone(rel_ccm)),
+        _ = fs:write(rel_ccm, ccm),
+        wi += 1
+    },
+    nl = len(clone(loaded_list)),
+    pi: u64 = 0,
+    while pi < nl {
+        _ = await code:soft_purge(clone(loaded_list[pi])),
+        pi += 1
+    },
+    Ok(loaded_list).
+
+/// 在远端节点同步热刷配表与可选动态 K-V 模块。
+async sync_load_config(cfg_key: String, ext: String, raw_text: String, kv_mod: String): Result<bool, String> ->
+    kv_opt: Option<String> = if string:is_empty(clone(kv_mod)) ->
+        None;
+    _ ->
+        Some(kv_mod)
+    end,
+    await eSync_config:reload_config_text(cfg_key, ext, raw_text, kv_opt).
+
+/// 驻留于各分布式节点、支持异步 `code:load_binary` / `code:load_source` 的热更端点 Actor（注册名 `"eSync.remote"`）。
+actor RemoteSyncActor {
+    state { ready: bool = true }
+
+    SyncModule(
+        mod_name: String,
+        source: String,
+        ccm_bytes: Binary,
+        write_disk: bool
+    ): Result<String, String> ->
+        await sync_load_module(mod_name, source, ccm_bytes, write_disk).
+
+    SyncModulesBatch(
+        items: Vec<{String, Binary}>,
+        write_disk: bool
+    ): Result<Vec<String>, String> ->
+        await sync_load_modules_batch(items, write_disk).
+
+    SyncConfig(
+        cfg_key: String,
+        ext: String,
+        raw_text: String,
+        kv_mod: String
+    ): Result<bool, String> ->
+        await sync_load_config(cfg_key, ext, raw_text, kv_mod).
+}
+
+start_endpoint(): ActorRef<RemoteSyncActor> ->
+    w_ep_opt: Option<ActorRef<RemoteSyncActor>> = whereis(RemoteSyncActor, "eSync.remote"),
+    case w_ep_opt of
+        Some(existing) -> existing;
+        None ->
+            ep = spawn(RemoteSyncActor),
+            if register(ep, RemoteSyncActor, "eSync.remote") ->
+                ep;
+            _ ->
+                stop(ep, RemoteSyncActor),
+                w_ep_opt2: Option<ActorRef<RemoteSyncActor>> = whereis(RemoteSyncActor, "eSync.remote"),
+                case w_ep_opt2 of
+                    Some(winner) -> winner;
+                    None -> spawn(RemoteSyncActor)
+                end
+            end
+    end.
+
+push_module_to_peer(
+    peer: String,
+    mod_name: String,
+    source: String,
+    ccm_bytes: Binary,
+    write_disk: bool
+): Result<String, String> ->
+    ep = remote(RemoteSyncActor, peer, "eSync.remote")?,
+    req = remote_request(ep, RemoteSyncActor::SyncModule(mod_name, source, ccm_bytes, write_disk)),
+    rm_recv: Result<Option<Result<String, String>>, String> = receive(req, RemoteSyncActor::SyncModule, 5000),
+    case rm_recv of
+        Ok(Some(res)) -> res;
+        Ok(None) ->
+            cancel_request(req),
+            Err("remote SyncModule timeout");
+        Err(e) -> Err(e)
+    end.
+
+push_modules_batch_to_peer(
+    peer: String,
+    items: Vec<{String, Binary}>,
+    write_disk: bool,
+    timeout_ms: u64
+): Result<Vec<String>, String> ->
+    ep = remote(RemoteSyncActor, peer, "eSync.remote")?,
+    req = remote_request(ep, RemoteSyncActor::SyncModulesBatch(items, write_disk)),
+    rm_recv: Result<Option<Result<Vec<String>, String>>, String> = receive(req, RemoteSyncActor::SyncModulesBatch, timeout_ms),
+    case rm_recv of
+        Ok(Some(res)) -> res;
+        Ok(None) ->
+            cancel_request(req),
+            Err("remote SyncModulesBatch timeout");
+        Err(e) -> Err(e)
+    end.
+
+push_config_to_peer(
+    peer: String,
+    cfg_key: String,
+    ext: String,
+    raw_text: String,
+    kv_mod: String
+): Result<bool, String> ->
+    ep = remote(RemoteSyncActor, peer, "eSync.remote")?,
+    req = remote_request(ep, RemoteSyncActor::SyncConfig(cfg_key, ext, raw_text, kv_mod)),
+    rc_recv: Result<Option<Result<bool, String>>, String> = receive(req, RemoteSyncActor::SyncConfig, 5000),
+    case rc_recv of
+        Ok(Some(res)) -> res;
+        Ok(None) ->
+            cancel_request(req),
+            Err("remote SyncConfig timeout");
+        Err(e) -> Err(e)
+    end.

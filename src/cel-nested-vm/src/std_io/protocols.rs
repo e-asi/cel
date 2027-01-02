@@ -3,6 +3,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+mod fs_watch;
 mod http2;
 mod http3;
 mod http_fields;
@@ -1827,7 +1828,7 @@ impl ProtocolHub {
         let Some((module, op)) = callee.strip_prefix("std::").and_then(|s| s.split_once("::")) else {
             return false;
         };
-        if !matches!(module, "ws" | "udp" | "port" | "http2" | "http3") {
+        if !matches!(module, "ws" | "udp" | "port" | "http2" | "http3" | "fs_watch") {
             return false;
         }
         !matches!(
@@ -1871,6 +1872,7 @@ impl ProtocolHub {
             "port" => "port",
             "http2" => "http2",
             "http3" => "http3",
+            "fs_watch" => "fs_watch",
             _ => return ProtocolInlineOutcome::Fallback,
         };
         if matches!(
@@ -1947,6 +1949,7 @@ impl ProtocolHub {
                     "http2" => http2::try_run_sync(&mut cx, op, args),
                     "http3" => http3::try_run_sync(&mut cx, op, args),
                     "ws" => ws::try_run_sync(&mut cx, op, args),
+                    "fs_watch" => fs_watch::try_run_sync(&mut cx, &shared.config.root, &shared.config.environment, op, args),
                     _ => None,
                 }
             };
@@ -2061,6 +2064,7 @@ impl ProtocolHub {
             "port" => "port",
             "http2" => "http2",
             "http3" => "http3",
+            "fs_watch" => "fs_watch",
             _ => unreachable!(),
         };
         let op_str: &'static str = match op {
@@ -2090,6 +2094,13 @@ impl ProtocolHub {
             "write" => "write",
             "wait" => "wait",
             "kill" => "kill",
+            "set_filter" => "set_filter",
+            "watch" => "watch",
+            "unwatch" => "unwatch",
+            "backend" => "backend",
+            "platform_info" => "platform_info",
+            "watched_count" => "watched_count",
+            "inject_overflow" => "inject_overflow",
             _ => {
                 let owned = op.to_owned();
                 return self.finish_job(job, Err(format!("unknown protocol operation: {owned}")), None);
@@ -2157,6 +2168,7 @@ impl ProtocolHub {
                 "http2" => http2::try_run_sync(&mut cx, op_str, &args),
                 "http3" => http3::try_run_sync(&mut cx, op_str, &args),
                 "ws" => ws::try_run_sync(&mut cx, op_str, &args),
+                "fs_watch" => fs_watch::try_run_sync(&mut cx, &shared.config.root, &shared.config.environment, op_str, &args),
                 _ => None,
             }
         };
@@ -2373,6 +2385,7 @@ impl ProtocolHub {
                     "port" => port::run(&mut cx, port_policy.as_ref().unwrap(), op, args).await,
                     "ws" => ws::run(&mut cx, op, args).await,
                     "http2" => http2::run(&mut cx, op, args).await,
+                    "fs_watch" => fs_watch::run(&mut cx, &shared.config.root, &shared.config.environment, op, args).await,
                     _ => http3::run(&mut cx, op, args).await,
                 }
             };
@@ -2505,6 +2518,7 @@ pub(super) fn admission_parts(
     for ((field, kind), v) in params.iter().zip(arguments) {
         size += match (*kind, v) {
             ("u64", Value::U64(_)) => 8,
+            ("bool", Value::Bool(_)) => 1,
             ("String", Value::Text(text))
                 if text.len()
                     <= if matches!(*field, "certificate" | "key" | "ca") {
@@ -2516,7 +2530,7 @@ pub(super) fn admission_parts(
                 text.len()
             }
             ("Binary", Value::Bytes(b)) if b.len() <= config.max_bytes => b.len(),
-            ("Vec<String>", Value::Vector { elements, .. }) if elements.len() <= 32 => {
+            ("Vec<String>", Value::Vector { elements, .. }) if elements.len() <= 512 => {
                 let mut total = 0;
                 for v in elements {
                     let Value::Text(s) = v else {

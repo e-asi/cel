@@ -1,0 +1,333 @@
+//! 跨平台非阻塞文件系统监听标准库（内置内核级目录剪枝过滤、滑动防抖合并与 Docker/NFS 轮询回退）。
+//!
+//! 底层基于操作系统原生事件后端（Linux `inotify`、macOS `FSEvents`、Windows `ReadDirectoryChangesW`、
+//! BSD `kqueue`）与跨挂载卷 `PollWatcher` 回退驱动：
+//! - **零调度器阻塞**：`recv` 等待期间挂起当前无栈协程帧并让出 C1M Worker，空闲 `0%` CPU；
+//! - **内核级噪声目录剪枝**：默认在向操作系统注册监听句柄前直接跳过 `.git`、`.svn`、`.hg`、`.idea`、
+//!   `.vscode`、`node_modules`、隐藏目录以及临时交换文件（`*.swp`、`*~`、`.#*`、`#*#`、`4913` 等），
+//!   不占用内核 `inotify` watch 配额且零无效唤醒；支持按后缀、目录名、相对子树与 Glob 规则精细定制；
+//! - **平台与容器自适应诊断**：支持启动前查询平台原生支持度，`'native'` 模式在不支持平台或受限容器下
+//!   返回明确修复提示，`'auto'` 模式自动无缝回退至 `PollWatcher` 并通过 `backend/1` 暴露降级原因；
+//! - **生命周期绑定**：持有句柄的 Actor 或 C1M 进程退出时自动关闭监听器并释放底层系统句柄。
+module fs_watch.
+import std.string.
+import std.vec.
+export [
+    FilterOpts,
+    WatchOpts,
+    WatchEvent,
+    default_exclude_dirs/0,
+    default_filter/0,
+    raw_filter/0,
+    ext_filter/1,
+    default_opts/0,
+    poll_opts/2,
+    platform_info/0,
+    is_native_supported/0,
+    open/0,
+    open_debounce/1,
+    open_with/1,
+    set_filter/2,
+    watch/3,
+    watch_recursive/2,
+    watch_non_recursive/2,
+    unwatch/2,
+    recv/1,
+    recv_timeout/2,
+    backend/1,
+    is_fallback_poll/1,
+    watched_count/1,
+    inject_overflow/1,
+    close/1
+].
+
+/// 内核级目录剪枝与文件事件过滤配置：
+/// - `ignore_hidden`: 忽略 `.` 开头的隐藏目录与隐藏文件（可通过 `allow_hidden` 单独放行特定项）
+/// - `ignore_temp`: 忽略编辑器临时/备份/交换锁文件（`*.swp`、`*.swo`、`*~`、`*.tmp`、`*.bak`、`.#*`、`#*#`、`4913`）
+/// - `case_insensitive_ext`: 后缀名与 Glob 匹配是否忽略大小写（默认 `true`）
+/// - `exclude_dirs`: 底层直接剪枝跳过监听的目录名（如 `".git"`、`".svn"`、`".idea"`）或相对子树前缀（如 `"src/generated"`）
+/// - `include_exts`: 仅放行指定后缀文件（如 `[".cer", ".ccm"]` 或 `["cer", "ccm"]`；为空且 `include_globs` 为空时放行全部非排除文件）
+/// - `exclude_exts`: 排除指定后缀文件（如 `["log", "lock"]`）
+/// - `include_globs`: 额外放行的文件名或相对路径 Glob 模式（如 `["cel.config", "*.cer"]`；与 `include_exts` 取并集）
+/// - `exclude_globs`: 排除的文件或目录 Glob 模式（以 `"/"` 结尾如 `"build_*/"` 时在底层目录遍历层直接剪枝）
+/// - `allow_hidden`: 开启 `ignore_hidden` 时显式允许穿透的隐藏文件或目录（如 `[".env"]`）
+struct FilterOpts codec {
+    ignore_hidden: bool,
+    ignore_temp: bool,
+    case_insensitive_ext: bool,
+    exclude_dirs: Vec<String>,
+    include_exts: Vec<String>,
+    exclude_exts: Vec<String>,
+    include_globs: Vec<String>,
+    exclude_globs: Vec<String>,
+    allow_hidden: Vec<String>,
+}
+
+/// 监听器启动与运行配置：
+/// - `mode`: `'auto'`（默认，优先内核事件，受限环境自动降级 `PollWatcher`）、`'native'`（强制原生，不支持时返回诊断错误）或 `'poll'`（强制轮询）
+/// - `debounce_ms`: 防抖滑动合并时间窗（默认 `100 ms`，设为 `0` 则微批直通）
+/// - `poll_interval_ms`: `'poll'` 模式或自动降级轮询时的元数据扫描间隔（默认 `500 ms`）
+/// - `filter`: 底层目录剪枝与文件过滤规则
+struct WatchOpts codec {
+    mode: atom,
+    debounce_ms: u64,
+    poll_interval_ms: u64,
+    filter: FilterOpts,
+}
+
+/// 单条归一化文件变更事件：
+/// - `kind`: `'create' | 'modify' | 'remove' | 'rename' | 'overflow'`
+/// - `path`: 相对沙箱根目录的规范化正斜杠路径（`'overflow'` 时为空字符串 `""`，提示调用方执行一次增量 `rescan`）
+struct WatchEvent codec {
+    kind: atom,
+    path: String,
+}
+
+/// 返回默认在底层直接跳过监听的版本控制、IDE 与缓存目录列表。
+default_exclude_dirs(): Vec<String> ->
+    vec:from([
+        ".git",
+        ".svn",
+        ".hg",
+        ".bzr",
+        ".jj",
+        ".idea",
+        ".vscode",
+        ".vs",
+        ".fleet",
+        ".cursor",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".gradle",
+        ".cache"
+    ]).
+
+/// 返回推荐的默认过滤配置（跳过 `.git`/`.svn`/`.idea`/`node_modules`、隐藏项与编辑器临时文件）。
+default_filter(): FilterOpts ->
+    e1: Vec<String> = vec:new(),
+    e2: Vec<String> = vec:new(),
+    e3: Vec<String> = vec:new(),
+    e4: Vec<String> = vec:new(),
+    e5: Vec<String> = vec:new(),
+    FilterOpts {
+        ignore_hidden: true,
+        ignore_temp: true,
+        case_insensitive_ext: true,
+        exclude_dirs: default_exclude_dirs(),
+        include_exts: e1,
+        exclude_exts: e2,
+        include_globs: e3,
+        exclude_globs: e4,
+        allow_hidden: e5
+    }.
+
+/// 返回完全不过滤任何隐藏目录、`.git` 或临时文件的原始全通配置。
+raw_filter(): FilterOpts ->
+    e0: Vec<String> = vec:new(),
+    e1: Vec<String> = vec:new(),
+    e2: Vec<String> = vec:new(),
+    e3: Vec<String> = vec:new(),
+    e4: Vec<String> = vec:new(),
+    e5: Vec<String> = vec:new(),
+    FilterOpts {
+        ignore_hidden: false,
+        ignore_temp: false,
+        case_insensitive_ext: false,
+        exclude_dirs: e0,
+        include_exts: e1,
+        exclude_exts: e2,
+        include_globs: e3,
+        exclude_globs: e4,
+        allow_hidden: e5
+    }.
+
+/// 基于默认目录剪枝规则创建仅监听指定文件后缀集合的过滤配置。
+ext_filter(exts: Vec<String>): FilterOpts ->
+    e2: Vec<String> = vec:new(),
+    e3: Vec<String> = vec:new(),
+    e4: Vec<String> = vec:new(),
+    e5: Vec<String> = vec:new(),
+    FilterOpts {
+        ignore_hidden: true,
+        ignore_temp: true,
+        case_insensitive_ext: true,
+        exclude_dirs: default_exclude_dirs(),
+        include_exts: exts,
+        exclude_exts: e2,
+        include_globs: e3,
+        exclude_globs: e4,
+        allow_hidden: e5
+    }.
+
+/// 返回默认监听选项（`mode: 'auto'`，`debounce_ms: 100`，`poll_interval_ms: 500`，启用默认内核剪枝过滤）。
+default_opts(): WatchOpts ->
+    WatchOpts {
+        mode: 'auto',
+        debounce_ms: 100,
+        poll_interval_ms: 500,
+        filter: default_filter()
+    }.
+
+/// 返回显式轮询模式监听选项（适用于跨内核挂载的 Docker 卷、NFS、SMB 或 FUSE 网络盘）。
+poll_opts(debounce_ms: u64, poll_interval_ms: u64): WatchOpts ->
+    WatchOpts {
+        mode: 'poll',
+        debounce_ms: debounce_ms,
+        poll_interval_ms: poll_interval_ms,
+        filter: default_filter()
+    }.
+
+/// 查询当前宿主平台的文件监听能力摘要，形如 `"os=linux,arch=x86_64,native=inotify,poll=supported"`。
+async platform_info(): Result<String, String> ->
+    await std::fs_watch::platform_info().
+
+/// 判断当前运行平台是否编译并支持操作系统原生内核文件事件后端。
+async is_native_supported(): bool ->
+    case await std::fs_watch::platform_info() of
+        Ok(info) -> not string:contains(info, "native=unsupported");
+        Err(_) -> false
+    end.
+
+/// 使用默认参数（`'auto'`、`100 ms` 防抖、`500 ms` 轮询回退与默认 `.git`/`.svn`/`.idea` 剪枝）打开监听器。
+async open(): Result<u64, String> ->
+    await std::fs_watch::open("auto", 100, 500).
+
+/// 使用指定防抖窗口（毫秒）与默认 `'auto'` 模式及默认剪枝规则打开监听器。
+async open_debounce(debounce_ms: u64): Result<u64, String> ->
+    await std::fs_watch::open("auto", debounce_ms, 500).
+
+/// 使用完整自定义 `WatchOpts`（含模式、防抖、轮询间隔与过滤规则）打开监听器。
+async open_with(opts: WatchOpts): Result<u64, String> ->
+    mode_res = mode_to_str(opts.mode),
+    mode_s = mode_res?,
+    h_res = await std::fs_watch::open(mode_s, opts.debounce_ms, opts.poll_interval_ms),
+    h = h_res?,
+    case await set_filter(h, opts.filter) of
+        Ok(_) -> Ok(h);
+        Err(e) ->
+            _ = await std::fs_watch::close(h),
+            Err(e)
+    end.
+
+/// 动态更新监听器的底层目录剪枝与文件过滤规则；若已注册监听目录，底层会自动对新增排除目录解除内核监听。
+async set_filter(handle: u64, filter: FilterOpts): Result<bool, String> ->
+    flags = pack_filter_flags(clone(filter)),
+    rules = pack_filter_rules(filter),
+    await std::fs_watch::set_filter(handle, flags, rules).
+
+/// 添加目录或单文件监听路径；`recursive` 为 `true` 时按过滤规则剪枝递归监听子目录，为 `false` 时仅监听单层。
+async watch(handle: u64, path: String, recursive: bool): Result<bool, String> ->
+    await std::fs_watch::watch(handle, path, recursive).
+
+/// 递归监听目录树（底层自动剪枝跳过 `exclude_dirs` 与隐藏目录，不为其分配内核 watch 句柄）。
+async watch_recursive(handle: u64, path: String): Result<bool, String> ->
+    await std::fs_watch::watch(handle, path, true).
+
+/// 单层非递归监听目录（仅监听该目录下的直接子文件，不深入任何子目录）。
+async watch_non_recursive(handle: u64, path: String): Result<bool, String> ->
+    await std::fs_watch::watch(handle, path, false).
+
+/// 取消对指定路径的监听。
+async unwatch(handle: u64, path: String): Result<bool, String> ->
+    await std::fs_watch::unwatch(handle, path).
+
+/// 挂起等待下一批防抖合并后的文件变更事件（无空闲超时限制，零 C1M 调度器阻塞）。
+async recv(handle: u64): Result<Vec<WatchEvent>, String> ->
+    raw_res = await std::fs_watch::recv(handle),
+    raw = raw_res?,
+    Ok(decode_event_pairs(raw)).
+
+/// 带毫秒超时的文件变更事件等待；超时未产生匹配事件时返回 `Err`。
+async recv_timeout(handle: u64, timeout_ms: u64): Result<Vec<WatchEvent>, String> ->
+    raw_res = await std::fs_watch::recv_timeout(handle, timeout_ms),
+    raw = raw_res?,
+    Ok(decode_event_pairs(raw)).
+
+/// 查询监听器当前实际生效的底层后端标识：
+/// 原生后端返回 `"inotify"` / `"fsevents"` / `"windows"` / `"kqueue"`；
+/// 轮询或自动回退时返回 `"poll"` / `"poll(env:CEL_FS_WATCH_POLL_MS)"` / `"poll(fallback:<reason>)"`。
+async backend(handle: u64): Result<String, String> ->
+    await std::fs_watch::backend(handle).
+
+/// 判断当前监听器是否因环境变量或原生后端受限而处于 `PollWatcher` 降级轮询模式。
+async is_fallback_poll(handle: u64): Result<bool, String> ->
+    b_res = await std::fs_watch::backend(handle),
+    b = b_res?,
+    Ok(string:starts_with(b, "poll(")).
+
+/// 返回当前在操作系统内核或轮询器中实际挂载的底层目录/文件 watch 描述符数量（用于核验噪声目录剪枝与配额占用）。
+async watched_count(handle: u64): Result<u64, String> ->
+    await std::fs_watch::watched_count(handle).
+
+/// 向监听器注入一条合成 `'overflow'` 溢出事件（用于验证上层热更引擎的增量 `rescan` 自愈链路）。
+async inject_overflow(handle: u64): Result<bool, String> ->
+    await std::fs_watch::inject_overflow(handle).
+
+/// 立即关闭监听器并释放全部操作系统内核监听句柄，同时唤醒任何挂起中的 `recv`。
+async close(handle: u64): Result<bool, String> ->
+    await std::fs_watch::close(handle).
+
+mode_to_str(mode: atom): Result<String, String> ->
+    case mode of
+        'auto' -> Ok("auto");
+        'native' -> Ok("native");
+        'poll' -> Ok("poll");
+        _ -> Err("invalid fs_watch mode atom: expected 'auto', 'native', or 'poll'")
+    end.
+
+pack_filter_flags(f: FilterOpts): u64 ->
+    b0: u64 = if f.ignore_hidden -> 1; _ -> 0 end,
+    b1: u64 = if f.ignore_temp -> 2; _ -> 0 end,
+    b2: u64 = if f.case_insensitive_ext -> 4; _ -> 0 end,
+    b0 + b1 + b2.
+
+append_prefixed_rules(rules: Vec<String>, prefix: String, items: Vec<String>): Vec<String> ->
+    out: Vec<String> = rules,
+    n = len(items),
+    i: u64 = 0,
+    while i < n {
+        item = clone(items[i]),
+        p = clone(prefix),
+        vec:push(out, "${p}:${item}"),
+        i = i + 1
+    },
+    out.
+
+pack_filter_rules(f: FilterOpts): Vec<String> ->
+    rules: Vec<String> = vec:new(),
+    rules = append_prefixed_rules(rules, "ed", f.exclude_dirs),
+    rules = append_prefixed_rules(rules, "ie", f.include_exts),
+    rules = append_prefixed_rules(rules, "ee", f.exclude_exts),
+    rules = append_prefixed_rules(rules, "ig", f.include_globs),
+    rules = append_prefixed_rules(rules, "eg", f.exclude_globs),
+    rules = append_prefixed_rules(rules, "ah", f.allow_hidden),
+    rules.
+
+decode_kind_atom(raw: Binary): atom ->
+    case raw of
+        <<"create">> -> 'create';
+        <<"modify">> -> 'modify';
+        <<"remove">> -> 'remove';
+        <<"rename">> -> 'rename';
+        <<"overflow">> -> 'overflow';
+        _ -> 'modify'
+    end.
+
+decode_event_pairs(raw: Vec<Binary>): Vec<WatchEvent> ->
+    out: Vec<WatchEvent> = vec:new(),
+    n = len(raw),
+    i: u64 = 0,
+    while i + 1 < n {
+        k = decode_kind_atom(clone(raw[i])),
+        p_str = case std::text::decode_utf8(clone(raw[i + 1])) of
+            Ok(s) -> s;
+            Err(_) -> ""
+        end,
+        vec:push(out, WatchEvent { kind: k, path: p_str }),
+        i = i + 2
+    },
+    out.

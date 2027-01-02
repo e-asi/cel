@@ -181,6 +181,6 @@ actor QuotaGuard {
 
 ## 六、下一步阅读路径
 
-- **看懂三层标准库与官方生态怎么选型**：阅读[《Cel 标准库与官方生态全景：三层服务端组件矩阵》](Cel标准库与生态全景.md)，了解 89 个内置模块、`eWSrv`/`eWCli`/`eNet`/`eLog`/`gTimer` 五大生产库与 `e-asi` 11 大官方组件库；
+- **看懂三层标准库与官方生态怎么选型**：阅读[《Cel 标准库与官方生态全景：三层服务端组件矩阵》](Cel标准库与生态全景.md)，了解 90 个内置模块、`eWSrv`/`eWCli`/`eNet`/`eLog`/`gTimer`/`eSync` 六大生产库与 `e-asi` 官方纯 `.cer` 组件矩阵；
 - **动手创建第一个工程**：前往[《快速开始与工程工具》](../guide/README.md)与[《命令行参考》](../guide/cli.md)；
 - **查阅完整语法与运行时契约**：查阅[《.cer 语言参考》](../language/语言参考.md)、[《语义契约》](../language/语义契约.md)与[《Actor、监督与请求》](../services/actor.md)。

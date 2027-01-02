@@ -2047,7 +2047,7 @@ impl EngineShared {
     #[inline]
     fn io_bridge(&self) -> Result<&Arc<ProcIoBridge>, String> {
         match self.io_bridge.get_or_init(|| {
-            ProcIoBridge::start(self.handle.clone(), self.workers, self.tcp_tags)
+            ProcIoBridge::start(self.handle.clone(), self.workers, self.tcp_tags, self.io_config.clone())
         }) {
             Ok(b) => Ok(b),
             Err(e) => Err(e.clone()),
@@ -3787,7 +3787,17 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ProcFastOp::UdpLocalAddr
             | ProcFastOp::UdpSend
             | ProcFastOp::UdpRecv
-            | ProcFastOp::UdpClose => {
+            | ProcFastOp::UdpClose
+            | ProcFastOp::FsWatchOpen
+            | ProcFastOp::FsWatchSetFilter
+            | ProcFastOp::FsWatchWatch
+            | ProcFastOp::FsWatchUnwatch
+            | ProcFastOp::FsWatchRecv
+            | ProcFastOp::FsWatchBackend
+            | ProcFastOp::FsWatchPlatformInfo
+            | ProcFastOp::FsWatchWatchedCount
+            | ProcFastOp::FsWatchInjectOverflow
+            | ProcFastOp::FsWatchClose => {
                 self.exec_tcp_words_inline(fast_op, arg_words, ret_words, codec, ticket_fn)
             }
             _ => {
@@ -4724,7 +4734,17 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ps::PROC_UDP_LOCAL_ADDR
             | ps::PROC_UDP_SEND
             | ps::PROC_UDP_RECV
-            | ps::PROC_UDP_CLOSE => {
+            | ps::PROC_UDP_CLOSE
+            | ps::PROC_FS_WATCH_OPEN
+            | ps::PROC_FS_WATCH_SET_FILTER
+            | ps::PROC_FS_WATCH_WATCH
+            | ps::PROC_FS_WATCH_UNWATCH
+            | ps::PROC_FS_WATCH_RECV
+            | ps::PROC_FS_WATCH_BACKEND
+            | ps::PROC_FS_WATCH_PLATFORM_INFO
+            | ps::PROC_FS_WATCH_WATCHED_COUNT
+            | ps::PROC_FS_WATCH_INJECT_OVERFLOW
+            | ps::PROC_FS_WATCH_CLOSE => {
                 self.exec_tcp_value_inline(fast_op, args, ticket_fn)
             }
             _ => {
@@ -5275,6 +5295,43 @@ impl ProcDirectHost<'_, '_> {
             ProcFastOp::UdpClose if arg_words.len() == 1 && ret_words.len() == 2 => {
                 write_res_bool(bridge.close(self.self_pid, arg_words[0]), ret_words, codec)
             }
+            ProcFastOp::FsWatchOpen if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let mode = codec.export_text(arg_words[0])?;
+                let res = bridge.fs_watch.open(self.self_pid, &mode, arg_words[1], arg_words[2]);
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                write_res_u64(res, ret_words, codec)
+            }
+            ProcFastOp::FsWatchWatch if arg_words.len() == 3 && ret_words.len() == 2 => {
+                let path = codec.export_text(arg_words[1])?;
+                let rec = arg_words[2] != 0;
+                write_res_bool(bridge.fs_watch.watch(arg_words[0], &path, rec), ret_words, codec)
+            }
+            ProcFastOp::FsWatchUnwatch if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let path = codec.export_text(arg_words[1])?;
+                write_res_bool(bridge.fs_watch.unwatch(arg_words[0], &path), ret_words, codec)
+            }
+            ProcFastOp::FsWatchRecv if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let timeout_ms = arg_words[1];
+                let out = bridge.fs_watch.recv_start(self.self_pid, arg_words[0], timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::FsWatchBackend if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_str(bridge.fs_watch.backend(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::FsWatchPlatformInfo if arg_words.is_empty() && ret_words.len() == 2 => {
+                write_res_str(Ok(crate::fs_watch_core::platform_info_string()), ret_words, codec)
+            }
+            ProcFastOp::FsWatchWatchedCount if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_u64(bridge.fs_watch.watched_count(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::FsWatchInjectOverflow if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.fs_watch.inject_overflow(arg_words[0]), ret_words, codec)
+            }
+            ProcFastOp::FsWatchClose if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.fs_watch.close(self.self_pid, arg_words[0]), ret_words, codec)
+            }
             _ => Ok(ProcWordsOutcome::UseValuePath),
         }
     }
@@ -5726,6 +5783,84 @@ impl ProcDirectHost<'_, '_> {
                 Ok(b) => mk_ok(Value::Bool(b)),
                 Err(e) => mk_err(e),
             }),
+            ProcFastOp::FsWatchOpen => {
+                let res = bridge.fs_watch.open(
+                    self.self_pid,
+                    &str_at(args, 0),
+                    u64_at(args, 1),
+                    u64_at(args, 2),
+                );
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                Ok(match res {
+                    Ok(h) => mk_ok(Value::U64(h)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchSetFilter => {
+                let handle = u64_at(args, 0);
+                let flags = u64_at(args, 1);
+                let rules: Vec<String> = match args.get(2) {
+                    Some(Value::Vector { elements, .. }) => elements
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Text(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Ok(match bridge.fs_watch.set_filter(handle, flags, &rules) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchWatch => {
+                let rec = matches!(args.get(2), Some(Value::Bool(true)));
+                Ok(match bridge.fs_watch.watch(u64_at(args, 0), &str_at(args, 1), rec) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchUnwatch => {
+                Ok(match bridge.fs_watch.unwatch(u64_at(args, 0), &str_at(args, 1)) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchRecv => {
+                let t = u64_at(args, 1);
+                let out = bridge.fs_watch.recv_start(self.self_pid, u64_at(args, 0), t);
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::FsWatchBackend => {
+                Ok(match bridge.fs_watch.backend(u64_at(args, 0)) {
+                    Ok(s) => mk_ok(Value::Text(s)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchPlatformInfo => {
+                Ok(mk_ok(Value::Text(crate::fs_watch_core::platform_info_string())))
+            }
+            ProcFastOp::FsWatchWatchedCount => {
+                Ok(match bridge.fs_watch.watched_count(u64_at(args, 0)) {
+                    Ok(n) => mk_ok(Value::U64(n)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchInjectOverflow => {
+                Ok(match bridge.fs_watch.inject_overflow(u64_at(args, 0)) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::FsWatchClose => {
+                Ok(match bridge.fs_watch.close(self.self_pid, u64_at(args, 0)) {
+                    Ok(b) => mk_ok(Value::Bool(b)),
+                    Err(e) => mk_err(e),
+                })
+            }
             _ => Err(Fault::InvalidValue("unexpected TCP op".into())),
         }
     }

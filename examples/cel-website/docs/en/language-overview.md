@@ -181,6 +181,6 @@ The compiler frontend, Cranelift JIT runtime, test runner, formatter, LSP server
 
 ## 6. Recommended Next Steps
 
-- **Explore the full library and ecosystem map**: Read [Cel Standard Library and Ecosystem: The Three-Tier Backend Stack](Cel标准库与生态全景.md) to navigate the 89 built-in modules, the five Tier-2 production libraries (`eWSrv`, `eWCli`, `eNet`, `eLog`, `gTimer`), and the 11 official `e-asi` packages;
+- **Explore the full library and ecosystem map**: Read [Cel Standard Library and Ecosystem: The Three-Tier Backend Stack](Cel标准库与生态全景.md) to navigate the 90 built-in modules, the six Tier-2 production libraries (`eWSrv`, `eWCli`, `eNet`, `eLog`, `gTimer`, `eSync`), and the official `e-asi` pure-`.cer` packages;
 - **Create your first project**: Follow [Quick Start and Project Tools](../guide/README.md) and the [CLI Reference](../guide/cli.md);
 - **Check complete language and runtime contracts**: Consult the [.cer Language Reference](../language/语言参考.md), [Semantic Contract](../language/语义契约.md), and [Actors, Supervision, and Requests](../services/actor.md).

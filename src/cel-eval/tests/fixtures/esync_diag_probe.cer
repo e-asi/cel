@@ -1,0 +1,37 @@
+//! Diagnostic & fallback verification probe for `stdlib/eSync` under `CEL_FS_WATCH_SIMULATE_NATIVE_ERR`.
+module esync_diag_probe.
+import eSync.
+import std.fs.
+import std.string.
+export [main/0].
+
+main(): i64 ->
+    _ = fs:write_text("probe_mod.cer", "module probe_mod.\nexport [v/0].\nv(): i64 -> 1.\n"),
+    _ = eSync:setLog('none'),
+    _ = eSync:setBaseDir("."),
+    _ = eSync:setWatchMode('native'),
+    r_st1: Result<bool, String> = eSync:start(),
+    case r_st1 of
+        Ok(_) ->
+            _ = eSync:stop_sync(),
+            assert(false);
+        Err(err) ->
+            assert(string:contains(clone(err), "auto") orelse string:contains(err, "poll"))
+    end,
+
+    _ = eSync:setWatchMode('auto'),
+    r_st2: Result<bool, String> = eSync:start(),
+    ok2 = case r_st2 of
+        Ok(v) -> v;
+        Err(_) -> false
+    end,
+    assert(ok2),
+
+    r_wb: Result<String, String> = eSync:watchBackend(),
+    b = case r_wb of
+        Ok(s) -> s;
+        Err(_) -> ""
+    end,
+    assert(string:starts_with(b, "poll(fallback:")),
+    assert(eSync:stop_sync()),
+    0.

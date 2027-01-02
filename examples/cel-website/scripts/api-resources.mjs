@@ -285,7 +285,7 @@ function callExample(moduleName, key, signature) {
   const params = Array.from(signature.slice(0, signature.lastIndexOf('):')).matchAll(/(\w+): /g), moduleName => moduleName[1]);
   const returnType = signature.slice(signature.lastIndexOf('):') + 2).trim()
     .replace(/(?<!::)\bTerm\b/g, 'term::Term')
-    .replace(/(?<!::)\b(VersionedRow|SelectPage|Page|Info|Message|FileInfo|LockKey|HashState|RunResult)\b/g, type => `${type === 'FileInfo' ? 'fs' : moduleName}::${type}`);
+    .replace(/(?<!::)\b(VersionedRow|SelectPage|Page|Info|Message|FileInfo|LockKey|HashState|RunResult|FilterOpts|WatchOpts|WatchEvent)\b/g, type => `${type === 'FileInfo' ? 'fs' : moduleName}::${type}`);
   function call(values) {
     const args = params.map(param => values[param]);
     if (args.some(value => value === undefined)) throw new Error(`${key} needs an example argument for ${params.find(param => values[param] === undefined)}`);
@@ -643,6 +643,52 @@ function portExample({ name, returnType, call }) {
   return render(returnType, steps, call({ handle: 'p', timeout_ms: '2000' }), { note });
 }
 
+function fsWatchExample({ name, returnType, call }) {
+  if (name === 'default_exclude_dirs' || name === 'default_filter' || name === 'raw_filter' || name === 'default_opts') {
+    return render(returnType, [], `fs_watch:${name}()`);
+  }
+  if (name === 'ext_filter') {
+    return render(returnType, [], 'fs_watch:ext_filter(vec_from([".cer", ".ccm"]))');
+  }
+  if (name === 'poll_opts') {
+    return render(returnType, [], 'fs_watch:poll_opts(100, 500)');
+  }
+  const options = { note: LOCAL_FILES };
+  if (name === 'platform_info' || name === 'is_native_supported') {
+    return render(returnType, [], `fs_watch:${name}()`, options);
+  }
+  const openExpr = name === 'open_debounce' ? 'fs_watch:open_debounce(50)'
+    : name === 'open_with' ? 'fs_watch:open_with(fs_watch:poll_opts(50, 200))'
+    : 'fs_watch:open_debounce(20)';
+  const steps = [`watcher = ${name === 'open' ? 'fs_watch:open()' : openExpr}?;`];
+  if (name === 'close') return render(returnType, steps, 'fs_watch:close(watcher)', options);
+  steps.push('defer { _ = fs_watch:close(watcher) }');
+  if (name === 'open' || name === 'open_debounce' || name === 'open_with' || name === 'backend') {
+    return render('Result<String, String>', steps, 'fs_watch:backend(watcher)', options);
+  }
+  if (name === 'is_fallback_poll' || name === 'inject_overflow') {
+    return render(returnType, steps, call({ handle: 'watcher' }), options);
+  }
+  if (name === 'set_filter') {
+    return render(returnType, steps, 'fs_watch:set_filter(watcher, fs_watch:ext_filter(vec_from([".cer", ".ccm"])))', options);
+  }
+  steps.push(
+    'suffix = binary:to_hex(crypto:strong_rand_bytes(6)?);',
+    'folder = "watch-demo-${suffix}";',
+    '_ = fs:make_dir(clone(folder))?;',
+    'defer { _ = fs:remove_dir_all(clone(folder)) }'
+  );
+  if (name === 'watch' || name === 'watch_recursive' || name === 'watch_non_recursive') {
+    return render(returnType, steps, call({ handle: 'watcher', path: 'clone(folder)', recursive: 'true' }), options);
+  }
+  steps.push('_ = fs_watch:watch_recursive(watcher, clone(folder))?;');
+  if (name === 'unwatch' || name === 'watched_count') {
+    return render(returnType, steps, call({ handle: 'watcher', path: 'clone(folder)' }), options);
+  }
+  steps.push('_ = fs:write_text(filename:join(clone(folder), "app.cer"), "module app.\n")?;');
+  return render(returnType, steps, call({ handle: 'watcher', timeout_ms: '2000' }), options);
+}
+
 export function resourceExample(moduleName, key, signature) {
   const context = callExample(moduleName, key, signature);
   if (!context) return;
@@ -659,5 +705,6 @@ export function resourceExample(moduleName, key, signature) {
     case 'crypto': return cryptoExample(context);
     case 'time': case 'timer': return clockExample(context);
     case 'port': return portExample(context);
+    case 'fs_watch': return fsWatchExample(context);
   }
 }

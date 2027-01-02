@@ -1,0 +1,341 @@
+{
+  "struct FilterOpts": {
+    "description": {
+      "zh": "内核级目录剪枝与文件事件过滤配置：\n- `ignore_hidden`: 忽略 `.` 开头的隐藏目录与隐藏文件（可通过 `allow_hidden` 单独放行特定项）\n- `ignore_temp`: 忽略编辑器临时/备份/交换锁文件（`*.swp`、`*.swo`、`*~`、`*.tmp`、`*.bak`、`.#*`、`#*#`、`4913`）\n- `case_insensitive_ext`: 后缀名与 Glob 匹配是否忽略大小写（默认 `true`）\n- `exclude_dirs`: 底层直接剪枝跳过监听的目录名（如 `\".git\"`、`\".svn\"`、`\".idea\"`）或相对子树前缀（如 `\"src/generated\"`）\n- `include_exts`: 仅放行指定后缀文件（如 `[\".cer\", \".ccm\"]` 或 `[\"cer\", \"ccm\"]`；为空且 `include_globs` 为空时放行全部非排除文件）\n- `exclude_exts`: 排除指定后缀文件（如 `[\"log\", \"lock\"]`）\n- `include_globs`: 额外放行的文件名或相对路径 Glob 模式（如 `[\"cel.config\", \"*.cer\"]`；与 `include_exts` 取并集）\n- `exclude_globs`: 排除的文件或目录 Glob 模式（以 `\"/\"` 结尾如 `\"build_*/\"` 时在底层目录遍历层直接剪枝）\n- `allow_hidden`: 开启 `ignore_hidden` 时显式允许穿透的隐藏文件或目录（如 `[\".env\"]`）",
+      "en": "Kernel-level directory pruning and file event filtering rules, including hidden/temp toggles, excluded directory names or relative subtrees, extension lists, and path globs."
+    }
+  },
+  "struct WatchOpts": {
+    "description": {
+      "zh": "监听器启动与运行配置：\n- `mode`: `'auto'`（默认，优先内核事件，受限环境自动降级 `PollWatcher`）、`'native'`（强制原生，不支持时返回诊断错误）或 `'poll'`（强制轮询）\n- `debounce_ms`: 防抖滑动合并时间窗（默认 `100 ms`，设为 `0` 则微批直通）\n- `poll_interval_ms`: `'poll'` 模式或自动降级轮询时的元数据扫描间隔（默认 `500 ms`）\n- `filter`: 底层目录剪枝与文件过滤规则",
+      "en": "Watcher startup configuration specifying backend mode (auto, native, or poll), sliding debounce window in milliseconds, poll interval, and kernel pruning FilterOpts."
+    }
+  },
+  "struct WatchEvent": {
+    "description": {
+      "zh": "单条归一化文件变更事件：\n- `kind`: `'create' | 'modify' | 'remove' | 'rename' | 'overflow'`\n- `path`: 相对沙箱根目录的规范化正斜杠路径（`'overflow'` 时为空字符串 `\"\"`，提示调用方执行一次增量 `rescan`）",
+      "en": "A normalized filesystem change event pairing kind (create, modify, remove, rename, or overflow) with a forward-slash path relative to the I/O root."
+    }
+  },
+  "fs_watch:default_exclude_dirs/0": {
+    "description": {
+      "zh": "返回默认在底层直接跳过监听的版本控制、IDE 与缓存目录列表。",
+      "en": "Return the default VCS, IDE, and build-cache directory names (.git, .svn, .hg, .idea, .vscode, node_modules, etc.) pruned before OS watch registration."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    fs_watch:default_exclude_dirs().\n",
+      "previousDefault": "1092ie1",
+      "execution": "online"
+    }
+  },
+  "fs_watch:default_filter/0": {
+    "description": {
+      "zh": "返回推荐的默认过滤配置（跳过 `.git`/`.svn`/`.idea`/`node_modules`、隐藏项与编辑器临时文件）。",
+      "en": "Return the recommended default FilterOpts that prunes VCS/IDE/hidden directories and ignores editor swap, lock, and backup files."
+    },
+    "example": {
+      "source": "main(): fs_watch::FilterOpts ->\n    fs_watch:default_filter().\n",
+      "previousDefault": "jed6l0",
+      "execution": "online"
+    }
+  },
+  "fs_watch:raw_filter/0": {
+    "description": {
+      "zh": "返回完全不过滤任何隐藏目录、`.git` 或临时文件的原始全通配置。",
+      "en": "Return an unfiltered pass-through FilterOpts that watches hidden directories, VCS metadata, and temporary files."
+    },
+    "example": {
+      "source": "main(): fs_watch::FilterOpts ->\n    fs_watch:raw_filter().\n",
+      "previousDefault": "1oa7rl5",
+      "execution": "online"
+    }
+  },
+  "fs_watch:ext_filter/1": {
+    "description": {
+      "zh": "基于默认目录剪枝规则创建仅监听指定文件后缀集合的过滤配置。",
+      "en": "Build a FilterOpts with default directory pruning that only emits events for files matching the supplied extensions."
+    },
+    "example": {
+      "source": "main(): fs_watch::FilterOpts ->\n    fs_watch:ext_filter(vec_from([\".cer\", \".ccm\"])).\n",
+      "previousDefault": "tzvt5",
+      "execution": "online"
+    }
+  },
+  "fs_watch:default_opts/0": {
+    "description": {
+      "zh": "返回默认监听选项（`mode: 'auto'`，`debounce_ms: 100`，`poll_interval_ms: 500`，启用默认内核剪枝过滤）。",
+      "en": "Return the default WatchOpts (auto mode, 100 ms debounce, 500 ms fallback poll interval, and default kernel pruning filter)."
+    },
+    "example": {
+      "source": "main(): fs_watch::WatchOpts ->\n    fs_watch:default_opts().\n",
+      "previousDefault": "skyqbl",
+      "execution": "online"
+    }
+  },
+  "fs_watch:poll_opts/2": {
+    "description": {
+      "zh": "返回显式轮询模式监听选项（适用于跨内核挂载的 Docker 卷、NFS、SMB 或 FUSE 网络盘）。",
+      "en": "Return WatchOpts configured for explicit PollWatcher mode, suitable for cross-kernel Docker bind mounts, NFS, SMB, or FUSE volumes."
+    },
+    "example": {
+      "source": "main(): fs_watch::WatchOpts ->\n    fs_watch:poll_opts(100, 500).\n",
+      "previousDefault": "1fjmo73",
+      "execution": "online"
+    }
+  },
+  "fs_watch:platform_info/0": {
+    "description": {
+      "zh": "查询当前宿主平台的文件监听能力摘要，形如 `\"os=linux,arch=x86_64,native=inotify,poll=supported\"`。",
+      "en": "Report the host OS, architecture, compiled native filesystem event backend, and PollWatcher support summary."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    fs_watch:platform_info().\n",
+      "previousDefault": "fw8soa",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:is_native_supported/0": {
+    "description": {
+      "zh": "判断当前运行平台是否编译并支持操作系统原生内核文件事件后端。",
+      "en": "Test whether the current platform compiles and supports an OS-native filesystem event backend."
+    },
+    "example": {
+      "source": "main(): bool ->\n    fs_watch:is_native_supported().\n",
+      "previousDefault": "fg6xnu",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:open/0": {
+    "description": {
+      "zh": "使用默认参数（`'auto'`、`100 ms` 防抖、`500 ms` 轮询回退与默认 `.git`/`.svn`/`.idea` 剪枝）打开监听器。",
+      "en": "Open a filesystem watcher with default auto mode, 100 ms sliding debounce, and default kernel directory pruning."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    watcher = fs_watch:open()?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:backend(watcher).\n",
+      "previousDefault": "rda4qn",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:open_debounce/1": {
+    "description": {
+      "zh": "使用指定防抖窗口（毫秒）与默认 `'auto'` 模式及默认剪枝规则打开监听器。",
+      "en": "Open a filesystem watcher in auto mode with a custom sliding debounce window in milliseconds and default kernel pruning."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    watcher = fs_watch:open_debounce(50)?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:backend(watcher).\n",
+      "previousDefault": "lzcy14",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:open_with/1": {
+    "description": {
+      "zh": "使用完整自定义 `WatchOpts`（含模式、防抖、轮询间隔与过滤规则）打开监听器。",
+      "en": "Open a filesystem watcher with custom WatchOpts (backend mode, debounce window, poll interval, and FilterOpts)."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    watcher = fs_watch:open_with(fs_watch:poll_opts(50, 200))?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:backend(watcher).\n",
+      "previousDefault": "e86u71",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:set_filter/2": {
+    "description": {
+      "zh": "动态更新监听器的底层目录剪枝与文件过滤规则；若已注册监听目录，底层会自动对新增排除目录解除内核监听。",
+      "en": "Update the active FilterOpts on a live watcher, automatically detaching OS watches from newly excluded directories."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:set_filter(watcher, fs_watch:ext_filter(vec_from([\".cer\", \".ccm\"]))).\n",
+      "previousDefault": "112n6z0",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:watch/3": {
+    "description": {
+      "zh": "添加目录或单文件监听路径；`recursive` 为 `true` 时按过滤规则剪枝递归监听子目录，为 `false` 时仅监听单层。",
+      "en": "Register a directory or file under the I/O root; when recursive is true, excluded directories are pruned at the OS watch layer."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    fs_watch:watch(watcher, clone(folder), true).\n",
+      "previousDefault": "1eqqhuc",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:watch_recursive/2": {
+    "description": {
+      "zh": "递归监听目录树（底层自动剪枝跳过 `exclude_dirs` 与隐藏目录，不为其分配内核 watch 句柄）。",
+      "en": "Recursively watch a directory tree while pruning excluded VCS, IDE, and hidden subtrees from OS watch registration."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    fs_watch:watch_recursive(watcher, clone(folder)).\n",
+      "previousDefault": "te3bab",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:watch_non_recursive/2": {
+    "description": {
+      "zh": "单层非递归监听目录（仅监听该目录下的直接子文件，不深入任何子目录）。",
+      "en": "Watch only direct child entries of a single directory without descending into subdirectories."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    fs_watch:watch_non_recursive(watcher, clone(folder)).\n",
+      "previousDefault": "hj6jcf",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:unwatch/2": {
+    "description": {
+      "zh": "取消对指定路径的监听。",
+      "en": "Remove an active watch registration for the given path."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    _ = fs_watch:watch_recursive(watcher, clone(folder))?,\n    fs_watch:unwatch(watcher, clone(folder)).\n",
+      "previousDefault": "1xv5w0h",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:recv/1": {
+    "description": {
+      "zh": "挂起等待下一批防抖合并后的文件变更事件（无空闲超时限制，零 C1M 调度器阻塞）。",
+      "en": "Suspend the calling coroutine without blocking C1M scheduler workers until the next debounced batch of WatchEvent items is ready."
+    },
+    "example": {
+      "source": "main(): Result<Vec<fs_watch::WatchEvent>, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    _ = fs_watch:watch_recursive(watcher, clone(folder))?,\n    _ = fs:write_text(filename:join(clone(folder), \"app.cer\"), \"module app.\n\")?,\n    fs_watch:recv(watcher).\n",
+      "previousDefault": "1vp2k5c",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:recv_timeout/2": {
+    "description": {
+      "zh": "带毫秒超时的文件变更事件等待；超时未产生匹配事件时返回 `Err`。",
+      "en": "Suspend the calling coroutine without blocking C1M scheduler workers until the next debounced batch of WatchEvent items is ready. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<Vec<fs_watch::WatchEvent>, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    _ = fs_watch:watch_recursive(watcher, clone(folder))?,\n    _ = fs:write_text(filename:join(clone(folder), \"app.cer\"), \"module app.\n\")?,\n    fs_watch:recv_timeout(watcher, 2000).\n",
+      "previousDefault": "1it1t7y",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:backend/1": {
+    "description": {
+      "zh": "查询监听器当前实际生效的底层后端标识：\n原生后端返回 `\"inotify\"` / `\"fsevents\"` / `\"windows\"` / `\"kqueue\"`；\n轮询或自动回退时返回 `\"poll\"` / `\"poll(env:CEL_FS_WATCH_POLL_MS)\"` / `\"poll(fallback:<reason>)\"`。",
+      "en": "Return the active backend identifier (inotify, fsevents, windows, kqueue, poll, or poll(fallback:<reason>))."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:backend(watcher).\n",
+      "previousDefault": "dz8nnn",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:is_fallback_poll/1": {
+    "description": {
+      "zh": "判断当前监听器是否因环境变量或原生后端受限而处于 `PollWatcher` 降级轮询模式。",
+      "en": "Report whether an auto-mode watcher degraded to PollWatcher due to CEL_FS_WATCH_POLL_MS or container/OS resource limits."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:is_fallback_poll(watcher).\n",
+      "previousDefault": "8yi7hp",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:watched_count/1": {
+    "description": {
+      "zh": "返回当前在操作系统内核或轮询器中实际挂载的底层目录/文件 watch 描述符数量（用于核验噪声目录剪枝与配额占用）。",
+      "en": "Return the exact number of OS or poller directory/file watch descriptors currently attached by this handle."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    suffix = binary:to_hex(crypto:strong_rand_bytes(6)?),\n    folder = \"watch-demo-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:remove_dir_all(clone(folder)) },\n    _ = fs_watch:watch_recursive(watcher, clone(folder))?,\n    fs_watch:watched_count(watcher).\n",
+      "previousDefault": "ou5802",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:inject_overflow/1": {
+    "description": {
+      "zh": "向监听器注入一条合成 `'overflow'` 溢出事件（用于验证上层热更引擎的增量 `rescan` 自愈链路）。",
+      "en": "Inject a synthetic overflow event into the watcher queue to test incremental rescan recovery."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    defer { _ = fs_watch:close(watcher) },\n    fs_watch:inject_overflow(watcher).\n",
+      "previousDefault": "1cxsr4",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs_watch:close/1": {
+    "description": {
+      "zh": "立即关闭监听器并释放全部操作系统内核监听句柄，同时唤醒任何挂起中的 `recv`。",
+      "en": "Close the watcher handle immediately, release all OS watch descriptors, and wake any pending recv."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    watcher = fs_watch:open_debounce(20)?,\n    fs_watch:close(watcher).\n",
+      "previousDefault": "ldxyvu",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  }
+}

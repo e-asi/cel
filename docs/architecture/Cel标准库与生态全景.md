@@ -10,11 +10,11 @@ Cel 的库生态严格遵循**“内核保安全与极限原语，二层供零�
 
 | 层级 | 代码位置与分发形态 | 覆盖规模 | 核心定位与适用边界 |
 | :--- | :--- | :--- | :--- |
-| **Tier-1 内置核心标准库** | `stdlib/std/`（预编译内嵌于单个 `cel` 可执行文件） | **89 个公开模块**（1,358 项导出接口） | 零配置免安装，直接在任何 `.cer` 文件或 `cel shell` 中以 `mod:func()` 调用，覆盖容器、OTP、分片共享表、原生协议原语与多格式编解码 |
-| **Tier-2 高吞吐零回退生产库** | `stdlib/{eWSrv,eWCli,eNet,eLog,gTimer}` | **5 大生产级子库**（28 个核心模块） | 全程通过 C1M 无栈协程 JIT `(0, 0)` 零回退门禁，提供七层全协议网关、安全域连接池、四层长连接/UDP 接入、防爆轮转日志与百万级业务定时器 |
-| **Tier-3 `e-asi` 官方生态矩阵** | `github.com/e-asi/*`（通过 `cel.config` `{deps, [...]}` 引入） | **11 大纯 `.cer` 专项仓库** | 零外部重型 C 依赖的官方工程武器库：五语言二进制协议编译器、九目标配表编译器、MySQL/PostgreSQL 异步驱动、多键 ACID 缓存、增量热更与游戏核心算法库 |
+| **Tier-1 内置核心标准库** | `stdlib/std/`（预编译内嵌于单个 `cel` 可执行文件） | **90 个公开模块**（1,381 项导出接口） | 零配置免安装，直接在任何 `.cer` 文件或 `cel shell` 中以 `mod:func()` 调用，覆盖容器、OTP、分片共享表、跨平台内核剪枝文件监听、原生协议原语与多格式编解码 |
+| **Tier-2 高吞吐零回退生产库** | `stdlib/{eWSrv,eWCli,eNet,eLog,gTimer,eSync}` | **6 大生产级子库**（34 个核心模块） | 全程通过 C1M 无栈协程 JIT `(0, 0)` 零回退门禁，提供七层全协议网关、安全域连接池、四层长连接/UDP 接入、防爆轮转日志、百万级业务定时器与免外部子进程的实时热更/集群热同步引擎 |
+| **Tier-3 `e-asi` 官方生态矩阵** | `github.com/e-asi/*`（通过 `cel.config` `{deps, [...]}` 引入） | **10 大纯 `.cer` 专项仓库** | 零外部重型 C 依赖的官方工程武器库：五语言二进制协议编译器、九目标配表编译器、MySQL/PostgreSQL 异步驱动、多键 ACID 缓存、拓扑增量构建、并发任务池与游戏核心算法库（`eSync` 已晋升内置至 Tier-2 `stdlib/eSync`） |
 
-## 二、Tier-1 内置核心标准库（89 个模块按域分层）
+## 二、Tier-1 内置核心标准库（90 个模块按域分层）
 
 内置标准库将常用基础设施按职责划分为四大核心象限（全部公开函数签名与在线可运行示例均可在官网**标准库**栏目按名检索）：
 
@@ -34,7 +34,7 @@ Cel 的库生态严格遵循**“内核保安全与极限原语，二层供零�
 
 - **六类自适应分片共享内存表**：`ets`（支持 `set` / `ordered_set` / `bag`、列类型 Schema、4 槽 `u64` 内联快路径与游标分页查询）、`ordered_set_table`、`cache_table`（毫秒 TTL + 采样近似 LRU）、`zset_table`（56 字节父链顺序统计树实时积分排行榜）、`bag_table`、`duplicate_bag_table`（另保留兼容门面 `table`）。
 - **高速状态与并发同步**：`persistent_term`（全局只读配置零拷贝读取）、`process_dict`（进程私有字典）、`atomic`（顺序一致标量与定长 `u64`/`i64` 原子数组）、`mutex`（带时限回合互斥锁）、`glock`（自动按槽排序的免死锁多键锁与共享表事务 `txn`）。
-- **受沙箱保护的本地存储与定时**：`dets`（落盘键值表）、`disk_log`（可恢复追加日志）、`fs` / `file` / `filelib` / `filename`（`cap_std` 严格 `--io-root` 相对路径沙箱）、`time`、`timer`（对接底层每核分层时间轮的 `send_after` / `cancel` / `read_timer`）。
+- **受沙箱保护的本地存储、跨平台监听与定时**：`dets`（落盘键值表）、`disk_log`（可恢复追加日志）、`fs` / `file` / `filelib` / `filename`（`cap_std` 严格 `--io-root` 相对路径沙箱）、`fs_watch`（原生 `inotify` / `FSEvents` / `ReadDirectoryChangesW` / `kqueue` 与容器 `PollWatcher` 回退的非阻塞文件监听，内置 `.git`/`.svn`/`.idea` 内核级目录剪枝过滤与滑动防抖合并）、`time`、`timer`（对接底层每核分层时间轮的 `send_after` / `cancel` / `read_timer`）。
 
 ### 4. 原生网络协议、密码学与多格式编解码
 
@@ -42,9 +42,9 @@ Cel 的库生态严格遵循**“内核保安全与极限原语，二层供零�
 - **密码学与归档压缩**：`crypto`（SHA-256/384/512、HMAC、PBKDF2、AES-128/256-GCM、ChaCha20-Poly1305 AEAD 与操作系统强随机源）、`zlib`（zlib/gzip/raw deflate、CRC-32、Adler-32）、`zip`（纯内存归档与按名解包）、`base64`、`hex`。
 - **多格式配置、模板与外部子进程**：`json`、`toml`、`yaml`、`xml`、`csv`（RFC 4180 零分配扫描）、`config`、`template`（Mustache 风格单趟零拷贝模板渲染）、`uri_string`（RFC 3986）、`re`（线性时间正则引擎）、`term`（UCT v1 二进制编码与原子白名单安全解码）、`port`（受 `--allow-port` 隔离的外部子进程 `line` / `packet4` 双向通信与超时回收）、`os`、`io` / `io_lib`、`logger`（含结构化 JSON 与 W3C `traceparent` 链路上下文）、`test`（含反例自动收缩的属性测试）、`utTc`（纳秒延迟分位数与内存增量基准仪）。
 
-## 三、Tier-2 零回退高吞吐生产库（stdlib 五大主力组件）
+## 三、Tier-2 零回退高吞吐生产库（stdlib 六大主力组件）
 
-在 Tier-1 原语之上，Cel 主仓 `stdlib/` 内置了五套面向高并发生产环境的纯 `.cer` 标准服务框架，全部编译为预编译 `.ccm` 并通过严苛的 C1M 无栈协程 `(0, 0)` 零回退与协议对抗门禁：
+在 Tier-1 原语之上，Cel 主仓 `stdlib/` 内置了六套面向高并发生产环境的纯 `.cer` 标准服务框架，全部编译为预编译 `.ccm` 并通过严苛的 C1M 无栈协程 `(0, 0)` 零回退与协议对抗门禁：
 
 ### 1. eWSrv：全协议服务端网关（H1 / H2 / H3 QUIC / WS / SSE）
 
@@ -78,9 +78,16 @@ Cel 的库生态严格遵循**“内核保安全与极限原语，二层供零�
   - 对接底层每核无锁 96B 时间轮（裸 `TimerRef` 创建+取消吞吐达 `3.34M wheel_ops/s`），同时提供**免 ETS 裸句柄模式**与**内建分片 ETS 按 `u64` 实体 ID / 按 `String` 具名托管模式**；
   - 同名或同 ID 重复设定时通过版本化 CAS 原子替换并立即 $O(1)$ 取消旧定时器，配合 **64-bit 单调 Token 防 ABA 竞态**（彻底消除边界时刻旧超时残留误触发）；支持 `ExecStrategy::Inline`（配合 `Bind`/`ByKey` 严格保证同实体回调串行 FIFO 执行）与 `ExecStrategy::Spawn`（隔离重度回调防队头阻塞）。
 
-## 四、Tier-3 e-asi 官方纯 .cer 生态工程矩阵（11 大仓库）
+### 5. eSync：免子进程内核剪枝实时热更与集群热同步
 
-在 [`github.com/e-asi`](https://github.com/e-asi) 组织下，官方维护了 11 个纯 `.cer` 编写、零第三方 C 动态库依赖的核心业务工程组件，可在项目的 `cel.config` 中按需声明引入：
+随 `cel` 直接内置的纯 `.cer` 开发期与在线集群级实时热更新引擎，彻底告别早期外挂 Go `fsnotify` 子进程与 `--allow-port` 外部权限依赖：
+
+- **内核级噪声目录剪枝与多策略下推**：将监控后缀（`.cer` / `.ccm` / `.config`）、版本控制与 IDE 噪声目录（`.git`、`.svn`、`.idea`、`node_modules` 等）、`del` 黑名单子树、`only` 白名单根目录及 `addOnly` 单层非递归挂载直接下推至 `std.fs_watch` 内核注册层，零冗余内核 watch 配额占用、零噪声唤醒；
+- **反向依赖级联编译、配表热刷与两跳集群广播**：保存源码（含 `.tmp -> rename` 编辑器原子替换）后自动按 `import` / `?mod::MACRO` 反向依赖 DAG 执行进程内 `compile:files_batch` 拓扑重编与 `code:atomic_load` 全有或全无原子热切换；内置 `.config` 动态内存模块 `esCfgSync:getv/1` 热刷、队列溢出 `Rescan` 自愈、受限容器 `PollWatcher` 自动回退诊断以及 `swSyncNode` 分布式集群两跳 `.ccm` 广播同步。
+
+## 四、Tier-3 e-asi 官方纯 .cer 生态工程矩阵（10 大外部仓库）
+
+除已晋升内置至主仓 `stdlib/eSync` 的 [`e-asi/eSync`](https://github.com/e-asi/eSync) 外，[`github.com/e-asi`](https://github.com/e-asi) 组织下还维护了 10 个纯 `.cer` 编写、零第三方 C 动态库依赖的专项业务工程组件，可在项目的 `cel.config` 中按需声明引入：
 
 ### 1. 跨语言协议与配置表编译工具链（genProto / genCfgs）
 
@@ -93,10 +100,9 @@ Cel 的库生态严格遵循**“内核保安全与极限原语，二层供零�
 - **[`e-asi/ePgdb`](https://github.com/e-asi/ePgdb)**：纯 `.cer` 原生实现的 **PostgreSQL v3 Wire Protocol** 异步客户端与连接池，完整支持 `SCRAM-SHA-256` 安全认证、Extended Query 扩展查询管线与强类型参数绑定。
 - **[`e-asi/eCas`](https://github.com/e-asi/eCas)**：面向高并发有状态实体的**多层回写缓存（Write-Back Cache）与多键 ACID 事务引擎**，支持字段级脏位掩码（Dirty-Field Bitmask）增量合并落库与乐观/悲观并发控制，大幅削减底层关系型数据库的写入 IOPS 压力。
 
-### 3. 增量构建、实时热同步与并发编排（eMake / eSync / eFaw）
+### 3. 增量构建与高并发任务编排（eMake / eFaw）
 
-- **[`e-asi/eMake`](https://github.com/e-asi/eMake)**：多 Actor 拓扑增量构建与原子热加载引擎。自动解析 `.cer` 模块依赖图，按拓扑层级并发调用 `compile` 增量产出 `.ccm`，并在全量类型校验通过后利用 `code:atomic_load` 执行零半成品原子热替换。
-- **[`e-asi/eSync`](https://github.com/e-asi/eSync)**：基于文件变更通知（`fsnotify`）的开发期与集群级**实时热同步引擎**，自动监听源码、预编译 `.ccm` 字节码与配置文件变动，一键完成本机热重载并广播同步至已连接的分布式集群节点。
+- **[`e-asi/eMake`](https://github.com/e-asi/eMake)**：多 Actor 拓扑增量构建与原子热加载引擎。自动解析 `.cer` 模块依赖图，按拓扑层级并发调用 `compile` 增量产出 `.ccm`，并在全量类型校验通过后利用 `code:atomic_load` 执行零半成品原子热替换（配合内置 Tier-2 `stdlib/eSync` 即可组成完整的增量构建 + 实时热同步闭环）。
 - **[`e-asi/eFaw`](https://github.com/e-asi/eFaw)**：支持 **Worker（常驻工作协程）、Factory（按键动态实例工厂）与 Pool（有界弹性租约池）** 三种模式的通用高并发任务编排框架，内置过载背压与故障隔离。
 
 ### 4. 游戏与实时业务算法组件（ranks / pathfinder / eAcs）
@@ -121,7 +127,7 @@ Cel 的库生态严格遵循**“内核保安全与极限原语，二层供零�
 ```erlang
 {app, my_realtime_service}.
 {entry, "main"}.
-{src_dirs, ["src", "../../stdlib/eWSrv/src", "../../stdlib/eWCli/src", "../../stdlib/eNet/src", "../../stdlib/eLog/src", "../../stdlib/gTimer/src"]}.
+{src_dirs, ["src", "../../stdlib/eWSrv/src", "../../stdlib/eWCli/src", "../../stdlib/eNet/src", "../../stdlib/eLog/src", "../../stdlib/gTimer/src", "../../stdlib/eSync/src"]}.
 {deps, [
     {genProto, {git, "https://github.com/e-asi/genProto.git", {branch, "main"}}},
     {ePgdb,    {git, "https://github.com/e-asi/ePgdb.git",    {branch, "main"}}},
