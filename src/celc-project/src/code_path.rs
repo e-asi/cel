@@ -434,14 +434,16 @@ pub fn library_with_ccm(
         loaded: Default::default(),
         modules: Vec::new(),
         exported_macros: Default::default(),
-        needs_module_info: true,
+        needs_module_info: false,
     };
-    let module = loader.resolve(module)?;
+    let module = loader.resolve(module)?.to_owned();
+    let module = module.as_str();
     loader.visit(module)?;
-    loader.finalize_module_info()?;
+    loader.attach_root_module_info(module)?;
     let root = &loader
         .modules
-        .last()
+        .iter()
+        .find(|m| m.name == module)
         .ok_or_else(|| Error("empty module".into()))?
         .program;
     let exports = root

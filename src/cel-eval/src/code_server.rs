@@ -144,6 +144,103 @@ fn collect_stmt_refs(stmts: &[celc_parser::Statement], out: &mut std::collection
     }
 }
 
+fn foreign_base_key(sym: &str) -> &str {
+    let sym = sym.split("__cel_default_").next().unwrap_or(sym);
+    sym.split("__cel_arity_").next().unwrap_or(sym)
+}
+
+/// Prune unreferenced foreign (`__cel_mod_*`) functions pulled in from imported
+/// modules (such as unused `std.term` helpers linked only for `module_info`) while
+/// retaining 100% of the target module's own declarations for full semantic checking.
+fn prune_unreachable_foreign_functions(ast: &mut celc_parser::Program) {
+    let mut foreign_bodies: HashMap<String, usize> = HashMap::new();
+    let mut siblings_by_base: HashMap<String, Vec<String>> = HashMap::new();
+    for (idx, item) in ast.items.iter().enumerate() {
+        if let Item::Function(f) = item {
+            if f.name.starts_with("__cel_mod_") {
+                foreign_bodies.insert(f.name.clone(), idx);
+                siblings_by_base
+                    .entry(foreign_base_key(&f.name).to_owned())
+                    .or_default()
+                    .push(f.name.clone());
+            }
+        }
+    }
+    if foreign_bodies.is_empty() {
+        return;
+    }
+
+    let mut root_refs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in &ast.items {
+        match item {
+            Item::Function(f) if !f.name.starts_with("__cel_mod_") => {
+                collect_stmt_refs(&f.body, &mut root_refs);
+            }
+            Item::Actor(a) => {
+                for field in &a.state {
+                    collect_stmt_refs(
+                        std::slice::from_ref(&celc_parser::Statement::Expr(field.initial.clone())),
+                        &mut root_refs,
+                    );
+                }
+                for h in &a.handlers {
+                    collect_stmt_refs(&h.body, &mut root_refs);
+                }
+                for u in &a.upgrades {
+                    collect_stmt_refs(&u.body, &mut root_refs);
+                }
+            }
+            _ => {}
+        }
+    }
+    for tr in &ast.traits {
+        for m in &tr.methods {
+            collect_stmt_refs(&m.function.body, &mut root_refs);
+        }
+    }
+    for imp in &ast.impls {
+        for m in &imp.methods {
+            collect_stmt_refs(&m.body, &mut root_refs);
+        }
+    }
+
+    let mut keep_foreign: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut worklist: Vec<String> = Vec::new();
+    let enqueue = |ident: &str,
+                   siblings_by_base: &HashMap<String, Vec<String>>,
+                   keep: &mut std::collections::HashSet<String>,
+                   wl: &mut Vec<String>| {
+        let base = foreign_base_key(ident);
+        if let Some(group) = siblings_by_base.get(base) {
+            for sym in group {
+                if keep.insert(sym.clone()) {
+                    wl.push(sym.clone());
+                }
+            }
+        }
+    };
+
+    for r in &root_refs {
+        enqueue(r, &siblings_by_base, &mut keep_foreign, &mut worklist);
+    }
+    while let Some(sym) = worklist.pop() {
+        if let Some(&idx) = foreign_bodies.get(&sym) {
+            if let Item::Function(f) = &ast.items[idx] {
+                let mut refs = std::collections::HashSet::new();
+                collect_stmt_refs(&f.body, &mut refs);
+                for r in &refs {
+                    enqueue(r, &siblings_by_base, &mut keep_foreign, &mut worklist);
+                }
+            }
+        }
+    }
+
+    ast.items.retain(|item| match item {
+        Item::Function(f) if f.name.starts_with("__cel_mod_") => keep_foreign.contains(&f.name),
+        _ => true,
+    });
+}
+
 fn extract_sync_subgraph(
     ast: &celc_parser::Program,
     exports_set: &std::collections::HashSet<String>,
@@ -462,7 +559,7 @@ fn attach_live_with_ccm(
         if result.is_ok()
             && (matches!(
                 operation,
-                "std::code::load_file" | "std::code::load_source" | "std::code::load_binary"
+                "std::code::load_file" | "std::code::load_source" | "std::code::load_binary" | "std::code::atomic_load" | "std::code::atomic_load_files"
             ) || server.images.len() != existing)
         {
             inventory.update(
@@ -518,12 +615,16 @@ impl Server {
             .map(|p| p.display().to_string())
             .ok_or_else(|| format!("module not found: {name}"))
     }
-    fn build_image(
+    fn check_and_lower_image(
         &self,
         mut ast: celc_parser::Program,
-        exports_set: std::collections::HashSet<String>,
-        dependencies: Vec<String>,
-    ) -> Result<Image> {
+        exports_set: &std::collections::HashSet<String>,
+    ) -> Result<(
+        Vec<celc_mir::nested::Function>,
+        Option<celc_parser::Program>,
+        std::collections::HashSet<(String, usize)>,
+    )> {
+        prune_unreachable_foreign_functions(&mut ast);
         let mut managed_exports = std::collections::HashSet::new();
         let managed = if ast.items.iter().any(|i| {
             matches!(
@@ -545,7 +646,7 @@ impl Server {
                 .map_err(diagnostics)?;
             // Partition module functions by reachability to async/actor/IO operations so pure
             // synchronous exports (e.g. filename:basename) remain dynamically callable via apply.
-            let (sync_prog, non_sync_exports) = extract_sync_subgraph(&ast, &exports_set);
+            let (sync_prog, non_sync_exports) = extract_sync_subgraph(&ast, exports_set);
             managed_exports = non_sync_exports;
             Some(std::mem::replace(&mut ast, sync_prog))
         } else {
@@ -586,6 +687,7 @@ impl Server {
                         })
                         .cloned(),
                 );
+                prune_unreachable_foreign_functions(&mut reflection);
                 let prepared =
                     crate::prepare(reflection, crate::Mode::Program, false).map_err(diagnostics)?;
                 let mir = celc_mir::nested::lower(&prepared).map_err(|e| e.0)?;
@@ -594,6 +696,22 @@ impl Server {
             Err(err) => return Err(err),
         };
         let _ = ast;
+        Ok((mir, managed, managed_exports))
+    }
+    fn check_only_image(
+        &self,
+        ast: celc_parser::Program,
+        exports_set: std::collections::HashSet<String>,
+    ) -> Result<()> {
+        self.check_and_lower_image(ast, &exports_set).map(|_| ())
+    }
+    fn build_image(
+        &self,
+        ast: celc_parser::Program,
+        exports_set: std::collections::HashSet<String>,
+        dependencies: Vec<String>,
+    ) -> Result<Image> {
+        let (mir, managed, managed_exports) = self.check_and_lower_image(ast, &exports_set)?;
         let signatures: HashMap<String, Signature> = mir
             .iter()
             .filter(|f| exports_set.contains(&f.name))
@@ -743,35 +861,87 @@ impl Server {
         self.build_image(ast, exports, dependencies)
     }
     fn publish_image(&mut self, name: &str, image: Image) {
-        let next = Arc::new(image);
-        if let Ok(mut guard) = self.snapshot.write() {
-            if let Ok(mod_atom) = AtomId::try_intern(name) {
-                guard.insert(mod_atom, Arc::clone(&next));
+        self.publish_images_atomic(vec![(name.to_owned(), Arc::new(image))]);
+    }
+    fn publish_images_atomic(&mut self, batch: Vec<(String, Arc<Image>)>) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(AtomId, Arc<Image>)> = Vec::with_capacity(batch.len() * 2);
+        for (name, next) in &batch {
+            if let Ok(mod_atom) = AtomId::try_intern(name.as_str()) {
+                updates.push((mod_atom, Arc::clone(next)));
             }
-            for &alias in code_path::aliases(name) {
-                if self.module_key(alias).ok() != Some(name) { continue; }
+            for &alias in code_path::aliases(name.as_str()) {
+                if self.module_key(alias).ok() != Some(name.as_str()) {
+                    continue;
+                }
                 if let Ok(alias_atom) = AtomId::try_intern(alias) {
-                    guard.insert(alias_atom, Arc::clone(&next));
+                    updates.push((alias_atom, Arc::clone(next)));
                 }
             }
         }
-        match self.images.get_mut(name) {
-            Some(slot) => {
-                slot.old = Some(Arc::clone(&slot.current));
-                slot.current = next;
-                slot.generation = slot.generation.saturating_add(1);
-            }
-            None => {
-                self.images.insert(
-                    name.to_owned(),
-                    ModuleSlot {
-                        current: next,
-                        old: None,
-                        generation: 1,
-                    },
-                );
+        if let Ok(mut guard) = self.snapshot.write() {
+            for (atom, next) in updates {
+                guard.insert(atom, next);
             }
         }
+        for (name, next) in batch {
+            match self.images.get_mut(&name) {
+                Some(slot) => {
+                    slot.old = Some(Arc::clone(&slot.current));
+                    slot.current = next;
+                    slot.generation = slot.generation.saturating_add(1);
+                }
+                None => {
+                    self.images.insert(
+                        name,
+                        ModuleSlot {
+                            current: next,
+                            old: None,
+                            generation: 1,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    fn build_effective_compile_dirs(
+        &self,
+        filename: &str,
+        include_elems: &[Value],
+    ) -> Result<Vec<PathBuf>> {
+        let mut effective_dirs: Vec<PathBuf> = Vec::new();
+        for item in include_elems {
+            let Value::Text(inc) = item else {
+                return Err("include_dirs expects Vec<String>".into());
+            };
+            let resolved = self.resolve_allowed_dir(inc).ok_or_else(|| {
+                format!("include directory is outside the configured code roots or missing: {inc}")
+            })?;
+            if !effective_dirs.contains(&resolved) {
+                effective_dirs.push(resolved);
+            }
+        }
+        if !filename.is_empty() {
+            if let Some(parent_str) = std::path::Path::new(filename)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(|p| p.to_str())
+            {
+                if let Some(parent_dir) = self.resolve_allowed_dir(parent_str) {
+                    if !effective_dirs.contains(&parent_dir) {
+                        effective_dirs.push(parent_dir);
+                    }
+                }
+            }
+        }
+        for d in &self.dirs {
+            if !effective_dirs.contains(d) {
+                effective_dirs.push(d.clone());
+            }
+        }
+        Ok(effective_dirs)
     }
     fn eval_snippet(&self, source: &str, options: owned_async::Options) -> Result<Value> {
         if options
@@ -905,36 +1075,7 @@ impl Server {
                     "compile_source expects (module, filename, source, include_dirs, flags)".into(),
                 );
             };
-            let mut effective_dirs: Vec<PathBuf> = Vec::new();
-            for item in include_elems.iter() {
-                let Value::Text(inc) = item else {
-                    return Err("include_dirs expects Vec<String>".into());
-                };
-                let resolved = self.resolve_allowed_dir(inc).ok_or_else(|| {
-                    format!("include directory is outside the configured code roots or missing: {inc}")
-                })?;
-                if !effective_dirs.contains(&resolved) {
-                    effective_dirs.push(resolved);
-                }
-            }
-            if !filename.is_empty() {
-                if let Some(parent_str) = std::path::Path::new(filename)
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .and_then(|p| p.to_str())
-                {
-                    if let Some(parent_dir) = self.resolve_allowed_dir(parent_str) {
-                        if !effective_dirs.contains(&parent_dir) {
-                            effective_dirs.push(parent_dir);
-                        }
-                    }
-                }
-            }
-            for d in &self.dirs {
-                if !effective_dirs.contains(d) {
-                    effective_dirs.push(d.clone());
-                }
-            }
+            let effective_dirs = self.build_effective_compile_dirs(filename, include_elems)?;
             let compile_opts = celc_project::bundle::CompileOptions {
                 force: true,
                 deterministic: (*flags & 1) != 0,
@@ -960,7 +1101,7 @@ impl Server {
                 overlay_sources.as_ref(),
                 overlay_ccms.as_ref(),
                 &compile_opts,
-                |ast, exports, deps| self.build_image(ast, exports, deps).map(|_| ()),
+                |ast, exports, _deps| self.check_only_image(ast, exports),
             )?;
             if options
                 .deadline
@@ -972,6 +1113,216 @@ impl Server {
                 Value::Text(mod_name),
                 Value::Bytes(ccm_bytes.into()),
             ]));
+        }
+        if op == "std::code::compile_files" {
+            let [Value::Vector { elements, .. }] = args else {
+                return Err("compile_files expects Vec<{String, String, String, Vec<String>, u64}>".into());
+            };
+            if elements.is_empty() {
+                return Ok(Value::Vector {
+                    capacity: 0,
+                    elements: Vec::new().into(),
+                });
+            }
+            let root_hint = self
+                .roots
+                .first()
+                .map(PathBuf::as_path)
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut staged_sources = self.merged_sources(None, None).unwrap_or_default();
+            let mut staged_ccms = self.merged_ccms(None, None).unwrap_or_default();
+            let mut results: Vec<Value> = Vec::with_capacity(elements.len());
+            for entry in elements.iter() {
+                if options
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err("batch module compile expired".into());
+                }
+                let Value::Record(fields) = entry else {
+                    return Err("compile_files entry must be a 5-tuple".into());
+                };
+                let [
+                    Value::Text(module_hint),
+                    Value::Text(filename),
+                    Value::Text(source),
+                    Value::Vector {
+                        elements: include_elems,
+                        ..
+                    },
+                    Value::U64(flags),
+                ] = fields.as_slice()
+                else {
+                    return Err("compile_files entry signature mismatch".into());
+                };
+                let effective_dirs = self.build_effective_compile_dirs(filename, include_elems)?;
+                let compile_opts = celc_project::bundle::CompileOptions {
+                    force: true,
+                    deterministic: (*flags & 1) != 0,
+                    debug_info: (*flags & 2) != 0,
+                    strip_debug: (*flags & 4) != 0,
+                    embed_source: (*flags & 8) != 0,
+                    keep_private_names: (*flags & 16) != 0,
+                    emit_symbol_map: false,
+                };
+                let src_ref = (!staged_sources.is_empty()).then_some(&staged_sources);
+                let ccm_ref = (!staged_ccms.is_empty()).then_some(&staged_ccms);
+                let (mod_name, ccm_bytes) = celc_project::bundle::compile_single_module_ccm(
+                    module_hint,
+                    root_hint,
+                    std::path::Path::new(filename),
+                    source,
+                    &effective_dirs,
+                    src_ref,
+                    ccm_ref,
+                    &compile_opts,
+                    |ast, exports, _deps| self.check_only_image(ast, exports),
+                )?;
+                staged_sources.remove(&mod_name);
+                staged_ccms.insert(mod_name.clone(), ccm_bytes.clone());
+                results.push(Value::Record(vec![
+                    Value::Text(mod_name),
+                    Value::Bytes(ccm_bytes.into()),
+                ]));
+            }
+            return Ok(Value::Vector {
+                capacity: results.len(),
+                elements: results.into(),
+            });
+        }
+        if op == "std::code::atomic_load" {
+            let [Value::Vector { elements, .. }] = args else {
+                return Err("atomic_load expects Vec<{String, String, Binary}>".into());
+            };
+            if elements.is_empty() {
+                return Ok(strings(std::iter::empty()));
+            }
+            let mut specs: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(elements.len());
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            for item in elements.iter() {
+                let Value::Record(fields) = item else {
+                    return Err("atomic_load item must be {module, filename, ccm}".into());
+                };
+                let [Value::Text(raw_mod), Value::Text(filename), Value::Bytes(ccm)] =
+                    fields.as_slice()
+                else {
+                    return Err("atomic_load item must be {String, String, Binary}".into());
+                };
+                let resolved = code_path::resolve(raw_mod, &[], true)
+                    .map_err(|e| e.0)?
+                    .to_owned();
+                if resolved.is_empty() || code_path::is_bundled_key(&resolved) {
+                    return Err(format!("invalid or reserved module name: {resolved}"));
+                }
+                if !seen.insert(resolved.clone()) {
+                    return Err(format!("duplicate module in atomic_load batch: {resolved}"));
+                }
+                celc_parser::ccm_codec::decode_ccm2(ccm, Some(&resolved))?;
+                let recorded = if filename.is_empty() {
+                    format!("binary:{resolved}")
+                } else {
+                    filename.clone()
+                };
+                specs.push((resolved, recorded, ccm.to_vec()));
+            }
+            let mut staged_sources = self.merged_sources(None, None).unwrap_or_default();
+            let mut staged_ccms = self.merged_ccms(None, None).unwrap_or_default();
+            for (name, _, ccm) in &specs {
+                staged_sources.remove(name);
+                staged_ccms.insert(name.clone(), ccm.clone());
+            }
+            let src_ref = (!staged_sources.is_empty()).then_some(&staged_sources);
+            let mut prepared_images: Vec<(String, Arc<Image>)> = Vec::with_capacity(specs.len());
+            for (name, _, _) in &specs {
+                if options
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err("atomic module load expired".into());
+                }
+                let (ast, exports, dependencies) = code_path::library_with_ccm(
+                    &self.dirs,
+                    src_ref,
+                    Some(&staged_ccms),
+                    name,
+                )
+                .map_err(|e| e.0)?;
+                let image = self.build_image(ast, exports, dependencies)?;
+                prepared_images.push((name.clone(), Arc::new(image)));
+            }
+            let mut loaded_names: Vec<String> = Vec::with_capacity(specs.len());
+            for (name, recorded, ccm) in specs {
+                self.dynamic_sources.remove(&name);
+                self.dynamic_ccm.insert(name.clone(), ccm);
+                self.dynamic_filenames.insert(name.clone(), recorded);
+                loaded_names.push(name);
+            }
+            self.publish_images_atomic(prepared_images);
+            return Ok(strings(loaded_names.into_iter()));
+        }
+        if op == "std::code::atomic_load_files" {
+            let [Value::Vector { elements, .. }] = args else {
+                return Err("atomic_load_files expects Vec<String>".into());
+            };
+            if elements.is_empty() {
+                return Ok(strings(std::iter::empty()));
+            }
+            let mut names: Vec<(String, bool)> = Vec::with_capacity(elements.len());
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            for item in elements.iter() {
+                let Value::Text(raw_mod) = item else {
+                    return Err("atomic_load_files expects Vec<String>".into());
+                };
+                let resolved = self.module_key(raw_mod)?.to_owned();
+                if resolved.is_empty() || code_path::is_bundled_key(&resolved) {
+                    return Err(format!("invalid or reserved module name: {resolved}"));
+                }
+                if !seen.insert(resolved.clone()) {
+                    return Err(format!(
+                        "duplicate module in atomic_load_files batch: {resolved}"
+                    ));
+                }
+                let has_disk = code_path::which(&self.dirs, &resolved)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                names.push((resolved, has_disk));
+            }
+            let mut staged_sources = self.merged_sources(None, None).unwrap_or_default();
+            let mut staged_ccms = self.merged_ccms(None, None).unwrap_or_default();
+            for (name, has_disk) in &names {
+                if *has_disk {
+                    staged_sources.remove(name);
+                    staged_ccms.remove(name);
+                }
+            }
+            let src_ref = (!staged_sources.is_empty()).then_some(&staged_sources);
+            let ccm_ref = (!staged_ccms.is_empty()).then_some(&staged_ccms);
+            let mut prepared_images: Vec<(String, Arc<Image>)> = Vec::with_capacity(names.len());
+            for (name, _) in &names {
+                if options
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err("atomic module load expired".into());
+                }
+                let (ast, exports, dependencies) =
+                    code_path::library_with_ccm(&self.dirs, src_ref, ccm_ref, name)
+                        .map_err(|e| e.0)?;
+                let image = self.build_image(ast, exports, dependencies)?;
+                prepared_images.push((name.clone(), Arc::new(image)));
+            }
+            let mut loaded_names: Vec<String> = Vec::with_capacity(names.len());
+            for (name, has_disk) in names {
+                if has_disk {
+                    self.dynamic_sources.remove(&name);
+                    self.dynamic_ccm.remove(&name);
+                    self.dynamic_filenames.remove(&name);
+                }
+                loaded_names.push(code_path::source_name(&name).to_owned());
+            }
+            self.publish_images_atomic(prepared_images);
+            return Ok(strings(loaded_names.into_iter()));
         }
         if matches!(
             op,

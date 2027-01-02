@@ -784,14 +784,17 @@ pub fn compile_single_module_ccm(
         loaded: Default::default(),
         modules: Vec::new(),
         exported_macros: Default::default(),
-        needs_module_info: true,
+        needs_module_info: false,
     };
     let resolved = loader.resolve(&module_name).map_err(|e| e.0)?.to_owned();
     loader.visit(&resolved).map_err(|e| e.0)?;
-    loader.finalize_module_info().map_err(|e| e.0)?;
+    if loader.needs_module_info {
+        loader.finalize_module_info().map_err(|e| e.0)?;
+    }
     let root_prog = &loader
         .modules
-        .last()
+        .iter()
+        .find(|m| m.name == resolved)
         .ok_or_else(|| "empty module".to_owned())?
         .program;
     let exports: HashSet<String> = root_prog

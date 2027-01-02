@@ -1079,3 +1079,123 @@ fn std_compile_and_load_binary_support_in_memory_and_outdir_ccm_with_macros() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn atomic_load_and_compile_files_commit_joint_signature_upgrades_and_rollback_on_error() {
+    let dir = std::env::temp_dir().join(format!("cel-atomic-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // v1: provider exports val/1 -> i64, consumer calls provider:val(x)
+    std::fs::write(
+        src_dir.join("at_prov.cer"),
+        "module at_prov.\nexport [val/1].\nval(x: i64): i64 -> return x + 1.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("at_cons.cer"),
+        "module at_cons.\nimport at_prov.\nexport [run/1].\nrun(x: i64): i64 -> return at_prov:val(x) * 2.\n",
+    )
+    .unwrap();
+
+    let runtime = Runtime {
+        code_root: Some(dir.clone()),
+        io: Some(cel_nested_vm::std_io::Config {
+            root: dir.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let driver_src = r#"
+        import std.compile.
+        import std.code.
+        import std.fs.
+        import std.option.
+        import std.term.
+        import std.vec.
+
+        async main(): Result<{i64, i64, i64}, String> ->
+            // 1. Batch compile v1 and atomic_load
+            arts1_res: Result<Vec<compile::Artifact>, String> = await compile:files(
+                ["src/at_prov.cer", "src/at_cons.cer"],
+                [compile::OptionItem::Binary]
+            ),
+            arts1 = arts1_res?,
+            batch1: Vec<{String, String, Binary}> = vec:from([
+                {clone(arts1[0].module_name), "src/at_prov.cer", clone(arts1[0].ccm_bytes)},
+                {clone(arts1[1].module_name), "src/at_cons.cer", clone(arts1[1].ccm_bytes)}
+            ]),
+            al1_res: Result<Vec<String>, String> = await code:atomic_load(batch1),
+            _ = al1_res?,
+            args1: Vec<Term> = vec:from([term:int(10)]),
+            c1_res: Result<Term, String> = code:apply('at_cons', 'run', args1),
+            t1 = c1_res?,
+            v1 = option:unwrap_or(term:as_int(t1), -1),
+
+            // 2. Simultaneous cross-module signature change (at_prov removes val/1 and adds val2/2;
+            //    sequential one-by-one loading would break compatibility, atomic_load succeeds!)
+            w1_res: Result<u64, String> = await fs:write_text(
+                "src/at_prov.cer",
+                "module at_prov.\nexport [val2/2].\nval2(x: i64, bonus: i64): i64 -> return x + bonus.\n"
+            ),
+            _ = w1_res?,
+            w2_res: Result<u64, String> = await fs:write_text(
+                "src/at_cons.cer",
+                "module at_cons.\nimport at_prov.\nexport [run/1].\nrun(x: i64): i64 -> return at_prov:val2(x, 90) * 3.\n"
+            ),
+            _ = w2_res?,
+            arts2_res: Result<Vec<compile::Artifact>, String> = await compile:files(
+                ["src/at_prov.cer", "src/at_cons.cer"],
+                [compile::OptionItem::Binary]
+            ),
+            arts2 = arts2_res?,
+            // Pass in reverse order [at_cons, at_prov] to prove joint overlay staging in atomic_load!
+            batch2: Vec<{String, String, Binary}> = vec:from([
+                {clone(arts2[1].module_name), "src/at_cons.cer", clone(arts2[1].ccm_bytes)},
+                {clone(arts2[0].module_name), "src/at_prov.cer", clone(arts2[0].ccm_bytes)}
+            ]),
+            al2_res: Result<Vec<String>, String> = await code:atomic_load(batch2),
+            _ = al2_res?,
+            args2: Vec<Term> = vec:from([term:int(10)]),
+            c2_res: Result<Term, String> = code:apply('at_cons', 'run', args2),
+            t2 = c2_res?,
+            v2 = option:unwrap_or(term:as_int(t2), -1),
+
+            // 3. All-or-nothing rollback: valid new at_prov + corrupted second CCM in batch
+            prov3_res: Result<compile::Artifact, String> = await compile:forms(
+                "at_prov",
+                "module at_prov. export [val2/2]. val2(x: i64, bonus: i64): i64 -> return 999999."
+            ),
+            prov3 = prov3_res?,
+            bad_batch: Vec<{String, String, Binary}> = vec:from([
+                {"at_prov", "src/at_prov.cer", prov3.ccm_bytes},
+                {"at_cons", "src/at_cons.cer", <<1, 2, 3, 4>>}
+            ]),
+            al3_res: Result<Vec<String>, String> = await code:atomic_load(bad_batch),
+            case al3_res of
+                Ok(_) -> return Err("expected atomic_load with corrupt CCM to fail");
+                Err(_) -> _ = false
+            end,
+            // Verify at_prov was NOT partially updated to 999999!
+            args3: Vec<Term> = vec:from([term:int(10), term:int(90)]),
+            c3_res: Result<Term, String> = code:apply('at_prov', 'val2', args3),
+            t3 = c3_res?,
+            v3 = option:unwrap_or(term:as_int(t3), -1),
+            return Ok({v1, v2, v3}).
+    "#;
+
+    let run = evaluate_with_runtime(driver_src, Mode::Program, Options::default(), runtime).unwrap();
+    assert_eq!(
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::Record(vec![
+            Value::I64(22),
+            Value::I64(300),
+            Value::I64(100),
+        ])))),
+        "{:?}",
+        run.outcome.error
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

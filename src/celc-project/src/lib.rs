@@ -330,6 +330,31 @@ impl<'a> Loader<'a>{
   }
   Ok(false)
  }
+ fn attach_root_module_info(&mut self, root_module: &str) -> Result<()> {
+  if self.needs_module_info {
+   return self.finalize_module_info();
+  }
+  let term_already_used = self.loaded.contains("std.term");
+  if !term_already_used && self.module_exists("std.term")? {
+   self.visit("std.term")?;
+   if root_module != "std.term" {
+    if let Some(term_mod) = self.modules.iter_mut().find(|m| m.name == "std.term") {
+     term_mod.program.items.clear();
+    }
+   }
+  }
+  let has_term = self.loaded.contains("std.term");
+  if let Some(m) = self.modules.iter_mut().find(|m| m.name == root_module) {
+   if valid_module(&m.name) && !m.module_info_attached {
+    if has_term && m.name != "std.term" && !m.program.imports.iter().any(|i| i == "std.term") {
+     m.program.imports.push("std.term".into());
+    }
+    module_info::attach(&m.name, &mut m.program, m.artifact_info.as_deref())?;
+    m.module_info_attached = true;
+   }
+  }
+  Ok(())
+ }
  fn finalize_module_info(&mut self)->Result<()>{
   if !self.needs_module_info{return Ok(());}
   if !self.loaded.contains("std.term") && self.module_exists("std.term")? {
