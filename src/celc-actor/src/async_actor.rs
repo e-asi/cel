@@ -69,7 +69,7 @@ pub fn lower(program:&Program,actor_name:&str,version:u32)->Result<(ActorTypeCon
  Ok((contract,plans))
 }
 pub fn check_program_effects(program:&Program)->Result<()>{
- let effects=celc_effects::check(program).into_iter()
+ let effects=celc_effects::check_owned_async_vm(program).into_iter()
   .filter(|error|matches!(error.code,"AwaitOutsideAsync"|"EffectAnalysisBudget"|"InitializerMaySuspend"|"InitializerUnknownEffect"|"InitializerRuntimeEffect"))
   .map(|error|error.message).collect::<Vec<_>>();
  if !effects.is_empty(){return Err(CodegenError(effects.join("\n")));}

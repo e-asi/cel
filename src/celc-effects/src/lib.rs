@@ -125,7 +125,7 @@ fn inspect_fn(function:&Function,diags:&mut Vec<Diagnostic>,owned_async_vm:bool)
  }else{Context::Sync};
  inspect_body(&function.body,context,diags);
 }
-fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,summaries:Option<&std::collections::HashMap<String,summary::Effects>>,constructors:&std::collections::HashSet<String>){
+fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,owned_async_vm:bool,summaries:Option<&std::collections::HashMap<String,summary::Effects>>,constructors:&std::collections::HashSet<String>){
  // Construction is synchronous; initializer expressions must not hide
  // an explicit suspension in nested aggregates or comprehensions.
  for field in &actor.state{
@@ -146,7 +146,7 @@ fn inspect_actor(actor:&Actor,diags:&mut Vec<Diagnostic>,actor_vm:bool,summaries
   }
  }
  for handler in &actor.handlers{
-  let context=if handler.is_async{Context::ActorAsync}else if actor_vm{Context::ActorVmSync}else{Context::ActorSync};
+  let context=if handler.is_async{if owned_async_vm{Context::OwnedAsyncVm}else{Context::ActorAsync}}else if actor_vm||owned_async_vm{Context::ActorVmSync}else{Context::ActorSync};
   inspect_body(&handler.body,context,diags);
  }
  for upgrade in &actor.upgrades{inspect_body(&upgrade.body,Context::Upgrade,diags);}
@@ -167,7 +167,7 @@ fn check_profile(program:&Program,actor_vm:bool,owned_async_vm:bool)->Vec<Diagno
   if diagnostics.len()>=MAX_EFFECT_DIAGNOSTICS{break;}
   match item{
    Item::Function(function)=>inspect_fn(function,&mut diagnostics,owned_async_vm),
-   Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm,summaries.as_ref(),&constructors),
+   Item::Actor(actor)=>inspect_actor(actor,&mut diagnostics,actor_vm,owned_async_vm,summaries.as_ref(),&constructors),
   }
  }
  // Trait defaults and inherent/trait implementations are executable
