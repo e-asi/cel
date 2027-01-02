@@ -564,9 +564,9 @@ inject_alt_svc_if_needed(headers_in: Vec<{Binary, Binary}>, alt_svc_val: Binary)
 
 /// 将 `Resp` 物化为 HTTP/2 与 HTTP/3 回调所需的三元组 `{status, headers, body}`（`HEAD` 跳过文件读取并立即中止实时流生产者）。
 materialize_stream_resp(resp: Resp, alt_svc_val: Binary, max_bytes: u64, is_head: bool): {u64, Vec<{Binary, Binary}>, Binary} ->
-    hdrs = inject_alt_svc_if_needed(resp.headers, alt_svc_val),
+    hdrs = inject_alt_svc_if_needed(clone(resp.headers), alt_svc_val),
     if resp.mode == 1u64 ->
-        b1 = wsProto:unwrap_bin_or(binary:concat_parts(resp.chunks), <<>>),
+        b1 = wsProto:unwrap_bin_or(binary:concat_parts(clone(resp.chunks)), <<>>),
         return {resp.status, hdrs, b1}
     end,
     if resp.mode == 2u64 ->
@@ -576,7 +576,7 @@ materialize_stream_resp(resp: Resp, alt_svc_val: Binary, max_bytes: u64, is_head
             end,
             return {resp.status, hdrs, <<>>}
         end,
-        return case fs:read_range(resp.file_path, resp.file_offset, resp.file_len) of
+        return case fs:read_range(clone(resp.file_path), resp.file_offset, resp.file_len) of
             Ok(b2) -> {resp.status, hdrs, b2};
             Err(_) -> {500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>}
         end
@@ -589,7 +589,7 @@ materialize_stream_resp(resp: Resp, alt_svc_val: Binary, max_bytes: u64, is_head
         b3 = collect_live_stream_body(resp.stream_pid, max_bytes),
         return {resp.status, hdrs, b3}
     end,
-    {resp.status, hdrs, resp.body}.
+    {resp.status, hdrs, clone(resp.body)}.
 
 /// 从 `tcp:sockname` 或 `http3:local_addr` 字符串（如 `"127.0.0.1:18080"` 或 `"[::1]:18080"`）解析实际绑定端口。
 extract_bound_port(addr: String, fallback: u64): u64 ->
@@ -678,7 +678,7 @@ read_h1_chunked_body(
                     Ok(c) ->
                         if c.len() == 0u64 -> return {0u64, <<>>, <<>>} end,
                         buf = if buf.len() == 0u64 -> c;
-                                 _ -> case binary:concat(buf, c) of Ok(nb) -> nb; Err(_) -> return {0u64, <<>>, <<>>} end
+                                 _ -> case binary:concat(clone(buf), c) of Ok(nb) -> nb; Err(_) -> return {0u64, <<>>, <<>>} end
                               end;
                     Err(_) ->
                         return {0u64, <<>>, <<>>}
@@ -694,7 +694,7 @@ read_h1_chunked_body(
                     while true {
                         blen = buf.len(),
                         if after_line + 2u64 <= blen andalso buf[after_line] == 13u64 andalso buf[after_line + 1u64] == 10u64 ->
-                            rest = if after_line + 2u64 >= blen -> <<>>; _ -> binary_slice(buf, after_line + 2u64, blen) end,
+                            rest = if after_line + 2u64 >= blen -> <<>>; _ -> binary_slice(clone(buf), after_line + 2u64, blen) end,
                             return case binary:concat_parts(parts) of
                                 Ok(full_b) -> {1u64, full_b, rest};
                                 Err(_) -> {0u64, <<>>, <<>>}
@@ -702,7 +702,7 @@ read_h1_chunked_body(
                         end,
                         case binary:find_from(clone(buf), <<13, 10, 13, 10>>, after_line) of
                             Some(tend) ->
-                                rest = if tend + 4u64 >= blen -> <<>>; _ -> binary_slice(buf, tend + 4u64, blen) end,
+                                rest = if tend + 4u64 >= blen -> <<>>; _ -> binary_slice(clone(buf), tend + 4u64, blen) end,
                                 return case binary:concat_parts(parts) of
                                     Ok(full_b) -> {1u64, full_b, rest};
                                     Err(_) -> {0u64, <<>>, <<>>}
@@ -717,7 +717,7 @@ read_h1_chunked_body(
                                 case rt_res of
                                     Ok(tc) ->
                                         if tc.len() == 0u64 -> return {0u64, <<>>, <<>>} end,
-                                        case binary:concat(buf, tc) of
+                                        case binary:concat(clone(buf), tc) of
                                             Ok(nb) -> buf = nb;
                                             Err(_) -> return {0u64, <<>>, <<>>}
                                         end;
@@ -738,7 +738,7 @@ read_h1_chunked_body(
                     ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, missing, deadline_ms - now_e),
                     case ex_res of
                         Ok(tail) ->
-                            case binary:concat(buf, tail) of
+                            case binary:concat(clone(buf), tail) of
                                 Ok(nb) -> buf = nb;
                                 Err(_) -> return {0u64, <<>>, <<>>}
                             end;
@@ -915,7 +915,7 @@ handle_h1_or_upgrade_conn(
                                     buf = chunk,
                                     head_deadline_ms = time:monotonic_ms() + cfg.header_timeout_ms;
                                 _ ->
-                                    case binary:concat(buf, chunk) of
+                                    case binary:concat(clone(buf), chunk) of
                                         Ok(nb) -> buf = nb;
                                         Err(_) -> keep_running = false
                                     end
@@ -930,19 +930,21 @@ handle_h1_or_upgrade_conn(
 
         if switch_h2c ->
             max_b_h2c: u64 = cfg.max_body_bytes,
-            h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary, max_b_h2c: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
+            http_h2c = clone(on_http),
+            alt_h2c = clone(alt_svc_val),
+            h2_cb = fn[http_h2c: Fn<Req, Resp>, alt_h2c: Binary, max_b_h2c: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
                 is_h = bin_eq(clone(wreq.method), <<"HEAD">>),
-                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val), max_b_h2c, is_h)
+                materialize_stream_resp(safe_call_http_handler(http_h2c, from_ws_req(wreq)), clone(alt_h2c), max_b_h2c, is_h)
             end,
             if h2_async_conc > 0u64 ->
                 wsHttp2:serve_h2_conn_async(
-                    sock, "", buf, false, cfg.auto_gzip, h2_async_conc,
+                    sock, "", clone(buf), false, cfg.auto_gzip, h2_async_conc,
                     cfg.idle_timeout_ms, cfg.write_timeout_ms,
                     cfg.max_headers, cfg.max_body_bytes, h2_cb
                 );
             _ ->
                 wsHttp2:serve_h2_conn(
-                    sock, "", buf, false, cfg.auto_gzip,
+                    sock, "", clone(buf), false, cfg.auto_gzip,
                     cfg.idle_timeout_ms, cfg.write_timeout_ms,
                     cfg.max_headers, cfg.max_body_bytes, h2_cb
                 )
@@ -1037,7 +1039,7 @@ handle_h1_or_upgrade_conn(
                                                 on_ws(s, clone(ws_req), um)
                                             end,
                                             wsWebSocket:serve_ws_loop(
-                                                sock, buf, cfg.idle_timeout_ms, cfg.write_timeout_ms,
+                                                sock, clone(buf), cfg.idle_timeout_ms, cfg.write_timeout_ms,
                                                 cfg.max_ws_frame_bytes, ws_cb
                                             )
                                         end;
@@ -1068,7 +1070,7 @@ handle_h1_or_upgrade_conn(
                         need = ph.content_length,
                         cur_blen = buf.len(),
                         if cur_blen == need ->
-                            body = buf,
+                            body = clone(buf),
                             buf = <<>>;
                         cur_blen > need ->
                             body = binary_slice(clone(buf), 0u64, need),
@@ -1090,7 +1092,7 @@ handle_h1_or_upgrade_conn(
                                         body = rem_chunk,
                                         buf = <<>>;
                                     _ ->
-                                        case binary:concat(buf, rem_chunk) of
+                                        case binary:concat(clone(buf), rem_chunk) of
                                             Ok(full_b) ->
                                                 body = full_b,
                                                 buf = <<>>;
@@ -1111,7 +1113,7 @@ handle_h1_or_upgrade_conn(
                                 return
                             end
                         end,
-                        {ctag, cbody, crest} = read_h1_chunked_body(sock, buf, cfg.max_body_bytes, cfg.body_timeout_ms),
+                        {ctag, cbody, crest} = read_h1_chunked_body(sock, clone(buf), cfg.max_body_bytes, cfg.body_timeout_ms),
                         if ctag == 1u64 ->
                             body = cbody,
                             buf = crest;
@@ -1129,14 +1131,14 @@ handle_h1_or_upgrade_conn(
                     req_method_saved = clone(ph.method),
                     req_hdrs_for_gzip: Vec<{Binary, Binary}> = if cfg.auto_gzip -> clone(ph.headers); _ -> [] end,
                     req = Req {
-                        method: ph.method,
-                        raw_path: ph.raw_path,
-                        path: ph.path,
-                        query: ph.query,
+                        method: clone(ph.method),
+                        raw_path: clone(ph.raw_path),
+                        path: clone(ph.path),
+                        query: clone(ph.query),
                         scheme: clone(scheme_bin),
-                        authority: ph.authority,
+                        authority: clone(ph.authority),
                         version: ph.version,
-                        headers: ph.headers,
+                        headers: clone(ph.headers),
                         body,
                         peer_addr: "",
                         sock,
@@ -1144,7 +1146,7 @@ handle_h1_or_upgrade_conn(
                         keep_alive: ph_ka
                     },
                     resp = safe_call_http_handler(clone(on_http), req),
-                    resp_hdrs = inject_alt_svc_if_needed(resp.headers, clone(alt_svc_val)),
+                    resp_hdrs = inject_alt_svc_if_needed(clone(resp.headers), clone(alt_svc_val)),
                     if ph_ka andalso resp_wants_close(clone(resp_hdrs)) ->
                         ph_ka = false
                     end,
@@ -1170,7 +1172,7 @@ handle_h1_or_upgrade_conn(
                                         wh_only: Result<u64, String> = tcp:write_timeout(sock, shead, cfg.write_timeout_ms),
                                         if result:is_err(wh_only) -> keep_running = false end;
                                     _ ->
-                                        rchunks = resp.chunks,
+                                        rchunks = clone(resp.chunks),
                                         cn = rchunks.len(),
                                         shead_len = shead.len(),
                                         iov: Vec<Binary> = vec:with_capacity(cn * 3u64 + 2u64),
@@ -1247,7 +1249,7 @@ handle_h1_or_upgrade_conn(
                         if keep_running ->
                             if not stream_static_file_h1(
                                 sock, req_method_saved, resp.status, resp_hdrs,
-                                resp.file_path, resp.file_offset, resp.file_len,
+                                clone(resp.file_path), resp.file_offset, resp.file_len,
                                 ph_ka, cfg.write_timeout_ms
                             ) ->
                                 keep_running = false
@@ -1255,7 +1257,7 @@ handle_h1_or_upgrade_conn(
                         end;
                     _ ->
                         enc_res = wsProto:encode_h1_response_direct(
-                            req_method_saved, resp.status, resp_hdrs, resp.body,
+                            req_method_saved, resp.status, resp_hdrs, clone(resp.body),
                             ph_ka, cfg.auto_gzip, req_hdrs_for_gzip
                         ),
                         if pipe_iov.len() == 0u64 andalso (buf.len() == 0u64 orelse not ph_ka) ->
@@ -1354,9 +1356,11 @@ serve_accepted_socket(
         end,
         if cfg.enable_h2 andalso bin_eq(alpn, <<"h2">>) ->
             max_b_h2: u64 = cfg.max_body_bytes,
-            h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary, max_b_h2: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
+            http_h2 = clone(on_http),
+            alt_h2 = clone(alt_svc_val),
+            h2_cb = fn[http_h2: Fn<Req, Resp>, alt_h2: Binary, max_b_h2: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
                 is_h = bin_eq(clone(wreq.method), <<"HEAD">>),
-                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val), max_b_h2, is_h)
+                materialize_stream_resp(safe_call_http_handler(http_h2, from_ws_req(wreq)), clone(alt_h2), max_b_h2, is_h)
             end,
             if h2_async_conc > 0u64 ->
                 wsHttp2:serve_h2_conn_async(
@@ -1374,7 +1378,7 @@ serve_accepted_socket(
             return
         end,
         handle_h1_or_upgrade_conn(
-            sock, <<"https">>, cfg, h2_async_conc, ws_enabled, alt_svc_val, on_http, on_ws_upgrade, on_ws
+            sock, <<"https">>, clone(cfg), h2_async_conc, ws_enabled, clone(alt_svc_val), clone(on_http), clone(on_ws_upgrade), clone(on_ws)
         ),
         return
     end,
@@ -1431,7 +1435,7 @@ acceptor_loop(
                     )
                 end),
                 serve_accepted_socket(
-                    sock, cfg, h2_async_conc, ws_enabled, alt_svc_val, active_conns, on_http, on_ws_upgrade, on_ws
+                    sock, clone(cfg), h2_async_conc, ws_enabled, clone(alt_svc_val), active_conns, clone(on_http), clone(on_ws_upgrade), clone(on_ws)
                 ),
                 return;
             Err(ae) ->

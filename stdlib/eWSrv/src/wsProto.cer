@@ -216,7 +216,7 @@ canonical_header_key_range(buf: Binary, start: u64, stop: u64): Binary ->
     n == 21u64 ->
         if ci_eq_range(clone(buf), start, stop, <<"sec-websocket-version">>) -> return <<"sec-websocket-version">> end
     end,
-    ascii_lower(binary_slice(buf, start, stop)).
+    ascii_lower(binary_slice(clone(buf), start, stop)).
 
 /// 去除首尾 OWS（SP = 32, HTAB = 9）。
 trim_ows(b: Binary): Binary ->
@@ -620,7 +620,7 @@ parse_h1_head(
                 mlen == 4u64 andalso buf[lead_off] == 80u64 andalso buf[lead_off + 1u64] == 79u64 andalso buf[lead_off + 2u64] == 83u64 andalso buf[lead_off + 3u64] == 84u64 -> <<"POST">>;
                 mlen == 4u64 andalso buf[lead_off] == 72u64 andalso buf[lead_off + 1u64] == 69u64 andalso buf[lead_off + 2u64] == 65u64 andalso buf[lead_off + 3u64] == 68u64 -> <<"HEAD">>;
                 mlen == 3u64 andalso buf[lead_off] == 80u64 andalso buf[lead_off + 1u64] == 85u64 andalso buf[lead_off + 2u64] == 84u64 -> <<"PUT">>;
-                _ -> binary_slice(buf, lead_off, sp1)
+                _ -> binary_slice(clone(buf), lead_off, sp1)
              end,
     target_start = sp1 + 1u64,
     uri_len = sp2 - target_start,
@@ -747,7 +747,7 @@ parse_h1_head(
         if has_ctl_value_byte(clone(buf), vs, ve) ->
             return ParseHeadResult::Error({400u64, <<"Control Character In Header Value">>})
         end,
-        v = binary_slice(buf, vs, ve),
+        v = binary_slice(clone(buf), vs, ve),
         klen = k.len(),
         if klen == 4u64 andalso bin_eq(clone(k), <<"host">>) ->
             if has_host orelse wcUrl_bad_host(clone(v)) ->
@@ -810,8 +810,8 @@ parse_h1_head(
         return ParseHeadResult::Error({400u64, <<"Transfer-Encoding With Content-Length Rejected">>})
     end,
     raw_path = binary_slice(clone(buf), target_start, sp2),
-    path = if qpos < sp2 -> binary_slice(buf, target_start, qpos); _ -> clone(raw_path) end,
-    query = if qpos < sp2 -> binary_slice(buf, qpos + 1u64, sp2); _ -> <<>> end,
+    path = if qpos < sp2 -> binary_slice(clone(buf), target_start, qpos); _ -> clone(raw_path) end,
+    query = if qpos < sp2 -> binary_slice(clone(buf), qpos + 1u64, sp2); _ -> <<>> end,
     keep_alive = if conn_close -> false;
                     version == 11u64 -> true;
                     _ -> conn_keepalive
@@ -945,7 +945,7 @@ try_decode_chunked(buf: Binary, max_body_bytes: u64): ParseChunkResult ->
         if buf[pos + chunk_sz] != 13u64 orelse buf[pos + chunk_sz + 1u64] != 10u64 ->
             return ParseChunkResult::Error("missing CRLF after chunk payload")
         end,
-        parts.push(binary_slice(buf, pos, pos + chunk_sz)),
+        parts.push(binary_slice(clone(buf), pos, pos + chunk_sz)),
         total += chunk_sz,
         pos += chunk_sz + 2u64
     },

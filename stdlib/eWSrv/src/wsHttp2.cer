@@ -974,7 +974,7 @@ serve_h2_conn(
                 Ok(chunk) ->
                     if chunk.len() == 0u64 -> return end,
                     buf = if buf.len() == 0u64 -> chunk;
-                             _ -> case binary:concat(buf, chunk) of Ok(nb) -> nb; Err(_) -> return end
+                             _ -> case binary:concat(clone(buf), chunk) of Ok(nb) -> nb; Err(_) -> return end
                           end;
                 Err(_) -> return
             end
@@ -1318,23 +1318,23 @@ serve_h2_conn(
                                                                     running = false;
                                                                 Ok({t_dec, ndec}) ->
                                                                     dec_ctx = ndec,
-                                                                    case append_trailer_headers(st.headers, t_dec) of
+                                                                    case append_trailer_headers(clone(st.headers), t_dec) of
                                                                         Err(_) ->
                                                                             {nof_t, ndos_t, keep_t} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
                                                                             out_frames = nof_t,
                                                                             dos = ndos_t,
                                                                             running = keep_t;
                                                                         Ok(merged_hdrs) ->
-                                                                            body = case binary:concat_parts(st.data_chunks) of Ok(b) -> b; Err(_) -> <<>> end,
+                                                                            body = case binary:concat_parts(clone(st.data_chunks)) of Ok(b) -> b; Err(_) -> <<>> end,
                                                                             {path, query} = wsProto:split_path_query(clone(st.raw_path)),
                                                                             hdrs_for_gzip: Vec<{Binary, Binary}> = if auto_gzip -> clone(merged_hdrs); _ -> [] end,
                                                                             req = wsProto::WsReq {
                                                                                 method: clone(st.method),
-                                                                                raw_path: st.raw_path,
+                                                                                raw_path: clone(st.raw_path),
                                                                                 path,
                                                                                 query,
-                                                                                scheme: st.scheme,
-                                                                                authority: st.authority,
+                                                                                scheme: clone(st.scheme),
+                                                                                authority: clone(st.authority),
                                                                                 version: 20u64,
                                                                                 headers: merged_hdrs,
                                                                                 body,
@@ -1350,7 +1350,7 @@ serve_h2_conn(
                                                                             sending = [],
                                                                             case push_h2_response_flow(
                                                                                 cur_of, out_bytes, clone(enc_ctx), conn_send_win_b, st.send_win_b, cur_sq,
-                                                                                sid, st.method, hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
+                                                                                sid, clone(st.method), hdrs_for_gzip, st_code, resp_hdrs, resp_body, auto_gzip, peer_max_frame_size
                                                                             ) of
                                                                                 Ok({nof, nbytes, nenc, ncw, nsq}) ->
                                                                                     out_frames = nof,
@@ -1834,7 +1834,7 @@ serve_h2_conn(
                 ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, exact_missing, idle_timeout_ms),
                 case ex_res of
                     Ok(tail) ->
-                        case binary:concat(buf, tail) of
+                        case binary:concat(clone(buf), tail) of
                             Ok(nb) -> buf = nb;
                             Err(_) -> running = false
                         end;
@@ -1850,7 +1850,7 @@ serve_h2_conn(
                             if buf.len() == 0u64 ->
                                 buf = chunk;
                             _ ->
-                                case binary:concat(buf, chunk) of
+                                case binary:concat(clone(buf), chunk) of
                                     Ok(nb) -> buf = nb;
                                     Err(_) -> running = false
                                 end
@@ -1907,7 +1907,7 @@ serve_h2_conn_async(
                 Ok(chunk) ->
                     if chunk.len() == 0u64 -> return end,
                     buf = if buf.len() == 0u64 -> chunk;
-                             _ -> case binary:concat(buf, chunk) of Ok(nb) -> nb; Err(_) -> return end
+                             _ -> case binary:concat(clone(buf), chunk) of Ok(nb) -> nb; Err(_) -> return end
                           end;
                 Err(_) -> return
             end
@@ -1979,7 +1979,7 @@ serve_h2_conn_async(
                 need_flen = buf[0u64] * 65536u64 + buf[1u64] * 256u64 + buf[2u64],
                 if buf.len() + rx_extra_bytes >= 9u64 + need_flen ->
                     merged_p2: Vec<Binary> = vec:with_capacity(rx_chunks.len() + 1u64),
-                    merged_p2.push(buf),
+                    merged_p2.push(clone(buf)),
                     for mi2 in 0u64..rx_chunks.len() {
                         merged_p2.push(clone(rx_chunks[mi2]))
                     },
@@ -2288,23 +2288,23 @@ serve_h2_conn_async(
                                                                 running = false;
                                                             Ok({t_dec, ndec}) ->
                                                                 dec_ctx = ndec,
-                                                                case append_trailer_headers(st.headers, t_dec) of
+                                                                case append_trailer_headers(clone(st.headers), t_dec) of
                                                                     Err(_) ->
                                                                         {nof_t, ndos_t, keep_t} = emit_peer_stream_error(out_frames, dos, last_sid, sid, 1u64),
                                                                         out_frames = nof_t,
                                                                         dos = ndos_t,
                                                                         running = keep_t;
                                                                     Ok(merged_hdrs) ->
-                                                                        body = case binary:concat_parts(st.data_chunks) of Ok(b) -> b; Err(_) -> <<>> end,
+                                                                        body = case binary:concat_parts(clone(st.data_chunks)) of Ok(b) -> b; Err(_) -> <<>> end,
                                                                         {path, query} = wsProto:split_path_query(clone(st.raw_path)),
                                                                         out_wins.push(H2OutWinEntry { stream_id: sid, send_win_b: st.send_win_b }),
                                                                         req = wsProto::WsReq {
-                                                                            method: st.method,
-                                                                            raw_path: st.raw_path,
+                                                                            method: clone(st.method),
+                                                                            raw_path: clone(st.raw_path),
                                                                             path,
                                                                             query,
-                                                                            scheme: st.scheme,
-                                                                            authority: st.authority,
+                                                                            scheme: clone(st.scheme),
+                                                                            authority: clone(st.authority),
                                                                             version: 20u64,
                                                                             headers: merged_hdrs,
                                                                             body,

@@ -131,7 +131,7 @@ serve_h3_stream(
                 <<"content-length">>,
                 wsProto:u64_to_bin(clone(resp_body_in).len())
             ],
-            _ = http3:respond_timeout(req_id, 200u64, fast_hdrs, resp_body_in, write_timeout_ms),
+            _ = http3:respond_timeout(req_id, 200u64, fast_hdrs, clone(resp_body_in), write_timeout_ms),
             return
         end
     end,

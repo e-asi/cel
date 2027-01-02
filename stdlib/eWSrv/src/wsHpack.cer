@@ -273,7 +273,7 @@ decode_str(buf: Binary, pos: u64): Result<{Binary, u64}, String> ->
     is_huff = (buf[pos] band 128u64) != 0u64,
     {slen, p1} = decode_int(clone(buf), pos, 7u64)?,
     if slen > blen - p1 -> return Err("HPACK string body truncated") end,
-    raw = binary_slice(buf, p1, p1 + slen),
+    raw = binary_slice(clone(buf), p1, p1 + slen),
     if is_huff ->
         dec = huffman_decode(raw)?,
         return Ok({dec, p1 + slen})
