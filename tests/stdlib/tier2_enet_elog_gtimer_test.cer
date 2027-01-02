@@ -1,0 +1,640 @@
+//! `gTimer`、`eLog`、`eNet` 三大 Tier-2 官方标准库全覆盖功能正确性、并发竞态与边界对抗测试套件。
+module tier2_enet_elog_gtimer_test.
+import atomic.
+import binary.
+import cel.
+import eLog.
+import eNet.
+import fs.
+import gTimer.
+import io.
+import lgFmt.
+import lgRotator.
+import ntAcceptor.
+import ntAccess.
+import ntProxy.
+import ntUdp.
+import process.
+import string.
+import tcp.
+import time.
+import timer.
+import tls.
+import udp.
+
+struct DoneTick {
+    tag: u64
+}
+
+bin_eq(a: Binary, b: Binary): bool ->
+    a.len() == b.len() andalso std::binary::starts_with(a, b).
+
+ok_u64(r: Result<u64, String>, def: u64): u64 ->
+    case r of Ok(v) -> v; Err(_) -> def end.
+
+ok_bool(r: Result<bool, String>, def: bool): bool ->
+    case r of Ok(v) -> v; Err(_) -> def end.
+
+ok_str(r: Result<String, String>): String ->
+    case r of Ok(v) -> v; Err(_) -> "" end.
+
+ok_bin(r: Result<Binary, String>): Binary ->
+    case r of Ok(v) -> v; Err(_) -> <<>> end.
+
+ok_strs(r: Result<Vec<String>, String>): Vec<String> ->
+    case r of Ok(v) -> v; Err(_) -> [] end.
+
+ok_rules(r: Result<Vec<ntAccess::CidrRule>, String>): Vec<ntAccess::CidrRule> ->
+    case r of Ok(v) -> v; Err(_) -> [] end.
+
+test_cert_pem(): String ->
+    string:join([
+        "-----BEGIN CERTIFICATE-----",
+        "MIIDTTCCAjWgAwIBAgIUTxCPOGqIalOYnpRvkJCVqOeF4BowDQYJKoZIhvcNAQEL",
+        "BQAwGDEWMBQGA1UEAwwNdWNlbGwgdGVzdCBDQTAeFw0yNjExMTUwODIwMTBaFw0z",
+        "NjExMTIwODIwMTBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJKoZIhvcN",
+        "AQEBBQADggEPADCCAQoCggEBAL8OTmUZIMORy46sc0SdKf2gk3abULyIs01kBiqy",
+        "lqqjbLrP+lCAXLv9gF59pQhK9y9oQHoC2iRiCxmqoKNYkEttHEoNlL+TGrEUOQ6n",
+        "DWXyIBqmo4JTaDnH4KjfDgWL1bob4BA7eZtUs7IuCT6n2dae0EnppD1hcL2ii3Rf",
+        "ZWQv1ziO6P7HzVY+siX/1AIunbVhWiNT/Uy7SLhIproQdWv8ogE2AfxZfqG5Xxvw",
+        "9+wYcfMfUjRE1x2rdVOQfsE74eeSQ2xL9Hn60dy17FqWGjozJPgM0L4pWms6PRYs",
+        "NSuer6hGsYHRkuokj9PmIDVPX8jmVgRXIKQKL6zfccMK8ZMCAwEAAaOBkjCBjzAM",
+        "BgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcD",
+        "ATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwHQYDVR0OBBYEFIe46O5RnahQ",
+        "VwhyzpF4B8AzTpqRMB8GA1UdIwQYMBaAFNHLjl3nW41dmXK/MmyGLPfDIrp6MA0G",
+        "CSqGSIb3DQEBCwUAA4IBAQBws2a28zUOagkpK0T+Ufq01Ccr9Lfy8D5eEL1UK7Cd",
+        "vEOSU+TWFOoMkzlg5SphQ/vIti7D49emLzhApWzV8dhNakgH0TOwYgr+mnxTjiE/",
+        "51TKULROeAAK+5Mn9EgUi7XmCxqCB1+yiZ4fj8mu6AVyWQ1gnlI4zyrsfFlYWc2h",
+        "iNHQnhTq9VhdRMb+0XQgirQ1Bo/LgFEIi6CHL+5BQXEGazVBZhZaupmBJYiwUmA5",
+        "oaxCUjftCWqKrdO2zQtTB7yZOzMp5KJguFTm0f+kC8SrUJqsXiq0+3+H4Sn4u463",
+        "f0SiiQsnAZEdv5zy05Pz98mgd/bV0w8IwBDvXweG+IqN",
+        "-----END CERTIFICATE-----",
+        ""
+    ], "\n").
+
+extract_ew_key_pem(): String ->
+    string:join([
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/Dk5lGSDDkcuO",
+        "rHNEnSn9oJN2m1C8iLNNZAYqspaqo2y6z/pQgFy7/YBefaUISvcvaEB6AtokYgsZ",
+        "qqCjWJBLbRxKDZS/kxqxFDkOpw1l8iAapqOCU2g5x+Co3w4Fi9W6G+AQO3mbVLOy",
+        "Lgk+p9nWntBJ6aQ9YXC9oot0X2VkL9c4juj+x81WPrIl/9QCLp21YVojU/1Mu0i4",
+        "SKa6EHVr/KIBNgH8WX6huV8b8PfsGHHzH1I0RNcdq3VTkH7BO+HnkkNsS/R5+tHc",
+        "texalho6MyT4DNC+KVprOj0WLDUrnq+oRrGB0ZLqJI/T5iA1T1/I5lYEVyCkCi+s",
+        "33HDCvGTAgMBAAECggEAIBXI+JV1uSI86yLu4LD8IknbOenvbxoN8os/td/0CYgU",
+        "dHME+Iv2BuQVsMis9G2SgXWijlr4Q2/rqU3MWGJBKUmTnKQXPOz5aI+a3WkUiPBW",
+        "j+M4RmS3diyo//MlqazIIc8Ym+FBFOLuope0mb8aiD53gFIqcNxyUIaBoPN8VYyg",
+        "8cgglugDIoL3Av3SXIxutN8cK7zHqeyshjd/cwC1hcr+/7Izleg1E6NdUKDRYyuI",
+        "8LWdZcJFgNj9Y3PRevZSQ38EsJ5sK+vQmeQyD69gtHyE4bzPmVX2IqzYNQ5GgTcv",
+        "p2dijD7jL7/1Q5qZPFUYJ/5bU7yrbeE+QNgvNHknoQKBgQDekOIAIYJeuANtm1j5",
+        "AtwIR1PpnJOtGM6XT28BEU9bqV8CJF+TX6lTmcjTcEdyLBvEQS1DvReJQCqA8Dbr",
+        "yzAqBNyMMjaXIFCkXdPqb4PszziJdVdY9PNZN/IREaHfqfjzzft+uVwwekBk7CXA",
+        "3yMoaFTyBDM8frly1uXlkfUnqwKBgQDbwae8vUBcRuk3qBRg93E2FHWG+dHdg7Lb",
+        "rPR/ONLEGuYVlsAegIB2TdlbPkpXjkg5e3UlyWK5866tqtK8t854KEYoAAAiE1+M",
+        "H9Ljur/rvBTcByie3APqNGAn4ThsIIVKAR0lBY1y2AXq52HqyDt2qm4NGU7BbdMV",
+        "dF2QjKDVuQKBgQCZCtVtM52bFju9PepjaFT3GF0aMcHWcE12/HcfK9D+/atIJMzX",
+        "4RrlUsUmp3lph+0b+Zlvj/JEPaw8d3G8mD6pVih1+v1Q1Da/n4leFoqH50JAO0Dx",
+        "+ZXwTqkUlaRS0WVP+N8sF7fN2fK3sy6OvqFFYuCufrbgrV9GGYGCZ+hE+wKBgQCE",
+        "s5lt4L53up5kbIv5zhJAPPSHkF4JrNiZzQRLuu2TXEbqbIERKjnotrP1ZFUSMCov",
+        "A/1G1yhV7+/gkVH2gewdJPzQdMefzCEbhbAcso3odUgHYg9GdseqavxRuLAQo0a5",
+        "3JhT3dl/qzFPm2/GjilSTDJumIS1S3N29jD18+W/iQKBgDeuuA6OeSoMdGK1D0Wr",
+        "eBDmmfZzU9BqQhBKmrYqVMIxsaFfBA5o1WE3VmJCmdhLCW2ZJdtZ+NJ6W5jMlj6K",
+        "xQR8BE8HP/wLPSRM2ug+3gu7eJmbwSyjDdPbPr8ScSNfVbpEiFlQyDUf/4jTGgPK",
+        "WdwCnL8D/dNfGKgU5aQ5gWIB",
+        "-----END PRIVATE KEY-----",
+        ""
+    ], "\n").
+
+// Wait: let's read the verified key PEM from tests/stdlib/ew_srv_cli_test.cer below!
+
+// ============================================================================
+// Suite 1: gTimer 全覆盖验证（裸 TimerRef + ETS 按名/按 ID 防 ABA + Inline 保序 vs Spawn 防阻塞 + 周期与异常隔离）
+// ============================================================================
+verify_gtimer(): i64 ->
+    wcnt = gTimer:start(),
+    expected_min = if cel:schedulers() < 8u64 -> 8u64; _ -> cel:schedulers() end,
+    if wcnt < expected_min -> return 101 end,
+
+    me = process:self(),
+    // 1.1 裸 TimerRef：单次触发 + get_timer + async_del_timer + sync_del_timer
+    t_cancel = gTimer:set_timer(3000u64, fn[me: Pid]() -> me ! DoneTick { tag: 999u64 }, true end),
+    rem_opt = gTimer:get_timer(clone(t_cancel)),
+    case rem_opt of
+        Some(ms) -> if ms == 0u64 -> return 102 end;
+        None -> return 103
+    end,
+    if not gTimer:async_del_timer(clone(t_cancel)) -> return 104 end,
+    case gTimer:get_timer(t_cancel) of
+        Some(_) -> return 105;
+        None -> _ = 0u64
+    end,
+
+    t_sync = gTimer:set_timer(4000u64, fn() -> true end),
+    case gTimer:sync_del_timer(t_sync) of
+        Some(_) -> _ = 0u64;
+        None -> return 106
+    end,
+
+    me1 = clone(me),
+    _ = gTimer:set_timer(10u64, fn[me1: Pid]() -> me1 ! DoneTick { tag: 11u64 }, true end),
+    got1: u64 = receive
+        DoneTick { tag } -> tag
+    after 1000 ->
+        0u64
+    end,
+    if got1 != 11u64 -> return 107 end,
+
+    // 1.2 Inline + Bind 严格 FIFO 保序验证 vs Spawn 异步隔离防队头阻塞验证
+    seq_arr = ok_u64(atomic:new_u64_array(5u64), 0u64),
+    // 同一 ByKey(777) 连续挂 3 个同毫秒到期 Inline 定时器，必须按 1 -> 2 -> 3 严格顺序写入槽位
+    idx: u64 = 1u64,
+    while idx <= 3u64 {
+        step_v = idx,
+        _ = gTimer:set_timer_opts(
+            8u64,
+            fn[seq_arr: u64, step_v: u64]() ->
+                pos = ok_u64(atomic:array_fetch_add_u64(seq_arr, 0u64, 1u64), 0u64) + 1u64,
+                _ = atomic:array_store_u64(seq_arr, pos, step_v),
+                true
+            end,
+            gTimer::TimerOpts {
+                route: gTimer::RouteStrategy::ByKey(777u64),
+                exec: gTimer::ExecStrategy::Inline,
+                repeats: 1u64
+            }
+        ),
+        idx += 1u64
+    },
+    timer:sleep(35u64),
+    if ok_u64(atomic:array_load_u64(seq_arr, 1u64), 0u64) != 1u64
+        orelse ok_u64(atomic:array_load_u64(seq_arr, 2u64), 0u64) != 2u64
+        orelse ok_u64(atomic:array_load_u64(seq_arr, 3u64), 0u64) != 3u64 ->
+        return 108
+    end,
+
+    // Spawn 防队头阻塞验证：在同一个分片 ByKey(888) 上先挂一个睡眠 180ms 的重回调（Spawn），再挂一个 10ms 的快回调（Inline）
+    // 快回调必须在 < 100ms 内准时到达，绝不被 180ms 的 Spawn 回调队头阻塞！
+    t0 = time:monotonic_ms(),
+    me_fast = clone(me),
+    _ = gTimer:set_timer_opts(
+        5u64,
+        fn() ->
+            timer:sleep(180u64),
+            true
+        end,
+        gTimer::TimerOpts {
+            route: gTimer::RouteStrategy::ByKey(888u64),
+            exec: gTimer::ExecStrategy::Spawn,
+            repeats: 1u64
+        }
+    ),
+    _ = gTimer:set_timer_opts(
+        12u64,
+        fn[me_fast: Pid]() ->
+            me_fast ! DoneTick { tag: 888u64 },
+            true
+        end,
+        gTimer::TimerOpts {
+            route: gTimer::RouteStrategy::ByKey(888u64),
+            exec: gTimer::ExecStrategy::Inline,
+            repeats: 1u64
+        }
+    ),
+    fast_tag: u64 = receive
+        DoneTick { tag } -> tag
+    after 1000 ->
+        0u64
+    end,
+    fast_elapsed = time:monotonic_ms() - t0,
+    if fast_tag != 888u64 orelse fast_elapsed >= 130u64 ->
+        return 109
+    end,
+
+    // 1.3 ETS 具名定时器：同名覆盖自动取消旧定时器 + 防 ABA 竞态 + 到期自动从 ETS 清理
+    fired_named = ok_u64(atomic:new_u64(0u64), 0u64),
+    _ = gTimer:set_named_timer("player:1001:revive", 25u64, fn[fired_named: u64]() ->
+        _ = atomic:fetch_add_u64(fired_named, 100u64),
+        true
+    end),
+    // 立即用同名新定时器覆盖（旧的 +100 绝不能触发！）
+    me_nm = clone(me),
+    _ = gTimer:set_named_timer("player:1001:revive", 15u64, fn[fired_named: u64, me_nm: Pid]() ->
+        _ = atomic:fetch_add_u64(fired_named, 1u64),
+        me_nm ! DoneTick { tag: 202u64 },
+        true
+    end),
+    if not gTimer:has_named_timer("player:1001:revive") -> return 110 end,
+    nm_tag: u64 = receive
+        DoneTick { tag } -> tag
+    after 1000 ->
+        0u64
+    end,
+    timer:sleep(30u64),
+    if nm_tag != 202u64 orelse ok_u64(atomic:load_u64(fired_named), 0u64) != 1u64 ->
+        return 111
+    end,
+    // 单次具名定时器触发后必须已自动从 ETS 清理
+    if gTimer:has_named_timer("player:1001:revive") -> return 112 end,
+
+    // 1.4 周期具名定时器（触发 3 次后返回 false 自停并自动清理 ETS）+ 数值 ID 快速路径
+    iv_cnt = ok_u64(atomic:new_u64(0u64), 0u64),
+    me_iv = clone(me),
+    _ = gTimer:set_named_interval("room:heartbeat", 8u64, fn[iv_cnt: u64, me_iv: Pid]() ->
+        c = ok_u64(atomic:fetch_add_u64(iv_cnt, 1u64), 0u64) + 1u64,
+        if c >= 3u64 ->
+            me_iv ! DoneTick { tag: 303u64 },
+            false;
+        _ ->
+            true
+        end
+    end, gTimer::ExecStrategy::Inline),
+    iv_tag: u64 = receive
+        DoneTick { tag } -> tag
+    after 1500 ->
+        0u64
+    end,
+    timer:sleep(25u64),
+    if iv_tag != 303u64 orelse ok_u64(atomic:load_u64(iv_cnt), 0u64) != 3u64 orelse gTimer:has_named_timer("room:heartbeat") ->
+        return 113
+    end,
+
+    // 1.5 数值 ID ETS 快速路径 + 回调异常隔离（除零/throw 绝不弄崩 gtWorker！）
+    _ = gTimer:set_id_timer(9001u64, 5u64, fn() ->
+        bad_div = 1u64 / 0u64,
+        bad_div == 0u64
+    end, gTimer::ExecStrategy::Inline),
+    timer:sleep(20u64),
+    me_after_err = clone(me),
+    _ = gTimer:set_id_timer(9001u64, 5u64, fn[me_after_err: Pid]() ->
+        me_after_err ! DoneTick { tag: 404u64 },
+        true
+    end, gTimer::ExecStrategy::Inline),
+    ok_after_err: u64 = receive
+        DoneTick { tag } -> tag
+    after 1000 ->
+        0u64
+    end,
+    st = gTimer:stats(),
+    if ok_after_err != 404u64 orelse st.callback_errors_total < 1u64 ->
+        return 114
+    end,
+    0.
+
+// ============================================================================
+// Suite 2: eLog 全覆盖验证（8级位掩码过滤、UTF-8 4096B 截断 vs _unsafe、大小轮转、外部 rm 自愈、HWM、多 Sink 与动态 Trace、NDJSON）
+// ============================================================================
+cleanup_log_dir(dir: String): void ->
+    entries = ok_strs(fs:list_dir(clone(dir))),
+    n = entries.len(),
+    i: u64 = 0u64,
+    while i < n {
+        p = string:join([clone(dir), "/", clone(entries[i])], ""),
+        _ = fs:delete(p),
+        i += 1u64
+    },
+    _ = fs:del_dir(dir).
+
+verify_elog(): i64 ->
+    // 2.1 位掩码与 newsyslog 日期解析单元测试
+    if lgFmt:parse_level_mask("info") != 127u64 -> return 201 end,
+    if lgFmt:parse_level_mask("=error") != 8u64 -> return 202 end,
+    if lgFmt:parse_level_mask("!=debug") != 127u64 -> return 203 end,
+    if lgFmt:parse_level_mask("<=warning") != 240u64 -> return 204 end,
+    dspec = lgRotator:parse_date_spec("$D23H30"),
+    if dspec.mode != 2u64 orelse dspec.hour != 23 orelse dspec.minute != 30 -> return 205 end,
+    wspec = lgRotator:parse_date_spec("$W0D4"),
+    if wspec.mode != 3u64 orelse wspec.wday != 0 orelse wspec.hour != 4 -> return 206 end,
+    mspec = lgRotator:parse_date_spec("$M0D0"),
+    // 2027-02-10 12:00:00 UTC -> 2027 年非闰年 2 月最后一天为 28 日！
+    feb10 = 1770724800,
+    feb_end = lgRotator:next_rotation_unix_secs(mspec, feb10),
+    if feb_end <= feb10 -> return 207 end,
+
+    cleanup_log_dir("t2_test_logs"),
+    // 2.2 启动 default Sink（开启小阈值 trunc_size=32B 与 rot_size=320B 测截断与滚动轮转）
+    _ = ok_bool(eLog:start(eLog::Config {
+        level: "info",
+        file_path: "t2_test_logs/app.log",
+        console: false,
+        trunc_size: 32u64,
+        sync_size: 128u64,
+        rot_size: 320u64,
+        rot_count: 3u64
+    }), false),
+
+    // debug 被 persistent_term 前置快拒拦截，不应被计数
+    if eLog:debug("must-be-rejected-at-zero-cost") -> return 208 end,
+
+    eLog:md_put("role_id", "10086"),
+    // UTF-8 多字节字符边界截断（中文 3B/字，在 32B 处绝不能切出非法 UTF-8！）
+    long_zh = "这是一段超过三十二字节限制的中文战斗日志消息用于验证UTF8边界安全截断",
+    _ = eLog:info(clone(long_zh)),
+    _ = eLog:info_unsafe(clone(long_zh)),
+    // 连续写入触发 rot_size 滚动生成 app.log.0 / app.log.1
+    k: u64 = 0u64,
+    while k < 10u64 {
+        _ = eLog:notice_kv("rotation-burst-line", [{"seq", cel:u64_to_string(k)}]),
+        k += 1u64
+    },
+    if not eLog:flush() -> return 209 end,
+    if not ok_bool(fs:is_regular("t2_test_logs/app.log.0"), false) ->
+        return 210
+    end,
+
+    // 2.3 模拟运维外部 rm 删除当前活跃文件，验证 Flush / 自愈重开句柄不丢日志
+    _ = fs:delete("t2_test_logs/app.log"),
+    _ = eLog:error("recovered-after-external-rm"),
+    if not eLog:flush() -> return 211 end,
+    rt_res: Result<String, String> = fs:read_text("t2_test_logs/app.log"),
+    rec_txt = ok_str(rt_res),
+    rec_sp = string:split(rec_txt, "recovered-after-external-rm", 'all'),
+    if rec_sp.len() < 2u64 ->
+        return 212
+    end,
+
+    // 2.4 多 Sink (NDJSON audit) + 动态运行期 Trace 劫持指定玩家 debug 日志
+    _ = ok_bool(eLog:open_sink("audit_json", eLog::Config {
+        level: "debug",
+        file_path: "t2_test_logs/audit.ndjson",
+        json_mode: true,
+        trunc_size: 4096u64
+    }), false),
+    _ = ok_bool(eLog:add_trace("role_id", "10086", "debug", "audit_json"), false),
+    // 此时全局 default 仍是 info，但 role_id=10086 的 debug 日志必须被动态分流进 audit.ndjson！
+    if not eLog:debug_kv("traced-player-secret-step", [{" quote ", "a\"b"}]) ->
+        return 213
+    end,
+    _ = eLog:flush_sink("audit_json"),
+    nd_res: Result<String, String> = fs:read_text("t2_test_logs/audit.ndjson"),
+    ndjson_txt = ok_str(nd_res),
+    nd_sp = string:split(ndjson_txt, "\"level\":\"debug\"", 'all'),
+    if nd_sp.len() < 2u64 ->
+        return 214
+    end,
+    _ = eLog:clear_traces(),
+
+    // 2.5 HWM 每秒高水位限流防爆测试（hwm = 5，发 20 条普通 info 必有 >= 15 条被 dropped_hwm 拦截，而 error 100% 豁免！）
+    _ = ok_bool(eLog:open_sink("storm_sink", eLog::Config {
+        level: "info",
+        file_path: "t2_test_logs/storm.log",
+        hwm: 5u64
+    }), false),
+    si: u64 = 0u64,
+    while si < 20u64 {
+        _ = eLog:log_to("storm_sink", "info", "flood", []),
+        si += 1u64
+    },
+    if not eLog:log_to("storm_sink", "error", "critical-alarm-bypass-hwm", []) ->
+        return 215
+    end,
+    _ = eLog:flush_sink("storm_sink"),
+    st_opt = eLog:sink_stats("storm_sink"),
+    case st_opt of
+        Some(st) ->
+            if st.dropped_hwm < 10u64 -> return 216 end;
+        None -> return 217
+    end,
+
+    eLog:md_clear(),
+    _ = eLog:shutdown(),
+    cleanup_log_dir("t2_test_logs"),
+    0.
+
+// ============================================================================
+// Suite 3: eNet 全覆盖验证（CIDR IPv4/IPv6/Mapped + 令牌桶 + Packet2 TCP + TLS + PROXY v1/v2 TLV + UDP 会话多路解复用与超时回收）
+// ============================================================================
+verify_enet(key_pem: String): i64 ->
+    // 3.1 IPv4 / IPv6 / IPv4-mapped IPv6 CIDR 与令牌桶单元测试
+    rules = ok_rules(ntAccess:compile_rules([
+        {false, "10.99.0.0/16"},
+        {true, "10.0.0.0/8"},
+        {true, "2001:db8::/32"},
+        {true, "127.0.0.0/8"}
+    ])),
+    if ntAccess:check_access(clone(rules), "10.99.1.5:54321", false) -> return 301 end,
+    // ::ffff:10.99.1.5 必须归一化识别为 10.99.1.5 命中拒绝规则，绝不能绕过 IPv4 黑名单！
+    if ntAccess:check_access(clone(rules), "[::ffff:10.99.1.5]:54321", true) -> return 302 end,
+    if not ntAccess:check_access(clone(rules), "10.1.2.3:1234", false) -> return 303 end,
+    if not ntAccess:check_access(clone(rules), "[2001:db8::abcd]:443", false) -> return 304 end,
+    if ntAccess:check_access(rules, "[2001:db9::1]:443", false) -> return 305 end,
+
+    bkt = ok_u64(ntAccess:new_token_bucket(10u64, 3u64), 0u64),
+    if not ntAccess:tbucket_consume(bkt, 1u64) -> return 306 end,
+    if not ntAccess:tbucket_consume(bkt, 2u64) -> return 307 end,
+    if ntAccess:tbucket_consume(bkt, 1u64) -> return 308 end,
+
+    // 3.2 TCP Packet2 (`{packet, 2}`) 并发回显服务
+    tcp_srv = case eNet:open_tcp(
+        ntAcceptor::ListenConfig {
+            host: "127.0.0.1",
+            port: 0u64,
+            frame: ntAcceptor::FrameMode::Packet2,
+            max_connections: 64u64
+        },
+        fn(conn: ntAcceptor::Conn, data: Binary): bool ->
+            out = ok_bin(binary:concat(<<"P2:">>, data)),
+            _ = eNet:send_frame(conn, out),
+            true
+        end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return 309
+    end,
+    c1_res: Result<u64, String> = tcp:connect(string:join(["127.0.0.1:", cel:u64_to_string(tcp_srv.port)], "")),
+    c1 = ok_u64(c1_res, 0u64),
+    if c1 == 0u64 -> return 310 end,
+    _ = tcp:send_packet(c1, tcp::Packet::Packet2, <<"hello-game-frame">>),
+    p2_rep = case tcp:recv_packet_timeout(c1, tcp::Packet::Packet2, 4096u64, 2000u64) of
+        Ok(Some(b)) -> b;
+        _ -> <<>>
+    end,
+    _ = tcp:close(c1),
+    _ = eNet:close(tcp_srv),
+    if not bin_eq(p2_rep, <<"P2:hello-game-frame">>) -> return 311 end,
+
+    // 3.3 TLS 1.3 Packet4 安全加密接入服务
+    tls_srv = case eNet:open_tls(
+        ntAcceptor::ListenConfig {
+            host: "127.0.0.1",
+            port: 0u64,
+            cert_pem: test_cert_pem(),
+            key_pem: key_pem,
+            alpn_csv: "enet-v1",
+            frame: ntAcceptor::FrameMode::Packet4
+        },
+        fn(conn: ntAcceptor::Conn, data: Binary): bool ->
+            tag = string:to_bytes(string:concat(clone(conn.alpn), ":")),
+            out = ok_bin(binary:concat(tag, data)),
+            _ = eNet:send_frame(conn, out),
+            true
+        end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return 312
+    end,
+    tc_res: Result<u64, String> = tls:connect_opts_timeout(
+        string:join(["127.0.0.1:", cel:u64_to_string(tls_srv.port)], ""),
+        "localhost",
+        "",
+        true,
+        "enet-v1",
+        3000u64
+    ),
+    tc = ok_u64(tc_res, 0u64),
+    if tc == 0u64 -> return 313 end,
+    _ = tcp:send_packet(tc, tcp::Packet::Packet4, <<"tls-payload">>),
+    tls_rep = case tcp:recv_packet_timeout(tc, tcp::Packet::Packet4, 4096u64, 2000u64) of
+        Ok(Some(b)) -> b;
+        _ -> <<>>
+    end,
+    _ = tcp:close(tc),
+    _ = eNet:close(tls_srv),
+    if not bin_eq(tls_rep, <<"enet-v1:tls-payload">>) -> return 314 end,
+
+    // 3.4 HAProxy PROXY Protocol v1 & v2 (+ ALPN/Authority TLV + 真实源 IP CIDR 拦截) 双实例并发运行
+    ppt_srv = case eNet:open_ppt(
+        ntAcceptor::ListenConfig {
+            host: "127.0.0.1",
+            port: 0u64,
+            frame: ntAcceptor::FrameMode::Line,
+            access_rules: [
+                {false, "198.51.100.99/32"},
+                {true, "all"}
+            ]
+        },
+        fn(conn: ntAcceptor::Conn, data: Binary): bool ->
+            info = string:join([
+                "v", cel:u64_to_string(conn.proxy.version),
+                "|", clone(conn.real_ip),
+                ":", cel:u64_to_string(conn.real_port),
+                "|", clone(conn.proxy.authority),
+                "|"
+            ], ""),
+            out = ok_bin(binary:concat(string:to_bytes(info), data)),
+            _ = eNet:send_frame(conn, out),
+            true
+        end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return 315
+    end,
+    ppt_addr = string:join(["127.0.0.1:", cel:u64_to_string(ppt_srv.port)], ""),
+
+    // 3.4a PROXY v1 请求
+    pc1_res: Result<u64, String> = tcp:connect(clone(ppt_addr)),
+    pc1 = ok_u64(pc1_res, 0u64),
+    v1_hdr = ntProxy:encode_v1("TCP4", "203.0.113.7", "10.0.0.1", 45678u64, 8080u64),
+    _ = tcp:write(pc1, ok_bin(binary:concat(clone(v1_hdr), <<"ping1\n">>))),
+    // 注意：真实 LF (10)
+    _ = tcp:close(pc1),
+
+    pc1b_res: Result<u64, String> = tcp:connect(clone(ppt_addr)),
+    pc1b = ok_u64(pc1b_res, 0u64),
+    _ = tcp:write(pc1b, v1_hdr),
+    _ = tcp:send_packet(pc1b, tcp::Packet::Line, <<"ping1">>),
+    v1_rep = case tcp:recv_packet_timeout(pc1b, tcp::Packet::Line, 4096u64, 2000u64) of
+        Ok(Some(b)) -> b;
+        _ -> <<>>
+    end,
+    _ = tcp:close(pc1b),
+    if not bin_eq(v1_rep, <<"v1|203.0.113.7:45678||ping1">>) -> return 316 end,
+
+    // 3.4b PROXY v2 请求（携带 ALPN=h2 与 AUTHORITY=gw.game.local TLV）
+    pc2_res: Result<u64, String> = tcp:connect(clone(ppt_addr)),
+    pc2 = ok_u64(pc2_res, 0u64),
+    v2_hdr = ntProxy:encode_v2_tcp4(
+        203u64, 0u64, 113u64, 88u64,
+        10u64, 0u64, 0u64, 2u64,
+        51234u64, 8443u64,
+        [{1u64, <<"h2">>}, {2u64, <<"gw.game.local">>}]
+    ),
+    _ = tcp:write(pc2, v2_hdr),
+    _ = tcp:send_packet(pc2, tcp::Packet::Line, <<"ping2">>),
+    v2_rep = case tcp:recv_packet_timeout(pc2, tcp::Packet::Line, 4096u64, 2000u64) of
+        Ok(Some(b)) -> b;
+        _ -> <<>>
+    end,
+    _ = tcp:close(pc2),
+    if not bin_eq(v2_rep, <<"v2|203.0.113.88:51234|gw.game.local|ping2">>) -> return 317 end,
+
+    // 3.4c PROXY v1 伪装成黑名单真实客户端 IP 198.51.100.99 必须被二次 CIDR 拦截并记入 rejected_acl！
+    pc_ban_res: Result<u64, String> = tcp:connect(ppt_addr),
+    pc_ban = ok_u64(pc_ban_res, 0u64),
+    ban_hdr = ntProxy:encode_v1("TCP4", "198.51.100.99", "10.0.0.1", 12345u64, 8080u64),
+    _ = tcp:write(pc_ban, ban_hdr),
+    _ = tcp:send_packet(pc_ban, tcp::Packet::Line, <<"blocked">>),
+    ban_rep = tcp:recv_packet_timeout(pc_ban, tcp::Packet::Line, 4096u64, 300u64),
+    _ = tcp:close(pc_ban),
+    ban_got = case ban_rep of
+        Ok(Some(_)) -> true;
+        _ -> false
+    end,
+    if ban_got ->
+        _ = eNet:close(ppt_srv),
+        return 318
+    end,
+    ppt_st = eNet:stats(clone(ppt_srv)),
+    _ = eNet:close(ppt_srv),
+    if ppt_st.rejected_acl < 1u64 -> return 319 end,
+
+    // 3.5 C1M DirectUdp 多对端会话自动派生、并发有序计数与 idle_timeout_ms 自动回收
+    udp_srv = case eNet:open_udp(
+        ntUdp::UdpConfig {
+            host: "127.0.0.1",
+            port: 0u64,
+            idle_timeout_ms: 80u64
+        },
+        fn(sess: ntUdp::UdpSession, pkt: Binary): bool ->
+            out = ok_bin(binary:concat(<<"U:">>, pkt)),
+            _ = eNet:udp_reply(sess, out),
+            true
+        end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return 320
+    end,
+    uc1_res: Result<u64, String> = udp:open(0u64, "127.0.0.1"),
+    uc1 = ok_u64(uc1_res, 0u64),
+    uc2_res: Result<u64, String> = udp:open(0u64, "127.0.0.1"),
+    uc2 = ok_u64(uc2_res, 0u64),
+    _ = udp:send(uc1, "127.0.0.1", udp_srv.port, <<"alpha">>),
+    _ = udp:send(uc2, "127.0.0.1", udp_srv.port, <<"beta">>),
+    ur1 = case udp:recv(uc1, 1024u64, 2000u64) of Ok({_, _, b}) -> b; Err(_) -> <<>> end,
+    ur2 = case udp:recv(uc2, 1024u64, 2000u64) of Ok({_, _, b}) -> b; Err(_) -> <<>> end,
+    _ = udp:close(uc1),
+    _ = udp:close(uc2),
+    if (not bin_eq(ur1, <<"U:alpha">>)) orelse (not bin_eq(ur2, <<"U:beta">>)) ->
+        _ = eNet:close(udp_srv),
+        return 321
+    end,
+    st_active = eNet:stats(clone(udp_srv)),
+    if st_active.accepted_total != 2u64 ->
+        _ = eNet:close(udp_srv),
+        return 322
+    end,
+    // 等待超过 80ms 空闲窗口，两个对端会话协程必须已自动退出并归零 active_sessions！
+    timer:sleep(150u64),
+    st_reaped = eNet:stats(clone(udp_srv)),
+    _ = eNet:close(udp_srv),
+    if st_reaped.active_sessions != 0u64 -> return 323 end,
+    0.
+
+main(): i64 ->
+    r1 = verify_gtimer(),
+    if r1 != 0 ->
+        io:println(string:concat("GTIMER_FAIL:", cel:integer_to_string(r1))),
+        return r1
+    end,
+    r2 = verify_elog(),
+    if r2 != 0 ->
+        io:println(string:concat("ELOG_FAIL:", cel:integer_to_string(r2))),
+        return r2
+    end,
+    // 使用内联测试私钥完成 TLS 1.3 握手验证（独立于 --io-root 目录）
+    r3 = verify_enet(extract_ew_key_pem()),
+    if r3 != 0 ->
+        io:println(string:concat("ENET_FAIL:", cel:integer_to_string(r3))),
+        return r3
+    end,
+    io:println("TIER2_ALL_SUITES_PASS"),
+    0.

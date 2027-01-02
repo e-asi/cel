@@ -1,0 +1,629 @@
+//! `gTimer` 全局常驻存储守护与无锁元数据模块（`gtStore`）。
+//!
+//! 职责：
+//! 1. 由全局唯一常驻守护协程 `'gtimer_guardian'` 统一持有两张公共分片 `EtsSet` 表与统计原子数组，
+//!    防止首个业务调用协程退出时 ETS 表或原子数组因所有者销毁而被连带回收。
+//! 2. `gTimer_named_ets` (`"string,u64,u64,u64"`, keypos `0`): 按业务字符串名管理 `{Name, TrefRaw, Token, WorkerIdx}`。
+//!    通过 64-bit 单调递增 `Token` + `ets:lookup_versioned_row` / `ets:compare_exchange` 实现并发同名重置防 ABA 误删。
+//! 3. `gTimer_id_ets` (`"u64,u64,u64,u64"`, keypos `0`): 按数值 ID 管理 `{Id, TrefRaw, Token, WorkerIdx}`，
+//!    走 Cranelift JIT 寄存器直通 `ets:insert_u64_4` / `ets:lookup_element_u64` / `ets:delete_u64` 零装箱热路径。
+//! 4. `persistent_term` 常量缓存（替代 Erlang 版 `gtKvsToBeam` 动态编译模块），实现 $O(1)$ 零锁读取 Worker `Pid` 目录与表句柄。
+module gtStore.
+import atomic.
+import binary.
+import cel.
+import ets.
+import persistent_term.
+import process.
+import process_dict.
+import term.
+import time.
+import timer.
+export_all.
+
+/// 原子统计槽位常量：
+/// 0 = 单调递增 Token 发生器 (防 ABA)
+/// 1 = Round-Robin 路由游标
+/// 2 = 累计创建的定时器总数
+/// 3 = 累计同步内联 (`Inline`) 触发次数
+/// 4 = 累计异步派生 (`Spawn`) 触发次数
+/// 5 = 累计成功取消次数
+/// 6 = 累计回调异常隔离捕获次数
+/// 7 = 累计具名/ID 定时器同名覆盖重置次数
+stat_slot_token(): u64 -> 0u64.
+stat_slot_rr(): u64 -> 1u64.
+stat_slot_scheduled(): u64 -> 2u64.
+stat_slot_fired_inline(): u64 -> 3u64.
+stat_slot_fired_spawn(): u64 -> 4u64.
+stat_slot_cancelled(): u64 -> 5u64.
+stat_slot_errors(): u64 -> 6u64.
+stat_slot_overwrites(): u64 -> 7u64.
+
+struct GuardianBootReply {
+    req_id: u64,
+    named_tid: u64,
+    id_tid: u64,
+    stats_arr: u64
+}
+
+struct GuardianWorkerReply {
+    req_id: u64,
+    workers_bin: Binary
+}
+
+enum GuardianCmd {
+    EnsureBoot({Pid, u64}),
+    InstallWorkers({Pid, u64, Binary, bool}),
+    Stop
+}
+
+/// 大端编码 64-bit 无符号整数为 8 字节 `Binary`。
+pack_u64_be(v: u64): Binary ->
+    b0 = (v bsr 56) band 255u64,
+    b1 = (v bsr 48) band 255u64,
+    b2 = (v bsr 40) band 255u64,
+    b3 = (v bsr 32) band 255u64,
+    b4 = (v bsr 24) band 255u64,
+    b5 = (v bsr 16) band 255u64,
+    b6 = (v bsr 8) band 255u64,
+    b7 = v band 255u64,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+/// 从 `Binary` 指定字节偏移读取大端 64-bit 无符号整数。
+unpack_u64_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1u64] bsl 48)
+        bor (b[off + 2u64] bsl 40)
+        bor (b[off + 3u64] bsl 32)
+        bor (b[off + 4u64] bsl 24)
+        bor (b[off + 5u64] bsl 16)
+        bor (b[off + 6u64] bsl 8)
+        bor b[off + 7u64].
+
+/// 计算字符串无溢出 FNV-1a 混淆哈希，用于 `ByKey` 确定性亲和路由。
+hash_string(s: String): u64 ->
+    b = binary:from_utf8(s),
+    n = b.len(),
+    h: u64 = 2166136261u64,
+    i: u64 = 0u64,
+    while i < n {
+        h = ((h bxor b[i]) * 16777619u64) band 4294967295u64,
+        i += 1u64
+    },
+    h.
+
+/// 计算 64-bit 整数无溢出 Murmur3 混淆哈希，保证连续 ID 均匀散列到所有 `gtWorker`。
+hash_u64(x: u64): u64 ->
+    lo = x band 4294967295u64,
+    hi = (x bsr 32) band 4294967295u64,
+    m1 = ((lo bxor hi) * 2654435761u64) band 4294967295u64,
+    m2 = ((m1 bxor (m1 bsr 16)) * 2246822519u64) band 4294967295u64,
+    m2 bxor (m2 bsr 13).
+
+next_req_id(): u64 ->
+    key = <<"__gtimer_req_seq">>,
+    prev = case process_dict:get(clone(key)) of
+        Ok(Some(b)) -> if b.len() == 8u64 -> unpack_u64_be(b, 0u64); _ -> 0u64 end;
+        _ -> 0u64
+    end,
+    seq = if prev >= 4294967295u64 -> 1u64; _ -> prev + 1u64 end,
+    _ = process_dict:put(key, pack_u64_be(seq)),
+    me_raw = process:pid_to_u64(process:self()) band 4294967295u64,
+    (me_raw bsl 32) bor seq.
+
+/// 默认 Worker 协程池规模：直接绑定当前 VM 活跃调度线程数 `--workers`（保底 `8`，无硬编码上限）。
+default_worker_count(): u64 ->
+    sched = cel:schedulers(),
+    if sched < 8u64 -> 8u64; _ -> sched end.
+
+is_workers_bin_alive(b: Binary): bool ->
+    blen = b.len(),
+    if blen < 8u64 orelse (blen % 8u64) != 0u64 ->
+        return false
+    end,
+    p0 = process:u64_to_pid(unpack_u64_be(b, 0u64)),
+    process:is_alive(p0).
+
+guardian_open_named_ets(): u64 ->
+    case ets:whereis("gTimer_named_ets") of
+        Ok(Some(existing)) -> return existing;
+        _ -> _ = 0u64
+    end,
+    case ets:new_set("string,u64,u64,u64", 0u64) of
+        Ok(tid) ->
+            _ = ets:set_access(tid, "public"),
+            _ = ets:register_name(tid, "gTimer_named_ets"),
+            tid;
+        Err(_) -> 0u64
+    end.
+
+guardian_open_id_ets(): u64 ->
+    case ets:whereis("gTimer_id_ets") of
+        Ok(Some(existing)) -> return existing;
+        _ -> _ = 0u64
+    end,
+    case ets:new_set("u64,u64,u64,u64", 0u64) of
+        Ok(tid) ->
+            _ = ets:set_access(tid, "public"),
+            _ = ets:register_name(tid, "gTimer_id_ets"),
+            tid;
+        Err(_) -> 0u64
+    end.
+
+guardian_loop(): void ->
+    named_tid: u64 = 0u64,
+    id_tid: u64 = 0u64,
+    stats_arr: u64 = 0u64,
+    workers_bin: Binary = <<>>,
+    running = true,
+    while running {
+        cmd: GuardianCmd = receive
+            GuardianCmd::EnsureBoot(x) -> GuardianCmd::EnsureBoot(x);
+            GuardianCmd::InstallWorkers(w) -> GuardianCmd::InstallWorkers(w);
+            GuardianCmd::Stop -> GuardianCmd::Stop
+        end,
+        case cmd of
+            GuardianCmd::Stop ->
+                running = false;
+            GuardianCmd::EnsureBoot({caller, rid}) ->
+                if named_tid == 0u64 ->
+                    named_tid = guardian_open_named_ets(),
+                    if named_tid > 0u64 ->
+                        _ = persistent_term:put(<<"__gtimer_named_tid_v1">>, pack_u64_be(named_tid))
+                    end
+                end,
+                if id_tid == 0u64 ->
+                    id_tid = guardian_open_id_ets(),
+                    if id_tid > 0u64 ->
+                        _ = persistent_term:put(<<"__gtimer_id_tid_v1">>, pack_u64_be(id_tid))
+                    end
+                end,
+                if stats_arr == 0u64 ->
+                    stats_arr = case atomic:new_u64_array(8u64) of
+                        Ok(a) ->
+                            _ = atomic:array_store_u64(a, 0u64, 1u64),
+                            _ = persistent_term:put(<<"__gtimer_stats_arr_v1">>, pack_u64_be(a)),
+                            a;
+                        Err(_) -> 0u64
+                    end
+                end,
+                process:send(caller, GuardianBootReply {
+                    req_id: rid,
+                    named_tid,
+                    id_tid,
+                    stats_arr
+                });
+            GuardianCmd::InstallWorkers({caller, rid, cand_bin, force_replace}) ->
+                use_existing = (not force_replace) andalso is_workers_bin_alive(clone(workers_bin)),
+                chosen = if use_existing ->
+                    clone(workers_bin);
+                _ ->
+                    workers_bin = clone(cand_bin),
+                    _ = persistent_term:put(<<"__gtimer_workers_bin_v1">>, clone(cand_bin)),
+                    cand_bin
+                end,
+                process:send(caller, GuardianWorkerReply {
+                    req_id: rid,
+                    workers_bin: chosen
+                })
+        end
+    }.
+
+ensure_guardian(): Option<Pid> ->
+    case process:whereis('gtimer_guardian') of
+        Some(p) ->
+            if process:is_alive(clone(p)) -> return Some(p) end;
+        None -> _ = 0u64
+    end,
+    cand = process:spawn(fn() -> guardian_loop() end),
+    if process:register('gtimer_guardian', clone(cand)) ->
+        return Some(cand)
+    end,
+    process:send(cand, GuardianCmd::Stop),
+    process:whereis('gtimer_guardian').
+
+ensure_boot(): {u64, u64, u64} ->
+    gpid = case ensure_guardian() of
+        Some(p) -> p;
+        None -> return {0u64, 0u64, 0u64}
+    end,
+    rid = next_req_id(),
+    process:send(gpid, GuardianCmd::EnsureBoot({process:self(), rid})),
+    deadline_ms = time:monotonic_ms() + 2000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return {0u64, 0u64, 0u64} end,
+        wait_ms = deadline_ms - now_ms,
+        rep_opt: Option<GuardianBootReply> = receive
+            GuardianBootReply { req_id: r, named_tid: nt, id_tid: it, stats_arr: sa } ->
+                Some(GuardianBootReply { req_id: r, named_tid: nt, id_tid: it, stats_arr: sa })
+        after wait_ms ->
+            None
+        end,
+        case rep_opt of
+            None -> return {0u64, 0u64, 0u64};
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    return {rep.named_tid, rep.id_tid, rep.stats_arr}
+                end
+        end
+    },
+    {0u64, 0u64, 0u64}.
+
+/// $O(1)$ 无锁获取具名字符串定时器 ETS 表句柄（首次自动由守护协程创建并缓存于 `persistent_term`）。
+named_ets_tid(): u64 ->
+    case persistent_term:get(<<"__gtimer_named_tid_v1">>) of
+        Ok(Some(b)) ->
+            if b.len() == 8u64 ->
+                tid = unpack_u64_be(b, 0u64),
+                if tid > 0u64 -> return tid end
+            end;
+        _ -> _ = 0u64
+    end,
+    {nt, _, _} = ensure_boot(),
+    nt.
+
+/// $O(1)$ 无锁获取数值 ID 定时器 ETS 表句柄。
+id_ets_tid(): u64 ->
+    case persistent_term:get(<<"__gtimer_id_tid_v1">>) of
+        Ok(Some(b)) ->
+            if b.len() == 8u64 ->
+                tid = unpack_u64_be(b, 0u64),
+                if tid > 0u64 -> return tid end
+            end;
+        _ -> _ = 0u64
+    end,
+    {_, it, _} = ensure_boot(),
+    it.
+
+/// $O(1)$ 无锁获取全局原子统计数组句柄。
+stats_array_handle(): u64 ->
+    case persistent_term:get(<<"__gtimer_stats_arr_v1">>) of
+        Ok(Some(b)) ->
+            if b.len() == 8u64 ->
+                arr = unpack_u64_be(b, 0u64),
+                if arr > 0u64 -> return arr end
+            end;
+        _ -> _ = 0u64
+    end,
+    {_, _, sa} = ensure_boot(),
+    sa.
+
+/// 分配全局唯一 64-bit 单调递增防 ABA 定时器令牌。
+next_token(): u64 ->
+    arr = stats_array_handle(),
+    if arr == 0u64 -> return 1u64 end,
+    case atomic:array_fetch_add_u64(arr, stat_slot_token(), 1u64) of
+        Ok(prev) -> if prev == 0u64 -> 1u64; _ -> prev end;
+        Err(_) -> 1u64
+    end.
+
+/// 原子累加指定统计槽位。
+add_stat(slot: u64, delta: u64): void ->
+    arr = stats_array_handle(),
+    if arr > 0u64 ->
+        _ = atomic:array_fetch_add_u64(arr, slot, delta)
+    end.
+
+/// 读取指定统计槽位当前值。
+read_stat(slot: u64): u64 ->
+    arr = stats_array_handle(),
+    if arr == 0u64 -> return 0u64 end,
+    case atomic:array_load_u64(arr, slot) of
+        Ok(v) -> v;
+        Err(_) -> 0u64
+    end.
+
+/// 推进全局 Round-Robin 游标，用于 `Rand` 均衡路由策略。
+next_rr_index(worker_cnt: u64): u64 ->
+    if worker_cnt <= 1u64 -> return 0u64 end,
+    arr = stats_array_handle(),
+    if arr == 0u64 -> return 0u64 end,
+    case atomic:array_fetch_add_u64(arr, stat_slot_rr(), 1u64) of
+        Ok(v) -> v % worker_cnt;
+        Err(_) -> 0u64
+    end.
+
+/// 通过守护协程串行注册或热替换全局 Worker 目录（消除并发初始化产生孤儿协程的竞态）。
+install_workers_bin(cand_pids: Vec<Pid>, force_replace: bool): Binary ->
+    n = cand_pids.len(),
+    parts: Vec<Binary> = [],
+    i: u64 = 0u64,
+    while i < n {
+        parts.push(pack_u64_be(process:pid_to_u64(clone(cand_pids[i])))),
+        i += 1u64
+    },
+    cand_bin = case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end,
+    gpid = case ensure_guardian() of
+        Some(p) -> p;
+        None ->
+            _ = persistent_term:put(<<"__gtimer_workers_bin_v1">>, clone(cand_bin)),
+            return cand_bin
+    end,
+    rid = next_req_id(),
+    process:send(gpid, GuardianCmd::InstallWorkers({process:self(), rid, clone(cand_bin), force_replace})),
+    deadline_ms = time:monotonic_ms() + 2000u64,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return cand_bin end,
+        wait_ms = deadline_ms - now_ms,
+        rep_opt: Option<GuardianWorkerReply> = receive
+            GuardianWorkerReply { req_id: r, workers_bin: wb } ->
+                Some(GuardianWorkerReply { req_id: r, workers_bin: wb })
+        after wait_ms ->
+            None
+        end,
+        case rep_opt of
+            None -> return cand_bin;
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    return rep.workers_bin
+                end
+        end
+    },
+    cand_bin.
+
+/// 读取已缓存的全局 Worker 目录 `Binary`（若不存在或首协程已失活则返回空 `<<>>`）。
+cached_workers_bin(): Binary ->
+    case persistent_term:get(<<"__gtimer_workers_bin_v1">>) of
+        Ok(Some(b)) ->
+            if is_workers_bin_alive(clone(b)) -> return b end;
+        _ -> _ = 0u64
+    end,
+    <<>>.
+
+// ---------------------------------------------------------------------------
+// 具名字符串 ETS 表 (`"string,u64,u64,u64"`) 线性化防 ABA 读写与 CAS 原语
+// ---------------------------------------------------------------------------
+
+build_named_row(name: String, tref_raw: u64, token: u64, worker_idx: u64): Result<Term, String> ->
+    row = term:empty_tuple(),
+    row = term:tuple_push(row, term:str(name))?,
+    row = term:tuple_push(row, term:uint(tref_raw))?,
+    row = term:tuple_push(row, term:uint(token))?,
+    term:tuple_push(row, term:uint(worker_idx)).
+
+decode_named_row(row: Term): Option<{u64, u64, u64}> ->
+    tref_raw = case term:at(clone(row), 1u64) of
+        Ok(Some(Term::UInt(v))) -> v;
+        _ -> return None
+    end,
+    token = case term:at(clone(row), 2u64) of
+        Ok(Some(Term::UInt(v))) -> v;
+        _ -> return None
+    end,
+    w_idx = case term:at(row, 3u64) of
+        Ok(Some(Term::UInt(v))) -> v;
+        _ -> return None
+    end,
+    Some({tref_raw, token, w_idx}).
+
+/// 原子写入或覆盖具名定时器行 `{Name, NewTrefRaw, NewToken, WorkerIdx}`。
+/// 若同名旧条目存在，通过带版本号的 CAS 循环精确抢占并返回旧 `{OldTrefRaw, OldToken, OldWorkerIdx}` 以供取消，
+/// 多核并发重置同一 `Name` 时绝不丢失旧 `TimerRef`。
+named_put_swap(name: String, tref_raw: u64, token: u64, worker_idx: u64): Option<{u64, u64, u64}> ->
+    tid = named_ets_tid(),
+    if tid == 0u64 -> return None end,
+    new_row = case build_named_row(clone(name), tref_raw, token, worker_idx) of
+        Ok(r) -> r;
+        Err(_) -> return None
+    end,
+    key_term = term:str(clone(name)),
+    tries: u64 = 0u64,
+    while tries < 64u64 {
+        tries += 1u64,
+        case ets:lookup_versioned_row(tid, clone(key_term)) of
+            Ok(None) ->
+                case ets:insert_new(tid, clone(new_row)) of
+                    Ok(true) -> return None;
+                    _ -> _ = 0u64
+                end;
+            Ok(Some(vrow)) ->
+                prev_opt = decode_named_row(vrow.row),
+                case ets:compare_exchange(tid, vrow.version, clone(new_row)) of
+                    Ok(true) ->
+                        add_stat(stat_slot_overwrites(), 1u64),
+                        return prev_opt;
+                    _ -> _ = 0u64
+                end;
+            Err(_) ->
+                _ = ets:insert(tid, new_row),
+                return None
+        end
+    },
+    prev_fallback = case ets:lookup(tid, key_term) of
+        Ok(Some(r)) -> decode_named_row(r);
+        _ -> None
+    end,
+    _ = ets:insert(tid, new_row),
+    prev_fallback.
+
+/// 按名称无副作用查询当前 `{TrefRaw, Token, WorkerIdx}`。
+named_lookup(name: String): Option<{u64, u64, u64}> ->
+    tid = named_ets_tid(),
+    if tid == 0u64 -> return None end,
+    case ets:lookup(tid, term:str(name)) of
+        Ok(Some(row)) -> decode_named_row(row);
+        _ -> None
+    end.
+
+/// 按名称原子摘除条目并返回旧 `{TrefRaw, Token, WorkerIdx}`。
+named_take(name: String): Option<{u64, u64, u64}> ->
+    tid = named_ets_tid(),
+    if tid == 0u64 -> return None end,
+    case ets:take(tid, term:str(name)) of
+        Ok(Some(row)) -> decode_named_row(row);
+        _ -> None
+    end.
+
+/// 单次具名定时器到期消费：仅当 ETS 中当前 `Name` 的 `Token` 与到期消息携带的 `expected_token` 完全一致时才原子摘除并返回 `true`。
+/// 若业务层在到期消息排队期间已重置了同名新定时器（`Token` 已变）或已主动删除（行不存在），返回 `false`，杜绝 ABA 误删新定时器与过期回调误触发。
+named_consume_if_token(name: String, expected_token: u64): bool ->
+    tid = named_ets_tid(),
+    if tid == 0u64 -> return false end,
+    key_term = term:str(clone(name)),
+    tries: u64 = 0u64,
+    while tries < 16u64 {
+        tries += 1u64,
+        case ets:lookup_versioned_row(tid, clone(key_term)) of
+            Ok(Some(vrow)) ->
+                case decode_named_row(vrow.row) of
+                    Some({cur_tref, cur_tok, cur_w}) ->
+                        if cur_tok != expected_token ->
+                            return false
+                        end,
+                        case build_named_row(clone(name), cur_tref, cur_tok, cur_w) of
+                            Ok(erow) ->
+                                case ets:delete_object(tid, erow) of
+                                    Ok(true) -> return true;
+                                    _ -> _ = 0u64
+                                end;
+                            Err(_) -> return false
+                        end;
+                    None -> return false
+                end;
+            _ -> return false
+        end
+    },
+    false.
+
+/// 校验具名周期定时器当前是否仍持有相同 `expected_token`（用于周期回调执行前后的活性校验）。
+named_matches_token(name: String, expected_token: u64): bool ->
+    case named_lookup(name) of
+        Some({_, cur_tok, _}) -> cur_tok == expected_token;
+        None -> false
+    end.
+
+/// 周期具名定时器续期：仅当 `Name` 的 `Token` 仍等于 `expected_token` 时将列 1 更新为下一跳 `next_tref_raw`。
+/// 若续期瞬间被并发取消或同名重置覆盖，返回 `false` 以便调用方立即撤销刚挂上的 `next_tref`。
+named_rearm_if_token(name: String, expected_token: u64, next_tref_raw: u64, worker_idx: u64): bool ->
+    tid = named_ets_tid(),
+    if tid == 0u64 -> return false end,
+    new_row = case build_named_row(clone(name), next_tref_raw, expected_token, worker_idx) of
+        Ok(r) -> r;
+        Err(_) -> return false
+    end,
+    key_term = term:str(name),
+    tries: u64 = 0u64,
+    while tries < 32u64 {
+        tries += 1u64,
+        case ets:lookup_versioned_row(tid, clone(key_term)) of
+            Ok(Some(vrow)) ->
+                case decode_named_row(vrow.row) of
+                    Some({_, cur_tok, _}) ->
+                        if cur_tok != expected_token ->
+                            return false
+                        end,
+                        case ets:compare_exchange(tid, vrow.version, clone(new_row)) of
+                            Ok(true) -> return true;
+                            _ -> _ = 0u64
+                        end;
+                    None -> return false
+                end;
+            _ -> return false
+        end
+    },
+    false.
+
+/// 清空全部具名字符串定时器并逐个从时间轮摘除，返回实际取消的定时器数量。
+named_clear_all(): u64 ->
+    tid = named_ets_tid(),
+    if tid == 0u64 -> return 0u64 end,
+    rows = case ets:tab2list(tid) of
+        Ok(rs) -> rs;
+        Err(_) -> []
+    end,
+    _ = ets:clear(tid),
+    cancelled_cnt: u64 = 0u64,
+    n = rows.len(),
+    i: u64 = 0u64,
+    while i < n {
+        case decode_named_row(clone(rows[i])) of
+            Some({tref_raw, _, _}) ->
+                if tref_raw > 0u64 andalso timer:cancel(timer:u64_to_tref(tref_raw)) ->
+                    cancelled_cnt += 1u64
+                end;
+            None -> _ = 0u64
+        end,
+        i += 1u64
+    },
+    if cancelled_cnt > 0u64 ->
+        add_stat(stat_slot_cancelled(), cancelled_cnt)
+    end,
+    cancelled_cnt.
+
+// ---------------------------------------------------------------------------
+// 数值 ID ETS 表 (`"u64,u64,u64,u64"`) JIT 寄存器直通零装箱原语
+// ---------------------------------------------------------------------------
+
+id_put_swap(id: u64, tref_raw: u64, token: u64, worker_idx: u64): Option<{u64, u64, u64}> ->
+    tid = id_ets_tid(),
+    if tid == 0u64 -> return None end,
+    old_tref = case ets:lookup_element_u64(tid, id, 1u64) of
+        Ok(Some(v)) -> v;
+        _ -> 0u64
+    end,
+    old_tok = if old_tref > 0u64 ->
+        case ets:lookup_element_u64(tid, id, 2u64) of
+            Ok(Some(v)) -> v;
+            _ -> 0u64
+        end;
+    _ -> 0u64
+    end,
+    old_w = if old_tref > 0u64 ->
+        case ets:lookup_element_u64(tid, id, 3u64) of
+            Ok(Some(v)) -> v;
+            _ -> 0u64
+        end;
+    _ -> 0u64
+    end,
+    _ = ets:insert_u64_4(tid, id, tref_raw, token, worker_idx),
+    if old_tref > 0u64 ->
+        add_stat(stat_slot_overwrites(), 1u64),
+        Some({old_tref, old_tok, old_w});
+    _ ->
+        None
+    end.
+
+id_lookup(id: u64): Option<{u64, u64, u64}> ->
+    tid = id_ets_tid(),
+    if tid == 0u64 -> return None end,
+    tref_raw = case ets:lookup_element_u64(tid, id, 1u64) of
+        Ok(Some(v)) -> v;
+        _ -> return None
+    end,
+    tok = case ets:lookup_element_u64(tid, id, 2u64) of
+        Ok(Some(v)) -> v;
+        _ -> return None
+    end,
+    w_idx = case ets:lookup_element_u64(tid, id, 3u64) of
+        Ok(Some(v)) -> v;
+        _ -> return None
+    end,
+    Some({tref_raw, tok, w_idx}).
+
+id_take(id: u64): Option<{u64, u64, u64}> ->
+    tid = id_ets_tid(),
+    if tid == 0u64 -> return None end,
+    prev = id_lookup(id),
+    case prev of
+        Some(_) -> _ = ets:delete_u64(tid, id);
+        None -> _ = 0u64
+    end,
+    prev.
+
+id_consume_if_token(id: u64, expected_token: u64): bool ->
+    tid = id_ets_tid(),
+    if tid == 0u64 -> return false end,
+    case ets:lookup_element_u64(tid, id, 2u64) of
+        Ok(Some(cur_tok)) ->
+            if cur_tok != expected_token -> return false end,
+            case ets:delete_u64(tid, id) of
+                Ok(removed) -> removed;
+                Err(_) -> false
+            end;
+        _ -> false
+    end.

@@ -1,0 +1,385 @@
+//! `eNet` 四层高并发 TCP / TLS / HAProxy PROXY-Protocol (v1 & v2) / UDP 统一接入网关标准库
+//! （Cel Tier-2 官方标准库，原生复刻并增强自 `ErlGameWorld/eNet`）。
+//!
+//! ### 核心特性概览
+//! - **四协议统一门面**：`open_tcp`、`open_tls`、`open_ppt`（HAProxy/NLB PROXY Protocol v1/v2 真实源 IP 透传，修复 Erlang 版 `ntPptMgrSup` 监督树命名冲突）、`open_udp`（`{IP, Port}` 会话自动多路解复用与空闲回收）。
+//! - **多核线性扩展（`cel:schedulers() * 4`）+ 原地晋升（In-Place Promotion）**：
+//!   默认按 VM 启动参数 `--workers` 动态派生 `max(8, cel:schedulers() * 4)` 个无栈 Acceptor，接入瞬间派生替补并原地晋升为连接协程，零 `controlling_process` 移交延迟。
+//! - **双栈 IPv4/IPv6 CIDR 黑白名单（`ntAccess`）+ 无锁毫秒级令牌桶限流（`ntTBucket`）+ 最大连接数原子保护**。
+//! - **四类零分配分帧**：`Raw`、`Line`、`Packet2`（`{packet, 2}` 游戏标准 2B 大端长度帧）、`Packet4`（`{packet, 4}` 4B 大端长度帧）及聚集写 `send_vectored`。
+module eNet.
+import atomic.
+import cel.
+import ntAcceptor.
+import ntAccess.
+import ntProxy.
+import ntUdp.
+import process.
+import string.
+import tcp.
+import time.
+import timer.
+import tls.
+import udp.
+export_all.
+
+/// 运行中的 `eNet` 服务端句柄（统一表示 TCP / TLS / PPT / UDP 监听实例）。
+struct Server {
+    protocol: String = "tcp",
+    port: u64 = 0u64,
+    acceptors: u64 = 0u64,
+    guardian_pid: u64 = 0u64,
+    stats_arr: u64 = 0u64
+}
+
+/// 统一实时网关运行指标快照。
+struct NetStats {
+    protocol: String,
+    port: u64,
+    acceptors: u64,
+    active_sessions: u64,
+    accepted_total: u64,
+    rejected_acl: u64,
+    rejected_rate: u64,
+    rejected_max_conn: u64,
+    proxy_errors: u64,
+    tls_errors: u64,
+    frames_in: u64,
+    frames_out: u64
+}
+
+struct GuardianReady {
+    ok: bool,
+    port: u64,
+    acceptors: u64,
+    stats_arr: u64,
+    err: String
+}
+
+struct GuardianShutdown {
+    caller: Pid
+}
+
+struct GuardianStopped {
+    ok: bool
+}
+
+parse_bound_port(sock_addr: String): u64 ->
+    s = string:trim(sock_addr),
+    parts = string:split(s, ":", 'all'),
+    n = parts.len(),
+    if n < 2u64 -> return 0u64 end,
+    case ntProxy:parse_port_u16(clone(parts[n - 1u64])) of Ok(pv) -> pv; Err(_) -> 0u64 end.
+
+default_on_connect(_c: ntAcceptor::Conn): bool -> true.
+default_on_close(_c: ntAcceptor::Conn): bool -> true.
+
+tcp_guardian_entry(
+    caller: Pid,
+    cfg: ntAcceptor::ListenConfig,
+    on_connect: Fn<ntAcceptor::Conn, bool>,
+    on_data: Fn<ntAcceptor::Conn, Binary, bool>,
+    on_close: Fn<ntAcceptor::Conn, bool>
+): void ->
+    rules_res: Result<Vec<ntAccess::CidrRule>, String> = ntAccess:compile_rules(clone(cfg.access_rules)),
+    rules = case rules_res of
+        Ok(rs) -> rs;
+        Err(e) ->
+            process:send(caller, GuardianReady { ok: false, port: 0u64, acceptors: 0u64, stats_arr: 0u64, err: e }),
+            return
+    end,
+    b_res: Result<u64, String> = ntAccess:new_token_bucket(cfg.rate_per_sec, cfg.rate_burst),
+    bucket = case b_res of
+        Ok(b) -> b;
+        Err(e) ->
+            process:send(caller, GuardianReady { ok: false, port: 0u64, acceptors: 0u64, stats_arr: 0u64, err: e }),
+            return
+    end,
+    a_res: Result<u64, String> = atomic:new_u64_array(10u64),
+    stats_arr = case a_res of
+        Ok(a) -> a;
+        Err(e) ->
+            process:send(caller, GuardianReady { ok: false, port: 0u64, acceptors: 0u64, stats_arr: 0u64, err: e }),
+            return
+    end,
+    bind_addr = string:join([clone(cfg.host), ":", cel:u64_to_string(cfg.port)], ""),
+    l_res: Result<u64, String> = if cfg.tls_enable ->
+        tls:listen_alpn(bind_addr, clone(cfg.cert_pem), clone(cfg.key_pem), clone(cfg.alpn_csv));
+    _ ->
+        tcp:listen(bind_addr)
+    end,
+    listener = case l_res of
+        Ok(l) -> l;
+        Err(e) ->
+            process:send(caller, GuardianReady { ok: false, port: 0u64, acceptors: 0u64, stats_arr: 0u64, err: e }),
+            return
+    end,
+    sn_res: Result<String, String> = tcp:sockname(listener),
+    local_s = case sn_res of Ok(ls) -> ls; Err(_) -> "" end,
+    bound_port = if cfg.port > 0u64 -> cfg.port; _ -> parse_bound_port(local_s) end,
+    acc_cnt = ntAcceptor:effective_acceptors(cfg.acceptors),
+    i: u64 = 0u64,
+    while i < acc_cnt {
+        cfg_i = clone(cfg),
+        rules_i = clone(rules),
+        oc_i = clone(on_connect),
+        od_i = clone(on_data),
+        ocl_i = clone(on_close),
+        _ = process:spawn(fn[
+            listener: u64,
+            bound_port: u64,
+            cfg_i: ntAcceptor::ListenConfig,
+            rules_i: Vec<ntAccess::CidrRule>,
+            bucket: u64,
+            stats_arr: u64,
+            oc_i: Fn<ntAcceptor::Conn, bool>,
+            od_i: Fn<ntAcceptor::Conn, Binary, bool>,
+            ocl_i: Fn<ntAcceptor::Conn, bool>
+        ]() ->
+            ntAcceptor:acceptor_loop(listener, bound_port, cfg_i, rules_i, bucket, stats_arr, oc_i, od_i, ocl_i)
+        end),
+        i += 1u64
+    },
+    proto_tag = if cfg.proxy_protocol andalso cfg.tls_enable -> "ppt+tls";
+                   cfg.proxy_protocol -> "ppt";
+                   cfg.tls_enable -> "tls";
+                   _ -> "tcp"
+                end,
+    _ = proto_tag,
+    process:send(caller, GuardianReady {
+        ok: true,
+        port: bound_port,
+        acceptors: acc_cnt,
+        stats_arr,
+        err: ""
+    }),
+    stop_caller: Pid = receive
+        GuardianShutdown { caller: sc } -> sc
+    end,
+    _ = atomic:array_store_u64(stats_arr, ntAcceptor:s_slot_stop(), 1u64),
+    _ = tcp:close(listener),
+    // 等待活跃连接优雅排空（上限 500ms）
+    waited: u64 = 0u64,
+    while waited < 25u64 andalso ntAcceptor:s_get(stats_arr, ntAcceptor:s_slot_active()) > 0u64 {
+        timer:sleep(20u64),
+        waited += 1u64
+    },
+    process:send(stop_caller, GuardianStopped { ok: true }).
+
+/// 启动通用 L4 TCP / TLS / PPT 监听器（支持完整生命周期钩子 `on_connect`、`on_data`、`on_close`）。
+open_with_hooks(
+    cfg: ntAcceptor::ListenConfig,
+    on_connect: Fn<ntAcceptor::Conn, bool>,
+    on_data: Fn<ntAcceptor::Conn, Binary, bool>,
+    on_close: Fn<ntAcceptor::Conn, bool>
+): Result<Server, String> ->
+    if cfg.proxy_protocol andalso cfg.tls_enable ->
+        return Err("open_ppt with server-side TLS termination after PROXY header requires upstream TLS offloading; use proxy_protocol without tls_enable or TLS PP2 TLV")
+    end,
+    me = process:self(),
+    cfg_c = clone(cfg),
+    gpid = process:spawn(fn[
+        me: Pid,
+        cfg_c: ntAcceptor::ListenConfig,
+        on_connect: Fn<ntAcceptor::Conn, bool>,
+        on_data: Fn<ntAcceptor::Conn, Binary, bool>,
+        on_close: Fn<ntAcceptor::Conn, bool>
+    ]() ->
+        tcp_guardian_entry(me, cfg_c, on_connect, on_data, on_close)
+    end),
+    rep_opt: Option<GuardianReady> = receive
+        GuardianReady { ok, port, acceptors, stats_arr, err } ->
+            Some(GuardianReady { ok, port, acceptors, stats_arr, err })
+    after 5000 ->
+        None
+    end,
+    rep = case rep_opt of
+        Some(r) -> r;
+        None -> return Err("eNet listener startup timed out")
+    end,
+    if not rep.ok ->
+        return Err(rep.err)
+    end,
+    ptag = if cfg.proxy_protocol -> "ppt";
+              cfg.tls_enable -> "tls";
+              _ -> "tcp"
+           end,
+    Ok(Server {
+        protocol: ptag,
+        port: rep.port,
+        acceptors: rep.acceptors,
+        guardian_pid: process:pid_to_u64(gpid),
+        stats_arr: rep.stats_arr
+    }).
+
+with_listen_mode(cfg: ntAcceptor::ListenConfig, tls_en: bool, px_en: bool): ntAcceptor::ListenConfig ->
+    ntAcceptor::ListenConfig {
+        host: cfg.host,
+        port: cfg.port,
+        acceptors: cfg.acceptors,
+        tls_enable: tls_en,
+        cert_pem: cfg.cert_pem,
+        key_pem: cfg.key_pem,
+        alpn_csv: cfg.alpn_csv,
+        proxy_protocol: px_en,
+        frame: cfg.frame,
+        max_frame_bytes: cfg.max_frame_bytes,
+        nodelay: cfg.nodelay,
+        handshake_timeout_ms: cfg.handshake_timeout_ms,
+        idle_timeout_ms: cfg.idle_timeout_ms,
+        write_timeout_ms: cfg.write_timeout_ms,
+        max_connections: cfg.max_connections,
+        rate_per_sec: cfg.rate_per_sec,
+        rate_burst: cfg.rate_burst,
+        default_allow: cfg.default_allow,
+        access_rules: cfg.access_rules
+    }.
+
+/// 启动高并发 TCP 接入服务（对标 `eNet:open_tcp`）。
+open_tcp(cfg: ntAcceptor::ListenConfig, on_data: Fn<ntAcceptor::Conn, Binary, bool>): Result<Server, String> ->
+    c2 = with_listen_mode(cfg, false, false),
+    open_with_hooks(c2, fn(c: ntAcceptor::Conn): bool -> default_on_connect(c) end, on_data, fn(c: ntAcceptor::Conn): bool -> default_on_close(c) end).
+
+/// 启动高并发 TLS 安全接入服务（对标 `eNet:open_tls`）。
+open_tls(cfg: ntAcceptor::ListenConfig, on_data: Fn<ntAcceptor::Conn, Binary, bool>): Result<Server, String> ->
+    if cfg.cert_pem.len() == 0u64 orelse cfg.key_pem.len() == 0u64 ->
+        return Err("open_tls requires non-empty cert_pem and key_pem")
+    end,
+    c2 = with_listen_mode(cfg, true, false),
+    open_with_hooks(c2, fn(c: ntAcceptor::Conn): bool -> default_on_connect(c) end, on_data, fn(c: ntAcceptor::Conn): bool -> default_on_close(c) end).
+
+/// 启动带 HAProxy PROXY Protocol v1/v2 真实源 IP 解码的 TCP 接入服务（对标 `eNet:open_ppt`，支持多端口同时运行无监督树命名冲突）。
+open_ppt(cfg: ntAcceptor::ListenConfig, on_data: Fn<ntAcceptor::Conn, Binary, bool>): Result<Server, String> ->
+    c2 = with_listen_mode(cfg, false, true),
+    open_with_hooks(c2, fn(c: ntAcceptor::Conn): bool -> default_on_connect(c) end, on_data, fn(c: ntAcceptor::Conn): bool -> default_on_close(c) end).
+
+/// 启动 C1M 零回退 `{IP, Port}` 会话多路解复用 UDP 接入服务（对标 `eNet:open_udp`）。
+open_udp(cfg: ntUdp::UdpConfig, on_packet: Fn<ntUdp::UdpSession, Binary, bool>): Result<Server, String> ->
+    rules = ntAccess:compile_rules(clone(cfg.access_rules))?,
+    bucket = ntAccess:new_token_bucket(cfg.rate_per_sec, cfg.rate_burst)?,
+    stats_arr = atomic:new_u64_array(8u64)?,
+    sock = udp:open(cfg.port, clone(cfg.host))?,
+    {_, bound_port} = udp:sockname(sock)?,
+    me = process:self(),
+    cfg_c = clone(cfg),
+    demux_pid = process:spawn(fn[
+        me: Pid,
+        sock: u64,
+        bound_port: u64,
+        cfg_c: ntUdp::UdpConfig,
+        rules: Vec<ntAccess::CidrRule>,
+        bucket: u64,
+        stats_arr: u64,
+        on_packet: Fn<ntUdp::UdpSession, Binary, bool>
+    ]() ->
+        ntUdp:udp_demux_loop(me, sock, bound_port, cfg_c, rules, bucket, stats_arr, on_packet)
+    end),
+    ctrl_res: Result<bool, String> = udp:controlling_process(sock, clone(demux_pid)),
+    ctrl_err = "",
+    case ctrl_res of
+        Ok(_) -> _ = 0u64;
+        Err(e) -> ctrl_err = e
+    end,
+    if ctrl_err.len() > 0u64 ->
+        _ = udp:close(sock),
+        return Err(ctrl_err)
+    end,
+    demux_pid ! 'udp_owner_ready',
+    boot_opt: Option<ntUdp::UdpDemuxBoot> = receive
+        ntUdp::UdpDemuxBoot { ok, err } -> Some(ntUdp::UdpDemuxBoot { ok, err })
+    after 3000 ->
+        None
+    end,
+    boot = case boot_opt of
+        Some(b) -> b;
+        None -> return Err("eNet UDP demuxer startup timed out")
+    end,
+    if not boot.ok ->
+        return Err(boot.err)
+    end,
+    Ok(Server {
+        protocol: "udp",
+        port: bound_port,
+        acceptors: 1u64,
+        guardian_pid: process:pid_to_u64(demux_pid),
+        stats_arr
+    }).
+
+/// 向 TCP / TLS / PPT 客户端连接按当前分帧模式回发响应帧。
+reply(srv: Server, conn: ntAcceptor::Conn, payload: Binary): Result<u64, String> ->
+    ntAcceptor:send_conn(conn, srv.stats_arr, payload).
+
+/// 无 `Server` 句柄快捷回发（适用于连接回调闭包内直接调用）。
+send_frame(conn: ntAcceptor::Conn, payload: Binary): Result<u64, String> ->
+    ntAcceptor:send_conn(conn, 0u64, payload).
+
+/// 零拷贝 `writev` 聚集写发送多段字节块。
+send_vectored(conn: ntAcceptor::Conn, chunks: Vec<Binary>): Result<u64, String> ->
+    ntAcceptor:send_conn_vectored(conn, 0u64, chunks).
+
+/// 在 UDP 会话回调内向当前对端客户端回发 UDP 数据报。
+udp_reply(sess: ntUdp::UdpSession, payload: Binary): Result<u64, String> ->
+    ntUdp:reply(sess, 0u64, payload).
+
+/// 带统计计数地向 UDP 对端客户端回发数据报。
+udp_reply_tracked(srv: Server, sess: ntUdp::UdpSession, payload: Binary): Result<u64, String> ->
+    ntUdp:reply(sess, srv.stats_arr, payload).
+
+/// 优雅关闭 TCP / TLS / PPT / UDP 监听实例并排空活跃会话（对标 `eNet:close`）。
+close(srv: Server): bool ->
+    if srv.stats_arr == 0u64 -> return false end,
+    if srv.protocol == "udp" ->
+        _ = atomic:array_store_u64(srv.stats_arr, ntUdp:u_slot_stop(), 1u64),
+        gpid = process:u64_to_pid(srv.guardian_pid),
+        waited: u64 = 0u64,
+        while waited < 40u64 andalso process:is_alive(clone(gpid)) {
+            timer:sleep(15u64),
+            waited += 1u64
+        },
+        return true
+    end,
+    gpid = process:u64_to_pid(srv.guardian_pid),
+    if not process:is_alive(clone(gpid)) ->
+        _ = atomic:array_store_u64(srv.stats_arr, ntAcceptor:s_slot_stop(), 1u64),
+        return true
+    end,
+    process:send(gpid, GuardianShutdown { caller: process:self() }),
+    receive
+        GuardianStopped { ok } -> ok
+    after 3000 ->
+        false
+    end.
+
+/// 无锁读取 `Server` 实时运行统计快照。
+stats(srv: Server): NetStats ->
+    arr = srv.stats_arr,
+    if srv.protocol == "udp" ->
+        return NetStats {
+            protocol: srv.protocol,
+            port: srv.port,
+            acceptors: 1u64,
+            active_sessions: ntUdp:u_get(arr, ntUdp:u_slot_active()),
+            accepted_total: ntUdp:u_get(arr, ntUdp:u_slot_spawned()),
+            rejected_acl: ntUdp:u_get(arr, ntUdp:u_slot_rej_acl()),
+            rejected_rate: ntUdp:u_get(arr, ntUdp:u_slot_rej_rate()),
+            rejected_max_conn: ntUdp:u_get(arr, ntUdp:u_slot_rej_max()),
+            proxy_errors: 0u64,
+            tls_errors: 0u64,
+            frames_in: ntUdp:u_get(arr, ntUdp:u_slot_pkts_in()),
+            frames_out: ntUdp:u_get(arr, ntUdp:u_slot_pkts_out())
+        }
+    end,
+    NetStats {
+        protocol: srv.protocol,
+        port: srv.port,
+        acceptors: srv.acceptors,
+        active_sessions: ntAcceptor:s_get(arr, ntAcceptor:s_slot_active()),
+        accepted_total: ntAcceptor:s_get(arr, ntAcceptor:s_slot_accepted()),
+        rejected_acl: ntAcceptor:s_get(arr, ntAcceptor:s_slot_rej_acl()),
+        rejected_rate: ntAcceptor:s_get(arr, ntAcceptor:s_slot_rej_rate()),
+        rejected_max_conn: ntAcceptor:s_get(arr, ntAcceptor:s_slot_rej_max()),
+        proxy_errors: ntAcceptor:s_get(arr, ntAcceptor:s_slot_proxy_err()),
+        tls_errors: ntAcceptor:s_get(arr, ntAcceptor:s_slot_tls_err()),
+        frames_in: ntAcceptor:s_get(arr, ntAcceptor:s_slot_frames_in()),
+        frames_out: ntAcceptor:s_get(arr, ntAcceptor:s_slot_frames_out())
+    }.

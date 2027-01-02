@@ -1,0 +1,825 @@
+//! `eLog` 高性能异步缓冲轮转与风暴防爆多 Sink 日志标准库（Cel Tier-2 官方标准库，原生复刻并增强自 `ErlGameWorld/eLog`）。
+//!
+//! ### 核心能力概览
+//! - **8 级位掩码 + `persistent_term` 零分配前置快拒门禁**：
+//!   被禁用的日志级别（如线上关闭 `debug`）在调用者协程内经一次 `persistent_term` 8-bit 位与判断直接短路返回，
+//!   **零字符串拼接、零时间查询、零进程字典读取、零邮箱消息分配**。
+//! - **常驻 `file::File` 句柄 + `64 KiB` / `1s` 自适应微批合并 + `error` 直刷 `fsync`**：
+//!   高并发下自动排空邮箱聚合为单次 `64 KiB` `write()` 系统调用；低频时邮箱一排空立即落盘；`error` 及以上级别强制 `fsync`。
+//! - **文件大小 + BSD `newsyslog` 日期（`$H` / `$D` / `$W` / `$M`）双触发滚动备份轮转 + 外部 `mv`/`rm` 句柄自愈**。
+//! - **四重过载防爆保护**：`4096 B` UTF-8 边界安全截断（`*_unsafe` 可显式绕过）、每秒 `hwm` 令牌限流、
+//!   `async_threshold` / `async_window` 同步背压滞回窗口、`flush_threshold` 洪峰削峰防 OOM。
+//! - **多 Sink 隔离与动态运行期 `Trace` 定向分流**：支持 `default` 与任意命名业务 Sink（如 `"audit"`、`"battle"`），
+//!   并支持按 Actor 元数据或日志 KV（如 `role_id == "10086"`）在运行期动态劫持指定实体的 `debug` 日志直投独立追踪文件。
+module eLog.
+import atomic.
+import binary.
+import lgFmt.
+import lgSink.
+import persistent_term.
+import process.
+import process_dict.
+import string.
+import time.
+export_all.
+
+/// 重导出 Sink 配置与统计结构，使业务层只需 `import eLog.` 即可使用全部类型。
+struct Config {
+    level: String = "info",
+    file_path: String = "",
+    console: bool = false,
+    console_stderr: bool = false,
+    colored: bool = false,
+    json_mode: bool = false,
+    trunc_size: u64 = 4096u64,
+    sync_size: u64 = 65536u64,
+    sync_interval_ms: u64 = 1000u64,
+    sync_on_level: String = "error",
+    check_interval_ms: u64 = 5000u64,
+    rot_size: u64 = 10485760u64,
+    rot_date: String = "",
+    rot_count: u64 = 5u64,
+    hwm: u64 = 0u64,
+    async_threshold: u64 = 2048u64,
+    async_window: u64 = 400u64,
+    flush_queue: bool = true,
+    flush_threshold: u64 = 32768u64
+}
+
+/// 动态运行期追踪分流规则：当 Actor 元数据或单次日志 `kvs` 中存在 `key == val` 且 `(level_mask band lvl_bit) != 0` 时，
+/// 无论全局默认级别是否关闭该级别，都会额外将该条日志投递到 `sink_name` 对应的追踪 Sink。
+struct TraceRule {
+    key: String,
+    val: String,
+    level_mask: u64,
+    sink_name: String
+}
+
+struct GuardianAck {
+    req_id: u64,
+    ok: bool,
+    err: String
+}
+
+struct GuardianStatsReply {
+    req_id: u64,
+    items: Vec<lgSink::SinkStats>
+}
+
+/// `op`: 1=UpsertSink, 2=SetLevel, 3=CloseSink, 4=AddTrace, 5=ClearTraces, 6=GetAllStats, 7=ShutdownAll
+struct GuardianReq {
+    op: u64,
+    caller_raw: u64 = 0u64,
+    req_id: u64 = 0u64,
+    scfg: lgSink::SinkConfig = lgSink::SinkConfig {},
+    sname: String = "",
+    lvl_spec: String = "",
+    rule: TraceRule = TraceRule { key: "", val: "", level_mask: 0u64, sink_name: "" }
+}
+
+next_req_id(): u64 ->
+    key = <<"__elog_req_seq">>,
+    prev = case process_dict:get(clone(key)) of
+        Ok(Some(b)) -> if b.len() == 8u64 -> lgFmt:unpack_u64_be(b, 0u64); _ -> 0u64 end;
+        _ -> 0u64
+    end,
+    seq = if prev >= 4294967295u64 -> 1u64; _ -> prev + 1u64 end,
+    _ = process_dict:put(key, lgFmt:pack_u64_be(seq)),
+    me_raw = process:pid_to_u64(process:self()) band 4294967295u64,
+    (me_raw bsl 32) bor seq.
+
+to_sink_cfg(name: String, c: Config): lgSink::SinkConfig ->
+    lgSink::SinkConfig {
+        name,
+        level: c.level,
+        file_path: c.file_path,
+        console: c.console,
+        console_stderr: c.console_stderr,
+        colored: c.colored,
+        json_mode: c.json_mode,
+        trunc_size: c.trunc_size,
+        sync_size: c.sync_size,
+        sync_interval_ms: c.sync_interval_ms,
+        sync_on_level: c.sync_on_level,
+        check_interval_ms: c.check_interval_ms,
+        rot_size: c.rot_size,
+        rot_date: c.rot_date,
+        rot_count: c.rot_count,
+        hwm: c.hwm,
+        async_threshold: c.async_threshold,
+        async_window: c.async_window,
+        flush_queue: c.flush_queue,
+        flush_threshold: c.flush_threshold
+    }.
+
+// ---------------------------------------------------------------------------
+// `persistent_term` 二进制目录编解码（零锁 $O(1)$ 读取 Sink 句柄与 Trace 规则）
+// ---------------------------------------------------------------------------
+
+sink_pt_key(name: String): Binary ->
+    string:to_bytes(string:concat("__elog_sink_v1:", name)).
+
+encode_sink_handle(h: lgSink::SinkHandle): Binary ->
+    nb = string:to_bytes(h.name),
+    flags: u64 = (if h.json_mode -> 1u64; _ -> 0u64 end)
+        bor (if h.colored -> 2u64; _ -> 0u64 end)
+        bor (if h.flush_queue -> 4u64; _ -> 0u64 end),
+    parts: Vec<Binary> = [
+        lgFmt:pack_u64_be(process:pid_to_u64(h.pid)),
+        lgFmt:pack_u64_be(h.atomics),
+        lgFmt:pack_u64_be(h.trunc_size),
+        lgFmt:pack_u64_be(flags),
+        lgFmt:pack_u64_be(h.hwm),
+        lgFmt:pack_u64_be(h.async_threshold),
+        lgFmt:pack_u64_be(h.async_resume_at),
+        lgFmt:pack_u64_be(h.flush_threshold),
+        lgFmt:pack_u64_be(nb.len()),
+        nb
+    ],
+    case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end.
+
+decode_sink_handle(b: Binary): Option<lgSink::SinkHandle> ->
+    blen = b.len(),
+    if blen < 72u64 -> return None end,
+    pid_raw = lgFmt:unpack_u64_be(clone(b), 0u64),
+    arr = lgFmt:unpack_u64_be(clone(b), 8u64),
+    trunc_sz = lgFmt:unpack_u64_be(clone(b), 16u64),
+    flags = lgFmt:unpack_u64_be(clone(b), 24u64),
+    hwm = lgFmt:unpack_u64_be(clone(b), 32u64),
+    async_th = lgFmt:unpack_u64_be(clone(b), 40u64),
+    async_res = lgFmt:unpack_u64_be(clone(b), 48u64),
+    flush_th = lgFmt:unpack_u64_be(clone(b), 56u64),
+    nlen = lgFmt:unpack_u64_be(clone(b), 64u64),
+    if 72u64 + nlen > blen -> return None end,
+    sname = lgFmt:unwrap_utf8(binary_slice(b, 72u64, 72u64 + nlen)),
+    Some(lgSink::SinkHandle {
+        name: sname,
+        pid: process:u64_to_pid(pid_raw),
+        atomics: arr,
+        trunc_size: trunc_sz,
+        json_mode: (flags band 1u64) != 0u64,
+        colored: (flags band 2u64) != 0u64,
+        hwm,
+        async_threshold: async_th,
+        async_resume_at: async_res,
+        flush_queue: (flags band 4u64) != 0u64,
+        flush_threshold: flush_th
+    }).
+
+lookup_sink(name: String): Option<lgSink::SinkHandle> ->
+    pt_res: Result<Option<Binary>, String> = persistent_term:get(sink_pt_key(name)),
+    case pt_res of
+        Ok(Some(b)) -> decode_sink_handle(b);
+        _ -> None
+    end.
+
+encode_traces(rules: Vec<TraceRule>): Binary ->
+    n = rules.len(),
+    parts: Vec<Binary> = [lgFmt:pack_u64_be(n)],
+    i: u64 = 0u64,
+    while i < n {
+        r = clone(rules[i]),
+        kb = string:to_bytes(r.key),
+        vb = string:to_bytes(r.val),
+        sb = string:to_bytes(r.sink_name),
+        parts.push(lgFmt:pack_u64_be(r.level_mask)),
+        parts.push(lgFmt:pack_u64_be(kb.len())),
+        parts.push(kb),
+        parts.push(lgFmt:pack_u64_be(vb.len())),
+        parts.push(vb),
+        parts.push(lgFmt:pack_u64_be(sb.len())),
+        parts.push(sb),
+        i += 1u64
+    },
+    case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end.
+
+decode_traces(b: Binary): Vec<TraceRule> ->
+    out: Vec<TraceRule> = [],
+    blen = b.len(),
+    if blen < 8u64 -> return out end,
+    cnt = lgFmt:unpack_u64_be(clone(b), 0u64),
+    pos: u64 = 8u64,
+    i: u64 = 0u64,
+    while i < cnt andalso pos + 16u64 <= blen {
+        lmask = lgFmt:unpack_u64_be(clone(b), pos),
+        pos += 8u64,
+        klen = lgFmt:unpack_u64_be(clone(b), pos),
+        pos += 8u64,
+        if pos + klen + 8u64 > blen -> return out end,
+        ks = lgFmt:unwrap_utf8(binary_slice(clone(b), pos, pos + klen)),
+        pos += klen,
+        vlen = lgFmt:unpack_u64_be(clone(b), pos),
+        pos += 8u64,
+        if pos + vlen + 8u64 > blen -> return out end,
+        vs = lgFmt:unwrap_utf8(binary_slice(clone(b), pos, pos + vlen)),
+        pos += vlen,
+        slen = lgFmt:unpack_u64_be(clone(b), pos),
+        pos += 8u64,
+        if pos + slen > blen -> return out end,
+        ss = lgFmt:unwrap_utf8(binary_slice(clone(b), pos, pos + slen)),
+        pos += slen,
+        out.push(TraceRule { key: ks, val: vs, level_mask: lmask, sink_name: ss }),
+        i += 1u64
+    },
+    out.
+
+/// 发布全局快拒状态字 `[has_traces:8 | default_mask:8]` 到 `persistent_term`。
+publish_fast_gate(default_mask: u64, has_traces: bool): void ->
+    word = (default_mask band 255u64) bor (if has_traces -> 256u64; _ -> 0u64 end),
+    _ = persistent_term:put(<<"__elog_fast_gate_v1">>, lgFmt:pack_u64_be(word)).
+
+/// $O(1)$ 无锁读取全局快拒字：低 8 位为 `default` Sink 的活跃级别掩码，第 8 位为是否存在活跃 `TraceRule`。
+read_fast_gate(): u64 ->
+    pt_res: Result<Option<Binary>, String> = persistent_term:get(<<"__elog_fast_gate_v1">>),
+    case pt_res of
+        Ok(Some(b)) ->
+            if b.len() == 8u64 -> lgFmt:unpack_u64_be(b, 0u64); _ -> 0u64 end;
+        _ -> 0u64
+    end.
+
+// ---------------------------------------------------------------------------
+// 常驻守护管理器 `'elog_guardian'`（管理全部 Sink 生命周期与 Trace 表）
+// ---------------------------------------------------------------------------
+
+recompute_default_mask(sinks: Vec<lgSink::SinkHandle>): u64 ->
+    n = sinks.len(),
+    i: u64 = 0u64,
+    while i < n {
+        h = clone(sinks[i]),
+        if h.name == "default" ->
+            return lgSink:arr_get(h.atomics, lgSink:slot_mask())
+        end,
+        i += 1u64
+    },
+    0u64.
+
+guardian_loop(): void ->
+    sinks: Vec<lgSink::SinkHandle> = [],
+    traces: Vec<TraceRule> = [],
+    running = true,
+    while running {
+        req: GuardianReq = receive
+            GuardianReq { op, caller_raw, req_id, scfg, sname, lvl_spec, rule } ->
+                GuardianReq { op, caller_raw, req_id, scfg, sname, lvl_spec, rule }
+        end,
+        if req.op == 1u64 ->
+            scfg = req.scfg,
+            found = false,
+            next_sinks: Vec<lgSink::SinkHandle> = [],
+            n = sinks.len(),
+            i: u64 = 0u64,
+            while i < n {
+                cur_h = clone(sinks[i]),
+                if cur_h.name == scfg.name andalso process:is_alive(clone(cur_h.pid)) ->
+                    found = true,
+                    resume_at = if scfg.async_threshold > scfg.async_window ->
+                        scfg.async_threshold - scfg.async_window;
+                    _ -> 0u64
+                    end,
+                    _ = atomic:array_store_u64(cur_h.atomics, lgSink:slot_mask(), lgFmt:parse_level_mask(clone(scfg.level))),
+                    lgSink:send_reconfigure(clone(cur_h.pid), clone(scfg)),
+                    updated_h = lgSink::SinkHandle {
+                        name: clone(scfg.name),
+                        pid: cur_h.pid,
+                        atomics: cur_h.atomics,
+                        trunc_size: scfg.trunc_size,
+                        json_mode: scfg.json_mode,
+                        colored: scfg.colored,
+                        hwm: scfg.hwm,
+                        async_threshold: scfg.async_threshold,
+                        async_resume_at: resume_at,
+                        flush_queue: scfg.flush_queue,
+                        flush_threshold: scfg.flush_threshold
+                    },
+                    _ = persistent_term:put(sink_pt_key(clone(scfg.name)), encode_sink_handle(clone(updated_h))),
+                    next_sinks.push(updated_h);
+                _ ->
+                    if process:is_alive(clone(cur_h.pid)) ->
+                        next_sinks.push(cur_h)
+                    end
+                end,
+                i += 1u64
+            },
+            if found ->
+                sinks = next_sinks,
+                publish_fast_gate(recompute_default_mask(clone(sinks)), traces.len() > 0u64),
+                if req.caller_raw > 0u64 ->
+                    process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: true, err: "" })
+                end;
+            _ ->
+                start_res: Result<lgSink::SinkHandle, String> = lgSink:start_sink(clone(scfg)),
+                ok_s = false,
+                err_s = "",
+                nh_val = lgSink::SinkHandle {
+                    name: "",
+                    pid: process:self(),
+                    atomics: 0u64,
+                    trunc_size: 0u64,
+                    json_mode: false,
+                    colored: false,
+                    hwm: 0u64,
+                    async_threshold: 0u64,
+                    async_resume_at: 0u64,
+                    flush_queue: false,
+                    flush_threshold: 0u64
+                },
+                case start_res of
+                    Ok(nh) -> ok_s = true, nh_val = nh;
+                    Err(e) -> err_s = e
+                end,
+                if ok_s ->
+                    _ = persistent_term:put(sink_pt_key(clone(scfg.name)), encode_sink_handle(clone(nh_val))),
+                    next_sinks.push(nh_val),
+                    sinks = next_sinks,
+                    publish_fast_gate(recompute_default_mask(clone(sinks)), traces.len() > 0u64),
+                    if req.caller_raw > 0u64 ->
+                        process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: true, err: "" })
+                    end;
+                _ ->
+                    sinks = next_sinks,
+                    if req.caller_raw > 0u64 ->
+                        process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: false, err: err_s })
+                    end
+                end
+            end;
+
+        req.op == 2u64 ->
+            new_mask = lgFmt:parse_level_mask(req.lvl_spec),
+            hit = false,
+            n = sinks.len(),
+            i: u64 = 0u64,
+            while i < n {
+                h = clone(sinks[i]),
+                if h.name == req.sname ->
+                    _ = atomic:array_store_u64(h.atomics, lgSink:slot_mask(), new_mask),
+                    hit = true
+                end,
+                i += 1u64
+            },
+            publish_fast_gate(recompute_default_mask(clone(sinks)), traces.len() > 0u64),
+            if req.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(req.caller_raw), GuardianAck {
+                    req_id: req.req_id,
+                    ok: hit,
+                    err: if hit -> ""; _ -> "sink not found" end
+                })
+            end;
+
+        req.op == 3u64 ->
+            kept: Vec<lgSink::SinkHandle> = [],
+            removed = false,
+            n = sinks.len(),
+            i: u64 = 0u64,
+            while i < n {
+                h = clone(sinks[i]),
+                if h.name == req.sname ->
+                    _ = persistent_term:erase(sink_pt_key(clone(req.sname))),
+                    lgSink:send_stop_async(h.pid),
+                    removed = true;
+                _ ->
+                    kept.push(h)
+                end,
+                i += 1u64
+            },
+            sinks = kept,
+            publish_fast_gate(recompute_default_mask(clone(sinks)), traces.len() > 0u64),
+            if req.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: removed, err: "" })
+            end;
+
+        req.op == 4u64 ->
+            traces.push(req.rule),
+            _ = persistent_term:put(<<"__elog_traces_v1">>, encode_traces(clone(traces))),
+            publish_fast_gate(recompute_default_mask(clone(sinks)), traces.len() > 0u64),
+            if req.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: true, err: "" })
+            end;
+
+        req.op == 5u64 ->
+            traces = [],
+            _ = persistent_term:erase(<<"__elog_traces_v1">>),
+            publish_fast_gate(recompute_default_mask(clone(sinks)), false),
+            if req.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: true, err: "" })
+            end;
+
+        req.op == 6u64 ->
+            items: Vec<lgSink::SinkStats> = [],
+            n = sinks.len(),
+            i: u64 = 0u64,
+            while i < n {
+                items.push(lgSink:read_stats(clone(sinks[i]))),
+                i += 1u64
+            },
+            if req.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(req.caller_raw), GuardianStatsReply { req_id: req.req_id, items })
+            end;
+
+        _ ->
+            n = sinks.len(),
+            i: u64 = 0u64,
+            while i < n {
+                h = clone(sinks[i]),
+                _ = persistent_term:erase(sink_pt_key(clone(h.name))),
+                lgSink:send_stop_async(h.pid),
+                i += 1u64
+            },
+            sinks = [],
+            traces = [],
+            _ = persistent_term:erase(<<"__elog_traces_v1">>),
+            publish_fast_gate(0u64, false),
+            running = false,
+            if req.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(req.caller_raw), GuardianAck { req_id: req.req_id, ok: true, err: "" })
+            end
+        end
+    }.
+
+ensure_guardian(): Option<Pid> ->
+    w_opt: Option<Pid> = process:whereis('elog_guardian'),
+    has_p = false,
+    p_val = process:self(),
+    case w_opt of
+        Some(p) -> has_p = true, p_val = p;
+        None -> has_p = false
+    end,
+    if has_p andalso process:is_alive(clone(p_val)) ->
+        return Some(p_val)
+    end,
+    cand = process:spawn(fn() -> guardian_loop() end),
+    if process:register('elog_guardian', clone(cand)) ->
+        return Some(cand)
+    end,
+    process:send(cand, GuardianReq { op: 7u64 }),
+    process:whereis('elog_guardian').
+
+call_guardian_ack(req: GuardianReq, rid: u64): Result<bool, String> ->
+    g_opt: Option<Pid> = ensure_guardian(),
+    gpid = case g_opt of
+        Some(p) -> p;
+        None -> return Err("failed to start elog_guardian")
+    end,
+    process:send(gpid, req),
+    deadline = time:monotonic_ms() + 3000u64,
+    while true {
+        now_m = time:monotonic_ms(),
+        if now_m >= deadline -> return Err("elog_guardian call timed out") end,
+        rem = deadline - now_m,
+        rep_opt: Option<GuardianAck> = receive
+            GuardianAck { req_id: aid, ok, err } -> Some(GuardianAck { req_id: aid, ok, err })
+        after rem ->
+            None
+        end,
+        case rep_opt of
+            None -> return Err("elog_guardian call timed out");
+            Some(rep) ->
+                if rep.req_id == rid ->
+                    if rep.ok -> return Ok(true) end,
+                    return Err(if rep.err.len() > 0u64 -> rep.err; _ -> "elog operation failed" end)
+                end
+        end
+    },
+    Err("elog_guardian call timed out").
+
+// ===========================================================================
+// 生命周期、多 Sink 管理、动态级别热更新与 Trace 规则 API
+// ===========================================================================
+
+/// 启动或热更新 `default` 主日志 Sink（对标 `eLog:start/0` 与 application env 配置启动）。
+start(cfg: Config): Result<bool, String> ->
+    open_sink("default", cfg).
+
+/// 以默认生产配置启动（`info` 级别 + 控制台输出开启）。
+start_default(): Result<bool, String> ->
+    start(Config { level: "info", console: true }).
+
+/// 创建或原地热更新命名业务 Sink（如 `"audit"`、`"battle"`、`"crash"`，对标 `ErlGameWorld/eLog` `extra_sinks`）。
+open_sink(sink_name: String, cfg: Config): Result<bool, String> ->
+    rid = next_req_id(),
+    scfg = to_sink_cfg(sink_name, cfg),
+    call_guardian_ack(GuardianReq { op: 1u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid, scfg }, rid).
+
+/// 运行期热修改 `default` Sink 的过滤级别（支持 `"debug"`、`">=warning"`、`"=error"`、`"!debug"`、`"none"` 等完整语法）。
+set_level(level_spec: String): Result<bool, String> ->
+    set_sink_level("default", level_spec).
+
+/// 运行期热修改指定命名 Sink 的过滤级别。
+set_sink_level(sink_name: String, level_spec: String): Result<bool, String> ->
+    rid = next_req_id(),
+    call_guardian_ack(GuardianReq { op: 2u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid, sname: sink_name, lvl_spec: level_spec }, rid).
+
+/// 同步刷新 `default` Sink 当前所有内存微批缓冲并执行 `fsync` 落盘。
+flush(): bool ->
+    flush_sink("default").
+
+/// 同步刷新指定命名 Sink 的缓冲并等待落盘完成。
+flush_sink(sink_name: String): bool ->
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
+    h = case sh_opt of
+        Some(sh) -> sh;
+        None -> return false
+    end,
+    lgSink:flush_handle(h, next_req_id(), 5000u64).
+
+/// 立即强制触发 `default` Sink 执行一次文件滚动轮转。
+rotate(): bool ->
+    rotate_sink("default").
+
+/// 立即强制触发指定命名 Sink 执行一次文件滚动轮转。
+rotate_sink(sink_name: String): bool ->
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
+    h = case sh_opt of
+        Some(sh) -> sh;
+        None -> return false
+    end,
+    lgSink:rotate_handle(h, next_req_id(), 5000u64).
+
+/// 关闭并移除指定命名 Sink（先同步刷盘关闭文件句柄，再从守护目录注销）。
+close_sink(sink_name: String): Result<bool, String> ->
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(clone(sink_name)),
+    has_h = false,
+    h_val = case sh_opt of
+        Some(sh) ->
+            has_h = true,
+            sh;
+        None ->
+            lgSink::SinkHandle {
+                name: "",
+                pid: process:self(),
+                atomics: 0u64,
+                trunc_size: 0u64,
+                json_mode: false,
+                colored: false,
+                hwm: 0u64,
+                async_threshold: 0u64,
+                async_resume_at: 0u64,
+                flush_queue: false,
+                flush_threshold: 0u64
+            }
+    end,
+    if has_h ->
+        _ = lgSink:stop_handle(h_val, next_req_id(), 3000u64)
+    end,
+    rid = next_req_id(),
+    call_guardian_ack(GuardianReq { op: 3u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid, sname: sink_name }, rid).
+
+/// 优雅刷盘并停止所有 Sink 与守护协程。
+shutdown(): Result<bool, String> ->
+    _ = flush(),
+    w_opt: Option<Pid> = process:whereis('elog_guardian'),
+    gpid = case w_opt of
+        None -> return Ok(true);
+        Some(p) -> p
+    end,
+    if not process:is_alive(gpid) -> return Ok(true) end,
+    rid = next_req_id(),
+    call_guardian_ack(GuardianReq { op: 7u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid }, rid).
+
+/// 添加动态运行期追踪分流规则。
+add_trace(filter_key: String, filter_val: String, level_spec: String, target_sink_name: String): Result<bool, String> ->
+    rid = next_req_id(),
+    rule = TraceRule {
+        key: filter_key,
+        val: filter_val,
+        level_mask: lgFmt:parse_level_mask(level_spec),
+        sink_name: target_sink_name
+    },
+    call_guardian_ack(GuardianReq { op: 4u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid, rule }, rid).
+
+/// 清空所有运行期动态追踪分流规则。
+clear_traces(): Result<bool, String> ->
+    rid = next_req_id(),
+    call_guardian_ack(GuardianReq { op: 5u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid }, rid).
+
+/// 查询指定 Sink 的实时观测指标快照。
+sink_stats(sink_name: String): Option<lgSink::SinkStats> ->
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
+    case sh_opt of
+        Some(h) -> Some(lgSink:read_stats(h));
+        None -> None
+    end.
+
+/// 查询当前所有活跃 Sink 的观测指标列表。
+all_stats(): Vec<lgSink::SinkStats> ->
+    w_opt: Option<Pid> = process:whereis('elog_guardian'),
+    gpid = case w_opt of
+        None -> return [];
+        Some(p) -> p
+    end,
+    if not process:is_alive(clone(gpid)) -> return [] end,
+    rid = next_req_id(),
+    process:send(gpid, GuardianReq { op: 6u64, caller_raw: process:pid_to_u64(process:self()), req_id: rid }),
+    deadline = time:monotonic_ms() + 3000u64,
+    while true {
+        now_m = time:monotonic_ms(),
+        if now_m >= deadline -> return [] end,
+        rem = deadline - now_m,
+        rep_opt: Option<GuardianStatsReply> = receive
+            GuardianStatsReply { req_id: aid, items } -> Some(GuardianStatsReply { req_id: aid, items })
+        after rem ->
+            None
+        end,
+        case rep_opt of
+            None -> return [];
+            Some(rep) ->
+                if rep.req_id == rid -> return rep.items end
+        end
+    },
+    [].
+
+// ===========================================================================
+// Actor 进程字典上下文元数据快捷透传接口 (`md_set` / `md_put` / `md_get` / `md_clear`)
+// ===========================================================================
+
+md_set(kvs: Vec<{String, String}>): void -> lgFmt:md_set(kvs).
+md_put(key: String, val: String): void -> lgFmt:md_put(key, val).
+md_get(): Vec<{String, String}> -> lgFmt:md_get().
+md_clear(): void -> lgFmt:md_clear().
+
+// ===========================================================================
+// 核心零锁快拒与多 Sink / Trace 分发引擎
+// ===========================================================================
+
+kv_matches(md: Vec<{String, String}>, kvs: Vec<{String, String}>, want_k: String, want_v: String): bool ->
+    kn = kvs.len(),
+    ki: u64 = 0u64,
+    while ki < kn {
+        {k, v} = clone(kvs[ki]),
+        if k == want_k andalso v == want_v -> return true end,
+        ki += 1u64
+    },
+    mn = md.len(),
+    mi: u64 = 0u64,
+    while mi < mn {
+        {mk, mv} = clone(md[mi]),
+        if mk == want_k andalso mv == want_v -> return true end,
+        mi += 1u64
+    },
+    false.
+
+emit_to_handle(
+    h: lgSink::SinkHandle,
+    level_bit: u64,
+    now_ms: i64,
+    pid_raw: u64,
+    md: Vec<{String, String}>,
+    raw_msg_bin: Binary,
+    kvs: Vec<{String, String}>,
+    safe_trunc: bool
+): bool ->
+    eff_msg = if safe_trunc ->
+        lgFmt:truncate_utf8_bin(raw_msg_bin, h.trunc_size);
+    _ ->
+        raw_msg_bin
+    end,
+    line = if h.json_mode ->
+        lgFmt:format_json_line(now_ms, level_bit, pid_raw, clone(h.name), md, eff_msg, kvs);
+    _ ->
+        lgFmt:format_text_line(now_ms, level_bit, pid_raw, md, eff_msg, kvs, h.colored)
+    end,
+    lgSink:submit_line(h, level_bit, now_ms, line, next_req_id()).
+
+dispatch_default(level_bit: u64, msg: String, kvs: Vec<{String, String}>, safe_trunc: bool): bool ->
+    gate = read_fast_gate(),
+    default_pass = (gate band level_bit) != 0u64,
+    has_traces = (gate band 256u64) != 0u64,
+    if (not default_pass) andalso (not has_traces) ->
+        return false
+    end,
+    now_ms = lgFmt:now_unix_ms(),
+    pid_raw = lgFmt:self_pid_raw(),
+    md = lgFmt:md_get(),
+    msg_bin = string:to_bytes(msg),
+    targets: Vec<lgSink::SinkHandle> = [],
+    if default_pass ->
+        dh_opt: Option<lgSink::SinkHandle> = lookup_sink("default"),
+        case dh_opt of
+            Some(dh) -> targets.push(dh);
+            None -> _ = 0u64
+        end
+    end,
+    if has_traces ->
+        pt_res: Result<Option<Binary>, String> = persistent_term:get(<<"__elog_traces_v1">>),
+        rules = case pt_res of
+            Ok(Some(tb)) -> decode_traces(tb);
+            _ -> []
+        end,
+        rn = rules.len(),
+        ri: u64 = 0u64,
+        while ri < rn {
+            r = clone(rules[ri]),
+            if (r.level_mask band level_bit) != 0u64 andalso kv_matches(clone(md), clone(kvs), r.key, r.val) ->
+                th_opt: Option<lgSink::SinkHandle> = lookup_sink(r.sink_name),
+                case th_opt of
+                    Some(th) -> targets.push(th);
+                    None -> _ = 0u64
+                end
+            end,
+            ri += 1u64
+        }
+    end,
+    wrote_any = false,
+    tn = targets.len(),
+    ti: u64 = 0u64,
+    while ti < tn {
+        th_item = clone(targets[ti]),
+        if emit_to_handle(th_item, level_bit, now_ms, pid_raw, clone(md), clone(msg_bin), clone(kvs), safe_trunc) ->
+            wrote_any = true
+        end,
+        ti += 1u64
+    },
+    wrote_any.
+
+/// 向指定命名业务 Sink 投递结构化日志（对标 `ErlGameWorld/eLog` `extra_sinks` 独立模块调用，如 `audit` / `crash`）。
+log_to(sink_name: String, level_name: String, msg: String, kvs: Vec<{String, String}>): bool ->
+    if sink_name == "default" ->
+        return dispatch_default(lgFmt:level_bit_from_name(level_name), msg, kvs, true)
+    end,
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
+    h = case sh_opt of
+        Some(sh) -> sh;
+        None -> return false
+    end,
+    lvl_bit = lgFmt:level_bit_from_name(level_name),
+    mask = lgSink:arr_get(h.atomics, lgSink:slot_mask()),
+    if (mask band lvl_bit) == 0u64 ->
+        return false
+    end,
+    emit_to_handle(
+        h,
+        lvl_bit,
+        lgFmt:now_unix_ms(),
+        lgFmt:self_pid_raw(),
+        lgFmt:md_get(),
+        string:to_bytes(msg),
+        kvs,
+        true
+    ).
+
+/// 向指定命名业务 Sink 投递不截断（`_unsafe`）日志。
+log_to_unsafe(sink_name: String, level_name: String, msg: String, kvs: Vec<{String, String}>): bool ->
+    if sink_name == "default" ->
+        return dispatch_default(lgFmt:level_bit_from_name(level_name), msg, kvs, false)
+    end,
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
+    h = case sh_opt of
+        Some(sh) -> sh;
+        None -> return false
+    end,
+    lvl_bit = lgFmt:level_bit_from_name(level_name),
+    mask = lgSink:arr_get(h.atomics, lgSink:slot_mask()),
+    if (mask band lvl_bit) == 0u64 ->
+        return false
+    end,
+    emit_to_handle(
+        h,
+        lvl_bit,
+        lgFmt:now_unix_ms(),
+        lgFmt:self_pid_raw(),
+        lgFmt:md_get(),
+        string:to_bytes(msg),
+        kvs,
+        false
+    ).
+
+// ===========================================================================
+// 8 级标准安全截断日志接口 + 结构化 KV 重载 + `*_unsafe` 无截断直通接口
+// ===========================================================================
+
+debug(msg: String): bool -> dispatch_default(lgFmt:lvl_debug(), msg, [], true).
+debug_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_debug(), msg, kvs, true).
+debug_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_debug(), msg, [], false).
+
+info(msg: String): bool -> dispatch_default(lgFmt:lvl_info(), msg, [], true).
+info_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_info(), msg, kvs, true).
+info_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_info(), msg, [], false).
+
+notice(msg: String): bool -> dispatch_default(lgFmt:lvl_notice(), msg, [], true).
+notice_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_notice(), msg, kvs, true).
+notice_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_notice(), msg, [], false).
+
+warning(msg: String): bool -> dispatch_default(lgFmt:lvl_warning(), msg, [], true).
+warning_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_warning(), msg, kvs, true).
+warning_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_warning(), msg, [], false).
+
+error(msg: String): bool -> dispatch_default(lgFmt:lvl_error(), msg, [], true).
+error_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_error(), msg, kvs, true).
+error_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_error(), msg, [], false).
+
+critical(msg: String): bool -> dispatch_default(lgFmt:lvl_critical(), msg, [], true).
+critical_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_critical(), msg, kvs, true).
+critical_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_critical(), msg, [], false).
+
+alert(msg: String): bool -> dispatch_default(lgFmt:lvl_alert(), msg, [], true).
+alert_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_alert(), msg, kvs, true).
+alert_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_alert(), msg, [], false).
+
+emergency(msg: String): bool -> dispatch_default(lgFmt:lvl_emergency(), msg, [], true).
+emergency_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_emergency(), msg, kvs, true).
+emergency_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_emergency(), msg, [], false).

@@ -1992,7 +1992,55 @@ struct EngineShared {
     workers: usize,
     tcp_tags: TcpSchemaTags,
     io_config: Option<crate::std_io::Config>,
+    proc_files: ProcFileTable,
     io_bridge: OnceLock<Result<Arc<ProcIoBridge>, String>>,
+}
+
+type ProcFileHandle = Arc<Mutex<std::io::BufReader<cap_std::fs::File>>>;
+
+struct ProcFileTable {
+    shards: [std::sync::RwLock<HashMap<u64, ProcFileHandle>>; 16],
+    next_id: AtomicU64,
+}
+
+impl ProcFileTable {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::RwLock::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, id: u64) -> &std::sync::RwLock<HashMap<u64, ProcFileHandle>> {
+        let h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &self.shards[((h ^ (h >> 32)) as usize) & 15]
+    }
+
+    fn insert(&self, file: cap_std::fs::File) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.shard(id)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::new(Mutex::new(std::io::BufReader::new(file))));
+        id
+    }
+
+    fn get(&self, id: u64) -> Option<ProcFileHandle> {
+        self.shard(id)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    fn remove(&self, id: u64) -> bool {
+        self.shard(id)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .is_some()
+    }
 }
 
 impl EngineShared {
@@ -2239,7 +2287,12 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                 }));
             }
             _ => {
-                if let Some(io_reply) = try_proc_sync_std_io(self.shared.io_config.as_ref(), name, args) {
+                if let Some(io_reply) = try_proc_sync_std_io(
+                    self.shared.io_config.as_ref(),
+                    &self.shared.proc_files,
+                    name,
+                    args,
+                ) {
                     return Ok(Some(io_reply));
                 }
             }
@@ -3656,6 +3709,22 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     force_safepoint: false,
                 })
             }
+            ProcFastOp::ReadTimer if arg_words.len() == 1 && ret_words.len() == 2 => {
+                let mut turn = self.turn.borrow_mut();
+                match TimerRef::from_raw(arg_words[0]).and_then(|t| turn.ctx.read_timer(t)) {
+                    Some(rem_ms) => {
+                        ret_words[0] = 1;
+                        ret_words[1] = rem_ms;
+                    }
+                    None => {
+                        ret_words[0] = 0;
+                        ret_words[1] = 0;
+                    }
+                }
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
             ProcFastOp::TimeoutI64 if arg_words.len() == 1 && ret_words.len() == 1 => {
                 let n = arg_words[0] as i64;
                 if n < 0 {
@@ -3713,7 +3782,12 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ProcFastOp::H3AcceptRequest
             | ProcFastOp::H3ReadRequest
             | ProcFastOp::H3Respond
-            | ProcFastOp::H3Request => {
+            | ProcFastOp::H3Request
+            | ProcFastOp::UdpOpen
+            | ProcFastOp::UdpLocalAddr
+            | ProcFastOp::UdpSend
+            | ProcFastOp::UdpRecv
+            | ProcFastOp::UdpClose => {
                 self.exec_tcp_words_inline(fast_op, arg_words, ret_words, codec, ticket_fn)
             }
             _ => {
@@ -4587,6 +4661,14 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
                     .unwrap_or(false);
                 Ok(ProcInlineOutcome::Ready(Some(Value::Bool(ok))))
             }
+            ps::PROC_READ_TIMER => {
+                let mut turn = self.turn.borrow_mut();
+                let val = match decode_tref(&args[0]).and_then(|t| turn.ctx.read_timer(t)) {
+                    Some(rem_ms) => Value::Some(Box::new(Value::U64(rem_ms))),
+                    None => Value::None,
+                };
+                Ok(ProcInlineOutcome::Ready(Some(val)))
+            }
             "__cel_proc_timeout_i64" => match args.first() {
                 Some(Value::I64(n)) if *n >= 0 => {
                     let ms = (*n as u64).min(TIMEOUT_INFINITY - 1);
@@ -4637,13 +4719,21 @@ impl DirectSendHost for ProcDirectHost<'_, '_> {
             | ps::PROC_H3_ACCEPT_REQUEST
             | ps::PROC_H3_READ_REQUEST
             | ps::PROC_H3_RESPOND
-            | ps::PROC_H3_REQUEST => {
+            | ps::PROC_H3_REQUEST
+            | ps::PROC_UDP_OPEN
+            | ps::PROC_UDP_LOCAL_ADDR
+            | ps::PROC_UDP_SEND
+            | ps::PROC_UDP_RECV
+            | ps::PROC_UDP_CLOSE => {
                 self.exec_tcp_value_inline(fast_op, args, ticket_fn)
             }
             _ => {
-                if let Some(io_reply) =
-                    try_proc_sync_std_io(self.shared.io_config.as_ref(), callee, args)
-                {
+                if let Some(io_reply) = try_proc_sync_std_io(
+                    self.shared.io_config.as_ref(),
+                    &self.shared.proc_files,
+                    callee,
+                    args,
+                ) {
                     return Ok(ProcInlineOutcome::Ready(Some(io_reply)));
                 }
                 if let Some(reply) = self.table_point(callee, args, result_shape)? {
@@ -4771,6 +4861,24 @@ impl ProcDirectHost<'_, '_> {
                 })
             }
             IoPollOutcome::ReadyBinVec(Err(msg)) => {
+                ret_words.fill(0);
+                ret_words[0] = 1;
+                ret_words[1] = codec.alloc_text(msg)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyUdpPacket(Ok((ip, port, bytes))) => {
+                ret_words.fill(0);
+                ret_words[0] = 0;
+                ret_words[1] = codec.alloc_text(ip)?;
+                ret_words[2] = port;
+                ret_words[3] = codec.alloc_binary(bytes)?;
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            IoPollOutcome::ReadyUdpPacket(Err(msg)) => {
                 ret_words.fill(0);
                 ret_words[0] = 1;
                 ret_words[1] = codec.alloc_text(msg)?;
@@ -5122,6 +5230,51 @@ impl ProcDirectHost<'_, '_> {
                 );
                 self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
             }
+            ProcFastOp::UdpOpen if arg_words.len() == 2 && ret_words.len() == 2 => {
+                let port = arg_words[0];
+                let ip = codec.export_text(arg_words[1])?;
+                let res = bridge.udp_open(self.self_pid, port, &ip);
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                write_res_u64(res, ret_words, codec)
+            }
+            ProcFastOp::UdpLocalAddr if arg_words.len() == 1 && ret_words.len() == 3 => {
+                ret_words.fill(0);
+                match bridge.udp_local_addr(arg_words[0]) {
+                    Ok((ip, port)) => {
+                        ret_words[0] = 0;
+                        ret_words[1] = codec.alloc_text(ip)?;
+                        ret_words[2] = port;
+                    }
+                    Err(e) => {
+                        ret_words[0] = 1;
+                        ret_words[1] = codec.alloc_text(e)?;
+                    }
+                }
+                Ok(ProcWordsOutcome::Ready {
+                    force_safepoint: false,
+                })
+            }
+            ProcFastOp::UdpSend if arg_words.len() == 5 && ret_words.len() == 2 => {
+                let sock = arg_words[0];
+                let ip = codec.export_text(arg_words[1])?;
+                let port = arg_words[2];
+                let bytes = codec.export_binary(arg_words[3])?;
+                let timeout_ms = arg_words[4];
+                let out = bridge.udp_send_start(sock, &ip, port, bytes, timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::UdpRecv if arg_words.len() == 3 && ret_words.len() == 4 => {
+                let sock = arg_words[0];
+                let limit = arg_words[1];
+                let timeout_ms = arg_words[2];
+                let out = bridge.udp_recv_start(self.self_pid, sock, limit, timeout_ms);
+                self.finish_io_poll_words(out, timeout_ms, ret_words, codec, ticket_fn)
+            }
+            ProcFastOp::UdpClose if arg_words.len() == 1 && ret_words.len() == 2 => {
+                write_res_bool(bridge.close(self.self_pid, arg_words[0]), ret_words, codec)
+            }
             _ => Ok(ProcWordsOutcome::UseValuePath),
         }
     }
@@ -5160,6 +5313,14 @@ impl ProcDirectHost<'_, '_> {
                     Ok(mk_ok(Value::Vector { capacity, elements }))
                 }
                 IoPollOutcome::ReadyBinVec(Err(e)) => Ok(mk_err(e)),
+                IoPollOutcome::ReadyUdpPacket(Ok((ip, port, bytes))) => {
+                    Ok(mk_ok(Value::Record(vec![
+                        Value::Text(ip),
+                        Value::U64(port),
+                        Value::Bytes(bytes),
+                    ])))
+                }
+                IoPollOutcome::ReadyUdpPacket(Err(e)) => Ok(mk_err(e)),
                 IoPollOutcome::Armed(op) | IoPollOutcome::YieldMore(op) => {
                     let yield_more = false;
                     let Some(ticket) = ticket_fn() else {
@@ -5526,6 +5687,45 @@ impl ProcDirectHost<'_, '_> {
                 );
                 finish_poll(out, t, ticket_fn)
             }
+            ProcFastOp::UdpOpen => {
+                let res = bridge.udp_open(self.self_pid, u64_at(args, 0), &str_at(args, 1));
+                if res.is_ok() {
+                    *self.turn.borrow_mut().owns_resources = true;
+                }
+                Ok(match res {
+                    Ok(h) => mk_ok(Value::U64(h)),
+                    Err(e) => mk_err(e),
+                })
+            }
+            ProcFastOp::UdpLocalAddr => Ok(match bridge.udp_local_addr(u64_at(args, 0)) {
+                Ok((ip, port)) => mk_ok(Value::Record(vec![Value::Text(ip), Value::U64(port)])),
+                Err(e) => mk_err(e),
+            }),
+            ProcFastOp::UdpSend => {
+                let t = u64_at(args, 4);
+                let out = bridge.udp_send_start(
+                    u64_at(args, 0),
+                    &str_at(args, 1),
+                    u64_at(args, 2),
+                    bin_at(args, 3),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::UdpRecv => {
+                let t = u64_at(args, 2);
+                let out = bridge.udp_recv_start(
+                    self.self_pid,
+                    u64_at(args, 0),
+                    u64_at(args, 1),
+                    t,
+                );
+                finish_poll(out, t, ticket_fn)
+            }
+            ProcFastOp::UdpClose => Ok(match bridge.close(self.self_pid, u64_at(args, 0)) {
+                Ok(b) => mk_ok(Value::Bool(b)),
+                Err(e) => mk_err(e),
+            }),
             _ => Err(Fault::InvalidValue("unexpected TCP op".into())),
         }
     }
@@ -6038,6 +6238,18 @@ impl VmProcessState {
                                 let elements = items.into_iter().map(Value::Bytes).collect();
                                 Value::Ok(Box::new(Value::Vector { capacity, elements }))
                             }
+                            Err(e) => Value::Err(Box::new(Value::Text(e))),
+                        };
+                        let _ = self.frame.resume_trusted(ticket, Some(val));
+                    }
+                    IoPollOutcome::ReadyUdpPacket(res) => {
+                        self.recv_deadline = None;
+                        let val = match res {
+                            Ok((ip, port, bytes)) => Value::Ok(Box::new(Value::Record(vec![
+                                Value::Text(ip),
+                                Value::U64(port),
+                                Value::Bytes(bytes),
+                            ]))),
                             Err(e) => Value::Err(Box::new(Value::Text(e))),
                         };
                         let _ = self.frame.resume_trusted(ticket, Some(val));
@@ -7974,6 +8186,11 @@ enum OwnedWakeup<'a> {
         bytes: SharedBytes,
         is_some_opt: bool,
     },
+    IoUdpPacketOk {
+        ip: String,
+        port: u64,
+        bytes: SharedBytes,
+    },
     IoBinVecOk {
         items: Vec<SharedBytes>,
     },
@@ -8525,6 +8742,17 @@ fn step_cold_jit_proc(
                         total_words: 2,
                     };
                 }
+                IoPollOutcome::ReadyUdpPacket(Ok((ip, port, bytes))) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoUdpPacketOk { ip, port, bytes };
+                }
+                IoPollOutcome::ReadyUdpPacket(Err(e)) => {
+                    cold.wait_deadline_us = WAIT_DEADLINE_INF;
+                    owned_wakeup = OwnedWakeup::IoErr {
+                        err_text: e,
+                        total_words: 4,
+                    };
+                }
                 IoPollOutcome::YieldMore(next_op) => {
                     aux_mut.io_wait = Some(next_op);
                     return Ok(StepOutcome::Yielded {
@@ -8676,6 +8904,9 @@ fn step_cold_jit_proc(
             StacklessWakeup::IoBinaryOk { bytes, is_some_opt }
         }
         OwnedWakeup::IoBinVecOk { items } => StacklessWakeup::IoBinVecOk { items },
+        OwnedWakeup::IoUdpPacketOk { ip, port, bytes } => {
+            StacklessWakeup::IoUdpPacketOk { ip, port, bytes }
+        }
         OwnedWakeup::IoErr {
             err_text,
             total_words,
@@ -9594,6 +9825,19 @@ unsafe fn step_pcb_cold_jit_proc(
                     total_words: 2,
                 };
             }
+            IoPollOutcome::ReadyUdpPacket(Ok((ip, port, bytes))) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoUdpPacketOk { ip, port, bytes };
+            }
+            IoPollOutcome::ReadyUdpPacket(Err(e)) => {
+                wait_deadline_us = WAIT_DEADLINE_INF;
+                unsafe { slot.frame_mut().wait_deadline_us = WAIT_DEADLINE_INF };
+                owned_wakeup = OwnedWakeup::IoErr {
+                    err_text: e,
+                    total_words: 4,
+                };
+            }
             IoPollOutcome::YieldMore(next_op) => {
                 rare_mut.io_wait = Some(next_op);
                 return reattach_and_return(
@@ -9963,6 +10207,9 @@ unsafe fn step_pcb_cold_jit_proc(
             StacklessWakeup::IoBinaryOk { bytes, is_some_opt }
         }
         OwnedWakeup::IoBinVecOk { items } => StacklessWakeup::IoBinVecOk { items },
+        OwnedWakeup::IoUdpPacketOk { ip, port, bytes } => {
+            StacklessWakeup::IoUdpPacketOk { ip, port, bytes }
+        }
         OwnedWakeup::IoErr {
             err_text,
             total_words,
@@ -11145,6 +11392,7 @@ pub fn execute_prepared_with_io(
         workers: workers.max(1),
         tcp_tags: prepared.tcp_tags,
         io_config,
+        proc_files: ProcFileTable::new(),
         io_bridge: OnceLock::new(),
     });
 
@@ -11281,18 +11529,176 @@ pub fn execute_prepared_with_io(
     }
 }
 
+fn validate_proc_rel_path<'a>(
+    root: &std::path::Path,
+    rel: &'a str,
+    require_child: bool,
+) -> Result<&'a std::path::Path, String> {
+    let rel_path = std::path::Path::new(rel);
+    if rel.is_empty()
+        || rel.contains('\0')
+        || !rel_path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err("expected a relative path within the I/O root".into());
+    }
+    let mut walk = root.to_path_buf();
+    for comp in rel_path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            walk.push(seg);
+            if let Ok(meta) = walk.symlink_metadata() {
+                if meta.file_type().is_symlink() {
+                    return Err("symlinks are not permitted".into());
+                }
+            }
+        }
+    }
+    if require_child
+        && !rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("operation requires a child of the I/O root".into());
+    }
+    Ok(rel_path)
+}
+
 fn try_proc_sync_std_io(
     io_config: Option<&crate::std_io::Config>,
+    proc_files: &ProcFileTable,
     raw_name: &str,
     args: &[Value],
 ) -> Option<Value> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{BufRead, Read, Seek, SeekFrom, Write};
     let base = celc_parser::runtime_primitives::timeout_base(raw_name).unwrap_or(raw_name);
     let mk_ok = |v: Value| Some(Value::Ok(Box::new(v)));
     let mk_err = |e: String| Some(Value::Err(Box::new(Value::Text(e))));
     let max_bytes = io_config.map(|c| c.max_bytes).unwrap_or(64 * 1024 * 1024);
 
     match base {
+        builtins::WRITE_STDERR => {
+            if io_config.is_none() {
+                return mk_err("standard I/O is disabled".into());
+            }
+            let Some(Value::Text(text)) = args.first() else {
+                return mk_err("missing stderr text".into());
+            };
+            if text.len() > max_bytes {
+                return mk_err("stderr write exceeds max_bytes".into());
+            }
+            match std::io::stderr().write_all(text.as_bytes()) {
+                Ok(()) => mk_ok(Value::Bool(true)),
+                Err(e) => mk_err(e.to_string()),
+            }
+        }
+        builtins::FILE_OPEN => {
+            let Some(cfg) = io_config else {
+                return mk_err("standard file I/O is disabled".into());
+            };
+            let (Some(Value::Text(name)), Some(Value::Atom(mode))) = (args.first(), args.get(1)) else {
+                return mk_err("expected file path and mode atom".into());
+            };
+            let rel_path = match validate_proc_rel_path(&cfg.root, name, true) {
+                Ok(p) => p,
+                Err(e) => return mk_err(e),
+            };
+            let dir = match cap_std::fs::Dir::open_ambient_dir(&cfg.root, cap_std::ambient_authority()) {
+                Ok(d) => d,
+                Err(e) => return mk_err(e.to_string()),
+            };
+            let mut options = cap_std::fs::OpenOptions::new();
+            match mode.as_str() {
+                "read" => { options.read(true); }
+                "write" => { options.write(true).create(true).truncate(true); }
+                "append" => { options.append(true).create(true); }
+                "read_write" => { options.read(true).write(true).create(true); }
+                _ => return mk_err("expected read, write, append or read_write".into()),
+            }
+            if dir.metadata(rel_path).is_ok_and(|m| !m.is_file()) {
+                return mk_err("expected regular file".into());
+            }
+            let file = match dir.open_with(rel_path, &options) {
+                Ok(f) => f,
+                Err(e) => return mk_err(e.to_string()),
+            };
+            match file.metadata() {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => return mk_err("expected regular file".into()),
+                Err(e) => return mk_err(e.to_string()),
+            }
+            mk_ok(Value::U64(proc_files.insert(file)))
+        }
+        builtins::FILE_CLOSE => {
+            let Some(Value::U64(id)) = args.first() else {
+                return mk_err("missing file handle".into());
+            };
+            mk_ok(Value::Bool(proc_files.remove(*id)))
+        }
+        builtins::FILE_READ
+        | builtins::FILE_READ_LINE
+        | builtins::FILE_WRITE
+        | builtins::FILE_POSITION
+        | builtins::FILE_SYNC => {
+            let Some(Value::U64(id)) = args.first() else {
+                return mk_err("missing file handle".into());
+            };
+            let Some(entry) = proc_files.get(*id) else {
+                return mk_err("file handle is closed".into());
+            };
+            let mut reader = entry.lock().unwrap_or_else(|e| e.into_inner());
+            match (base, &args[1..]) {
+                (builtins::FILE_READ, [Value::U64(count), ..]) => {
+                    let Some(len) = usize::try_from(*count).ok().filter(|&n| n <= max_bytes) else {
+                        return mk_err("read exceeds file byte budget".into());
+                    };
+                    let mut bytes = vec![0u8; len];
+                    match reader.read(&mut bytes) {
+                        Ok(0) if len != 0 => mk_ok(Value::None),
+                        Ok(n) => {
+                            bytes.truncate(n);
+                            mk_ok(Value::Some(Box::new(Value::bytes(bytes))))
+                        }
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
+                (builtins::FILE_READ_LINE, _) => {
+                    let mut bytes = Vec::new();
+                    match (&mut *reader).take(max_bytes as u64 + 1).read_until(b'\n', &mut bytes) {
+                        Ok(n) if n > max_bytes => mk_err("line exceeds file byte budget".into()),
+                        Ok(0) => mk_ok(Value::None),
+                        Ok(_) => mk_ok(Value::Some(Box::new(Value::bytes(bytes)))),
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
+                (builtins::FILE_WRITE, [Value::Bytes(bytes), ..]) => {
+                    if bytes.len() > max_bytes {
+                        return mk_err("write exceeds file byte budget".into());
+                    }
+                    if let Err(e) = reader.seek(SeekFrom::Current(0)) {
+                        return mk_err(e.to_string());
+                    }
+                    match reader.get_mut().write_all(bytes) {
+                        Ok(()) => mk_ok(Value::U64(bytes.len() as u64)),
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
+                (builtins::FILE_POSITION, [Value::U64(offset), ..]) => {
+                    match reader.seek(SeekFrom::Start(*offset)) {
+                        Ok(pos) => mk_ok(Value::U64(pos)),
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
+                (builtins::FILE_SYNC, _) => match reader.get_ref().sync_all() {
+                    Ok(()) => mk_ok(Value::Bool(true)),
+                    Err(e) => mk_err(e.to_string()),
+                },
+                _ => mk_err("invalid file stream operation".into()),
+            }
+        }
         builtins::STRONG_RAND_BYTES => {
             let Some(Value::U64(n)) = args.first() else {
                 return mk_err("missing random byte count".into());
@@ -11333,6 +11739,9 @@ fn try_proc_sync_std_io(
         | builtins::FS_APPEND_TEXT
         | builtins::FS_DELETE
         | builtins::FS_MAKE_DIR
+        | builtins::FS_DEL_DIR
+        | builtins::FS_LIST_DIR
+        | builtins::FS_RENAME
         | builtins::FS_ENSURE_DIR
         | builtins::FS_READ_FILE_INFO => {
             let Some(cfg) = io_config else {
@@ -11377,6 +11786,8 @@ fn try_proc_sync_std_io(
                     | builtins::FS_APPEND_TEXT
                     | builtins::FS_DELETE
                     | builtins::FS_MAKE_DIR
+                    | builtins::FS_DEL_DIR
+                    | builtins::FS_RENAME
                     | builtins::FS_ENSURE_DIR
             );
             if require_child
@@ -11523,6 +11934,51 @@ fn try_proc_sync_std_io(
                     Ok(()) => mk_ok(Value::Bool(true)),
                     Err(e) => mk_err(e.to_string()),
                 },
+                builtins::FS_DEL_DIR => match dir.remove_dir(rel_path) {
+                    Ok(()) => mk_ok(Value::Bool(true)),
+                    Err(e) => mk_err(e.to_string()),
+                },
+                builtins::FS_LIST_DIR => {
+                    let entries = match dir.read_dir(rel_path) {
+                        Ok(rd) => rd,
+                        Err(e) => return mk_err(e.to_string()),
+                    };
+                    let mut names = Vec::new();
+                    let mut remaining = max_bytes;
+                    for item in entries {
+                        let entry = match item {
+                            Ok(e) => e,
+                            Err(e) => return mk_err(e.to_string()),
+                        };
+                        let Ok(name) = entry.file_name().into_string() else {
+                            return mk_err("directory entry is not UTF-8".into());
+                        };
+                        let Some(next_rem) = remaining.checked_sub(name.len() + std::mem::size_of::<Value>()) else {
+                            return mk_err("directory listing exceeds I/O budget".into());
+                        };
+                        remaining = next_rem;
+                        names.push(name);
+                    }
+                    names.sort_unstable();
+                    let capacity = names.len();
+                    mk_ok(Value::Vector {
+                        capacity,
+                        elements: names.into_iter().map(Value::Text).collect(),
+                    })
+                }
+                builtins::FS_RENAME => {
+                    let Some(Value::Text(dest_str)) = args.get(1) else {
+                        return mk_err("missing rename destination".into());
+                    };
+                    let dest_path = match validate_proc_rel_path(root, dest_str, true) {
+                        Ok(p) => p,
+                        Err(e) => return mk_err(e),
+                    };
+                    match dir.rename(rel_path, &dir, dest_path) {
+                        Ok(()) => mk_ok(Value::Bool(true)),
+                        Err(e) => mk_err(e.to_string()),
+                    }
+                }
                 builtins::FS_ENSURE_DIR => {
                     let target_dir = if rel.ends_with('/') {
                         Some(rel_path)

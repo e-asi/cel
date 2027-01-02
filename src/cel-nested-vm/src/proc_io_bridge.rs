@@ -24,7 +24,8 @@ use arc_swap::ArcSwapOption;
 use cel_net::sockets::{
     self, DirectConnectArm, DirectConnectResume, DirectListener, DirectModeReadArm,
     DirectPollEvent, DirectPoller, DirectReadActiveOutcome, DirectReadArmWith, DirectReadHook,
-    DirectReadMode, DirectReadTicket, DirectTcp, DirectWriteArm, HandleAllocator, SocketSlots,
+    DirectReadMode, DirectReadTicket, DirectTcp, DirectUdp, DirectUdpRecvArm, DirectWriteArm,
+    HandleAllocator, SocketSlots,
 };
 use cel_proc::{Envelope, EnvelopeKind, ExitReason, Pid, ProcHandle};
 use celc_mir::atom::AtomId;
@@ -136,8 +137,15 @@ impl ProcListenerEntry {
     }
 }
 
+pub(crate) struct ProcUdpEntry {
+    pub handle: u64,
+    pub udp: Arc<DirectUdp>,
+    pub owner_pid: AtomicU64,
+}
+
 type StreamPage = Box<[ArcSwapOption<ProcTcpEntry>]>;
 type ListenerPage = Box<[ArcSwapOption<ProcListenerEntry>]>;
+type UdpPage = Box<[ArcSwapOption<ProcUdpEntry>]>;
 
 struct ProcSocketShard {
     allocator: Arc<HandleAllocator>,
@@ -145,15 +153,19 @@ struct ProcSocketShard {
     overflow: RwLock<HashMap<u64, Arc<ProcTcpEntry>>>,
     listener_pages: Box<[OnceLock<ListenerPage>]>,
     listener_overflow: RwLock<HashMap<u64, Arc<ProcListenerEntry>>>,
+    udp_pages: Box<[OnceLock<UdpPage>]>,
+    udp_overflow: RwLock<HashMap<u64, Arc<ProcUdpEntry>>>,
 }
 
 impl ProcSocketShard {
     fn new(shard_idx: u16) -> Self {
         let mut pages = Vec::with_capacity(SOCKET_PAGE_COUNT);
         let mut listener_pages = Vec::with_capacity(SOCKET_PAGE_COUNT);
+        let mut udp_pages = Vec::with_capacity(SOCKET_PAGE_COUNT);
         for _ in 0..SOCKET_PAGE_COUNT {
             pages.push(OnceLock::new());
             listener_pages.push(OnceLock::new());
+            udp_pages.push(OnceLock::new());
         }
         Self {
             allocator: HandleAllocator::new(shard_idx),
@@ -161,6 +173,8 @@ impl ProcSocketShard {
             overflow: RwLock::new(HashMap::new()),
             listener_pages: listener_pages.into_boxed_slice(),
             listener_overflow: RwLock::new(HashMap::new()),
+            udp_pages: udp_pages.into_boxed_slice(),
+            udp_overflow: RwLock::new(HashMap::new()),
         }
     }
 
@@ -173,6 +187,14 @@ impl ProcSocketShard {
     }
 
     fn alloc_listener_page() -> ListenerPage {
+        let mut v = Vec::with_capacity(SOCKET_PAGE_SIZE);
+        for _ in 0..SOCKET_PAGE_SIZE {
+            v.push(ArcSwapOption::empty());
+        }
+        v.into_boxed_slice()
+    }
+
+    fn alloc_udp_page() -> UdpPage {
         let mut v = Vec::with_capacity(SOCKET_PAGE_SIZE);
         for _ in 0..SOCKET_PAGE_SIZE {
             v.push(ArcSwapOption::empty());
@@ -192,6 +214,7 @@ pub(crate) struct ProcIoBridge {
     worker_count: usize,
     next_shard: AtomicUsize,
     listener_count: AtomicUsize,
+    udp_count: AtomicUsize,
     tags: TcpSchemaTags,
     atom_tcp: u64,
     atom_tcp_closed: u64,
@@ -431,6 +454,15 @@ pub(crate) enum PendingIoOp {
         written: usize,
         reported_len: u64,
     },
+    UdpSend {
+        udp: Arc<DirectUdp>,
+        target: SocketAddr,
+        bytes: SharedBytes,
+    },
+    UdpRecv {
+        udp: Arc<DirectUdp>,
+        limit: usize,
+    },
     H3(crate::proc_h3_bridge::PendingH3Op),
 }
 
@@ -479,6 +511,10 @@ impl PendingIoOp {
                     direct.close_now();
                 }
             }
+            Self::UdpSend { .. } => {}
+            Self::UdpRecv { udp, .. } => {
+                udp.cancel_direct_reader();
+            }
             Self::H3(h3_op) => h3_op.abort(),
         }
     }
@@ -499,6 +535,7 @@ pub(crate) enum IoPollOutcome {
     ReadyBytes(Result<SharedBytes, String>),
     ReadyOptBytes(Result<Option<SharedBytes>, String>),
     ReadyBinVec(Result<Vec<SharedBytes>, String>),
+    ReadyUdpPacket(Result<(String, u64, SharedBytes), String>),
     Armed(PendingIoOp),
     YieldMore(PendingIoOp),
 }
@@ -532,6 +569,7 @@ impl ProcIoBridge {
             worker_count: workers.max(1),
             next_shard: AtomicUsize::new(0),
             listener_count: AtomicUsize::new(0),
+            udp_count: AtomicUsize::new(0),
             tags,
             atom_tcp: AtomId::from("tcp").raw(),
             atom_tcp_closed: AtomId::from("tcp_closed").raw(),
@@ -592,8 +630,29 @@ impl ProcIoBridge {
                     shard.allocator.release(entry.handle);
                 }
             }
+            for page_cell in shard.udp_pages.iter() {
+                if let Some(page) = page_cell.get() {
+                    for cell in page.iter() {
+                        if let Some(entry) = cell.swap(None) {
+                            entry.udp.close_now();
+                            shard.allocator.release(entry.handle);
+                        }
+                    }
+                }
+            }
+            {
+                let mut ov = shard
+                    .udp_overflow
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (_, entry) in ov.drain() {
+                    entry.udp.close_now();
+                    shard.allocator.release(entry.handle);
+                }
+            }
         }
         self.listener_count.store(0, Ordering::Release);
+        self.udp_count.store(0, Ordering::Release);
         self.h3.shutdown_all();
         let mut guard = active_bridges().write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), self as *const Self));
@@ -752,6 +811,84 @@ impl ProcIoBridge {
         out
     }
 
+    fn insert_udp(&self, entry: Arc<ProcUdpEntry>) {
+        let handle = entry.handle;
+        let shard = &self.shards[(handle as usize) & self.shard_mask];
+        let slot = sockets::handle_local_slot(handle);
+        let replaced = if slot < sockets::DIRECT_SLOT_OVERFLOW {
+            let page = shard.udp_pages[slot >> SOCKET_PAGE_SHIFT]
+                .get_or_init(ProcSocketShard::alloc_udp_page);
+            page[slot & SOCKET_PAGE_MASK].swap(Some(entry)).is_some()
+        } else {
+            shard
+                .udp_overflow
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle, entry)
+                .is_some()
+        };
+        if !replaced {
+            self.udp_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_udp(&self, handle: u64) -> Option<Arc<ProcUdpEntry>> {
+        if self.udp_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let shard = self.shards.get((handle as usize) & self.shard_mask)?;
+        let slot = sockets::handle_local_slot(handle);
+        if slot < sockets::DIRECT_SLOT_OVERFLOW {
+            let page = shard.udp_pages[slot >> SOCKET_PAGE_SHIFT].get()?;
+            let guard = page[slot & SOCKET_PAGE_MASK].load();
+            let entry = guard.as_ref()?;
+            if entry.handle == handle {
+                return Some(Arc::clone(entry));
+            }
+            return None;
+        }
+        shard
+            .udp_overflow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned()
+    }
+
+    fn take_udp(&self, handle: u64) -> Option<Arc<ProcUdpEntry>> {
+        if self.udp_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let shard = self.shards.get((handle as usize) & self.shard_mask)?;
+        let slot = sockets::handle_local_slot(handle);
+        let out = if slot < sockets::DIRECT_SLOT_OVERFLOW {
+            let page = shard.udp_pages[slot >> SOCKET_PAGE_SHIFT].get()?;
+            let cell = &page[slot & SOCKET_PAGE_MASK];
+            loop {
+                let cur = cell.load();
+                let entry = cur.as_ref()?;
+                if entry.handle != handle {
+                    break None;
+                }
+                let prev = cell.compare_and_swap(&cur, None);
+                if prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, entry)) {
+                    break Some(Arc::clone(entry));
+                }
+            }
+        } else {
+            shard
+                .udp_overflow
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle)
+        };
+        if out.is_some() {
+            self.udp_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        out
+    }
+
     fn close_if_owned_by(&self, handle: u64, owner: Pid) -> bool {
         if crate::proc_h3_bridge::is_h3_handle(handle) {
             return self.h3.close_if_owned_by(handle, owner);
@@ -777,6 +914,15 @@ impl ProcIoBridge {
                 return true;
             }
         }
+        if let Some(entry) = self.get_udp(handle) {
+            if entry.owner_pid.load(Ordering::Acquire) == owner_raw {
+                if let Some(taken) = self.take_udp(handle) {
+                    taken.udp.close_now();
+                    self.release_handle(handle);
+                }
+                return true;
+            }
+        }
         false
     }
 
@@ -790,6 +936,7 @@ impl ProcIoBridge {
             .map_err(|e| format!("invalid socket address `{addr_str}`: {e}"))?;
         let slot_guard = self.slots.acquire().map_err(|e| e.to_string())?;
         let shard_idx = self.next_shard.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
+        self.proc_handle.pin_home_worker(owner, shard_idx);
         let handle = self.alloc_handle_on_shard(shard_idx);
         let listener = match DirectListener::bind_direct(
             addr,
@@ -892,6 +1039,18 @@ impl ProcIoBridge {
             }
             self.release_handle(handle);
             return Ok(closed);
+        }
+        if let Some(entry) = self.take_udp(handle) {
+            let prev_owner = entry.owner_pid.load(Ordering::Acquire);
+            let was_open = !entry.udp.is_closed();
+            entry.udp.close_now();
+            if prev_owner != 0 {
+                let _ = self
+                    .proc_handle
+                    .detach_owned_resource(Pid::from_raw(prev_owner), handle);
+            }
+            self.release_handle(handle);
+            return Ok(was_open);
         }
         Ok(false)
     }
@@ -1005,6 +1164,39 @@ impl ProcIoBridge {
                 if let Some(taken) = self.take_listener(handle) {
                     taken.listener.close_now();
                     taken.wake_all_waiters(&self.proc_handle);
+                    self.release_handle(handle);
+                }
+                return Err("target controlling process is not alive".into());
+            }
+            let _ = self.proc_handle.detach_owned_resource(caller, handle);
+            return Ok(true);
+        }
+        if let Some(uentry) = self.get_udp(handle) {
+            let caller_raw = caller.raw();
+            let new_raw = new_owner.raw();
+            if uentry.owner_pid.load(Ordering::Acquire) != caller_raw {
+                return Err("not current socket controller".into());
+            }
+            if caller_raw == new_raw {
+                return Ok(true);
+            }
+            if uentry
+                .owner_pid
+                .compare_exchange(caller_raw, new_raw, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err("not current socket controller".into());
+            }
+            uentry.udp.clear_hook();
+            self.proc_handle
+                .pin_home_worker(new_owner, (handle as usize) & self.shard_mask);
+            if !self
+                .proc_handle
+                .attach_owned_resource(new_owner, handle, on_proc_socket_owner_exit)
+            {
+                let _ = self.proc_handle.detach_owned_resource(caller, handle);
+                if let Some(taken) = self.take_udp(handle) {
+                    taken.udp.close_now();
                     self.release_handle(handle);
                 }
                 return Err("target controlling process is not alive".into());
@@ -2638,8 +2830,195 @@ impl ProcIoBridge {
         }
     }
 
-    pub(crate) fn resume_pending_op(
+    // -----------------------------------------------------------------------
+    // Stackless C1M UDP Operations (`DirectUdp` on `DirectPoller`)
+    // -----------------------------------------------------------------------
+
+    fn parse_udp_addr(ip_str: &str, port: u64) -> Result<SocketAddr, String> {
+        let ip: IpAddr = ip_str
+            .parse()
+            .map_err(|_| "expected numeric IP address".to_string())?;
+        let port16 = u16::try_from(port).map_err(|_| "port outside 0..65535".to_string())?;
+        Ok(SocketAddr::new(ip, port16))
+    }
+
+    pub(crate) fn udp_open(&self, owner: Pid, port: u64, ip_str: &str) -> Result<u64, String> {
+        let bind_addr = Self::parse_udp_addr(ip_str, port)?;
+        let slot_guard = self.slots.acquire().map_err(|e| e.to_string())?;
+        let shard_idx = self.next_shard.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
+        let handle = self.alloc_handle_on_shard(shard_idx);
+        let std_sock = match std::net::UdpSocket::bind(bind_addr) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(slot_guard);
+                self.release_handle(handle);
+                return Err(e.to_string());
+            }
+        };
+        let udp = match DirectUdp::new(std_sock, handle, Arc::clone(&self.poller)) {
+            Ok(u) => u,
+            Err(e) => {
+                drop(slot_guard);
+                self.release_handle(handle);
+                return Err(e.to_string());
+            }
+        };
+        drop(slot_guard);
+        let entry = Arc::new(ProcUdpEntry {
+            handle,
+            udp,
+            owner_pid: AtomicU64::new(owner.raw()),
+        });
+        self.insert_udp(entry);
+        if !self
+            .proc_handle
+            .attach_owned_resource(owner, handle, on_proc_socket_owner_exit)
+        {
+            if let Some(taken) = self.take_udp(handle) {
+                taken.udp.close_now();
+                self.release_handle(handle);
+            }
+            return Err("owning process already exiting".into());
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn udp_local_addr(&self, handle: u64) -> Result<(String, u64), String> {
+        let Some(entry) = self.get_udp(handle) else {
+            return Err("unknown protocol handle or incorrect handle kind".into());
+        };
+        let addr = entry.udp.local_addr().map_err(|e| e.to_string())?;
+        Ok((addr.ip().to_string(), u64::from(addr.port())))
+    }
+
+    pub(crate) fn udp_send_start(
         &self,
+        handle: u64,
+        ip_str: &str,
+        port: u64,
+        bytes: SharedBytes,
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        let Some(entry) = self.get_udp(handle) else {
+            return IoPollOutcome::ReadyU64(Err(
+                "unknown protocol handle or incorrect handle kind".into(),
+            ));
+        };
+        let target = match Self::parse_udp_addr(ip_str, port) {
+            Ok(a) => a,
+            Err(e) => return IoPollOutcome::ReadyU64(Err(e)),
+        };
+        self.poll_udp_send(&entry.udp, target, bytes, timeout_ms == 0)
+    }
+
+    fn poll_udp_send(
+        &self,
+        udp: &Arc<DirectUdp>,
+        target: SocketAddr,
+        bytes: SharedBytes,
+        timed_out: bool,
+    ) -> IoPollOutcome {
+        match udp.try_send_to(bytes.as_slice(), target) {
+            Ok(size) => IoPollOutcome::ReadyU64(Ok(size as u64)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if udp.is_closed() {
+                    IoPollOutcome::ReadyU64(Err(
+                        "unknown protocol handle or incorrect handle kind".into(),
+                    ))
+                } else if timed_out {
+                    IoPollOutcome::ReadyU64(Err("timed out".into()))
+                } else {
+                    IoPollOutcome::YieldMore(PendingIoOp::UdpSend {
+                        udp: Arc::clone(udp),
+                        target,
+                        bytes,
+                    })
+                }
+            }
+            Err(e) => IoPollOutcome::ReadyU64(Err(e.to_string())),
+        }
+    }
+
+    pub(crate) fn udp_recv_start(
+        self: &Arc<Self>,
+        owner: Pid,
+        handle: u64,
+        requested_limit: u64,
+        timeout_ms: u64,
+    ) -> IoPollOutcome {
+        let Some(entry) = self.get_udp(handle) else {
+            return IoPollOutcome::ReadyUdpPacket(Err(
+                "unknown protocol handle or incorrect handle kind".into(),
+            ));
+        };
+        if entry.owner_pid.load(Ordering::Acquire) != owner.raw() {
+            return IoPollOutcome::ReadyUdpPacket(Err("not current socket controller".into()));
+        }
+        let cap = sockets::MAX_BYTES.min(65535);
+        let limit = if requested_limit == 0 {
+            cap
+        } else {
+            match usize::try_from(requested_limit).ok().filter(|&n| n <= cap) {
+                Some(n) => n,
+                None => {
+                    return IoPollOutcome::ReadyUdpPacket(Err(
+                        "UDP receive limit exceeds byte budget".into(),
+                    ));
+                }
+            }
+        };
+        self.poll_udp_recv(owner, &entry.udp, limit, timeout_ms == 0)
+    }
+
+    fn poll_udp_recv(
+        self: &Arc<Self>,
+        owner: Pid,
+        udp: &Arc<DirectUdp>,
+        limit: usize,
+        timed_out: bool,
+    ) -> IoPollOutcome {
+        udp.cancel_direct_reader();
+        let ticket = DirectReadTicket {
+            invocation: 1,
+            ordinal: 1,
+        };
+        match udp.try_recv_or_arm_with(
+            owner.raw(),
+            limit,
+            ticket,
+            || self.make_passive_hook(owner),
+            || None,
+            SharedBytes::from_slice_pooled,
+        ) {
+            DirectUdpRecvArm::Immediate { from, bytes } => {
+                IoPollOutcome::ReadyUdpPacket(Ok((
+                    from.ip().to_string(),
+                    u64::from(from.port()),
+                    bytes,
+                )))
+            }
+            DirectUdpRecvArm::Err(msg) => IoPollOutcome::ReadyUdpPacket(Err(msg)),
+            DirectUdpRecvArm::Armed => {
+                if timed_out {
+                    udp.cancel_direct_reader();
+                    IoPollOutcome::ReadyUdpPacket(Err("timed out".into()))
+                } else {
+                    self.proc_handle
+                        .wake_idle_for_io((udp.handle() as usize) & self.shard_mask);
+                    IoPollOutcome::Armed(PendingIoOp::UdpRecv {
+                        udp: Arc::clone(udp),
+                        limit,
+                    })
+                }
+            }
+            DirectUdpRecvArm::Fallback => {
+                IoPollOutcome::ReadyUdpPacket(Err("UDP socket closed or already armed".into()))
+            }
+        }
+    }
+
+    pub(crate) fn resume_pending_op(
+        self: &Arc<Self>,
         owner: Pid,
         op: PendingIoOp,
         timed_out: bool,
@@ -2709,6 +3088,12 @@ impl ProcIoBridge {
                 written,
                 reported_len,
             } => self.poll_write(owner, &direct, bytes, written, reported_len, timed_out),
+            PendingIoOp::UdpSend { udp, target, bytes } => {
+                self.poll_udp_send(&udp, target, bytes, timed_out)
+            }
+            PendingIoOp::UdpRecv { udp, limit } => {
+                self.poll_udp_recv(owner, &udp, limit, timed_out)
+            }
             PendingIoOp::H3(h3_op) => self.h3.resume_pending(owner, h3_op, timed_out),
         }
     }
@@ -2728,6 +3113,10 @@ impl ProcIoBridge {
             } else if ev.readable {
                 if let Some(l_entry) = self.get_listener(ev.handle) {
                     if l_entry.listener.wake_direct_acceptor(true, false) {
+                        woken = true;
+                    }
+                } else if let Some(u_entry) = self.get_udp(ev.handle) {
+                    if u_entry.udp.wake_direct_reader(true, false) {
                         woken = true;
                     }
                 }

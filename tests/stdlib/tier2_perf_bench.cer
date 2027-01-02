@@ -1,0 +1,401 @@
+//! `gTimer`、`eLog`、`eNet` 三大 Tier-2 标准库真实生产负载 Release 性能基准压测套件。
+module tier2_perf_bench.
+import atomic.
+import cel.
+import eLog.
+import eNet.
+import fs.
+import gTimer.
+import io.
+import ntAcceptor.
+import ntProxy.
+import ntUdp.
+import process.
+import string.
+import tcp.
+import time.
+import udp.
+
+struct BenchDone {
+    ok: bool
+}
+
+ok_u64(r: Result<u64, String>, def: u64): u64 ->
+    case r of Ok(v) -> v; Err(_) -> def end.
+
+ok_bool(r: Result<bool, String>, def: bool): bool ->
+    case r of Ok(v) -> v; Err(_) -> def end.
+
+ok_strs(r: Result<Vec<String>, String>): Vec<String> ->
+    case r of Ok(v) -> v; Err(_) -> [] end.
+
+bench_gtimer_bare_set_cancel(n: u64): void ->
+    _ = gTimer:start(),
+    t0 = time:monotonic_us(),
+    i: u64 = 0u64,
+    while i < n {
+        tr = gTimer:set_timer(60000u64, fn() -> true end),
+        _ = gTimer:async_del_timer(tr),
+        i += 1u64
+    },
+    dt_us = time:monotonic_us() - t0,
+    eff_us = if dt_us == 0u64 -> 1u64; _ -> dt_us end,
+    ops_sec = (n * 1000000u64) / eff_us,
+    ns_op = (eff_us * 1000u64) / n,
+    io:println(string:join([
+        "[BENCH] gTimer bare set+cancel (", cel:u64_to_string(n), " pairs): ",
+        cel:u64_to_string(ops_sec), " pairs/s (", cel:u64_to_string(ops_sec * 2u64), " wheel_ops/s), avg ",
+        cel:u64_to_string(ns_op), " ns/pair"
+    ], "")).
+
+bench_gtimer_named_ets(n: u64, concurrency: u64): void ->
+    _ = gTimer:start(),
+    me = process:self(),
+    per_w = n / concurrency,
+    t0 = time:monotonic_us(),
+    w: u64 = 0u64,
+    while w < concurrency {
+        wid = w,
+        caller = clone(me),
+        _ = process:spawn(fn[caller: Pid, wid: u64, per_w: u64]() ->
+            prefix = string:join(["role:", cel:u64_to_string(wid), ":buff:"], ""),
+            j: u64 = 0u64,
+            while j < per_w {
+                k = string:concat(clone(prefix), cel:u64_to_string(j band 255u64)),
+                _ = gTimer:set_named_timer(k, 60000u64, fn() -> true end),
+                j += 1u64
+            },
+            caller ! BenchDone { ok: true }
+        end),
+        w += 1u64
+    },
+    done: u64 = 0u64,
+    while done < concurrency {
+        _ = receive BenchDone { ok } -> ok after 10000 -> false end,
+        done += 1u64
+    },
+    dt_us = time:monotonic_us() - t0,
+    _ = gTimer:clear_named_timers(),
+    eff_us = if dt_us == 0u64 -> 1u64; _ -> dt_us end,
+    total = per_w * concurrency,
+    ops_sec = (total * 1000000u64) / eff_us,
+    io:println(string:join([
+        "[BENCH] gTimer ETS named set/overwrite (", cel:u64_to_string(total), " ops @ ",
+        cel:u64_to_string(concurrency), " actors): ", cel:u64_to_string(ops_sec), " ops/s"
+    ], "")).
+
+bench_gtimer_id_ets(n: u64, concurrency: u64): void ->
+    _ = gTimer:start(),
+    me = process:self(),
+    per_w = n / concurrency,
+    t0 = time:monotonic_us(),
+    w: u64 = 0u64,
+    while w < concurrency {
+        wid = w,
+        caller = clone(me),
+        _ = process:spawn(fn[caller: Pid, wid: u64, per_w: u64]() ->
+            base_id = (wid + 1u64) * 100000u64,
+            j: u64 = 0u64,
+            while j < per_w {
+                _ = gTimer:set_id_timer(base_id + (j band 255u64), 60000u64, fn() -> true end, gTimer::ExecStrategy::Inline),
+                j += 1u64
+            },
+            j2: u64 = 0u64,
+            while j2 < 256u64 andalso j2 < per_w {
+                _ = gTimer:del_id_timer(base_id + j2),
+                j2 += 1u64
+            },
+            caller ! BenchDone { ok: true }
+        end),
+        w += 1u64
+    },
+    done: u64 = 0u64,
+    while done < concurrency {
+        _ = receive BenchDone { ok } -> ok after 10000 -> false end,
+        done += 1u64
+    },
+    dt_us = time:monotonic_us() - t0,
+    eff_us = if dt_us == 0u64 -> 1u64; _ -> dt_us end,
+    total = per_w * concurrency,
+    ops_sec = (total * 1000000u64) / eff_us,
+    io:println(string:join([
+        "[BENCH] gTimer ETS u64-ID set/overwrite (", cel:u64_to_string(total), " ops @ ",
+        cel:u64_to_string(concurrency), " actors): ", cel:u64_to_string(ops_sec), " ops/s"
+    ], "")).
+
+bench_gtimer_fire_inline(n: u64): void ->
+    _ = gTimer:start(),
+    me = process:self(),
+    cnt = ok_u64(atomic:new_u64(0u64), 0u64),
+    t0 = time:monotonic_us(),
+    i: u64 = 0u64,
+    while i < n {
+        caller = clone(me),
+        _ = gTimer:set_timer_opts(
+            0u64,
+            fn[cnt: u64, n: u64, caller: Pid]() ->
+                prev = ok_u64(atomic:fetch_add_u64(cnt, 1u64), 0u64),
+                if prev + 1u64 == n ->
+                    caller ! BenchDone { ok: true }
+                end,
+                true
+            end,
+            gTimer::TimerOpts {
+                route: gTimer::RouteStrategy::Rand,
+                exec: gTimer::ExecStrategy::Inline,
+                repeats: 1u64
+            }
+        ),
+        i += 1u64
+    },
+    _ = receive BenchDone { ok } -> ok after 10000 -> false end,
+    dt_us = time:monotonic_us() - t0,
+    eff_us = if dt_us == 0u64 -> 1u64; _ -> dt_us end,
+    ops_sec = (n * 1000000u64) / eff_us,
+    io:println(string:join([
+        "[BENCH] gTimer end-to-end expiry Inline (", cel:u64_to_string(n), " fires): ",
+        cel:u64_to_string(ops_sec), " fires/s"
+    ], "")).
+
+bench_elog(n_reject: u64, n_write: u64, concurrency: u64): void ->
+    entries = ok_strs(fs:list_dir("t2_bench_logs")),
+    ei: u64 = 0u64,
+    while ei < entries.len() {
+        _ = fs:delete(string:join(["t2_bench_logs/", clone(entries[ei])], "")),
+        ei += 1u64
+    },
+    _ = fs:del_dir("t2_bench_logs"),
+
+    _ = ok_bool(eLog:start(eLog::Config {
+        level: "info",
+        file_path: "t2_bench_logs/bench.log",
+        console: false,
+        sync_size: 65536u64,
+        rot_size: 67108864u64,
+        rot_count: 2u64,
+        async_threshold: 65536u64,
+        flush_threshold: 262144u64
+    }), false),
+
+    // 1. Disabled-level fast-reject gate throughput
+    t0 = time:monotonic_us(),
+    r: u64 = 0u64,
+    while r < n_reject {
+        _ = eLog:debug("disabled-debug-fast-path"),
+        r += 1u64
+    },
+    dt_rej = time:monotonic_us() - t0,
+    eff_rej = if dt_rej == 0u64 -> 1u64; _ -> dt_rej end,
+    rej_ops = (n_reject * 1000000u64) / eff_rej,
+    rej_ns = (eff_rej * 1000u64) / n_reject,
+    io:println(string:join([
+        "[BENCH] eLog disabled-level fast-reject (", cel:u64_to_string(n_reject), " calls): ",
+        cel:u64_to_string(rej_ops), " calls/s, ", cel:u64_to_string(rej_ns), " ns/call"
+    ], "")),
+
+    // 2. Multi-producer structured file write + 64KiB batch fsync
+    me = process:self(),
+    per_w = n_write / concurrency,
+    tw0 = time:monotonic_us(),
+    w: u64 = 0u64,
+    while w < concurrency {
+        wid = w,
+        caller = clone(me),
+        _ = process:spawn(fn[caller: Pid, wid: u64, per_w: u64]() ->
+            eLog:md_put("worker", cel:u64_to_string(wid)),
+            j: u64 = 0u64,
+            while j < per_w {
+                _ = eLog:info_kv("player_combat_damage_settled", [{"dmg", "4096"}, {"skill", "fireball"}]),
+                j += 1u64
+            },
+            eLog:md_clear(),
+            caller ! BenchDone { ok: true }
+        end),
+        w += 1u64
+    },
+    done: u64 = 0u64,
+    while done < concurrency {
+        _ = receive BenchDone { ok } -> ok after 15000 -> false end,
+        done += 1u64
+    },
+    _ = eLog:flush(),
+    dt_w = time:monotonic_us() - tw0,
+    st_opt = eLog:sink_stats("default"),
+    bytes_written = case st_opt of Some(st) -> st.written_bytes; None -> 0u64 end,
+    flushes = case st_opt of Some(st) -> st.flushes_total; None -> 1u64 end,
+    _ = eLog:shutdown(),
+
+    entries2 = ok_strs(fs:list_dir("t2_bench_logs")),
+    ei2: u64 = 0u64,
+    while ei2 < entries2.len() {
+        _ = fs:delete(string:join(["t2_bench_logs/", clone(entries2[ei2])], "")),
+        ei2 += 1u64
+    },
+    _ = fs:del_dir("t2_bench_logs"),
+
+    eff_w = if dt_w == 0u64 -> 1u64; _ -> dt_w end,
+    total_lines = per_w * concurrency,
+    lines_sec = (total_lines * 1000000u64) / eff_w,
+    mb_sec = (bytes_written * 1000000u64) / (eff_w * 1048576u64),
+    io:println(string:join([
+        "[BENCH] eLog 64KiB-batched file sink (", cel:u64_to_string(total_lines), " lines, ",
+        cel:u64_to_string(bytes_written / 1024u64), " KiB in ", cel:u64_to_string(flushes), " syscalls): ",
+        cel:u64_to_string(lines_sec), " lines/s, ", cel:u64_to_string(mb_sec), " MiB/s"
+    ], "")).
+
+bench_enet_tcp_and_proxy_and_udp(conns: u64, reqs_per_conn: u64, udp_clients: u64, udp_pkts: u64): void ->
+    // 1. PROXY Protocol v2 + TLV decode throughput on C1M promoted connection coroutines
+    sample_v2 = ntProxy:encode_v2_tcp4(
+        203u64, 0u64, 113u64, 88u64,
+        10u64, 0u64, 0u64, 2u64,
+        51234u64, 8443u64,
+        [{1u64, <<"h2">>}, {2u64, <<"gw.game.local">>}]
+    ),
+    px_actors: u64 = 8u64,
+    px_per_actor: u64 = 6250u64,
+    n_px = px_actors * px_per_actor,
+    me_px = process:self(),
+    tp0 = time:monotonic_us(),
+    pa: u64 = 0u64,
+    while pa < px_actors {
+        caller_px = clone(me_px),
+        sv2 = clone(sample_v2),
+        _ = process:spawn(fn[caller_px: Pid, sv2: Binary, px_per_actor: u64]() ->
+            pi: u64 = 0u64,
+            while pi < px_per_actor {
+                _ = ntProxy:parse_v2_frame(clone(sv2)),
+                pi += 1u64
+            },
+            caller_px ! BenchDone { ok: true }
+        end),
+        pa += 1u64
+    },
+    pdone: u64 = 0u64,
+    while pdone < px_actors {
+        _ = receive BenchDone { ok } -> ok after 10000 -> false end,
+        pdone += 1u64
+    },
+    dt_px = time:monotonic_us() - tp0,
+    eff_px = if dt_px == 0u64 -> 1u64; _ -> dt_px end,
+    px_ops = (n_px * 1000000u64) / eff_px,
+    io:println(string:join([
+        "[BENCH] eNet PROXY v2 + TLV decode (", cel:u64_to_string(n_px), " frames @ 8 actors): ",
+        cel:u64_to_string(px_ops), " frames/s"
+    ], "")),
+
+    // 2. Multi-client Packet2 TCP framed RPC throughput
+    srv = case eNet:open_tcp(
+        ntAcceptor::ListenConfig {
+            host: "127.0.0.1",
+            port: 0u64,
+            frame: ntAcceptor::FrameMode::Packet2,
+            nodelay: true
+        },
+        fn(conn: ntAcceptor::Conn, data: Binary): bool ->
+            _ = eNet:send_frame(conn, data),
+            true
+        end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return
+    end,
+    addr = string:join(["127.0.0.1:", cel:u64_to_string(srv.port)], ""),
+    payload = <<"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef">>,
+    me = process:self(),
+    tt0 = time:monotonic_us(),
+    ci: u64 = 0u64,
+    while ci < conns {
+        caller = clone(me),
+        target_addr = clone(addr),
+        pl = clone(payload),
+        _ = process:spawn(fn[caller: Pid, target_addr: String, pl: Binary, reqs_per_conn: u64]() ->
+            s_res: Result<u64, String> = tcp:connect(target_addr),
+            s = ok_u64(s_res, 0u64),
+            _ = tcp:set_nodelay(s, true),
+            k: u64 = 0u64,
+            while k < reqs_per_conn {
+                _ = tcp:send_packet(s, tcp::Packet::Packet2, clone(pl)),
+                _ = tcp:recv_packet_timeout(s, tcp::Packet::Packet2, 4096u64, 3000u64),
+                k += 1u64
+            },
+            _ = tcp:close(s),
+            caller ! BenchDone { ok: true }
+        end),
+        ci += 1u64
+    },
+    cdone: u64 = 0u64,
+    while cdone < conns {
+        _ = receive BenchDone { ok } -> ok after 15000 -> false end,
+        cdone += 1u64
+    },
+    dt_tcp = time:monotonic_us() - tt0,
+    _ = eNet:close(srv),
+    eff_tcp = if dt_tcp == 0u64 -> 1u64; _ -> dt_tcp end,
+    total_rpcs = conns * reqs_per_conn,
+    rpc_sec = (total_rpcs * 1000000u64) / eff_tcp,
+    io:println(string:join([
+        "[BENCH] eNet Packet2 TCP framed echo (", cel:u64_to_string(conns), " conns x ",
+        cel:u64_to_string(reqs_per_conn), " = ", cel:u64_to_string(total_rpcs), " RTTs): ",
+        cel:u64_to_string(rpc_sec), " req/s"
+    ], "")),
+
+    // 3. C1M DirectUdp peer-session demultiplexed echo throughput
+    usrv = case eNet:open_udp(
+        ntUdp::UdpConfig {
+            host: "127.0.0.1",
+            port: 0u64,
+            idle_timeout_ms: 5000u64
+        },
+        fn(sess: ntUdp::UdpSession, pkt: Binary): bool ->
+            _ = eNet:udp_reply(sess, pkt),
+            true
+        end
+    ) of
+        Ok(s) -> s;
+        Err(_) -> return
+    end,
+    uport = usrv.port,
+    tu0 = time:monotonic_us(),
+    ui: u64 = 0u64,
+    while ui < udp_clients {
+        caller = clone(me),
+        pl = clone(payload),
+        _ = process:spawn(fn[caller: Pid, uport: u64, pl: Binary, udp_pkts: u64]() ->
+            us_res: Result<u64, String> = udp:open(0u64, "127.0.0.1"),
+            us = ok_u64(us_res, 0u64),
+            k: u64 = 0u64,
+            while k < udp_pkts {
+                _ = udp:send(us, "127.0.0.1", uport, clone(pl)),
+                _ = udp:recv(us, 2048u64, 2000u64),
+                k += 1u64
+            },
+            _ = udp:close(us),
+            caller ! BenchDone { ok: true }
+        end),
+        ui += 1u64
+    },
+    udone: u64 = 0u64,
+    while udone < udp_clients {
+        _ = receive BenchDone { ok } -> ok after 15000 -> false end,
+        udone += 1u64
+    },
+    dt_udp = time:monotonic_us() - tu0,
+    _ = eNet:close(usrv),
+    eff_udp = if dt_udp == 0u64 -> 1u64; _ -> dt_udp end,
+    total_udp = udp_clients * udp_pkts,
+    udp_sec = (total_udp * 1000000u64) / eff_udp,
+    io:println(string:join([
+        "[BENCH] eNet C1M DirectUdp session echo (", cel:u64_to_string(udp_clients), " peers x ",
+        cel:u64_to_string(udp_pkts), " = ", cel:u64_to_string(total_udp), " datagram RTTs): ",
+        cel:u64_to_string(udp_sec), " pkt_rtt/s (", cel:u64_to_string(udp_sec * 2u64), " datagrams/s)"
+    ], "")).
+
+main(): i64 ->
+    io:println(string:concat("=== Cel Tier-2 Stdlib Benchmark (--workers ", string:concat(cel:u64_to_string(cel:schedulers()), ") ==="))),
+    bench_gtimer_bare_set_cancel(50000u64),
+    bench_gtimer_named_ets(32000u64, 16u64),
+    bench_gtimer_id_ets(32000u64, 16u64),
+    bench_gtimer_fire_inline(20000u64),
+    bench_elog(200000u64, 32000u64, 16u64),
+    bench_enet_tcp_and_proxy_and_udp(32u64, 300u64, 16u64, 200u64),
+    0.

@@ -10559,6 +10559,11 @@ pub(crate) enum StacklessWakeup<'a> {
     IoBinVecOk {
         items: Vec<VmSharedBytes>,
     },
+    IoUdpPacketOk {
+        ip: String,
+        port: u64,
+        bytes: VmSharedBytes,
+    },
     IoErr {
         err_text: String,
         total_words: usize,
@@ -10889,6 +10894,17 @@ where
                     runner.ctx.ret_slots[1] = vh;
                 }
                 Err(f) => wakeup_err = Some(f.into()),
+            }
+        }
+        StacklessWakeup::IoUdpPacketOk { ip, port, bytes } => {
+            match (runner.ctx.alloc_text(ip), runner.ctx.alloc_binary(bytes)) {
+                (Ok(th), Ok(bh)) => {
+                    runner.ctx.ret_slots[0] = 0;
+                    runner.ctx.ret_slots[1] = th;
+                    runner.ctx.ret_slots[2] = port;
+                    runner.ctx.ret_slots[3] = bh;
+                }
+                (Err(f), _) | (_, Err(f)) => wakeup_err = Some(f.into()),
             }
         }
         StacklessWakeup::IoErr {

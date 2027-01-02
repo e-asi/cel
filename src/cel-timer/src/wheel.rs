@@ -896,6 +896,19 @@ impl<T> HierarchicalWheel<T> {
         Some(payload)
     }
 
+    /// Read the remaining milliseconds of a live slot matching its 24-bit `id`
+    /// and 30-bit odd generation without unlinking or mutating the timer.
+    #[inline]
+    pub fn remaining_ms_gen30(&self, id: u32, odd_gen30: u32, now: Instant) -> Option<u64> {
+        let origin = self.origin?;
+        let node = self.nodes.get(id as usize)?;
+        if (node.generation & 0x3FFF_FFFF) != (odd_gen30 & 0x3FFF_FFFF) || !node.is_occupied() {
+            return None;
+        }
+        let due = Self::instant_of(origin, node.at_ns);
+        Some(due.saturating_duration_since(now).as_millis() as u64)
+    }
+
     pub fn next_due(&self) -> Option<Instant> {
         if self.len == 0 {
             return None;

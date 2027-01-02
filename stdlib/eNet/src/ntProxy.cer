@@ -1,0 +1,391 @@
+//! `eNet` HAProxy PROXY Protocol v1 (文本) 与 v2 (二进制 + TLV/SSL 子 TLV) 完整编解码器（`ntProxy`）。
+//!
+//! 完整复刻并加固自 `ErlGameWorld/eNet` (`src/proxyPt/nt_proxy_protocol.erl`)：
+//! - 支持 PROXY v1：`PROXY TCP4 <src> <dst> <sport> <dport>\r\n`、`PROXY TCP6 ...`、`PROXY UNKNOWN ...\r\n`（严格 107B 上限防慢速攻击）。
+//! - 支持 PROXY v2：12B 魔数签名 `\r\n\r\n\0\r\nQUIT\n`、`LOCAL (0x0)` / `PROXY (0x1)` 命令、
+//!   `AF_INET` (IPv4 TCP/UDP)、`AF_INET6` (IPv6 TCP/UDP)、`AF_UNSPEC` 地址族，
+//!   以及完整 TLV 扩展解析（`ALPN 0x01`、`AUTHORITY 0x02`、`CRC32C 0x03`、`SSL 0x20` 及其 `VERSION/CN/CIPHER/SIG_ALG/KEY_ALG` 子 TLV、`NETNS 0x30`）。
+module ntProxy.
+import binary.
+import cel.
+import string.
+import tcp.
+export_all.
+
+/// PROXY Protocol v2 `PP2_TYPE_SSL (0x20)` 客户端 TLS 卸载证书与套件信息。
+struct SslInfo {
+    client_flags: u64 = 0u64,
+    verified: bool = false,
+    version: String = "",
+    cn: String = "",
+    cipher: String = "",
+    sig_alg: String = "",
+    key_alg: String = ""
+}
+
+/// 归一化后的客户端真实源/目的四元组与代理元数据。
+struct ProxyHeader {
+    version: u64 = 0u64,
+    is_local: bool = false,
+    transport: String = "tcp4",
+    src_ip: String = "",
+    dst_ip: String = "",
+    src_port: u64 = 0u64,
+    dst_port: u64 = 0u64,
+    alpn: Binary = <<>>,
+    authority: String = "",
+    crc32c: u64 = 0u64,
+    netns: String = "",
+    has_ssl: bool = false,
+    ssl: SslInfo = SslInfo {},
+    tlvs: Vec<{u64, Binary}> = []
+}
+
+pp2_sig(): Binary ->
+    <<13:8, 10:8, 13:8, 10:8, 0:8, 13:8, 10:8, 81:8, 85:8, 73:8, 84:8, 10:8>>.
+
+bin_to_str(b: Binary): String ->
+    case string:from_bytes(b) of Ok(sv) -> sv; Err(_) -> "" end.
+
+parse_port_u16(s: String): Result<u64, String> ->
+    b = string:to_bytes(s),
+    n = b.len(),
+    if n == 0u64 orelse n > 5u64 -> return Err("invalid proxy port") end,
+    val: u64 = 0u64,
+    i: u64 = 0u64,
+    while i < n {
+        c = b[i],
+        if c < 48u64 orelse c > 57u64 -> return Err("non-digit proxy port") end,
+        val = val * 10u64 + (c - 48u64),
+        i += 1u64
+    },
+    if val > 65535u64 -> return Err("proxy port out of u16 range") end,
+    Ok(val).
+
+format_ipv4_bytes(b: Binary, off: u64): String ->
+    string:join([
+        cel:u64_to_string(b[off]), ".",
+        cel:u64_to_string(b[off + 1u64]), ".",
+        cel:u64_to_string(b[off + 2u64]), ".",
+        cel:u64_to_string(b[off + 3u64])
+    ], "").
+
+hex_digit(v: u64): String ->
+    n = v band 15u64,
+    if
+        n == 0u64 -> "0";
+        n == 1u64 -> "1";
+        n == 2u64 -> "2";
+        n == 3u64 -> "3";
+        n == 4u64 -> "4";
+        n == 5u64 -> "5";
+        n == 6u64 -> "6";
+        n == 7u64 -> "7";
+        n == 8u64 -> "8";
+        n == 9u64 -> "9";
+        n == 10u64 -> "a";
+        n == 11u64 -> "b";
+        n == 12u64 -> "c";
+        n == 13u64 -> "d";
+        n == 14u64 -> "e";
+        _ -> "f"
+    end.
+
+hex_u16(w: u64): String ->
+    if w == 0u64 -> return "0" end,
+    d0 = (w bsr 12) band 15u64,
+    d1 = (w bsr 8) band 15u64,
+    d2 = (w bsr 4) band 15u64,
+    d3 = w band 15u64,
+    if d0 > 0u64 ->
+        string:join([hex_digit(d0), hex_digit(d1), hex_digit(d2), hex_digit(d3)], "");
+    d1 > 0u64 ->
+        string:join([hex_digit(d1), hex_digit(d2), hex_digit(d3)], "");
+    d2 > 0u64 ->
+        string:join([hex_digit(d2), hex_digit(d3)], "");
+    _ ->
+        hex_digit(d3)
+    end.
+
+format_ipv6_bytes(b: Binary, off: u64): String ->
+    segs: Vec<String> = [],
+    i: u64 = 0u64,
+    while i < 8u64 {
+        w = (b[off + i * 2u64] bsl 8) bor b[off + i * 2u64 + 1u64],
+        segs.push(hex_u16(w)),
+        i += 1u64
+    },
+    string:join(segs, ":").
+
+u16_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 8) bor b[off + 1u64].
+
+u32_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 24) bor (b[off + 1u64] bsl 16) bor (b[off + 2u64] bsl 8) bor b[off + 3u64].
+
+/// 解析 PROXY Protocol v1 单行文本（不含末尾 `\r\n` 或含 `\r`）。
+parse_v1_line(line_bin: Binary): Result<ProxyHeader, String> ->
+    blen = line_bin.len(),
+    if blen < 13u64 orelse blen > 107u64 ->
+        return Err("invalid PROXY v1 header length")
+    end,
+    clean_len = blen,
+    if clean_len > 0u64 andalso line_bin[clean_len - 1u64] == 10u64 ->
+        clean_len -= 1u64
+    end,
+    if clean_len > 0u64 andalso line_bin[clean_len - 1u64] == 13u64 ->
+        clean_len -= 1u64
+    end,
+    txt = string:from_bytes(binary_slice(line_bin, 0u64, clean_len))?,
+    tokens = string:split(txt, " ", 'all'),
+    tlen = tokens.len(),
+    if tlen < 2u64 orelse clone(tokens[0u64]) != "PROXY" ->
+        return Err("malformed PROXY v1 prefix")
+    end,
+    proto = clone(tokens[1u64]),
+    if proto == "UNKNOWN" ->
+        return Ok(ProxyHeader {
+            version: 1u64,
+            is_local: true,
+            transport: "unknown"
+        })
+    end,
+    if tlen != 6u64 ->
+        return Err("PROXY v1 expects 6 fields")
+    end,
+    tr = if proto == "TCP4" -> "tcp4";
+            proto == "TCP6" -> "tcp6";
+            _ -> return Err("unsupported PROXY v1 protocol")
+         end,
+    sport = parse_port_u16(clone(tokens[4u64]))?,
+    dport = parse_port_u16(clone(tokens[5u64]))?,
+    Ok(ProxyHeader {
+        version: 1u64,
+        is_local: false,
+        transport: tr,
+        src_ip: clone(tokens[2u64]),
+        dst_ip: clone(tokens[3u64]),
+        src_port: sport,
+        dst_port: dport
+    }).
+
+parse_ssl_tlv(val: Binary): SslInfo ->
+    vlen = val.len(),
+    if vlen < 5u64 -> return SslInfo {} end,
+    cflags = val[0u64],
+    verify_u32 = u32_be(clone(val), 1u64),
+    ver_s = "",
+    cn_s = "",
+    cipher_s = "",
+    sig_s = "",
+    key_s = "",
+    pos: u64 = 5u64,
+    while pos + 3u64 <= vlen {
+        st = val[pos],
+        slen = u16_be(clone(val), pos + 1u64),
+        pos += 3u64,
+        if pos + slen > vlen ->
+            pos = vlen;
+        _ ->
+            sub = binary_slice(clone(val), pos, pos + slen),
+            pos += slen,
+            if st == 33u64 -> ver_s = bin_to_str(sub);
+               st == 34u64 -> cn_s = bin_to_str(sub);
+               st == 35u64 -> cipher_s = bin_to_str(sub);
+               st == 36u64 -> sig_s = bin_to_str(sub);
+               st == 37u64 -> key_s = bin_to_str(sub);
+               _ -> _ = 0u64
+            end
+        end
+    },
+    SslInfo {
+        client_flags: cflags,
+        verified: verify_u32 == 0u64,
+        version: ver_s,
+        cn: cn_s,
+        cipher: cipher_s,
+        sig_alg: sig_s,
+        key_alg: key_s
+    }.
+
+/// 从完整的二进制帧（16B 头 + `payload_len` 载荷）解析 PROXY Protocol v2（可用于纯内存测试或离线包检验）。
+parse_v2_frame(frame: Binary): Result<ProxyHeader, String> ->
+    flen = frame.len(),
+    if flen < 16u64 -> return Err("PROXY v2 frame shorter than 16 bytes") end,
+    if not std::binary::starts_with(clone(frame), pp2_sig()) ->
+        return Err("invalid PROXY v2 signature")
+    end,
+    ver_cmd = frame[12u64],
+    if (ver_cmd bsr 4) != 2u64 ->
+        return Err("unsupported PROXY v2 version nibble")
+    end,
+    cmd = ver_cmd band 15u64,
+    if cmd > 1u64 ->
+        return Err("unknown PROXY v2 command")
+    end,
+    fam_proto = frame[13u64],
+    plen = u16_be(clone(frame), 14u64),
+    if flen < 16u64 + plen ->
+        return Err("truncated PROXY v2 payload")
+    end,
+    body = binary_slice(frame, 16u64, 16u64 + plen),
+    if cmd == 0u64 ->
+        return Ok(ProxyHeader {
+            version: 2u64,
+            is_local: true,
+            transport: "local"
+        })
+    end,
+    fam = fam_proto bsr 4,
+    tr_nibble = fam_proto band 15u64,
+    addr_bytes: u64 = 0u64,
+    tr = "unspec",
+    sip = "",
+    dip = "",
+    sport: u64 = 0u64,
+    dport: u64 = 0u64,
+    if fam == 1u64 ->
+        if plen < 12u64 -> return Err("PROXY v2 AF_INET payload < 12 bytes") end,
+        addr_bytes = 12u64,
+        tr = if tr_nibble == 2u64 -> "udp4"; _ -> "tcp4" end,
+        sip = format_ipv4_bytes(clone(body), 0u64),
+        dip = format_ipv4_bytes(clone(body), 4u64),
+        sport = u16_be(clone(body), 8u64),
+        dport = u16_be(clone(body), 10u64);
+    fam == 2u64 ->
+        if plen < 36u64 -> return Err("PROXY v2 AF_INET6 payload < 36 bytes") end,
+        addr_bytes = 36u64,
+        tr = if tr_nibble == 2u64 -> "udp6"; _ -> "tcp6" end,
+        sip = format_ipv6_bytes(clone(body), 0u64),
+        dip = format_ipv6_bytes(clone(body), 16u64),
+        sport = u16_be(clone(body), 32u64),
+        dport = u16_be(clone(body), 34u64);
+    _ ->
+        addr_bytes = plen
+    end,
+    alpn_b: Binary = <<>>,
+    auth_s = "",
+    crc_v: u64 = 0u64,
+    netns_s = "",
+    has_ssl = false,
+    ssl_info = SslInfo {},
+    raw_tlvs: Vec<{u64, Binary}> = [],
+    pos = addr_bytes,
+    while pos < plen {
+        if pos + 3u64 > plen ->
+            return Err("malformed PROXY v2 TLV header")
+        end,
+        ttype = body[pos],
+        tlen = u16_be(clone(body), pos + 1u64),
+        pos += 3u64,
+        if pos + tlen > plen ->
+            return Err("truncated PROXY v2 TLV value")
+        end,
+        tval = binary_slice(clone(body), pos, pos + tlen),
+        pos += tlen,
+        raw_tlvs.push({ttype, clone(tval)}),
+        if ttype == 1u64 -> alpn_b = tval;
+           ttype == 2u64 -> auth_s = bin_to_str(tval);
+           ttype == 3u64 andalso tlen == 4u64 -> crc_v = u32_be(tval, 0u64);
+           ttype == 32u64 ->
+               has_ssl = true,
+               ssl_info = parse_ssl_tlv(tval);
+           ttype == 48u64 -> netns_s = bin_to_str(tval);
+           _ -> _ = 0u64
+        end
+    },
+    Ok(ProxyHeader {
+        version: 2u64,
+        is_local: false,
+        transport: tr,
+        src_ip: sip,
+        dst_ip: dip,
+        src_port: sport,
+        dst_port: dport,
+        alpn: alpn_b,
+        authority: auth_s,
+        crc32c: crc_v,
+        netns: netns_s,
+        has_ssl,
+        ssl: ssl_info,
+        tlvs: raw_tlvs
+    }).
+
+/// 在新接入的明文 TCP 套接字上读取并识别 PROXY Protocol v1 或 v2 握手头（在独立连接协程内执行，绝不阻塞 Acceptor）。
+read_socket_proxy(sock: u64, timeout_ms: u64): Result<ProxyHeader, String> ->
+    // 先精确读取前 6 字节区分 `"PROXY "` (v1) 与 `\r\n\r\n\0\r` (v2)！
+    // `"PROXY "` 最小合法行 `PROXY UNKNOWN\r\n` 长度为 15B >= 6B；PROXY v2 最小帧头为 16B >= 6B，因此读 6B 绝不会误阻塞！
+    p6_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, 6u64, timeout_ms),
+    prefix6 = p6_res?,
+    if std::binary::starts_with(clone(prefix6), <<"PROXY ">>) ->
+        // PROXY v1: 继续按 LF 读取本行剩余部分（上限 102B）
+        line_res: Result<Option<Binary>, String> = tcp:recv_until_timeout(sock, <<10:8>>, 102u64, timeout_ms),
+        tail_opt = line_res?,
+        tail = case tail_opt of
+            Some(b) -> b;
+            None -> return Err("unexpected EOF in PROXY v1 header")
+        end,
+        full_line = binary:concat(prefix6, tail)?,
+        return parse_v1_line(full_line)
+    end,
+    // PROXY v2: 再读 10B 凑满 16B 固定帧头
+    rem10_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, 10u64, timeout_ms),
+    rem10 = rem10_res?,
+    hdr16 = binary:concat(prefix6, rem10)?,
+    if not std::binary::starts_with(clone(hdr16), pp2_sig()) ->
+        return Err("invalid PROXY v1/v2 magic signature")
+    end,
+    plen = u16_be(clone(hdr16), 14u64),
+    if plen > 16384u64 ->
+        return Err("PROXY v2 payload exceeds 16 KiB limit")
+    end,
+    full_frame = if plen == 0u64 ->
+        hdr16;
+    _ ->
+        body_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, plen, timeout_ms),
+        body = body_res?,
+        binary:concat(hdr16, body)?
+    end,
+    parse_v2_frame(full_frame).
+
+/// 构造标准 PROXY Protocol v1 报文头（供网关转发与协议测试使用）。
+encode_v1(proto: String, src_ip: String, dst_ip: String, src_port: u64, dst_port: u64): Binary ->
+    prefix = string:to_bytes(string:join([
+        "PROXY ", proto, " ", src_ip, " ", dst_ip, " ",
+        cel:u64_to_string(src_port), " ", cel:u64_to_string(dst_port)
+    ], "")),
+    case binary:concat(prefix, <<13:8, 10:8>>) of Ok(bv) -> bv; Err(_) -> <<>> end.
+
+/// 构造携带可选 TLV（如 `ALPN = 0x01`, `AUTHORITY = 0x02`）的 PROXY Protocol v2 IPv4 TCP 报文头。
+encode_v2_tcp4(
+    src_a: u64, src_b: u64, src_c: u64, src_d: u64,
+    dst_a: u64, dst_b: u64, dst_c: u64, dst_d: u64,
+    src_port: u64,
+    dst_port: u64,
+    tlvs: Vec<{u64, Binary}>
+): Binary ->
+    sp_hi = (src_port bsr 8) band 255u64,
+    sp_lo = src_port band 255u64,
+    dp_hi = (dst_port bsr 8) band 255u64,
+    dp_lo = dst_port band 255u64,
+    addr12 = <<src_a:8, src_b:8, src_c:8, src_d:8, dst_a:8, dst_b:8, dst_c:8, dst_d:8, sp_hi:8, sp_lo:8, dp_hi:8, dp_lo:8>>,
+    parts: Vec<Binary> = [addr12],
+    tlv_bytes: u64 = 0u64,
+    n = tlvs.len(),
+    i: u64 = 0u64,
+    while i < n {
+        {tt, tv} = clone(tlvs[i]),
+        vl = tv.len(),
+        l_hi = (vl bsr 8) band 255u64,
+        l_lo = vl band 255u64,
+        parts.push(<<tt:8, l_hi:8, l_lo:8>>),
+        parts.push(tv),
+        tlv_bytes += 3u64 + vl,
+        i += 1u64
+    },
+    plen = 12u64 + tlv_bytes,
+    pl_hi = (plen bsr 8) band 255u64,
+    pl_lo = plen band 255u64,
+    hdr = case binary:concat(pp2_sig(), <<33:8, 17:8, pl_hi:8, pl_lo:8>>) of Ok(hv) -> hv; Err(_) -> <<>> end,
+    body = case binary:concat_parts(parts) of Ok(bv) -> bv; Err(_) -> <<>> end,
+    case binary:concat(hdr, body) of Ok(fv) -> fv; Err(_) -> <<>> end.

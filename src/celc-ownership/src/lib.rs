@@ -4650,6 +4650,8 @@ fn is_direct_suspending_call(name: &str) -> bool {
             name,
             celc_parser::proc_syntax::PROC_PID_TO_U64
                 | celc_parser::proc_syntax::PROC_U64_TO_PID
+                | celc_parser::proc_syntax::PROC_TREF_TO_U64
+                | celc_parser::proc_syntax::PROC_U64_TO_TREF
                 | celc_parser::proc_syntax::PROC_MARK_REF
                 | celc_parser::proc_syntax::PROC_TIMEOUT_MS
                 | celc_parser::proc_syntax::PROC_GS_BIND_FROM

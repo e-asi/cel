@@ -49,6 +49,28 @@ const STD_PROC_STUBS: &[(&str, &str)] = &[
     ("std::fs::ensure_dir_timeout", "__cel_owned_async_p_std__fs__ensure_dir_timeout"),
     ("std::fs::read_file_info", "__cel_owned_async_p_std__fs__read_file_info"),
     ("std::fs::read_file_info_timeout", "__cel_owned_async_p_std__fs__read_file_info_timeout"),
+    ("std::fs::list_dir", "__cel_owned_async_p_std__fs__list_dir"),
+    ("std::fs::list_dir_timeout", "__cel_owned_async_p_std__fs__list_dir_timeout"),
+    ("std::fs::del_dir", "__cel_owned_async_p_std__fs__del_dir"),
+    ("std::fs::del_dir_timeout", "__cel_owned_async_p_std__fs__del_dir_timeout"),
+    ("std::fs::rename", "__cel_owned_async_p_std__fs__rename"),
+    ("std::fs::rename_timeout", "__cel_owned_async_p_std__fs__rename_timeout"),
+    ("std::io::write_stderr", "__cel_owned_async_p_std__io__write_stderr"),
+    ("std::io::write_stderr_timeout", "__cel_owned_async_p_std__io__write_stderr_timeout"),
+    ("std::file::open", "__cel_owned_async_p_std__file__open"),
+    ("std::file::open_timeout", "__cel_owned_async_p_std__file__open_timeout"),
+    ("std::file::read", "__cel_owned_async_p_std__file__read"),
+    ("std::file::read_timeout", "__cel_owned_async_p_std__file__read_timeout"),
+    ("std::file::read_line", "__cel_owned_async_p_std__file__read_line"),
+    ("std::file::read_line_timeout", "__cel_owned_async_p_std__file__read_line_timeout"),
+    ("std::file::write", "__cel_owned_async_p_std__file__write"),
+    ("std::file::write_timeout", "__cel_owned_async_p_std__file__write_timeout"),
+    ("std::file::position", "__cel_owned_async_p_std__file__position"),
+    ("std::file::position_timeout", "__cel_owned_async_p_std__file__position_timeout"),
+    ("std::file::sync", "__cel_owned_async_p_std__file__sync"),
+    ("std::file::sync_timeout", "__cel_owned_async_p_std__file__sync_timeout"),
+    ("std::file::close", "__cel_owned_async_p_std__file__close"),
+    ("std::file::close_timeout", "__cel_owned_async_p_std__file__close_timeout"),
 ];
 
 fn proc_inline_stub_name(callee: &str) -> String {
@@ -102,6 +124,8 @@ pub fn is_suspending_proc_callee(callee: &str) -> bool {
             | ast::proc_syntax::PROC_H3_READ_REQUEST
             | ast::proc_syntax::PROC_H3_RESPOND
             | ast::proc_syntax::PROC_H3_REQUEST
+            | ast::proc_syntax::PROC_UDP_SEND
+            | ast::proc_syntax::PROC_UDP_RECV
     ) || callee.starts_with("__cel_proc_gs_call__")
         || callee.starts_with("__cel_proc_recv_wait_take__")
         || callee.starts_with("__cel_proc_recv_wait_take_opt__")
@@ -934,6 +958,17 @@ pub(super) fn rewrite(program: &Program, source: &Function) -> Option<Program> {
                                 | crate::builtins::FS_MAKE_DIR
                                 | crate::builtins::FS_ENSURE_DIR
                                 | crate::builtins::FS_READ_FILE_INFO
+                                | crate::builtins::FS_LIST_DIR
+                                | crate::builtins::FS_DEL_DIR
+                                | crate::builtins::FS_RENAME
+                                | crate::builtins::WRITE_STDERR
+                                | crate::builtins::FILE_OPEN
+                                | crate::builtins::FILE_READ
+                                | crate::builtins::FILE_READ_LINE
+                                | crate::builtins::FILE_WRITE
+                                | crate::builtins::FILE_POSITION
+                                | crate::builtins::FILE_SYNC
+                                | crate::builtins::FILE_CLOSE
                         )
                         || crate::builtins::concurrent_operation(&f.name)
                             .is_some_and(|(m, _, _)| m == "pg"))

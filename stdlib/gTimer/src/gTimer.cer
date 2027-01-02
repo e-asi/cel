@@ -1,0 +1,442 @@
+//! `gTimer` 全局多工作协程定时调度器（Cel Tier-2 官方标准库，原生复刻并增强自 `ErlGameWorld/gTimer`）。
+//!
+//! ### 核心特性与架构设计
+//! 1. **Per-Worker 六级 64 槽位图分层时间轮 + 多 `gtWorker` 协程池**：
+//!    - 底层定时挂载在 C1M 调度器每个核独立的 96B `biz_wheel` 时间轮（插入、取消、剩余时间查询均为 $O(1)$），
+//!      上层由 `max(8, cel:schedulers())` 个无栈 `gtWorker` 常驻协程负责到期回调执行与周期重挂，
+//!      通过 `persistent_term` 暴露零锁路由目录（无需 Erlang 版 `gtKvsToBeam` 运行期动态编译模块）。
+//!
+//! 2. **双 `TimerRef` 管理模式**：
+//!    - **模式 A：调用方自持裸 `TimerRef`（`set_timer` / `set_timer_opts` / `set_interval` / `get_timer` / `async_del_timer` / `sync_del_timer`）**：
+//!      全程不触碰任何 ETS 表，零哈希与零装箱开销，适合已拥有进程局部状态（如 `gen_server` 字段）的高频定时场景。
+//!    - **模式 B：内建公共分片 ETS 按名/按 ID 托管（`set_named_timer` / `set_named_interval` / `get_named_timer` / `del_named_timer` 及 `set_id_timer` 系列）**：
+//!      业务层直接用语义化名字（如 `"player:1001:buff_poison"`）或数值实体 ID 管理定时器：
+//!      - **同名覆盖自动取消旧定时器**：重复对同一 `Name` 设定定时器时，通过带版本号的 ETS CAS 原子替换并立即 $O(1)$ 取消旧 `TimerRef`；
+//!      - **64-bit 单调 Token 防 ABA 竞态**：若旧定时器恰好在覆盖瞬间已弹出时间轮进入邮箱，`gtWorker` 核对 ETS 当前 Token 不一致后静默丢弃旧消息，绝不误触发旧回调、也绝不误删新注册的同名记录；
+//!      - **触发后自动清理**：单次具名定时器触发时自动从 ETS 摘除，零内存泄漏。
+//!
+//! 3. **同步内联 vs 异步派生双到期执行策略（`ExecStrategy`）**：
+//!    - `ExecStrategy::Inline`（默认，对应 Erlang `curApply`）：在当前 `gtWorker` 协程内同步执行回调，零 `spawn` 开销；
+//!      配合 `RouteStrategy::Bind` 或 `RouteStrategy::ByKey(key_hash)` 路由到固定 `gtWorker` 时，严格保证同源定时回调 **串行 FIFO 顺序执行**。
+//!      适用于微秒级非阻塞回调（发消息、改内存/ETS 状态）；切勿放入长阻塞 I/O 以免引发该分片队头阻塞。
+//!    - `ExecStrategy::Spawn`（对应 Erlang `newSpawn`）：到期后立即 `process:spawn` 独立 C1M 轻量协程异步执行回调，
+//!      彻底消除重度计算或阻塞 I/O 引起的 `gtWorker` 队头阻塞，代价是单次触发多一次轻量协程派生且并发回调不再保证完成先后顺序。
+module gTimer.
+import ets.
+import gtStore.
+import gtWorker.
+import process.
+import timer.
+export_all.
+
+/// 到期回调分发执行策略：
+/// - `Inline`: 在 `gtWorker` 内同步执行（零派生开销，同分片严格 FIFO 保序，适合轻量无阻塞逻辑）。
+/// - `Spawn`: 派生独立 C1M 协程异步执行（彻底隔离慢回调与阻塞 I/O，防止 `gtWorker` 队头阻塞）。
+enum ExecStrategy {
+    Inline,
+    Spawn
+}
+
+/// 工作协程分片路由策略：
+/// - `Rand`: 全局原子游标均衡轮询分发至所有 `gtWorker`（适合无顺序依赖的独立定时任务）。
+/// - `Bind`: 按调用方 `process:self()` 亲和绑定到固定 `gtWorker`（配合 `Inline` 保证同一进程注册的定时器严格按序触发）。
+/// - `ByKey(hash)`: 按业务显式键哈希（如 `player_id` 或 `gtStore:hash_string(name)`）绑定到固定 `gtWorker`。
+enum RouteStrategy {
+    Rand,
+    Bind,
+    ByKey(u64)
+}
+
+/// 定时器完整调度选项。
+struct TimerOpts {
+    route: RouteStrategy = RouteStrategy::Rand,
+    exec: ExecStrategy = ExecStrategy::Inline,
+    /// `1` 表示单次触发；`0` 表示无限周期重复（直至被取消或回调返回 `false`）；`> 1` 表示固定重复次数。
+    repeats: u64 = 1u64
+}
+
+/// `gTimer` 全局运行状态与观测统计快照。
+struct TimerStats {
+    worker_count: u64,
+    named_active: u64,
+    id_active: u64,
+    scheduled_total: u64,
+    fired_inline_total: u64,
+    fired_spawn_total: u64,
+    cancelled_total: u64,
+    callback_errors_total: u64,
+    named_overwrites_total: u64
+}
+
+/// 默认启动：按当前 VM 调度器线程数 `max(8, cel:schedulers())` 初始化 `gtWorker` 协程池与具名 ETS 表（幂等安全）。
+start(): u64 ->
+    existing = gtStore:cached_workers_bin(),
+    if existing.len() >= 8u64 ->
+        return existing.len() / 8u64
+    end,
+    start_work(0u64).
+
+/// 按指定工作协程数 `cnt` 启动或扩容/重建 `gtWorker` 协程池（传入 `0` 使用 `max(8, cel:schedulers())`），返回实际生效 Worker 数。
+start_work(cnt: u64): u64 ->
+    _ = gtStore:named_ets_tid(),
+    _ = gtStore:id_ets_tid(),
+    _ = gtStore:stats_array_handle(),
+    eff_cnt = if cnt == 0u64 -> gtStore:default_worker_count(); _ -> cnt end,
+    force_replace = cnt > 0u64,
+    if not force_replace ->
+        existing = gtStore:cached_workers_bin(),
+        if existing.len() >= 8u64 ->
+            return existing.len() / 8u64
+        end
+    end,
+    pids: Vec<Pid> = [],
+    i: u64 = 0u64,
+    while i < eff_cnt {
+        pids.push(gtWorker:spawn_worker(i)),
+        i += 1u64
+    },
+    installed = gtStore:install_workers_bin(pids, force_replace),
+    installed.len() / 8u64.
+
+ensure_workers_bin(): Binary ->
+    b = gtStore:cached_workers_bin(),
+    if b.len() >= 8u64 ->
+        return b
+    end,
+    _ = start_work(0u64),
+    gtStore:cached_workers_bin().
+
+/// 返回当前活跃的 `gtWorker` 工作协程总数。
+worker_count(): u64 ->
+    b = ensure_workers_bin(),
+    b.len() / 8u64.
+
+/// 按零基下标读取指定 `gtWorker` 的 `Pid`。
+worker_pid_at(idx: u64): Pid ->
+    b = ensure_workers_bin(),
+    cnt = b.len() / 8u64,
+    safe_idx = if cnt == 0u64 -> 0u64; _ -> idx % cnt end,
+    raw = gtStore:unpack_u64_be(b, safe_idx * 8u64),
+    process:u64_to_pid(raw).
+
+pick_worker(route: RouteStrategy): {u64, Pid} ->
+    b = ensure_workers_bin(),
+    cnt = b.len() / 8u64,
+    idx = case route of
+        RouteStrategy::Rand ->
+            gtStore:next_rr_index(cnt);
+        RouteStrategy::Bind ->
+            me_h = gtStore:hash_u64(process:pid_to_u64(process:self())),
+            me_h % cnt;
+        RouteStrategy::ByKey(k) ->
+            gtStore:hash_u64(k) % cnt
+    end,
+    raw = gtStore:unpack_u64_be(b, idx * 8u64),
+    {idx, process:u64_to_pid(raw)}.
+
+exec_to_code(exec: ExecStrategy): u64 ->
+    case exec of
+        ExecStrategy::Inline -> gtWorker:exec_inline();
+        ExecStrategy::Spawn -> gtWorker:exec_spawn()
+    end.
+
+// ===========================================================================
+// 模式 1：调用方自管裸 `TimerRef` 接口（零 ETS 开销，纯 $O(1)$ 时间轮直调）
+// ===========================================================================
+
+/// 创建单次裸定时器（默认 `RouteStrategy::Rand` + `ExecStrategy::Inline`），`timeout_ms` 毫秒后执行 `cb`，返回 `TimerRef`。
+set_timer(timeout_ms: u64, cb: Fn<bool>): TimerRef ->
+    set_timer_opts(timeout_ms, cb, TimerOpts {}).
+
+/// 创建带路由、执行策略（`Inline` / `Spawn`）及重复次数配置的裸定时器，返回首跳 `TimerRef`。
+set_timer_opts(timeout_ms: u64, cb: Fn<bool>, opts: TimerOpts): TimerRef ->
+    {w_idx, w_pid} = pick_worker(opts.route),
+    tok = gtStore:next_token(),
+    gtStore:add_stat(gtStore:stat_slot_scheduled(), 1u64),
+    msg = gtWorker::TimerFireMsg {
+        kind: gtWorker:kind_bare(),
+        exec_mode: exec_to_code(opts.exec),
+        token: tok,
+        worker_idx: w_idx,
+        period_ms: timeout_ms,
+        repeats_left: opts.repeats,
+        name: "",
+        num_id: 0u64,
+        cb
+    },
+    timer:send_after(timeout_ms, w_pid, msg).
+
+/// 创建无限周期重复的裸定时器（每隔 `interval_ms` 执行一次 `cb`，直到取消或 `cb()` 返回 `false`）。
+set_interval(interval_ms: u64, cb: Fn<bool>, exec: ExecStrategy): TimerRef ->
+    eff_ms = if interval_ms == 0u64 -> 1u64; _ -> interval_ms end,
+    set_timer_opts(
+        eff_ms,
+        cb,
+        TimerOpts {
+            route: RouteStrategy::Bind,
+            exec,
+            repeats: 0u64
+        }
+    ).
+
+/// $O(1)$ 无副作用查询裸 `TimerRef` 距离触发的剩余毫秒数；若已触发或已取消返回 `None`（对应 `gTimer:getTimer/1`）。
+get_timer(tref: TimerRef): Option<u64> ->
+    timer:read_timer(tref).
+
+/// $O(1)$ 异步取消裸 `TimerRef`（对应 `gTimer:asyncDelTimer/1`），返回是否在到期入队前成功从时间轮摘除。
+async_del_timer(tref: TimerRef): bool ->
+    ok = timer:cancel(tref),
+    if ok ->
+        gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64)
+    end,
+    ok.
+
+/// 同步取消裸 `TimerRef`（对应 `gTimer:syncDelTimer/1`）：
+/// - 若定时器仍在时间轮上尚未到期，立即 $O(1)$ 摘除并返回 `Some(剩余毫秒数)`；
+/// - 若定时器恰好已弹出时间轮进入 `gtWorker` 邮箱，则向所有 `gtWorker` 施加同步 FIFO 排空栅栏后再返回 `None`，
+///   保证函数返回后不会再有残留的 `Inline` 回调并发在途执行。
+sync_del_timer(tref: TimerRef): Option<u64> ->
+    rem_opt = timer:read_timer(clone(tref)),
+    if timer:cancel(tref) ->
+        gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64),
+        return Some(rem_opt ?? 0u64)
+    end,
+    b = gtStore:cached_workers_bin(),
+    cnt = b.len() / 8u64,
+    i: u64 = 0u64,
+    while i < cnt {
+        wpid = process:u64_to_pid(gtStore:unpack_u64_be(clone(b), i * 8u64)),
+        _ = gtWorker:fence_worker(wpid, 1000u64),
+        i += 1u64
+    },
+    None.
+
+// ===========================================================================
+// 模式 2A：内建公共分片 ETS 按业务名称（`String`）管理 `TimerRef` 接口
+// ===========================================================================
+
+/// 按业务名称 `name` 注册单次定时器（默认按 `name` 哈希固定路由至同一 `gtWorker` + `ExecStrategy::Inline`）。
+/// 若同名定时器已存在，原子覆盖并自动取消旧定时器，返回当前新生成的 `TimerRef`。
+set_named_timer(name: String, timeout_ms: u64, cb: Fn<bool>): TimerRef ->
+    key_h = gtStore:hash_string(clone(name)),
+    set_named_timer_opts(
+        name,
+        timeout_ms,
+        cb,
+        TimerOpts {
+            route: RouteStrategy::ByKey(key_h),
+            exec: ExecStrategy::Inline,
+            repeats: 1u64
+        }
+    ).
+
+/// 按业务名称 `name` 与自定义 `TimerOpts`（支持 `Inline` / `Spawn`、单次或周期重复）注册具名定时器。
+/// 内部采用先预分配唯一防 ABA `Token`、挂载时间轮、再经版本化 ETS CAS 原子写入的协议：
+/// 即使 `timeout_ms == 0` 在极短时间内到期，或 64 核同时对同一 `name` 并发覆盖重置，也绝无 ABA 误删或旧回调泄漏。
+set_named_timer_opts(name: String, timeout_ms: u64, cb: Fn<bool>, opts: TimerOpts): TimerRef ->
+    {w_idx, w_pid} = pick_worker(opts.route),
+    tok = gtStore:next_token(),
+    gtStore:add_stat(gtStore:stat_slot_scheduled(), 1u64),
+    // 先将 {name, placeholder_tref=0, tok, w_idx} 原子交换入 ETS，立刻废止任何同名旧 Token 并拿回旧 TrefRaw 予以取消！
+    // 这样即便 timeout_ms == 0 导致新定时器在 send_after 返回前瞬间被异核 Worker 抢先消费，ETS 中也已存在匹配的 tok！
+    prev_opt = gtStore:named_put_swap(clone(name), 0u64, tok, w_idx),
+    case prev_opt of
+        Some({old_raw, _, _}) ->
+            if old_raw > 0u64 andalso timer:cancel(timer:u64_to_tref(old_raw)) ->
+                gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64)
+            end;
+        None -> _ = 0u64
+    end,
+    msg = gtWorker::TimerFireMsg {
+        kind: gtWorker:kind_named(),
+        exec_mode: exec_to_code(opts.exec),
+        token: tok,
+        worker_idx: w_idx,
+        period_ms: timeout_ms,
+        repeats_left: opts.repeats,
+        name: clone(name),
+        num_id: 0u64,
+        cb
+    },
+    tref = timer:send_after(timeout_ms, w_pid, msg),
+    tref_raw = timer:tref_to_u64(clone(tref)),
+    // 仅当 ETS 中该 name 仍属于本次 tok（未被微秒级更快的新调用覆盖、也尚未到期消费摘除）时回填真实 tref_raw；
+    // 若在此微秒窗口内已被并发 del_named_timer 删除或被更新的同名调用覆盖，则若已被删且尚未触发需取消 tref。
+    if not gtStore:named_rearm_if_token(clone(name), tok, tref_raw, w_idx) ->
+        // 若当前 ETS 中已不存在任何同名记录（说明被并发删除，或 0ms 瞬间已触发消费完毕），调用 cancel 幂等清理未触发槽位
+        case gtStore:named_lookup(name) of
+            None -> _ = timer:cancel(clone(tref));
+            Some(_) ->
+                // 已被更新的同名调用覆盖，撤销本次刚挂上的旧 tref！
+                if timer:cancel(clone(tref)) ->
+                    gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64)
+                end
+        end
+    end,
+    tref.
+
+/// 按业务名称 `name` 注册无限周期重复定时器（每隔 `interval_ms` 触发一次，支持 `Inline` / `Spawn`）。
+set_named_interval(name: String, interval_ms: u64, cb: Fn<bool>, exec: ExecStrategy): TimerRef ->
+    eff_ms = if interval_ms == 0u64 -> 1u64; _ -> interval_ms end,
+    key_h = gtStore:hash_string(clone(name)),
+    set_named_timer_opts(
+        name,
+        eff_ms,
+        cb,
+        TimerOpts {
+            route: RouteStrategy::ByKey(key_h),
+            exec,
+            repeats: 0u64
+        }
+    ).
+
+/// 按业务名称 `name` 查询具名定时器的剩余毫秒数；不存在或已触发时返回 `None`。
+get_named_timer(name: String): Option<u64> ->
+    case gtStore:named_lookup(name) of
+        Some({tref_raw, _, _}) ->
+            if tref_raw == 0u64 ->
+                Some(0u64);
+            _ ->
+                timer:read_timer(timer:u64_to_tref(tref_raw))
+            end;
+        None -> None
+    end.
+
+/// 判断具名定时器 `name` 当前是否仍在 ETS 表中处于活跃待触发状态。
+has_named_timer(name: String): bool ->
+    case gtStore:named_lookup(name) of
+        Some(_) -> true;
+        None -> false
+    end.
+
+/// 按名称异步取消并从 ETS 移除具名定时器，返回是否确实存在并被移除。
+/// 即使底层时间轮节点恰好刚弹出进入 `gtWorker` 邮箱，因 ETS 记录已被原子摘除，`gtWorker` 校验 Token 时也会保证绝不执行回调！
+async_del_named_timer(name: String): bool ->
+    case gtStore:named_take(name) of
+        Some({tref_raw, _, _}) ->
+            if tref_raw > 0u64 ->
+                _ = timer:cancel(timer:u64_to_tref(tref_raw))
+            end,
+            gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64),
+            true;
+        None -> false
+    end.
+
+/// 按名称同步取消具名定时器：原子摘除 ETS 记录与时间轮槽位；
+/// 若时间轮槽位已弹出，额外向该定时器归属的 `gtWorker` 施加同步排空栅栏，返回取消前的剩余毫秒数（不存在返回 `None`）。
+sync_del_named_timer(name: String): Option<u64> ->
+    case gtStore:named_take(name) of
+        Some({tref_raw, _, w_idx}) ->
+            gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64),
+            if tref_raw > 0u64 ->
+                tref = timer:u64_to_tref(tref_raw),
+                rem_opt = timer:read_timer(clone(tref)),
+                if timer:cancel(tref) ->
+                    return Some(rem_opt ?? 0u64)
+                end
+            end,
+            _ = gtWorker:fence_worker(worker_pid_at(w_idx), 1000u64),
+            Some(0u64);
+        None -> None
+    end.
+
+/// `del_named_timer/1` 默认等价于 `async_del_named_timer/1`（兼具 $O(1)$ 零等待与 Token 级绝对防误触发保证）。
+del_named_timer(name: String): bool ->
+    async_del_named_timer(name).
+
+/// 返回具名字符串 ETS 表中当前活跃的定时器总条数。
+named_count(): u64 ->
+    tid = gtStore:named_ets_tid(),
+    if tid == 0u64 -> return 0u64 end,
+    case ets:len(tid) of
+        Ok(n) -> n;
+        Err(_) -> 0u64
+    end.
+
+/// 一键清空并取消 ETS 表中所有具名字符串定时器，返回实际从时间轮取消的数量。
+clear_named_timers(): u64 ->
+    gtStore:named_clear_all().
+
+/// 暴露底层具名字符串 ETS 表句柄（供监控或 `ets:info` 观测）。
+named_ets_tid(): u64 ->
+    gtStore:named_ets_tid().
+
+// ===========================================================================
+// 模式 2B：内建公共分片 ETS 按 64-bit 数值 ID 管理接口（JIT 寄存器直通零装箱）
+// ===========================================================================
+
+/// 按 64-bit 数值实体 ID（如 `player_id` / `entity_id`）注册或覆盖重置定时器，走 `ets:insert_u64_4` 寄存器快速路径。
+set_id_timer(id: u64, timeout_ms: u64, cb: Fn<bool>, exec: ExecStrategy): TimerRef ->
+    {w_idx, w_pid} = pick_worker(RouteStrategy::ByKey(id)),
+    tok = gtStore:next_token(),
+    gtStore:add_stat(gtStore:stat_slot_scheduled(), 1u64),
+    prev_opt = gtStore:id_put_swap(id, 0u64, tok, w_idx),
+    case prev_opt of
+        Some({old_raw, _, _}) ->
+            if old_raw > 0u64 andalso timer:cancel(timer:u64_to_tref(old_raw)) ->
+                gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64)
+            end;
+        None -> _ = 0u64
+    end,
+    msg = gtWorker::TimerFireMsg {
+        kind: gtWorker:kind_id(),
+        exec_mode: exec_to_code(exec),
+        token: tok,
+        worker_idx: w_idx,
+        period_ms: timeout_ms,
+        repeats_left: 1u64,
+        name: "",
+        num_id: id,
+        cb
+    },
+    tref = timer:send_after(timeout_ms, w_pid, msg),
+    tref_raw = timer:tref_to_u64(clone(tref)),
+    case gtStore:id_lookup(id) of
+        Some({_, cur_tok, _}) ->
+            if cur_tok == tok ->
+                _ = ets:update_element_u64(gtStore:id_ets_tid(), id, 1u64, tref_raw);
+            _ ->
+                if timer:cancel(clone(tref)) ->
+                    gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64)
+                end
+            end;
+        None ->
+            _ = timer:cancel(clone(tref))
+    end,
+    tref.
+
+/// 查询数值 ID 定时器的剩余毫秒数。
+get_id_timer(id: u64): Option<u64> ->
+    case gtStore:id_lookup(id) of
+        Some({tref_raw, _, _}) ->
+            if tref_raw == 0u64 -> Some(0u64); _ -> timer:read_timer(timer:u64_to_tref(tref_raw)) end;
+        None -> None
+    end.
+
+/// 取消并从数值 ID ETS 表中移除指定 `id` 的定时器。
+del_id_timer(id: u64): bool ->
+    case gtStore:id_take(id) of
+        Some({tref_raw, _, _}) ->
+            if tref_raw > 0u64 ->
+                _ = timer:cancel(timer:u64_to_tref(tref_raw))
+            end,
+            gtStore:add_stat(gtStore:stat_slot_cancelled(), 1u64),
+            true;
+        None -> false
+    end.
+
+/// 读取 `gTimer` 全局实时统计快照。
+stats(): TimerStats ->
+    id_tid = gtStore:id_ets_tid(),
+    id_cnt = if id_tid == 0u64 -> 0u64; _ -> case ets:len(id_tid) of Ok(n) -> n; Err(_) -> 0u64 end end,
+    TimerStats {
+        worker_count: worker_count(),
+        named_active: named_count(),
+        id_active: id_cnt,
+        scheduled_total: gtStore:read_stat(gtStore:stat_slot_scheduled()),
+        fired_inline_total: gtStore:read_stat(gtStore:stat_slot_fired_inline()),
+        fired_spawn_total: gtStore:read_stat(gtStore:stat_slot_fired_spawn()),
+        cancelled_total: gtStore:read_stat(gtStore:stat_slot_cancelled()),
+        callback_errors_total: gtStore:read_stat(gtStore:stat_slot_errors()),
+        named_overwrites_total: gtStore:read_stat(gtStore:stat_slot_overwrites())
+    }.

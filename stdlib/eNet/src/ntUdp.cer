@@ -1,0 +1,287 @@
+//! `eNet` C1M 零回退 `DirectUdp` `{IP, Port}` 对端会话多路解复用与空闲超时自动回收引擎（`ntUdp`）。
+//!
+//! 复刻并修复自 `ErlGameWorld/eNet` (`src/udp/ntUdpSrv.erl`)：
+//! - 单个 epoll 驱动的无栈 UDP 解复用协程在收到 `{PeerIP, PeerPort, Datagram}` 后，先经过 CIDR 黑白名单与 `ntTBucket` 令牌桶门禁；
+//! - 首次见到某 `{PeerIP, PeerPort}` 时自动派生独立 C1M 对端会话协程（上限 `max_sessions` 防伪造源端口泛洪攻击），
+//!   后续同对端报文直接 $O(1)$ 哈希路由至该会话协程邮箱，保证同一客户端报文严格有序、不同客户端多核并行；
+//! - 会话协程超过 `idle_timeout_ms` 无流量时自动退出并向解复用器发回 `UdpPeerDown` 精确回收会话表项（修复 Erlang 版 `{noreply}` 崩溃与会话表泄漏）。
+module ntUdp.
+import atomic.
+import cel.
+import maps.
+import ntAccess.
+import process.
+import string.
+import time.
+import udp.
+export_all.
+
+/// 暴露给 UDP 业务处理回调的对端会话上下文（支持在任意协程内并发调用 `reply` 零锁回包）。
+struct UdpSession {
+    sock: u64,
+    local_port: u64,
+    peer_ip: String,
+    peer_port: u64,
+    session_key: String
+}
+
+/// UDP 网关服务配置。
+struct UdpConfig {
+    host: String = "127.0.0.1",
+    port: u64 = 0u64,
+    max_datagram_bytes: u64 = 65535u64,
+    max_sessions: u64 = 65536u64,
+    idle_timeout_ms: u64 = 30000u64,
+    rate_per_sec: u64 = 0u64,
+    rate_burst: u64 = 0u64,
+    default_allow: bool = true,
+    access_rules: Vec<{bool, String}> = []
+}
+
+struct UdpPacketMsg {
+    payload: Binary
+}
+
+struct UdpSessionStop {
+    code: u64
+}
+
+struct UdpPeerExitNotice {
+    key: String,
+    token: u64
+}
+
+struct UdpDemuxBoot {
+    ok: bool,
+    err: String
+}
+
+struct UdpCloseAck {
+    ok: bool
+}
+
+// 统计原子数组槽位：
+// 0 = stop_flag (1 表示停机)
+// 1 = active_sessions
+// 2 = total_sessions_spawned
+// 3 = packets_in
+// 4 = packets_out
+// 5 = rejected_acl
+// 6 = rejected_rate
+// 7 = rejected_max_sessions
+u_slot_stop(): u64 -> 0u64.
+u_slot_active(): u64 -> 1u64.
+u_slot_spawned(): u64 -> 2u64.
+u_slot_pkts_in(): u64 -> 3u64.
+u_slot_pkts_out(): u64 -> 4u64.
+u_slot_rej_acl(): u64 -> 5u64.
+u_slot_rej_rate(): u64 -> 6u64.
+u_slot_rej_max(): u64 -> 7u64.
+
+u_add(arr: u64, slot: u64, d: u64): u64 ->
+    case atomic:array_fetch_add_u64(arr, slot, d) of Ok(v) -> v; Err(_) -> 0u64 end.
+
+u_get(arr: u64, slot: u64): u64 ->
+    case atomic:array_load_u64(arr, slot) of Ok(v) -> v; Err(_) -> 0u64 end.
+
+u_sub_sat(arr: u64, slot: u64, d: u64): void ->
+    cur = u_get(arr, slot),
+    if cur <= d ->
+        _ = atomic:array_store_u64(arr, slot, 0u64);
+    _ ->
+        _ = atomic:array_fetch_sub_u64(arr, slot, d)
+    end.
+
+/// 在 UDP 会话回调或任意业务协程内向对端回发数据报（Linux 下 `&UdpSocket::send_to` 内核线程安全零锁直发）。
+reply(sess: UdpSession, stats_arr: u64, payload: Binary): Result<u64, String> ->
+    n = udp:send(sess.sock, sess.peer_ip, sess.peer_port, payload)?,
+    if stats_arr > 0u64 ->
+        _ = u_add(stats_arr, u_slot_pkts_out(), 1u64)
+    end,
+    Ok(n).
+
+peer_session_loop(
+    demux_pid: Pid,
+    sess: UdpSession,
+    token: u64,
+    idle_ms: u64,
+    stats_arr: u64,
+    handler: Fn<UdpSession, Binary, bool>
+): void ->
+    eff_idle = if idle_ms == 0u64 -> 60000u64; _ -> idle_ms end,
+    running = true,
+    while running {
+        if u_get(stats_arr, u_slot_stop()) != 0u64 ->
+            running = false;
+        _ ->
+            pkt_opt: Option<Binary> = receive
+                UdpPacketMsg { payload } -> Some(payload);
+                UdpSessionStop { code: _ } -> None
+            after eff_idle ->
+                None
+            end,
+            has_d = false,
+            d_bin: Binary = <<>>,
+            case pkt_opt of
+                None -> running = false;
+                Some(data) -> has_d = true, d_bin = data
+            end,
+            if has_d ->
+                keep = try handler(clone(sess), d_bin) catch _ -> false end,
+                if not keep ->
+                    running = false
+                end
+            end
+        end
+    },
+    u_sub_sat(stats_arr, u_slot_active(), 1u64),
+    process:send(demux_pid, UdpPeerExitNotice { key: sess.session_key, token }).
+
+drain_exit_notices(peers: Map<String, {u64, u64}>): Map<String, {u64, u64}> ->
+    cur = peers,
+    draining = true,
+    while draining {
+        ev_opt: Option<UdpPeerExitNotice> = receive
+            UdpPeerExitNotice { key, token } -> Some(UdpPeerExitNotice { key, token })
+        after 0 ->
+            None
+        end,
+        case ev_opt of
+            None ->
+                draining = false;
+            Some(ev) ->
+                existing_opt: Option<{u64, u64}> = maps:get(clone(cur), clone(ev.key)),
+                case existing_opt of
+                    Some({_, cur_tok}) ->
+                        if cur_tok == ev.token ->
+                            _ = maps:remove(cur, ev.key)
+                        end;
+                    None -> _ = 0u64
+                end
+        end
+    },
+    cur.
+
+udp_demux_loop(
+    boot_caller: Pid,
+    sock: u64,
+    local_port: u64,
+    cfg: UdpConfig,
+    rules: Vec<ntAccess::CidrRule>,
+    bucket: u64,
+    stats_arr: u64,
+    handler: Fn<UdpSession, Binary, bool>
+): void ->
+    // 等待主进程完成 udp:controlling_process 移交确认
+    got_ready: bool = receive
+        'udp_owner_ready' -> true
+    after 2000 ->
+        false
+    end,
+    if not got_ready ->
+        process:send(boot_caller, UdpDemuxBoot { ok: false, err: "UDP controlling_process handoff timed out" }),
+        return
+    end,
+    process:send(boot_caller, UdpDemuxBoot { ok: true, err: "" }),
+    me = process:self(),
+    peers: Map<String, {u64, u64}> = maps:new(),
+    next_tok: u64 = 1u64,
+    limit = if cfg.max_datagram_bytes == 0u64 orelse cfg.max_datagram_bytes > 65535u64 ->
+        65535u64;
+    _ ->
+        cfg.max_datagram_bytes
+    end,
+
+    while u_get(stats_arr, u_slot_stop()) == 0u64 {
+        peers = drain_exit_notices(peers),
+        r_res: Result<{String, u64, Binary}, String> = udp:recv(sock, limit, 50u64),
+        has_pkt = false,
+        p_ip = "",
+        p_port: u64 = 0u64,
+        p_data: Binary = <<>>,
+        fatal_closed = false,
+        err_str = "",
+        case r_res of
+            Ok({ip, port, data}) ->
+                has_pkt = true,
+                p_ip = ip,
+                p_port = port,
+                p_data = data;
+            Err(e) ->
+                err_str = e
+        end,
+        if (not has_pkt) andalso err_str != "timed out" andalso err_str != "datagram exceeds receive limit" ->
+            if u_get(stats_arr, u_slot_stop()) != 0u64 ->
+                fatal_closed = true
+            end
+        end,
+        if fatal_closed ->
+            _ = atomic:array_store_u64(stats_arr, u_slot_stop(), 1u64);
+        has_pkt ->
+            _ = u_add(stats_arr, u_slot_pkts_in(), 1u64),
+            if not ntAccess:check_access(clone(rules), clone(p_ip), cfg.default_allow) ->
+                _ = u_add(stats_arr, u_slot_rej_acl(), 1u64);
+            not ntAccess:tbucket_consume(bucket, 1u64) ->
+                _ = u_add(stats_arr, u_slot_rej_rate(), 1u64);
+            _ ->
+                skey = string:join([clone(p_ip), ":", cel:u64_to_string(p_port)], ""),
+                found_pid_raw: u64 = 0u64,
+                ex_opt: Option<{u64, u64}> = maps:get(clone(peers), clone(skey)),
+                cand_praw: u64 = case ex_opt of
+                    Some({praw, _}) -> praw;
+                    None -> 0u64
+                end,
+                if cand_praw > 0u64 ->
+                    if process:is_alive(process:u64_to_pid(cand_praw)) ->
+                        found_pid_raw = cand_praw;
+                    _ ->
+                        _ = maps:remove(peers, clone(skey))
+                    end
+                end,
+                if found_pid_raw > 0u64 ->
+                    process:send(process:u64_to_pid(found_pid_raw), UdpPacketMsg { payload: p_data });
+                _ ->
+                    cur_act = u_get(stats_arr, u_slot_active()),
+                    if cfg.max_sessions > 0u64 andalso cur_act >= cfg.max_sessions ->
+                        _ = u_add(stats_arr, u_slot_rej_max(), 1u64);
+                    _ ->
+                        tok = next_tok,
+                        next_tok += 1u64,
+                        _ = u_add(stats_arr, u_slot_active(), 1u64),
+                        _ = u_add(stats_arr, u_slot_spawned(), 1u64),
+                        sess = UdpSession {
+                            sock,
+                            local_port,
+                            peer_ip: p_ip,
+                            peer_port: p_port,
+                            session_key: clone(skey)
+                        },
+                        demux_me = clone(me),
+                        idle_v = cfg.idle_timeout_ms,
+                        h_copy = clone(handler),
+                        spid = process:spawn(fn[
+                            demux_me: Pid,
+                            sess: UdpSession,
+                            tok: u64,
+                            idle_v: u64,
+                            stats_arr: u64,
+                            h_copy: Fn<UdpSession, Binary, bool>
+                        ]() ->
+                            peer_session_loop(demux_me, sess, tok, idle_v, stats_arr, h_copy)
+                        end),
+                        maps:put(peers, skey, {process:pid_to_u64(clone(spid)), tok}),
+                        process:send(spid, UdpPacketMsg { payload: p_data })
+                    end
+                end
+            end
+        end
+    },
+    // 停机优雅广播所有活跃 UDP 会话退出并关闭底层套接字
+    plen: u64 = maps:size(clone(peers)),
+    pi: u64 = 0u64,
+    while pi < plen {
+        {_, {praw, _}} = maps:at(clone(peers), pi),
+        process:send(process:u64_to_pid(praw), UdpSessionStop { code: 0u64 }),
+        pi += 1u64
+    },
+    _ = udp:close(sock).

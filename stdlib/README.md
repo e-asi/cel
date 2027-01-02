@@ -102,3 +102,14 @@ cel doc stdlib/std --out docs/api --json
 ```
 
 队列示例按先进先出的顺序出队并输出 `42`。多模块示例返回 `Ok("-0.1500")`，OTP 示例返回 `Ok("otp_ok:mode=prod,strategy=one_for_one")`。[队列示例](../examples/data-structures/queue_demo.cer) · [数据结构示例](../examples/data-structures/main.cer) · [OTP 示例](../examples/otp-demo/src/main.cer) · [API 参考文档](../docs/api/README.md)
+
+
+## Tier-2 独立业务基础设施标准库（自动发现预编译 `.ccm`）
+
+| 库目录 | 模块门面 | 定位与核心特性 |
+| --- | --- | --- |
+| `stdlib/eWSrv/` | `eWSrv` | 统一高并发 HTTP/1.1 + HTTPS + HTTP/2 + HTTP/3 (QUIC) + WebSocket + SSE 服务端 |
+| `stdlib/eWCli/` | `eWCli` | 统一高并发连接池化 HTTP/1.1 + HTTP/2 + HTTP/3 (QUIC) + WebSocket 客户端 |
+| `stdlib/gTimer/` | `gTimer` | 全局多工作协程定时调度器：裸 `TimerRef` 零开销模式 + 防 ABA Token 具名/ID 分片 ETS 托管双模式，`Inline` 同步 FIFO 保序 vs `Spawn` 异步防队头阻塞双执行策略 |
+| `stdlib/eLog/` | `eLog` | 高吞吐异步微批轮转日志库：8 级位掩码 `persistent_term` 零分配快拒、常驻句柄 `64 KiB`/`1s` 聚合刷盘与 `error` 级强制 `fsync`、大小 + `$H/$D/$W/$M` 日期双轮转、外部删除自愈、`trunc_size`/`hwm`/`async_threshold`/`flush_threshold` 四重防爆、多 Sink 与动态 `Trace` |
+| `stdlib/eNet/` | `eNet` | 四层高并发接入网关库：`cel:schedulers() * 4` 动态原地晋升 TCP / TLS / HAProxy PROXY Protocol (v1 & v2 + TLV/SSL) 接入池、C1M `DirectUdp` `{IP, Port}` 会话自动多路解复用与空闲回收、双栈 CIDR 黑白名单与无锁毫秒令牌桶限流 |

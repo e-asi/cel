@@ -1,0 +1,537 @@
+//! `eLog` 常驻句柄微批刷盘与四重风暴防爆 Sink 工作协程（`lgSink`）。
+module lgSink.
+import atomic.
+import binary.
+import file.
+import io.
+import lgFmt.
+import lgRotator.
+import process.
+import string.
+import time.
+import timer.
+export_all.
+
+struct SinkConfig {
+    name: String = "default",
+    level: String = "info",
+    file_path: String = "",
+    console: bool = false,
+    console_stderr: bool = false,
+    colored: bool = false,
+    json_mode: bool = false,
+    trunc_size: u64 = 4096u64,
+    sync_size: u64 = 65536u64,
+    sync_interval_ms: u64 = 1000u64,
+    sync_on_level: String = "error",
+    check_interval_ms: u64 = 5000u64,
+    rot_size: u64 = 10485760u64,
+    rot_date: String = "",
+    rot_count: u64 = 5u64,
+    hwm: u64 = 0u64,
+    async_threshold: u64 = 2048u64,
+    async_window: u64 = 400u64,
+    flush_queue: bool = true,
+    flush_threshold: u64 = 32768u64
+}
+
+struct SinkHandle {
+    name: String,
+    pid: Pid,
+    atomics: u64,
+    trunc_size: u64,
+    json_mode: bool,
+    colored: bool,
+    hwm: u64,
+    async_threshold: u64,
+    async_resume_at: u64,
+    flush_queue: bool,
+    flush_threshold: u64
+}
+
+struct SinkStats {
+    name: String,
+    level_mask: u64,
+    inflight: u64,
+    sync_mode: bool,
+    accepted_total: u64,
+    written_bytes: u64,
+    flushes_total: u64,
+    rotations_total: u64,
+    dropped_hwm: u64,
+    dropped_overflow: u64,
+    sync_throttled: u64
+}
+
+struct LogWriteAck {
+    req_id: u64
+}
+
+struct SinkFlushAck {
+    req_id: u64,
+    ok: bool
+}
+
+/// 扁平化无栈 Sink 消息结构：`op`: `1`=Write, `2`=Tick, `3`=Flush, `4`=RotateNow, `5`=Reconfigure, `6`=Stop
+struct SinkEvent {
+    op: u64,
+    lvl_bit: u64 = 0u64,
+    line: Binary = <<>>,
+    need_ack: bool = false,
+    caller_raw: u64 = 0u64,
+    req_id: u64 = 0u64,
+    new_cfg: SinkConfig = SinkConfig {}
+}
+
+slot_mask(): u64 -> 0u64.
+slot_inflight(): u64 -> 1u64.
+slot_sync_mode(): u64 -> 2u64.
+slot_hwm_sec(): u64 -> 3u64.
+slot_hwm_used(): u64 -> 4u64.
+slot_accepted(): u64 -> 5u64.
+slot_written_bytes(): u64 -> 6u64.
+slot_flushes(): u64 -> 7u64.
+slot_rotations(): u64 -> 8u64.
+slot_dropped_hwm(): u64 -> 9u64.
+slot_dropped_overflow(): u64 -> 10u64.
+slot_sync_throttled(): u64 -> 11u64.
+
+res_u64(r: Result<u64, String>, def: u64): u64 ->
+    case r of Ok(v) -> v; Err(_) -> def end.
+
+res_bool(r: Result<bool, String>, def: bool): bool ->
+    case r of Ok(v) -> v; Err(_) -> def end.
+
+res_bin(r: Result<Binary, String>): Binary ->
+    case r of Ok(v) -> v; Err(_) -> <<>> end.
+
+arr_get(arr: u64, slot: u64): u64 ->
+    res_u64(atomic:array_load_u64(arr, slot), 0u64).
+
+arr_add(arr: u64, slot: u64, delta: u64): u64 ->
+    res_u64(atomic:array_fetch_add_u64(arr, slot, delta), 0u64).
+
+arr_sub_sat(arr: u64, slot: u64, delta: u64): u64 ->
+    cur = arr_get(arr, slot),
+    if cur <= delta ->
+        _ = atomic:array_store_u64(arr, slot, 0u64),
+        0u64;
+    _ ->
+        prev = res_u64(atomic:array_fetch_sub_u64(arr, slot, delta), 0u64),
+        if prev >= delta -> prev - delta; _ -> 0u64 end
+    end.
+
+check_hwm_admit(h: SinkHandle, level_bit: u64, now_sec: u64): bool ->
+    if h.hwm == 0u64 orelse level_bit <= lgFmt:lvl_error() ->
+        return true
+    end,
+    cur_sec = arr_get(h.atomics, slot_hwm_sec()),
+    if cur_sec != now_sec ->
+        if res_bool(atomic:array_compare_exchange_u64(h.atomics, slot_hwm_sec(), cur_sec, now_sec), false) ->
+            _ = atomic:array_store_u64(h.atomics, slot_hwm_used(), 0u64)
+        end
+    end,
+    used_prev = arr_add(h.atomics, slot_hwm_used(), 1u64),
+    if used_prev >= h.hwm ->
+        _ = arr_add(h.atomics, slot_dropped_hwm(), 1u64),
+        return false
+    end,
+    true.
+
+submit_line(h: SinkHandle, level_bit: u64, _unix_ms_val: i64, line: Binary, req_id: u64): bool ->
+    now_sec = (time:monotonic_ms() / 1000u64) + 1u64,
+    if not check_hwm_admit(clone(h), level_bit, now_sec) ->
+        return false
+    end,
+    cur_inflight = arr_get(h.atomics, slot_inflight()),
+    if h.flush_queue andalso h.flush_threshold > 0u64 andalso cur_inflight >= h.flush_threshold andalso level_bit > lgFmt:lvl_error() ->
+        _ = arr_add(h.atomics, slot_dropped_overflow(), 1u64),
+        return false
+    end,
+    new_inflight = arr_add(h.atomics, slot_inflight(), 1u64) + 1u64,
+    _ = arr_add(h.atomics, slot_accepted(), 1u64),
+    use_sync = if h.async_threshold == 0u64 ->
+        false;
+    new_inflight >= h.async_threshold ->
+        _ = atomic:array_store_u64(h.atomics, slot_sync_mode(), 1u64),
+        true;
+    _ ->
+        arr_get(h.atomics, slot_sync_mode()) == 1u64
+    end,
+    if use_sync ->
+        _ = arr_add(h.atomics, slot_sync_throttled(), 1u64),
+        me_raw = process:pid_to_u64(process:self()),
+        process:send(clone(h.pid), SinkEvent {
+            op: 1u64,
+            lvl_bit: level_bit,
+            line,
+            need_ack: true,
+            caller_raw: me_raw,
+            req_id
+        }),
+        deadline_ms = time:monotonic_ms() + 2000u64,
+        waiting = true,
+        while waiting {
+            now_m = time:monotonic_ms(),
+            if now_m >= deadline_ms ->
+                waiting = false;
+            _ ->
+                rem = deadline_ms - now_m,
+                got: u64 = receive
+                    LogWriteAck { req_id: aid } -> aid
+                after rem ->
+                    0u64
+                end,
+                if got == 0u64 orelse got == req_id ->
+                    waiting = false
+                end
+            end
+        };
+    _ ->
+        process:send(h.pid, SinkEvent {
+            op: 1u64,
+            lvl_bit: level_bit,
+            line
+        })
+    end,
+    true.
+
+write_console_batch(batch: Binary, to_stderr: bool): void ->
+    txt = lgFmt:unwrap_utf8(batch),
+    if txt.len() > 0u64 ->
+        if to_stderr ->
+            _ = std::io::write_stderr(txt);
+        _ ->
+            io:write(txt)
+        end
+    end.
+
+flush_pending_buffers(
+    cfg: SinkConfig,
+    atomics: u64,
+    cur_fd: u64,
+    cur_size: u64,
+    parts: Vec<Binary>,
+    pending_bytes: u64,
+    force_fsync: bool
+): {u64, u64} ->
+    if parts.len() == 0u64 andalso not force_fsync ->
+        return {cur_fd, cur_size}
+    end,
+    fd_out = cur_fd,
+    sz_out = cur_size,
+    if parts.len() > 0u64 ->
+        batch = res_bin(binary:concat_parts(parts)),
+        blen = batch.len(),
+        if blen > 0u64 ->
+            if cfg.console ->
+                write_console_batch(clone(batch), cfg.console_stderr)
+            end,
+            if cfg.file_path.len() > 0u64 ->
+                if force_fsync ->
+                    {hfd0, hsz0, _} = lgRotator:ensure_file_healthy(clone(cfg.file_path), fd_out, sz_out),
+                    fd_out = hfd0,
+                    sz_out = hsz0
+                end,
+                if cfg.rot_size > 0u64 andalso sz_out > 0u64 andalso (sz_out + blen) > cfg.rot_size ->
+                    {rfd, rsz} = lgRotator:rotate_files(clone(cfg.file_path), fd_out, cfg.rot_count),
+                    fd_out = rfd,
+                    sz_out = rsz,
+                    _ = arr_add(atomics, slot_rotations(), 1u64)
+                end,
+                if fd_out == 0u64 ->
+                    {ofd, osz} = lgRotator:open_append_stream(clone(cfg.file_path)),
+                    fd_out = ofd,
+                    sz_out = osz
+                end,
+                if fd_out > 0u64 ->
+                    wres: Result<u64, String> = file:write(file::File { handle: fd_out }, clone(batch)),
+                    write_ok = false,
+                    written: u64 = 0u64,
+                    case wres of
+                        Ok(wn) ->
+                            write_ok = true,
+                            written = wn;
+                        Err(_) ->
+                            write_ok = false
+                    end,
+                    if write_ok ->
+                        sz_out += written,
+                        if cfg.rot_size > 0u64 andalso sz_out >= cfg.rot_size ->
+                            {rfd2, rsz2} = lgRotator:rotate_files(clone(cfg.file_path), fd_out, cfg.rot_count),
+                            fd_out = rfd2,
+                            sz_out = rsz2,
+                            _ = arr_add(atomics, slot_rotations(), 1u64)
+                        end;
+                    _ ->
+                        lgRotator:close_fd_handle(fd_out, false),
+                        {nfd, nsz} = lgRotator:open_append_stream(clone(cfg.file_path)),
+                        fd_out = nfd,
+                        if nfd > 0u64 ->
+                            w2_res: Result<u64, String> = file:write(file::File { handle: nfd }, batch),
+                            w2 = res_u64(w2_res, 0u64),
+                            sz_out = nsz + w2;
+                        _ ->
+                            sz_out = 0u64
+                        end
+                    end
+                end
+            end,
+            _ = arr_add(atomics, slot_written_bytes(), blen),
+            _ = arr_add(atomics, slot_flushes(), 1u64)
+        end
+    end,
+    if force_fsync andalso fd_out > 0u64 ->
+        _ = file:sync(file::File { handle: fd_out })
+    end,
+    _ = pending_bytes,
+    {fd_out, sz_out}.
+
+send_reconfigure(pid: Pid, new_cfg: SinkConfig): void ->
+    process:send(pid, SinkEvent { op: 5u64, new_cfg }).
+
+send_stop_async(pid: Pid): void ->
+    process:send(pid, SinkEvent { op: 6u64 }).
+
+sink_loop(init_cfg: SinkConfig, atomics: u64): void ->
+    me = process:self(),
+    cfg = init_cfg,
+    resume_at = if cfg.async_threshold > cfg.async_window ->
+        cfg.async_threshold - cfg.async_window;
+    _ -> 0u64
+    end,
+    sync_on_mask = lgFmt:parse_level_mask(clone(cfg.sync_on_level)),
+    date_spec = lgRotator:parse_date_spec(clone(cfg.rot_date)),
+    now_sec0 = time:unix_ms() / 1000,
+    next_rot_sec = lgRotator:next_rotation_unix_secs(clone(date_spec), now_sec0),
+    {fd0, sz0} = lgRotator:open_append_stream(clone(cfg.file_path)),
+    cur_fd: u64 = fd0,
+    cur_size: u64 = sz0,
+    last_check_ms = time:monotonic_ms(),
+    tick_ms = if cfg.sync_interval_ms == 0u64 -> 250u64; cfg.sync_interval_ms < 50u64 -> 50u64; _ -> cfg.sync_interval_ms end,
+    _ = timer:send_after(tick_ms, clone(me), SinkEvent { op: 2u64 }),
+
+    pending_parts: Vec<Binary> = [],
+    pending_bytes: u64 = 0u64,
+    pending_fsync = false,
+    running = true,
+
+    while running {
+        is_drain_tick = false,
+        ev: SinkEvent = if pending_parts.len() > 0u64 ->
+            receive
+                SinkEvent { op, lvl_bit, line, need_ack, caller_raw, req_id, new_cfg } ->
+                    SinkEvent { op, lvl_bit, line, need_ack, caller_raw, req_id, new_cfg }
+            after 0 ->
+                is_drain_tick = true,
+                SinkEvent { op: 2u64 }
+            end;
+        _ ->
+            receive
+                SinkEvent { op, lvl_bit, line, need_ack, caller_raw, req_id, new_cfg } ->
+                    SinkEvent { op, lvl_bit, line, need_ack, caller_raw, req_id, new_cfg }
+            end
+        end,
+
+        if ev.op == 1u64 ->
+            rem_inflight = arr_sub_sat(atomics, slot_inflight(), 1u64),
+            if rem_inflight <= resume_at andalso arr_get(atomics, slot_sync_mode()) == 1u64 ->
+                _ = atomic:array_store_u64(atomics, slot_sync_mode(), 0u64)
+            end,
+            if next_rot_sec > 0 ->
+                cur_s = time:unix_ms() / 1000,
+                if cur_s >= next_rot_sec ->
+                    {ffd, fsz} = flush_pending_buffers(clone(cfg), atomics, cur_fd, cur_size, pending_parts, pending_bytes, pending_fsync),
+                    pending_parts = [],
+                    pending_bytes = 0u64,
+                    pending_fsync = false,
+                    {rfd, rsz} = lgRotator:rotate_files(clone(cfg.file_path), ffd, cfg.rot_count),
+                    cur_fd = rfd,
+                    cur_size = rsz,
+                    _ = arr_add(atomics, slot_rotations(), 1u64),
+                    next_rot_sec = lgRotator:next_rotation_unix_secs(clone(date_spec), cur_s)
+                end
+            end,
+            llen = ev.line.len(),
+            pending_parts.push(ev.line),
+            pending_bytes += llen,
+            if (sync_on_mask band ev.lvl_bit) != 0u64 ->
+                pending_fsync = true
+            end,
+            if pending_fsync orelse (cfg.sync_size > 0u64 andalso pending_bytes >= cfg.sync_size) ->
+                {nfd, nsz} = flush_pending_buffers(clone(cfg), atomics, cur_fd, cur_size, pending_parts, pending_bytes, pending_fsync),
+                cur_fd = nfd,
+                cur_size = nsz,
+                pending_parts = [],
+                pending_bytes = 0u64,
+                pending_fsync = false
+            end,
+            if ev.need_ack andalso ev.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(ev.caller_raw), LogWriteAck { req_id: ev.req_id })
+            end;
+
+        ev.op == 2u64 ->
+            if pending_parts.len() > 0u64 orelse pending_fsync ->
+                {nfd, nsz} = flush_pending_buffers(clone(cfg), atomics, cur_fd, cur_size, pending_parts, pending_bytes, pending_fsync),
+                cur_fd = nfd,
+                cur_size = nsz,
+                pending_parts = [],
+                pending_bytes = 0u64,
+                pending_fsync = false
+            end,
+            now_m = time:monotonic_ms(),
+            if cfg.check_interval_ms > 0u64 andalso (now_m - last_check_ms) >= cfg.check_interval_ms ->
+                last_check_ms = now_m,
+                {hfd, hsz, _} = lgRotator:ensure_file_healthy(clone(cfg.file_path), cur_fd, cur_size),
+                cur_fd = hfd,
+                cur_size = hsz
+            end,
+            if next_rot_sec > 0 ->
+                cur_s = time:unix_ms() / 1000,
+                if cur_s >= next_rot_sec ->
+                    {rfd, rsz} = lgRotator:rotate_files(clone(cfg.file_path), cur_fd, cfg.rot_count),
+                    cur_fd = rfd,
+                    cur_size = rsz,
+                    _ = arr_add(atomics, slot_rotations(), 1u64),
+                    next_rot_sec = lgRotator:next_rotation_unix_secs(clone(date_spec), cur_s)
+                end
+            end,
+            if not is_drain_tick ->
+                _ = timer:send_after(tick_ms, clone(me), SinkEvent { op: 2u64 })
+            end;
+
+        ev.op == 3u64 ->
+            {hfd, hsz, _} = lgRotator:ensure_file_healthy(clone(cfg.file_path), cur_fd, cur_size),
+            {nfd, nsz} = flush_pending_buffers(clone(cfg), atomics, hfd, hsz, pending_parts, pending_bytes, true),
+            cur_fd = nfd,
+            cur_size = nsz,
+            pending_parts = [],
+            pending_bytes = 0u64,
+            pending_fsync = false,
+            if ev.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(ev.caller_raw), SinkFlushAck { req_id: ev.req_id, ok: true })
+            end;
+
+        ev.op == 4u64 ->
+            {ffd, fsz} = flush_pending_buffers(clone(cfg), atomics, cur_fd, cur_size, pending_parts, pending_bytes, true),
+            pending_parts = [],
+            pending_bytes = 0u64,
+            pending_fsync = false,
+            {rfd, rsz} = lgRotator:rotate_files(clone(cfg.file_path), ffd, cfg.rot_count),
+            cur_fd = rfd,
+            cur_size = rsz,
+            _ = arr_add(atomics, slot_rotations(), 1u64),
+            if ev.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(ev.caller_raw), SinkFlushAck { req_id: ev.req_id, ok: true })
+            end;
+
+        ev.op == 5u64 ->
+            {ffd, fsz} = flush_pending_buffers(clone(cfg), atomics, cur_fd, cur_size, pending_parts, pending_bytes, true),
+            pending_parts = [],
+            pending_bytes = 0u64,
+            pending_fsync = false,
+            new_cfg = ev.new_cfg,
+            if new_cfg.file_path != cfg.file_path ->
+                lgRotator:close_fd_handle(ffd, false),
+                {nfd, nsz} = lgRotator:open_append_stream(clone(new_cfg.file_path)),
+                cur_fd = nfd,
+                cur_size = nsz;
+            _ ->
+                cur_fd = ffd,
+                cur_size = fsz
+            end,
+            cfg = new_cfg,
+            resume_at = if cfg.async_threshold > cfg.async_window ->
+                cfg.async_threshold - cfg.async_window;
+            _ -> 0u64
+            end,
+            sync_on_mask = lgFmt:parse_level_mask(clone(cfg.sync_on_level)),
+            date_spec = lgRotator:parse_date_spec(clone(cfg.rot_date)),
+            next_rot_sec = lgRotator:next_rotation_unix_secs(clone(date_spec), time:unix_ms() / 1000),
+            _ = atomic:array_store_u64(atomics, slot_mask(), lgFmt:parse_level_mask(clone(cfg.level)));
+
+        _ ->
+            {ffd, _} = flush_pending_buffers(clone(cfg), atomics, cur_fd, cur_size, pending_parts, pending_bytes, true),
+            lgRotator:close_fd_handle(ffd, false),
+            pending_parts = [],
+            pending_bytes = 0u64,
+            running = false,
+            if ev.caller_raw > 0u64 ->
+                process:send(process:u64_to_pid(ev.caller_raw), SinkFlushAck { req_id: ev.req_id, ok: true })
+            end
+        end
+    }.
+
+start_sink(cfg: SinkConfig): Result<SinkHandle, String> ->
+    arr = atomic:new_u64_array(12u64)?,
+    mask = lgFmt:parse_level_mask(clone(cfg.level)),
+    _ = atomic:array_store_u64(arr, slot_mask(), mask),
+    resume_at = if cfg.async_threshold > cfg.async_window ->
+        cfg.async_threshold - cfg.async_window;
+    _ -> 0u64
+    end,
+    cfg_for_loop = clone(cfg),
+    pid = process:spawn(fn[cfg_for_loop: SinkConfig, arr: u64]() ->
+        sink_loop(cfg_for_loop, arr)
+    end),
+    Ok(SinkHandle {
+        name: cfg.name,
+        pid,
+        atomics: arr,
+        trunc_size: cfg.trunc_size,
+        json_mode: cfg.json_mode,
+        colored: cfg.colored,
+        hwm: cfg.hwm,
+        async_threshold: cfg.async_threshold,
+        async_resume_at: resume_at,
+        flush_queue: cfg.flush_queue,
+        flush_threshold: cfg.flush_threshold
+    }).
+
+call_sink_sync(h: SinkHandle, op_code: u64, req_id: u64, timeout_ms: u64): bool ->
+    if not process:is_alive(clone(h.pid)) ->
+        return op_code == 6u64
+    end,
+    me_raw = process:pid_to_u64(process:self()),
+    process:send(h.pid, SinkEvent { op: op_code, caller_raw: me_raw, req_id }),
+    deadline = time:monotonic_ms() + timeout_ms,
+    while true {
+        now_m = time:monotonic_ms(),
+        if now_m >= deadline -> return false end,
+        rem = deadline - now_m,
+        ack_opt: Option<SinkFlushAck> = receive
+            SinkFlushAck { req_id: aid, ok } -> Some(SinkFlushAck { req_id: aid, ok })
+        after rem ->
+            None
+        end,
+        case ack_opt of
+            None -> return false;
+            Some(ack) ->
+                if ack.req_id == req_id -> return ack.ok end
+        end
+    },
+    false.
+
+flush_handle(h: SinkHandle, req_id: u64, timeout_ms: u64): bool ->
+    call_sink_sync(h, 3u64, req_id, timeout_ms).
+
+rotate_handle(h: SinkHandle, req_id: u64, timeout_ms: u64): bool ->
+    call_sink_sync(h, 4u64, req_id, timeout_ms).
+
+stop_handle(h: SinkHandle, req_id: u64, timeout_ms: u64): bool ->
+    call_sink_sync(h, 6u64, req_id, timeout_ms).
+
+read_stats(h: SinkHandle): SinkStats ->
+    SinkStats {
+        name: h.name,
+        level_mask: arr_get(h.atomics, slot_mask()),
+        inflight: arr_get(h.atomics, slot_inflight()),
+        sync_mode: arr_get(h.atomics, slot_sync_mode()) == 1u64,
+        accepted_total: arr_get(h.atomics, slot_accepted()),
+        written_bytes: arr_get(h.atomics, slot_written_bytes()),
+        flushes_total: arr_get(h.atomics, slot_flushes()),
+        rotations_total: arr_get(h.atomics, slot_rotations()),
+        dropped_hwm: arr_get(h.atomics, slot_dropped_hwm()),
+        dropped_overflow: arr_get(h.atomics, slot_dropped_overflow()),
+        sync_throttled: arr_get(h.atomics, slot_sync_throttled())
+    }.

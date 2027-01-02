@@ -67,6 +67,9 @@ pub const PROC_PID_TO_U64: &str = "__cel_proc_pid_to_u64";
 pub const PROC_U64_TO_PID: &str = "__cel_proc_u64_to_pid";
 pub const PROC_SEND_AFTER: &str = "__cel_proc_send_after";
 pub const PROC_CANCEL_TIMER: &str = "__cel_proc_cancel_timer";
+pub const PROC_READ_TIMER: &str = "__cel_proc_read_timer";
+pub const PROC_TREF_TO_U64: &str = "__cel_proc_tref_to_u64";
+pub const PROC_U64_TO_TREF: &str = "__cel_proc_u64_to_tref";
 
 pub const PROC_TCP_LISTEN: &str = "__cel_proc_tcp_listen";
 pub const PROC_TCP_CONNECT: &str = "__cel_proc_tcp_connect";
@@ -102,6 +105,11 @@ pub const PROC_H3_ACCEPT_REQUEST: &str = "__cel_proc_h3_accept_request";
 pub const PROC_H3_READ_REQUEST: &str = "__cel_proc_h3_read_request";
 pub const PROC_H3_RESPOND: &str = "__cel_proc_h3_respond";
 pub const PROC_H3_REQUEST: &str = "__cel_proc_h3_request";
+pub const PROC_UDP_OPEN: &str = "__cel_proc_udp_open";
+pub const PROC_UDP_LOCAL_ADDR: &str = "__cel_proc_udp_local_addr";
+pub const PROC_UDP_SEND: &str = "__cel_proc_udp_send";
+pub const PROC_UDP_RECV: &str = "__cel_proc_udp_recv";
+pub const PROC_UDP_CLOSE: &str = "__cel_proc_udp_close";
 
 pub fn is_proc_intrinsic(name: &str) -> bool {
     name.starts_with(PROC_PREFIX)

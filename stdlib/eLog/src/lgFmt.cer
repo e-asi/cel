@@ -1,0 +1,524 @@
+//! `eLog` 级别位掩码、UTF-8 零拷贝安全截断、秒级时间前缀缓存、Actor 进程字典元数据与文本/JSON 双格式器（`lgFmt`）。
+//!
+//! 完整对齐 `ErlGameWorld/eLog` (`include/lgDef.hrl`) 8 级 Syslog 严重度位掩码与比较过滤语义：
+//! - `debug = 128`, `info = 64`, `notice = 32`, `warning = 16`,
+//!   `error = 8`, `critical = 4`, `alert = 2`, `emergency = 1`, `none = 0`。
+//! - 支持 `">=info"`、`"=error"`、`"!=debug"`、`"<=warning"`、`"<notice"`、`"!info"` 等过滤表达式。
+module lgFmt.
+import binary.
+import calendar.
+import cel.
+import process.
+import process_dict.
+import string.
+import time.
+export_all.
+
+lvl_none(): u64 -> 0u64.
+lvl_emergency(): u64 -> 1u64.
+lvl_alert(): u64 -> 2u64.
+lvl_critical(): u64 -> 4u64.
+lvl_error(): u64 -> 8u64.
+lvl_warning(): u64 -> 16u64.
+lvl_notice(): u64 -> 32u64.
+lvl_info(): u64 -> 64u64.
+lvl_debug(): u64 -> 128u64.
+lvl_all_mask(): u64 -> 255u64.
+
+/// 将级别名称解析为单级位标志（未知名称默认归入 `info = 64`）。
+level_bit_from_name(raw: String): u64 ->
+    s = string:lower_ascii(string:trim(raw)),
+    if
+        s == "debug" -> 128u64;
+        s == "info" -> 64u64;
+        s == "notice" -> 32u64;
+        s == "warning" orelse s == "warn" -> 16u64;
+        s == "error" orelse s == "err" -> 8u64;
+        s == "critical" orelse s == "crit" -> 4u64;
+        s == "alert" -> 2u64;
+        s == "emergency" orelse s == "emerg" orelse s == "fatal" -> 1u64;
+        s == "none" orelse s == "off" -> 0u64;
+        _ -> 64u64
+    end.
+
+/// 将单级位标志转为规范小写标签。
+level_tag(bit: u64): Binary ->
+    if
+        bit == 128u64 -> <<"debug">>;
+        bit == 64u64 -> <<"info">>;
+        bit == 32u64 -> <<"notice">>;
+        bit == 16u64 -> <<"warning">>;
+        bit == 8u64 -> <<"error">>;
+        bit == 4u64 -> <<"critical">>;
+        bit == 2u64 -> <<"alert">>;
+        bit == 1u64 -> <<"emergency">>;
+        _ -> <<"info">>
+    end.
+
+/// ANSI 终端色彩前缀（对齐 `ErlGameWorld/eLog` `colored` 控制台渲染）。
+ansi_prefix(bit: u64): Binary ->
+    if
+        bit == 128u64 -> <<27:8, "[36m">>;
+        bit == 64u64 -> <<27:8, "[32m">>;
+        bit == 32u64 -> <<27:8, "[34m">>;
+        bit == 16u64 -> <<27:8, "[33m">>;
+        bit == 8u64 -> <<27:8, "[31m">>;
+        bit <= 4u64 andalso bit >= 1u64 -> <<27:8, "[1;31m">>;
+        _ -> <<>>
+    end.
+
+ansi_reset(): Binary ->
+    <<27:8, "[0m">>.
+
+/// 计算 `>= bit`（即严重度不低于该级别：位值 `<= bit` 的所有位之和）的掩码。
+/// 例如 `info (64)` -> `64 | 32 | 16 | 8 | 4 | 2 | 1 = 127`。
+mask_at_or_above(bit: u64): u64 ->
+    if bit == 0u64 -> 0u64;
+       bit >= 128u64 -> 255u64;
+       _ -> (bit * 2u64) - 1u64
+    end.
+
+/// 解析 `ErlGameWorld/eLog` 风格级别过滤表达式为 8-bit 掩码：
+/// - `"info"` 或 `">=info"` -> 严重度 >= info (`127`)
+/// - `">info"` -> 严重度严格高于 info (`63`，即 notice..emergency)
+/// - `"=error"` 或 `"==error"` -> 仅 error (`8`)
+/// - `"!=debug"` 或 `"!debug"` -> 除 debug 外的所有级别 (`127`)
+/// - `"<=warning"` -> 严重度不高于 warning (`16 | 32 | 64 | 128 = 240`)
+/// - `"<warning"` -> 严重度严格低于 warning (`32 | 64 | 128 = 224`)
+/// - `"none"` / `"off"` -> `0`；`"all"` -> `255`
+parse_level_mask(spec: String): u64 ->
+    s = string:lower_ascii(string:trim(spec)),
+    slen = s.len(),
+    if slen == 0u64 -> return 127u64 end,
+    if s == "none" orelse s == "off" -> return 0u64 end,
+    if s == "all" -> return 255u64 end,
+    sb = string:to_bytes(clone(s)),
+    b0 = sb[0u64],
+    b1 = if slen >= 2u64 -> sb[1u64]; _ -> 0u64 end,
+    // '>=' (62, 61)
+    if b0 == 62u64 andalso b1 == 61u64 andalso slen > 2u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 2u64, slen)),
+        return mask_at_or_above(level_bit_from_name(rest))
+    end,
+    // '>' (62)
+    if b0 == 62u64 andalso slen > 1u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 1u64, slen)),
+        bit = level_bit_from_name(rest),
+        return if bit <= 1u64 -> 0u64; _ -> bit - 1u64 end
+    end,
+    // '<=' (60, 61) -> severity <= level (i.e. more verbose: bit..128)
+    if b0 == 60u64 andalso b1 == 61u64 andalso slen > 2u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 2u64, slen)),
+        bit = level_bit_from_name(rest),
+        if bit == 0u64 -> return 0u64 end,
+        return 255u64 - (bit - 1u64)
+    end,
+    // '<' (60) -> severity < level (strictly more verbose: (bit*2)..128)
+    if b0 == 60u64 andalso slen > 1u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 1u64, slen)),
+        bit = level_bit_from_name(rest),
+        if bit == 0u64 orelse bit >= 128u64 -> return 0u64 end,
+        return 255u64 - ((bit * 2u64) - 1u64)
+    end,
+    // '!=' (33, 61)
+    if b0 == 33u64 andalso b1 == 61u64 andalso slen > 2u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 2u64, slen)),
+        bit = level_bit_from_name(rest),
+        return 255u64 bxor bit
+    end,
+    // '!' (33)
+    if b0 == 33u64 andalso slen > 1u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 1u64, slen)),
+        bit = level_bit_from_name(rest),
+        return 255u64 bxor bit
+    end,
+    // '==' (61, 61)
+    if b0 == 61u64 andalso b1 == 61u64 andalso slen > 2u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 2u64, slen)),
+        return level_bit_from_name(rest)
+    end,
+    // '=' (61)
+    if b0 == 61u64 andalso slen > 1u64 ->
+        rest = unwrap_utf8(binary_slice(sb, 1u64, slen)),
+        return level_bit_from_name(rest)
+    end,
+    mask_at_or_above(level_bit_from_name(s)).
+
+unwrap_utf8(b: Binary): String ->
+    case string:from_bytes(b) of
+        Ok(s) -> s;
+        Err(_) -> ""
+    end.
+
+/// 零拷贝 UTF-8 字符边界安全截断：当 `trunc_size > 0` 且 `msg` 超过阈值时，自动回退至多 3 个 UTF-8 续字节（`0b10xxxxxx`），
+/// 保证绝不截断产生非法半个多字节字符，并追加 `...[truncated]` 标记。
+truncate_utf8_bin(raw: Binary, trunc_size: u64): Binary ->
+    if trunc_size == 0u64 orelse raw.len() <= trunc_size ->
+        return raw
+    end,
+    cut = trunc_size,
+    steps: u64 = 0u64,
+    while cut > 0u64 andalso steps < 3u64 andalso (raw[cut] band 192u64) == 128u64 {
+        cut -= 1u64,
+        steps += 1u64
+    },
+    head = binary_slice(raw, 0u64, cut),
+    case binary:concat(head, <<"...[truncated]">>) of
+        Ok(b) -> b;
+        Err(_) -> head
+    end.
+
+// ---------------------------------------------------------------------------
+// Actor 私有进程字典上下文元数据 (`md_set` / `md_put` / `md_get` / `md_clear`)
+// ---------------------------------------------------------------------------
+
+pack_u64_be(v: u64): Binary ->
+    b0 = (v bsr 56) band 255u64,
+    b1 = (v bsr 48) band 255u64,
+    b2 = (v bsr 40) band 255u64,
+    b3 = (v bsr 32) band 255u64,
+    b4 = (v bsr 24) band 255u64,
+    b5 = (v bsr 16) band 255u64,
+    b6 = (v bsr 8) band 255u64,
+    b7 = v band 255u64,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+unpack_u64_be(b: Binary, off: u64): u64 ->
+    (b[off] bsl 56)
+        bor (b[off + 1u64] bsl 48)
+        bor (b[off + 2u64] bsl 40)
+        bor (b[off + 3u64] bsl 32)
+        bor (b[off + 4u64] bsl 24)
+        bor (b[off + 5u64] bsl 16)
+        bor (b[off + 6u64] bsl 8)
+        bor b[off + 7u64].
+
+encode_md_pairs(kvs: Vec<{String, String}>): Binary ->
+    n = kvs.len(),
+    parts: Vec<Binary> = [pack_u64_be(n)],
+    i: u64 = 0u64,
+    while i < n {
+        {k, v} = clone(kvs[i]),
+        kb = string:to_bytes(k),
+        vb = string:to_bytes(v),
+        parts.push(pack_u64_be(kb.len())),
+        parts.push(kb),
+        parts.push(pack_u64_be(vb.len())),
+        parts.push(vb),
+        i += 1u64
+    },
+    case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end.
+
+decode_md_pairs(b: Binary): Vec<{String, String}> ->
+    out: Vec<{String, String}> = [],
+    blen = b.len(),
+    if blen < 8u64 -> return out end,
+    cnt = unpack_u64_be(clone(b), 0u64),
+    pos: u64 = 8u64,
+    i: u64 = 0u64,
+    while i < cnt andalso pos + 8u64 <= blen {
+        klen = unpack_u64_be(clone(b), pos),
+        pos += 8u64,
+        if pos + klen + 8u64 > blen -> return out end,
+        ks = unwrap_utf8(binary_slice(clone(b), pos, pos + klen)),
+        pos += klen,
+        vlen = unpack_u64_be(clone(b), pos),
+        pos += 8u64,
+        if pos + vlen > blen -> return out end,
+        vs = unwrap_utf8(binary_slice(clone(b), pos, pos + vlen)),
+        pos += vlen,
+        out.push({ks, vs}),
+        i += 1u64
+    },
+    out.
+
+/// 整体设置当前 Actor 进程字典中的日志上下文元数据。
+md_set(kvs: Vec<{String, String}>): void ->
+    if kvs.len() == 0u64 ->
+        _ = process_dict:erase(<<"__elog_md_v1">>);
+    _ ->
+        _ = process_dict:put(<<"__elog_md_v1">>, encode_md_pairs(kvs))
+    end.
+
+/// 读取当前 Actor 的全部日志元数据键值对。
+md_get(): Vec<{String, String}> ->
+    case process_dict:get(<<"__elog_md_v1">>) of
+        Ok(Some(b)) -> decode_md_pairs(b);
+        _ -> []
+    end.
+
+/// 在当前 Actor 日志元数据中插入或覆盖单个键值。
+md_put(key: String, val: String): void ->
+    cur = md_get(),
+    next: Vec<{String, String}> = [],
+    replaced = false,
+    n = cur.len(),
+    i: u64 = 0u64,
+    while i < n {
+        {k, v} = clone(cur[i]),
+        if k == key ->
+            next.push({clone(key), clone(val)}),
+            replaced = true;
+        _ ->
+            next.push({k, v})
+        end,
+        i += 1u64
+    },
+    if not replaced ->
+        next.push({key, val})
+    end,
+    md_set(next).
+
+/// 清空当前 Actor 的全部日志上下文元数据。
+md_clear(): void ->
+    _ = process_dict:erase(<<"__elog_md_v1">>).
+
+// ---------------------------------------------------------------------------
+// 秒级缓存时间戳格式化 (`YYYY-MM-DD HH:MM:SS.mmm`) 与文本 / NDJSON 渲染器
+// ---------------------------------------------------------------------------
+
+digit_byte_i64(d: i64): u64 ->
+    n = if d < 0 -> 0 - d; _ -> d end,
+    r = n % 10,
+    if
+        r == 0 -> 48u64;
+        r == 1 -> 49u64;
+        r == 2 -> 50u64;
+        r == 3 -> 51u64;
+        r == 4 -> 52u64;
+        r == 5 -> 53u64;
+        r == 6 -> 54u64;
+        r == 7 -> 55u64;
+        r == 8 -> 56u64;
+        _ -> 57u64
+    end.
+
+pad3_ms(ms: i64): Binary ->
+    a = if ms < 0 -> 0 - ms; _ -> ms end,
+    d0 = digit_byte_i64(a / 100),
+    d1 = digit_byte_i64(a / 10),
+    d2 = digit_byte_i64(a),
+    <<d0:8, d1:8, d2:8>>.
+
+pack_sec_tag10(secs: i64): Binary ->
+    b0 = digit_byte_i64(secs / 1000000000),
+    b1 = digit_byte_i64(secs / 100000000),
+    b2 = digit_byte_i64(secs / 10000000),
+    b3 = digit_byte_i64(secs / 1000000),
+    b4 = digit_byte_i64(secs / 100000),
+    b5 = digit_byte_i64(secs / 10000),
+    b6 = digit_byte_i64(secs / 1000),
+    b7 = digit_byte_i64(secs / 100),
+    b8 = digit_byte_i64(secs / 10),
+    b9 = digit_byte_i64(secs),
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8, b8:8, b9:8>>.
+
+/// Actor 本地 `process_dict` 秒级时间前缀缓存：同一秒内成千上万条日志只计算一次格里高利历法！
+format_timestamp_ms(unix_ms_val: i64): Binary ->
+    secs = if unix_ms_val >= 0 -> unix_ms_val / 1000; _ -> 0 end,
+    msec = if unix_ms_val >= 0 -> unix_ms_val % 1000; _ -> 0 end,
+    sec_tag = pack_sec_tag10(secs),
+    cached_prefix: Binary = case process_dict:get(<<"__elog_ts_sec_v1">>) of
+        Ok(Some(cb)) ->
+            if cb.len() == 29u64 andalso std::binary::starts_with(clone(cb), clone(sec_tag)) ->
+                binary_slice(cb, 10u64, 29u64);
+            _ -> <<>>
+            end;
+        _ -> <<>>
+    end,
+    prefix = if cached_prefix.len() == 19u64 ->
+        cached_prefix;
+    _ ->
+        {{y, mo, d}, {hh, mm, ss}} = calendar:unix_seconds_to_datetime(secs),
+        s_str = string:join([
+            calendar:pad4(y), "-", calendar:pad2(mo), "-", calendar:pad2(d),
+            " ",
+            calendar:pad2(hh), ":", calendar:pad2(mm), ":", calendar:pad2(ss)
+        ], ""),
+        pb = string:to_bytes(s_str),
+        if pb.len() == 19u64 ->
+            entry_b: Binary = case binary:concat(sec_tag, clone(pb)) of Ok(eb) -> eb; Err(_) -> <<>> end,
+            if entry_b.len() == 29u64 ->
+                _ = process_dict:put(<<"__elog_ts_sec_v1">>, entry_b)
+            end
+        end,
+        pb
+    end,
+    ms_bin = pad3_ms(msec),
+    case binary:concat_parts([prefix, <<".">>, ms_bin]) of
+        Ok(full) -> full;
+        Err(_) -> <<"1970-01-01 00:00:00.000">>
+    end.
+
+/// 格式化单行结构化文本日志：`2027-01-01 12:00:00.123 [info] <pid:123> [role=1001] msg k=v\n`。
+format_text_line(
+    unix_ms_val: i64,
+    level_bit: u64,
+    pid_raw: u64,
+    md: Vec<{String, String}>,
+    msg_bin: Binary,
+    kvs: Vec<{String, String}>,
+    colored: bool
+): Binary ->
+    ts_b = format_timestamp_ms(unix_ms_val),
+    lvl_b = level_tag(level_bit),
+    pid_b = string:to_bytes(cel:u64_to_string(pid_raw)),
+    parts: Vec<Binary> = [],
+    if colored ->
+        parts.push(ansi_prefix(level_bit))
+    end,
+    parts.push(ts_b),
+    parts.push(<<" [">>),
+    parts.push(lvl_b),
+    parts.push(<<"] <">>),
+    parts.push(pid_b),
+    parts.push(<<">">>),
+    md_len = md.len(),
+    if md_len > 0u64 ->
+        parts.push(<<" [">>),
+        mi: u64 = 0u64,
+        while mi < md_len {
+            if mi > 0u64 -> parts.push(<<" ">>) end,
+            {mk, mv} = clone(md[mi]),
+            parts.push(string:to_bytes(mk)),
+            parts.push(<<"=">>),
+            parts.push(string:to_bytes(mv)),
+            mi += 1u64
+        },
+        parts.push(<<"]">>)
+    end,
+    parts.push(<<" ">>),
+    parts.push(msg_bin),
+    kv_len = kvs.len(),
+    ki: u64 = 0u64,
+    while ki < kv_len {
+        {kk, kv} = clone(kvs[ki]),
+        parts.push(<<" ">>),
+        parts.push(string:to_bytes(kk)),
+        parts.push(<<"=">>),
+        parts.push(string:to_bytes(kv)),
+        ki += 1u64
+    },
+    if colored ->
+        parts.push(ansi_reset())
+    end,
+    parts.push(<<"\n">>),
+    case binary:concat_parts(parts) of
+        Ok(line) -> line;
+        Err(_) -> <<"\n">>
+    end.
+
+/// RFC 8259 JSON 字符串安全转义（处理 `"`、`\`、`\n`、`\r`、`\t` 及控制字节）。
+escape_json_bin(raw: Binary): Binary ->
+    n = raw.len(),
+    needs_escape = false,
+    i: u64 = 0u64,
+    while i < n {
+        c = raw[i],
+        if c == 34u64 orelse c == 92u64 orelse c < 32u64 ->
+            needs_escape = true,
+            i = n;
+        _ ->
+            i += 1u64
+        end
+    },
+    if not needs_escape -> return raw end,
+    parts: Vec<Binary> = [],
+    seg_start: u64 = 0u64,
+    j: u64 = 0u64,
+    while j < n {
+        c = raw[j],
+        if c == 34u64 orelse c == 92u64 orelse c < 32u64 ->
+            if j > seg_start ->
+                parts.push(binary_slice(clone(raw), seg_start, j))
+            end,
+            esc = if
+                c == 34u64 -> <<"\\\"">>;
+                c == 92u64 -> <<"\\\\">>;
+                c == 10u64 -> <<"\\n">>;
+                c == 13u64 -> <<"\\r">>;
+                c == 9u64 -> <<"\\t">>;
+                _ -> <<" ">>
+            end,
+            parts.push(esc),
+            seg_start = j + 1u64
+        end,
+        j += 1u64
+    },
+    if n > seg_start ->
+        parts.push(binary_slice(raw, seg_start, n))
+    end,
+    case binary:concat_parts(parts) of
+        Ok(b) -> b;
+        Err(_) -> <<>>
+    end.
+
+/// 格式化单行 NDJSON 结构化日志：`{"ts":"...","level":"...","pid":...,"sink":"...","msg":"...","md":{...},"kv":{...}}\n`。
+format_json_line(
+    unix_ms_val: i64,
+    level_bit: u64,
+    pid_raw: u64,
+    sink_name: String,
+    md: Vec<{String, String}>,
+    msg_bin: Binary,
+    kvs: Vec<{String, String}>
+): Binary ->
+    ts_b = format_timestamp_ms(unix_ms_val),
+    lvl_b = level_tag(level_bit),
+    pid_b = string:to_bytes(cel:u64_to_string(pid_raw)),
+    parts: Vec<Binary> = [
+        <<"{\"ts\":\"">>, ts_b,
+        <<"\",\"level\":\"">>, lvl_b,
+        <<"\",\"pid\":">>, pid_b,
+        <<",\"sink\":\"">>, escape_json_bin(string:to_bytes(sink_name)),
+        <<"\",\"msg\":\"">>, escape_json_bin(msg_bin),
+        <<"\"">>
+    ],
+    md_len = md.len(),
+    if md_len > 0u64 ->
+        parts.push(<<",\"md\":{">>),
+        mi: u64 = 0u64,
+        while mi < md_len {
+            if mi > 0u64 -> parts.push(<<",">>) end,
+            {mk, mv} = clone(md[mi]),
+            parts.push(<<"\"">>),
+            parts.push(escape_json_bin(string:to_bytes(mk))),
+            parts.push(<<"\":\"">>),
+            parts.push(escape_json_bin(string:to_bytes(mv))),
+            parts.push(<<"\"">>),
+            mi += 1u64
+        },
+        parts.push(<<"}">>)
+    end,
+    kv_len = kvs.len(),
+    if kv_len > 0u64 ->
+        parts.push(<<",\"kv\":{">>),
+        ki: u64 = 0u64,
+        while ki < kv_len {
+            if ki > 0u64 -> parts.push(<<",">>) end,
+            {kk, kv} = clone(kvs[ki]),
+            parts.push(<<"\"">>),
+            parts.push(escape_json_bin(string:to_bytes(kk))),
+            parts.push(<<"\":\"">>),
+            parts.push(escape_json_bin(string:to_bytes(kv))),
+            parts.push(<<"\"">>),
+            ki += 1u64
+        },
+        parts.push(<<"}">>)
+    end,
+    parts.push(<<"}\n">>),
+    case binary:concat_parts(parts) of
+        Ok(line) -> line;
+        Err(_) -> <<"{}\n">>
+    end.
+
+/// 读取当前 Unix 毫秒时间戳。
+now_unix_ms(): i64 ->
+    time:unix_ms().
+
+/// 读取当前调用者 `Pid` 的 64-bit 原始编码。
+self_pid_raw(): u64 ->
+    process:pid_to_u64(process:self()).

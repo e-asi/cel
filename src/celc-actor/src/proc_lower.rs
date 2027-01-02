@@ -838,6 +838,8 @@ pub fn pre_prepare(program: &mut Program) -> Result<()> {
                     if let Some(name) = celc_parser::runtime_primitives::direct_callee(callee) {
                         if (name == "tcp::controlling_process"
                             || name.ends_with("_std_3_tcp__controlling_process")
+                            || name == "udp::controlling_process"
+                            || name.ends_with("_std_3_udp__controlling_process")
                             || name == ps::PROC_TCP_CONTROLLING_PROCESS)
                             && args.len() == 2
                         {
@@ -1964,8 +1966,17 @@ impl TypeTables {
                 ) {
                     return Some(plain("bool"));
                 }
-                if name == ps::PROC_SEND_AFTER {
+                if name == ps::PROC_SEND_AFTER || name == ps::PROC_U64_TO_TREF {
                     return Some(plain(ps::PROC_TIMER_REF_TYPE));
+                }
+                if name == ps::PROC_TREF_TO_U64 {
+                    return Some(plain("u64"));
+                }
+                if name == ps::PROC_READ_TIMER {
+                    return Some(Type {
+                        name: "Option".into(),
+                        arguments: vec![plain("u64")],
+                    });
                 }
                 if let Some(tcp_ret) = infer_proc_tcp_return_type(name) {
                     return Some(tcp_ret);
@@ -4264,6 +4275,20 @@ fn specialize_expr(
                         fields: vec![("__cel_proc_raw".into(), raw_expr)],
                     };
                 }
+                ps::PROC_TREF_TO_U64 => {
+                    let tref_expr = arguments.pop().unwrap();
+                    *expr = Expr::Field {
+                        base: Box::new(tref_expr),
+                        name: "__cel_proc_raw".into(),
+                    };
+                }
+                ps::PROC_U64_TO_TREF => {
+                    let raw_expr = arguments.pop().unwrap();
+                    *expr = Expr::Record {
+                        name: ps::PROC_TIMER_REF_TYPE.into(),
+                        fields: vec![("__cel_proc_raw".into(), raw_expr)],
+                    };
+                }
                 ps::PROC_MARK_REF => {
                     if let Some(pinned) = arguments.first() {
                         let pty = tables.infer_expr_type(pinned, locals, None);
@@ -4767,6 +4792,19 @@ fn specialize_expr(
                             ty: plain(ps::PROC_TIMER_REF_TYPE),
                         }],
                         Some(plain("bool")),
+                    );
+                }
+                ps::PROC_READ_TIMER => {
+                    register_sig(
+                        ps::PROC_READ_TIMER,
+                        vec![Parameter {
+                            name: "tref".into(),
+                            ty: plain(ps::PROC_TIMER_REF_TYPE),
+                        }],
+                        Some(Type {
+                            name: "Option".into(),
+                            arguments: vec![plain("u64")],
+                        }),
                     );
                 }
                 ps::PROC_GS_INIT_ACK_OK => {
@@ -5881,6 +5919,10 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::net::tcp_accept_or_shutdown"
         | "std::net::tcp_write"
         | "std::net::tcp_write_vectored"
+        | ps::PROC_UDP_OPEN
+        | ps::PROC_UDP_SEND
+        | "std::udp::open"
+        | "std::udp::send"
         | "std::net::tcp_write_frame"
         | "std::net::tcp_write_frame2"
         | "std::net::tcp_write_line" => Some(res_ty(plain("u64"))),
@@ -5926,6 +5968,8 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::http3::respond"
         | "std::http3::close"
         | "std::net::tcp_close"
+        | ps::PROC_UDP_CLOSE
+        | "std::udp::close"
         | "std::net::tcp_nodelay"
         | "std::net::tcp_set_nodelay"
         | "std::net::tcp_set_active" => Some(res_ty(plain("bool"))),
@@ -5937,6 +5981,14 @@ fn infer_proc_tcp_return_type(name: &str) -> Option<Type> {
         | "std::http3::local_addr"
         | "std::net::tcp_local_addr"
         | "std::net::tcp_peer_addr" => Some(res_ty(plain("String"))),
+        ps::PROC_UDP_LOCAL_ADDR | "std::udp::local_addr" => Some(res_ty(Type {
+            name: TUPLE_TYPE.into(),
+            arguments: vec![plain("String"), plain("u64")],
+        })),
+        ps::PROC_UDP_RECV | "std::udp::recv" => Some(res_ty(Type {
+            name: TUPLE_TYPE.into(),
+            arguments: vec![plain("String"), plain("u64"), plain("Binary")],
+        })),
         _ => None,
     }
 }
@@ -6064,6 +6116,62 @@ fn try_specialize_proc_tcp_call(
                 param("timeout_ms", "u64"),
             ],
             res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_UDP_OPEN && arguments.len() == 2 {
+        register_sig(
+            ps::PROC_UDP_OPEN,
+            vec![param("port", "u64"), param("ip", "String")],
+            res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_UDP_LOCAL_ADDR && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_UDP_LOCAL_ADDR,
+            vec![param("socket", "u64")],
+            res_ty(Type {
+                name: TUPLE_TYPE.into(),
+                arguments: vec![plain("String"), plain("u64")],
+            }),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_UDP_SEND && arguments.len() == 5 {
+        register_sig(
+            ps::PROC_UDP_SEND,
+            vec![
+                param("socket", "u64"),
+                param("ip", "String"),
+                param("port", "u64"),
+                param("data", "Binary"),
+                param("timeout_ms", "u64"),
+            ],
+            res_ty(plain("u64")),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_UDP_RECV && arguments.len() == 3 {
+        register_sig(
+            ps::PROC_UDP_RECV,
+            vec![
+                param("socket", "u64"),
+                param("limit", "u64"),
+                param("timeout_ms", "u64"),
+            ],
+            res_ty(Type {
+                name: TUPLE_TYPE.into(),
+                arguments: vec![plain("String"), plain("u64"), plain("Binary")],
+            }),
+        );
+        return;
+    }
+    if callee_name == ps::PROC_UDP_CLOSE && arguments.len() == 1 {
+        register_sig(
+            ps::PROC_UDP_CLOSE,
+            vec![param("socket", "u64")],
+            res_ty(plain("bool")),
         );
         return;
     }
@@ -6562,6 +6670,71 @@ fn try_specialize_proc_tcp_call(
                 }),
             );
             **callee = Expr::Variable(ps::PROC_H3_REQUEST.into());
+        }
+        "std::udp::open" if arguments.len() >= 2 => {
+            arguments.truncate(2);
+            register_sig(
+                ps::PROC_UDP_OPEN,
+                vec![param("port", "u64"), param("ip", "String")],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_UDP_OPEN.into());
+        }
+        "std::udp::local_addr" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_UDP_LOCAL_ADDR,
+                vec![param("socket", "u64")],
+                res_ty(Type {
+                    name: TUPLE_TYPE.into(),
+                    arguments: vec![plain("String"), plain("u64")],
+                }),
+            );
+            **callee = Expr::Variable(ps::PROC_UDP_LOCAL_ADDR.into());
+        }
+        "std::udp::send" if arguments.len() >= 4 => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_UDP_SEND,
+                vec![
+                    param("socket", "u64"),
+                    param("ip", "String"),
+                    param("port", "u64"),
+                    param("data", "Binary"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(plain("u64")),
+            );
+            **callee = Expr::Variable(ps::PROC_UDP_SEND.into());
+        }
+        "std::udp::recv" if arguments.len() >= 2 => {
+            if !has_timeout {
+                arguments.push(Expr::UnsignedInteger(u64::MAX));
+            }
+            register_sig(
+                ps::PROC_UDP_RECV,
+                vec![
+                    param("socket", "u64"),
+                    param("limit", "u64"),
+                    param("timeout_ms", "u64"),
+                ],
+                res_ty(Type {
+                    name: TUPLE_TYPE.into(),
+                    arguments: vec![plain("String"), plain("u64"), plain("Binary")],
+                }),
+            );
+            **callee = Expr::Variable(ps::PROC_UDP_RECV.into());
+        }
+        "std::udp::close" if !arguments.is_empty() => {
+            arguments.truncate(1);
+            register_sig(
+                ps::PROC_UDP_CLOSE,
+                vec![param("socket", "u64")],
+                res_ty(plain("bool")),
+            );
+            **callee = Expr::Variable(ps::PROC_UDP_CLOSE.into());
         }
         _ => {}
     }

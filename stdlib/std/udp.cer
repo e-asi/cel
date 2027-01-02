@@ -1,6 +1,6 @@
 //! 被动 UDP 数据报。端口 0 由系统分配，地址接受 IPv4 和 IPv6 数字文本。
 module udp.
-export [open/2, sockname/1, send/4, recv/2, recv/3, close/1].
+export [open/2, sockname/1, send/4, recv/2, recv/3, close/1, controlling_process/2].
 
 /// 在本地地址绑定端口，返回受当前运行域管理的套接字。
 open(port: u64, ip: String): Result<u64, String> -> std::udp::open(port, ip).
@@ -23,3 +23,7 @@ recv(socket: u64, limit: u64, timeout_ms: u64): Result<{String, u64, Binary}, St
 
 /// 由持有者关闭套接字，重复关闭返回 Ok(false)。
 close(socket: u64): Result<bool, String> -> std::udp::close(socket).
+
+/// 将 UDP 套接字的控制权（所有权及 `recv` 读取权限）原子移交给另一个 C1M 进程 `Pid`。
+controlling_process<P>(socket: u64, new_owner: P): Result<bool, String> ->
+    Err("udp:controlling_process/2 requires C1M process runtime").

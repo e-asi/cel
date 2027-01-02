@@ -1092,6 +1092,11 @@ impl<'a> ProcContext<'a> {
         cancel_biz_timer(self.shared, tref)
     }
 
+    pub fn read_timer(&mut self, tref: TimerRef) -> Option<u64> {
+        self.reds_left -= 1;
+        read_biz_timer(self.shared, tref)
+    }
+
     #[inline]
     pub fn cursor_rewind(&mut self, mark_ref: Option<u64>) {
         unsafe { self.slot.cursor_rewind(mark_ref) };
@@ -2190,7 +2195,7 @@ fn schedule_biz_timer(
         }
     }
 
-    let w_idx = worker_idx % shared.worker_count();
+    let w_idx = worker_idx % shared.worker_count().min(1023);
     let shard = &shared.biz_wheels[w_idx].0;
     let (handle, wake_earlier) = {
         let mut wheel = shard.wheel.lock().unwrap_or_else(|e| e.into_inner());
@@ -2235,6 +2240,17 @@ fn cancel_biz_timer(shared: &SharedRuntime, tref: TimerRef) -> bool {
     } else {
         false
     }
+}
+
+fn read_biz_timer(shared: &SharedRuntime, tref: TimerRef) -> Option<u64> {
+    let w_idx = tref.worker();
+    if w_idx >= shared.biz_wheels.len() {
+        return None;
+    }
+    let now = approx_now();
+    let shard = &shared.biz_wheels[w_idx].0;
+    let wheel = shard.wheel.lock().unwrap_or_else(|e| e.into_inner());
+    wheel.remaining_ms_gen30(tref.wheel_slot(), tref.odd_gen30(), now)
 }
 
 // === Per-Worker Dual-Wheel + 4000-Reductions Fair Scheduler Loop ===
@@ -3983,6 +3999,10 @@ impl ProcHandle {
 
     pub fn cancel_timer(&self, tref: TimerRef) -> bool {
         cancel_biz_timer(&self.shared, tref)
+    }
+
+    pub fn read_timer(&self, tref: TimerRef) -> Option<u64> {
+        read_biz_timer(&self.shared, tref)
     }
 
     pub fn register(&self, atom_id: u32, pid: Pid) -> bool {

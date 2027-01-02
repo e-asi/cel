@@ -461,6 +461,7 @@ pub(crate) enum ProcFastOp{
  Whereis,
  IsAlive,
  CancelTimer,
+ ReadTimer,
  TimeoutI64,
  TimeoutAtom,
  TcpListen,
@@ -497,6 +498,11 @@ pub(crate) enum ProcFastOp{
  H3ReadRequest,
  H3Respond,
  H3Request,
+ UdpOpen,
+ UdpLocalAddr,
+ UdpSend,
+ UdpRecv,
+ UdpClose,
  Other,
 }
 
@@ -567,6 +573,7 @@ impl ProcFastOp{
    ps::PROC_WHEREIS=>Self::Whereis,
    ps::PROC_IS_ALIVE=>Self::IsAlive,
    ps::PROC_CANCEL_TIMER=>Self::CancelTimer,
+   ps::PROC_READ_TIMER=>Self::ReadTimer,
    "__cel_proc_timeout_i64"=>Self::TimeoutI64,
    "__cel_proc_timeout_atom"=>Self::TimeoutAtom,
    ps::PROC_TCP_LISTEN=>Self::TcpListen,
@@ -603,6 +610,11 @@ impl ProcFastOp{
    ps::PROC_H3_READ_REQUEST=>Self::H3ReadRequest,
    ps::PROC_H3_RESPOND=>Self::H3Respond,
    ps::PROC_H3_REQUEST=>Self::H3Request,
+   ps::PROC_UDP_OPEN=>Self::UdpOpen,
+   ps::PROC_UDP_LOCAL_ADDR=>Self::UdpLocalAddr,
+   ps::PROC_UDP_SEND=>Self::UdpSend,
+   ps::PROC_UDP_RECV=>Self::UdpRecv,
+   ps::PROC_UDP_CLOSE=>Self::UdpClose,
    _=>Self::Other,
   }
  }

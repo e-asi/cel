@@ -1,0 +1,255 @@
+//! `gTimer` 定时工作协程分片与双执行分发引擎（`gtWorker`）。
+//!
+//! ### 到期回调分发策略深度权衡（`Inline` 同步内联 vs `Spawn` 异步派生）
+//! 1. **同步内联执行（`exec_mode == 0` / `ExecStrategy::Inline`，对标 Erlang `curApply`）**：
+//!    - 定时器到期后，直接在当前 `gtWorker` 分片协程内同步执行业务闭包 `cb()`，外层包裹 `try ... catch` 异常隔离。
+//!    - **核心优势**：零协程创建（`0 spawn`）与零上下文切换开销，单核可达百万级/秒触发吞吐；
+//!      当调用方配合 `RouteStrategy::Bind`（按当前 `self()` 亲和绑定）或 `RouteStrategy::ByKey`（按玩家/房间 Key 固定散列）
+//!      将同一实体的所有定时器路由至同一个 `gtWorker` 时，天然保证该实体的所有到期回调按时间序 **严格串行 FIFO 执行**，
+//!      业务回调内无需额外加锁即可消除同实体并发重入竞态。
+//!    - **使用约束**：严禁在 `Inline` 回调中执行长耗时同步网络/磁盘阻塞 I/O 或死锁等待自身；否则会导致当前 `gtWorker`
+//!      分片后续到期事件发生队头阻塞（Head-of-Line Blocking），增大同分片其他定时器的触发抖动。
+//!
+//! 2. **异步派生执行（`exec_mode == 1` / `ExecStrategy::Spawn`，对标 Erlang `newSpawn`）**：
+//!    - 定时器到期后，`gtWorker` 仅在校验防 ABA Token 有效后立即调用 `process:spawn(...)` 派生独立 C1M 无栈轻量协程执行 `cb()`，
+//!      `gtWorker` 主循环零停留继续处理下一条到期消息。
+//!    - **核心优势**：彻底隔离慢回调、复杂数据库/HTTP 调用与阻塞 I/O，绝不引发 `gtWorker` 队头阻塞，
+//!      保障全局定时器分片的亚毫秒级准点率，且具备完整的 C1M 进程级崩溃隔离。
+//!    - **权衡代价**：每次触发引入一次 C1M 轻量协程创建与跨核调度成本，且同一实体短时间内连续到期的多个 `Spawn` 回调
+//!      将并发运行，不再提供回调完成顺序的 FIFO 串行保证。
+module gtWorker.
+import gtStore.
+import process.
+import time.
+import timer.
+export_all.
+
+/// 定时器绑定分类：`0` = 裸 `TimerRef` 无 ETS 追踪，`1` = 字符串具名 ETS 追踪，`2` = 数值 ID ETS 追踪。
+kind_bare(): u64 -> 0u64.
+kind_named(): u64 -> 1u64.
+kind_id(): u64 -> 2u64.
+
+/// 回调执行模式：`0` = `Inline` 当前 `gtWorker` 同步内联执行，`1` = `Spawn` 异步派生新 C1M 协程执行。
+exec_inline(): u64 -> 0u64.
+exec_spawn(): u64 -> 1u64.
+
+/// 挂载在 Per-Worker 96B `biz_wheel` 时间轮上的到期投递信封载荷。
+/// - `repeats_left`: `1` = 单次触发；`0` = 无限周期循环（直到被取消或 `cb()` 返回 `false`）；`> 1` = 剩余触发次数。
+struct TimerFireMsg {
+    kind: u64,
+    exec_mode: u64,
+    token: u64,
+    worker_idx: u64,
+    period_ms: u64,
+    repeats_left: u64,
+    name: String,
+    num_id: u64,
+    cb: Fn<bool>
+}
+
+/// `sync_del_timer` / `sync_del_named_timer` 在时间轮节点已弹出时投递到目标 `gtWorker` 的同步排空栅栏。
+struct WorkerFenceReq {
+    caller: Pid,
+    req_id: u64
+}
+
+struct WorkerFenceAck {
+    req_id: u64
+}
+
+struct WorkerStop {
+    code: u64
+}
+
+/// 异常隔离执行业务回调：捕获任意运行时异常并计入 `callback_errors` 指标，确保 `gtWorker` 永不崩溃。
+run_callback_isolated(cb: Fn<bool>): bool ->
+    try cb()
+    catch _ ->
+        gtStore:add_stat(gtStore:stat_slot_errors(), 1u64),
+        false
+    end.
+
+dispatch_callback(exec_mode: u64, cb: Fn<bool>): bool ->
+    if exec_mode == exec_spawn() ->
+        gtStore:add_stat(gtStore:stat_slot_fired_spawn(), 1u64),
+        _ = process:spawn(fn[cb: Fn<bool>]() ->
+            _ = run_callback_isolated(cb)
+        end),
+        true;
+    _ ->
+        gtStore:add_stat(gtStore:stat_slot_fired_inline(), 1u64),
+        run_callback_isolated(cb)
+    end.
+
+handle_fire(self_pid: Pid, msg: TimerFireMsg): void ->
+    is_oneshot = msg.repeats_left == 1u64,
+    if msg.kind == kind_named() ->
+        if is_oneshot ->
+            if not gtStore:named_consume_if_token(clone(msg.name), msg.token) ->
+                return
+            end,
+            _ = dispatch_callback(msg.exec_mode, msg.cb),
+            return;
+        _ ->
+            if not gtStore:named_matches_token(clone(msg.name), msg.token) ->
+                return
+            end,
+            keep_going = dispatch_callback(msg.exec_mode, clone(msg.cb)),
+            if not keep_going ->
+                _ = gtStore:named_consume_if_token(msg.name, msg.token),
+                return
+            end,
+            next_rep = if msg.repeats_left == 0u64 -> 0u64; _ -> msg.repeats_left - 1u64 end,
+            next_msg = TimerFireMsg {
+                kind: msg.kind,
+                exec_mode: msg.exec_mode,
+                token: msg.token,
+                worker_idx: msg.worker_idx,
+                period_ms: msg.period_ms,
+                repeats_left: next_rep,
+                name: clone(msg.name),
+                num_id: msg.num_id,
+                cb: msg.cb
+            },
+            next_tref = timer:send_after(msg.period_ms, self_pid, next_msg),
+            next_raw = timer:tref_to_u64(clone(next_tref)),
+            if not gtStore:named_rearm_if_token(msg.name, msg.token, next_raw, msg.worker_idx) ->
+                _ = timer:cancel(next_tref)
+            end,
+            return
+        end;
+    msg.kind == kind_id() ->
+        if is_oneshot ->
+            if not gtStore:id_consume_if_token(msg.num_id, msg.token) ->
+                return
+            end,
+            _ = dispatch_callback(msg.exec_mode, msg.cb),
+            return;
+        _ ->
+            active = case gtStore:id_lookup(msg.num_id) of
+                Some({_, cur_tok, _}) -> cur_tok == msg.token;
+                None -> false
+            end,
+            if not active -> return end,
+            keep_going = dispatch_callback(msg.exec_mode, clone(msg.cb)),
+            if not keep_going ->
+                _ = gtStore:id_consume_if_token(msg.num_id, msg.token),
+                return
+            end,
+            next_rep = if msg.repeats_left == 0u64 -> 0u64; _ -> msg.repeats_left - 1u64 end,
+            next_msg = TimerFireMsg {
+                kind: msg.kind,
+                exec_mode: msg.exec_mode,
+                token: msg.token,
+                worker_idx: msg.worker_idx,
+                period_ms: msg.period_ms,
+                repeats_left: next_rep,
+                name: msg.name,
+                num_id: msg.num_id,
+                cb: msg.cb
+            },
+            next_tref = timer:send_after(msg.period_ms, self_pid, next_msg),
+            next_raw = timer:tref_to_u64(clone(next_tref)),
+            still_match = case gtStore:id_lookup(msg.num_id) of
+                Some({_, cur_tok2, _}) -> cur_tok2 == msg.token;
+                None -> false
+            end,
+            if still_match ->
+                _ = gtStore:id_put_swap(msg.num_id, next_raw, msg.token, msg.worker_idx);
+            _ ->
+                _ = timer:cancel(next_tref)
+            end,
+            return
+        end;
+    _ ->
+        keep_going = dispatch_callback(msg.exec_mode, clone(msg.cb)),
+        if (not is_oneshot) andalso keep_going ->
+            next_rep = if msg.repeats_left == 0u64 -> 0u64; _ -> msg.repeats_left - 1u64 end,
+            next_msg = TimerFireMsg {
+                kind: kind_bare(),
+                exec_mode: msg.exec_mode,
+                token: msg.token,
+                worker_idx: msg.worker_idx,
+                period_ms: msg.period_ms,
+                repeats_left: next_rep,
+                name: "",
+                num_id: 0u64,
+                cb: msg.cb
+            },
+            _ = timer:send_after(msg.period_ms, self_pid, next_msg)
+        end
+    end.
+
+/// `gtWorker` 主事件循环（100% 编译为 C1M 无栈状态机，常驻内存 `<= 320 B`）。
+worker_loop(_worker_idx: u64): void ->
+    me = process:self(),
+    running = true,
+    while running {
+        step_ok = receive
+            TimerFireMsg {
+                kind,
+                exec_mode,
+                token,
+                worker_idx,
+                period_ms,
+                repeats_left,
+                name,
+                num_id,
+                cb
+            } ->
+                handle_fire(
+                    clone(me),
+                    TimerFireMsg {
+                        kind,
+                        exec_mode,
+                        token,
+                        worker_idx,
+                        period_ms,
+                        repeats_left,
+                        name,
+                        num_id,
+                        cb
+                    }
+                ),
+                true;
+            WorkerFenceReq { caller, req_id } ->
+                process:send(caller, WorkerFenceAck { req_id }),
+                true;
+            WorkerStop { code: _ } ->
+                false
+        end,
+        if not step_ok ->
+            running = false
+        end
+    }.
+
+/// 派生指定编号的 `gtWorker` 常驻工作协程。
+spawn_worker(worker_idx: u64): Pid ->
+    process:spawn(fn[worker_idx: u64]() ->
+        worker_loop(worker_idx)
+    end).
+
+/// 向指定 `gtWorker` 发送同步排空栅栏并等待其处理完当前邮箱积压。
+fence_worker(worker_pid: Pid, timeout_ms: u64): bool ->
+    if not process:is_alive(clone(worker_pid)) ->
+        return true
+    end,
+    rid = gtStore:next_req_id(),
+    process:send(worker_pid, WorkerFenceReq { caller: process:self(), req_id: rid }),
+    deadline_ms = time:monotonic_ms() + timeout_ms,
+    while true {
+        now_ms = time:monotonic_ms(),
+        if now_ms >= deadline_ms -> return false end,
+        wait_ms = deadline_ms - now_ms,
+        ack_opt: Option<u64> = receive
+            WorkerFenceAck { req_id: ack_id } -> Some(ack_id)
+        after wait_ms ->
+            None
+        end,
+        case ack_opt of
+            None -> return false;
+            Some(ack_id) ->
+                if ack_id == rid -> return true end
+        end
+    },
+    false.

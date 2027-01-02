@@ -1,0 +1,316 @@
+//! `eNet` IPv4/IPv6 双栈 CIDR 编译匹配器（修复 Erlang 版缺失的 `esockd_cidr`）与无锁毫秒级令牌桶限流器（`ntTBucket`）。
+module ntAccess.
+import atomic.
+import string.
+import time.
+export_all.
+
+/// 128-bit 归一化 IP 地址（IPv4 存储在 `family == 4`, `hi == 0`, `lo == ipv4_u32`；
+/// IPv4-mapped IPv6 `::ffff:a.b.c.d` 自动归一化为 IPv4 以确保黑白名单绝不被双栈映射绕过！）。
+struct Ip128 {
+    family: u64 = 4u64,
+    hi: u64 = 0u64,
+    lo: u64 = 0u64
+}
+
+/// 预编译 CIDR 访问控制规则（`allow: true` 放行，`allow: false` 拒绝）。
+struct CidrRule {
+    allow: bool = true,
+    any_family: bool = false,
+    family: u64 = 4u64,
+    net_hi: u64 = 0u64,
+    net_lo: u64 = 0u64,
+    mask_hi: u64 = 0u64,
+    mask_lo: u64 = 0u64
+}
+
+/// 从 `"127.0.0.1:8080"` 或 `"[::1]:8080"` 或纯 IP `"192.168.1.1"` 中无损剥离出纯 IP 文本。
+extract_ip_host(addr: String): String ->
+    s = string:trim(addr),
+    b = string:to_bytes(clone(s)),
+    n = b.len(),
+    if n == 0u64 -> return "" end,
+    // `[ipv6]:port`
+    if b[0u64] == 91u64 ->
+        i: u64 = 1u64,
+        while i < n {
+            if b[i] == 93u64 ->
+                return (case string:from_bytes(binary_slice(b, 1u64, i)) of Ok(sv) -> sv; Err(_) -> "" end)
+            end,
+            i += 1u64
+        },
+        return s
+    end,
+    // 统计 ':' 个数：若恰有 1 个 ':' 则是 `ipv4:port`；若 `>= 2` 个 ':' 则是无括号纯 IPv6！
+    colons: u64 = 0u64,
+    first_colon: u64 = 0u64,
+    j: u64 = 0u64,
+    while j < n {
+        if b[j] == 58u64 ->
+            if colons == 0u64 -> first_colon = j end,
+            colons += 1u64
+        end,
+        j += 1u64
+    },
+    if colons == 1u64 ->
+        return (case string:from_bytes(binary_slice(b, 0u64, first_colon)) of Ok(sv) -> sv; Err(_) -> s end)
+    end,
+    s.
+
+parse_dec_u64(s: String, max_v: u64): Result<u64, String> ->
+    b = string:to_bytes(s),
+    n = b.len(),
+    if n == 0u64 orelse n > 5u64 -> return Err("invalid integer segment") end,
+    v: u64 = 0u64,
+    i: u64 = 0u64,
+    while i < n {
+        c = b[i],
+        if c < 48u64 orelse c > 57u64 -> return Err("non-digit in IP") end,
+        v = v * 10u64 + (c - 48u64),
+        i += 1u64
+    },
+    if v > max_v -> return Err("IP segment out of range") end,
+    Ok(v).
+
+parse_hex_u16(s: String): Result<u64, String> ->
+    b = string:to_bytes(string:lower_ascii(s)),
+    n = b.len(),
+    if n == 0u64 orelse n > 4u64 -> return Err("invalid IPv6 hex group") end,
+    v: u64 = 0u64,
+    i: u64 = 0u64,
+    while i < n {
+        c = b[i],
+        d = if c >= 48u64 andalso c <= 57u64 -> c - 48u64;
+               c >= 97u64 andalso c <= 102u64 -> 10u64 + (c - 97u64);
+               _ -> return Err("invalid hex digit in IPv6")
+            end,
+        v = (v bsl 4) bor d,
+        i += 1u64
+    },
+    Ok(v).
+
+/// 解析 IPv4 点分十进制为 32-bit `u64`。
+parse_ipv4_u32(s: String): Result<u64, String> ->
+    parts = string:split(s, ".", 'all'),
+    if parts.len() != 4u64 -> return Err("expected 4 IPv4 octets") end,
+    o0 = parse_dec_u64(clone(parts[0u64]), 255u64)?,
+    o1 = parse_dec_u64(clone(parts[1u64]), 255u64)?,
+    o2 = parse_dec_u64(clone(parts[2u64]), 255u64)?,
+    o3 = parse_dec_u64(clone(parts[3u64]), 255u64)?,
+    Ok((o0 bsl 24) bor (o1 bsl 16) bor (o2 bsl 8) bor o3).
+
+parse_ipv6_groups_side(side: String): Result<Vec<u64>, String> ->
+    out: Vec<u64> = [],
+    if side.len() == 0u64 -> return Ok(out) end,
+    segs = string:split(side, ":", 'all'),
+    n = segs.len(),
+    i: u64 = 0u64,
+    while i < n {
+        g = clone(segs[i]),
+        dot_segs = string:split(clone(g), ".", 'all'),
+        if i + 1u64 == n andalso dot_segs.len() == 4u64 ->
+            v4 = parse_ipv4_u32(g)?,
+            out.push((v4 bsr 16) band 65535u64),
+            out.push(v4 band 65535u64);
+        _ ->
+            out.push(parse_hex_u16(g)?)
+        end,
+        i += 1u64
+    },
+    Ok(out).
+
+/// 解析 IPv4 或 IPv6（完整支持 `::` 零压缩与 `::ffff:x.x.x.x` IPv4-mapped 归一化）。
+parse_ip(raw: String): Result<Ip128, String> ->
+    host = extract_ip_host(raw),
+    if host.len() == 0u64 -> return Err("empty IP address") end,
+    colon_segs = string:split(clone(host), ":", 'all'),
+    if colon_segs.len() == 1u64 ->
+        v4 = parse_ipv4_u32(host)?,
+        return Ok(Ip128 { family: 4u64, hi: 0u64, lo: v4 })
+    end,
+    halves = string:split(clone(host), "::", 'all'),
+    hlen = halves.len(),
+    if hlen > 2u64 -> return Err("multiple :: in IPv6 address") end,
+    words: Vec<u64> = [],
+    if hlen == 1u64 ->
+        ws = parse_ipv6_groups_side(host)?,
+        if ws.len() != 8u64 -> return Err("IPv6 address must have 8 groups") end,
+        words = ws;
+    _ ->
+        left = parse_ipv6_groups_side(clone(halves[0u64]))?,
+        right = parse_ipv6_groups_side(clone(halves[1u64]))?,
+        if left.len() + right.len() > 7u64 ->
+            return Err("too many groups in compressed IPv6")
+        end,
+        zeros = 8u64 - (left.len() + right.len()),
+        li: u64 = 0u64,
+        while li < left.len() {
+            words.push(clone(left[li])),
+            li += 1u64
+        },
+        zi: u64 = 0u64,
+        while zi < zeros {
+            words.push(0u64),
+            zi += 1u64
+        },
+        ri: u64 = 0u64,
+        while ri < right.len() {
+            words.push(clone(right[ri])),
+            ri += 1u64
+        }
+    end,
+    hi = (clone(words[0u64]) bsl 48)
+        bor (clone(words[1u64]) bsl 32)
+        bor (clone(words[2u64]) bsl 16)
+        bor clone(words[3u64]),
+    lo = (clone(words[4u64]) bsl 48)
+        bor (clone(words[5u64]) bsl 32)
+        bor (clone(words[6u64]) bsl 16)
+        bor clone(words[7u64]),
+    // `::ffff:a.b.c.d` -> 归一化为 IPv4
+    if hi == 0u64 andalso (lo bsr 32) == 65535u64 ->
+        return Ok(Ip128 { family: 4u64, hi: 0u64, lo: lo band 4294967295u64 })
+    end,
+    Ok(Ip128 { family: 6u64, hi, lo }).
+
+mask64_top(bits: u64): u64 ->
+    if bits == 0u64 -> 0u64;
+       bits >= 64u64 -> 18446744073709551615u64;
+       _ -> ((1u64 bsl bits) - 1u64) bsl (64u64 - bits)
+    end.
+
+/// 编译 CIDR 规则字符串（支持 `"all"`、`"10.0.0.0/8"`、`"127.0.0.1"`、`"::1/128"`、`"2001:db8::/32"`）。
+compile_cidr(spec: String, allow: bool): Result<CidrRule, String> ->
+    s = string:lower_ascii(string:trim(spec)),
+    if s == "all" orelse s == "*" ->
+        return Ok(CidrRule { allow, any_family: true })
+    end,
+    slash_parts = string:split(clone(s), "/", 'all'),
+    if slash_parts.len() > 2u64 -> return Err("invalid CIDR slash syntax") end,
+    ip = parse_ip(clone(slash_parts[0u64]))?,
+    if ip.family == 4u64 ->
+        plen = if slash_parts.len() == 2u64 ->
+            parse_dec_u64(clone(slash_parts[1u64]), 32u64)?;
+        _ -> 32u64
+        end,
+        m32 = if plen == 0u64 -> 0u64;
+                 plen >= 32u64 -> 4294967295u64;
+                 _ -> ((1u64 bsl plen) - 1u64) bsl (32u64 - plen)
+              end,
+        return Ok(CidrRule {
+            allow,
+            any_family: false,
+            family: 4u64,
+            net_hi: 0u64,
+            net_lo: ip.lo band m32,
+            mask_hi: 0u64,
+            mask_lo: m32
+        })
+    end,
+    plen6 = if slash_parts.len() == 2u64 ->
+        parse_dec_u64(clone(slash_parts[1u64]), 128u64)?;
+    _ -> 128u64
+    end,
+    m_hi = if plen6 >= 64u64 -> 18446744073709551615u64; _ -> mask64_top(plen6) end,
+    m_lo = if plen6 <= 64u64 -> 0u64; _ -> mask64_top(plen6 - 64u64) end,
+    Ok(CidrRule {
+        allow,
+        any_family: false,
+        family: 6u64,
+        net_hi: ip.hi band m_hi,
+        net_lo: ip.lo band m_lo,
+        mask_hi: m_hi,
+        mask_lo: m_lo
+    }).
+
+/// 批量编译 `allow` / `deny` 规则列表（按声明顺序首条命中生效，未命中回退至 `default_allow`）。
+compile_rules(specs: Vec<{bool, String}>): Result<Vec<CidrRule>, String> ->
+    out: Vec<CidrRule> = [],
+    n = specs.len(),
+    i: u64 = 0u64,
+    while i < n {
+        {allow, sp} = clone(specs[i]),
+        out.push(compile_cidr(sp, allow)?),
+        i += 1u64
+    },
+    Ok(out).
+
+cidr_matches_ip(rule: CidrRule, ip: Ip128): bool ->
+    if rule.any_family -> return true end,
+    if rule.family != ip.family -> return false end,
+    ((ip.hi band rule.mask_hi) == rule.net_hi) andalso ((ip.lo band rule.mask_lo) == rule.net_lo).
+
+/// 校验对端地址字符串是否被预编译 CIDR 规则列表放行（零锁纯 CPU 位运算，单次耗时 ~几十纳秒）。
+check_access(rules: Vec<CidrRule>, peer_addr: String, default_allow: bool): bool ->
+    if rules.len() == 0u64 -> return default_allow end,
+    ip_res: Result<Ip128, String> = parse_ip(peer_addr),
+    ip = case ip_res of
+        Ok(parsed) -> parsed;
+        Err(_) -> return false
+    end,
+    n = rules.len(),
+    i: u64 = 0u64,
+    while i < n {
+        r = clone(rules[i]),
+        if cidr_matches_ip(clone(r), clone(ip)) ->
+            return r.allow
+        end,
+        i += 1u64
+    },
+    default_allow.
+
+// ---------------------------------------------------------------------------
+// 无锁毫秒级原子令牌桶限流器 (`ntTBucket`，支持 64+ 核 Acceptor 零互斥锁并发扣减)
+// ---------------------------------------------------------------------------
+// 原子数组 4 槽位布局：
+// - 0: `rate_per_sec` (`0` = 不限速，令牌单位为 `1/1000` 毫令牌，即每秒补充 `rate_per_sec * 1000` 毫令牌)
+// - 1: `burst_milli` (桶容量上限 = `burst * 1000`)
+// - 2: `tokens_milli` (当前剩余毫令牌)
+// - 3: `last_ms` (上次补充时的 `monotonic_ms`)
+
+/// 创建无锁令牌桶（`rate_per_sec == 0` 表示不限流；`burst == 0` 时自动取 `max(1, rate_per_sec)`）。
+new_token_bucket(rate_per_sec: u64, burst: u64): Result<u64, String> ->
+    if rate_per_sec == 0u64 -> return Ok(0u64) end,
+    eff_burst = if burst == 0u64 -> rate_per_sec; _ -> burst end,
+    cap_milli = eff_burst * 1000u64,
+    arr = atomic:new_u64_array(4u64)?,
+    now_m = time:monotonic_ms(),
+    _ = atomic:array_store_u64(arr, 0u64, rate_per_sec),
+    _ = atomic:array_store_u64(arr, 1u64, cap_milli),
+    _ = atomic:array_store_u64(arr, 2u64, cap_milli),
+    _ = atomic:array_store_u64(arr, 3u64, now_m),
+    Ok(arr).
+
+/// 尝试从令牌桶无锁原子扣减 `cost` 个令牌（连接准入传 `1`，按字节限速传 `bytes`），成功返回 `true`，超速拒绝返回 `false`。
+tbucket_consume(bucket: u64, cost: u64): bool ->
+    if bucket == 0u64 orelse cost == 0u64 -> return true end,
+    rate = (case atomic:array_load_u64(bucket, 0u64) of Ok(v) -> v; Err(_) -> 0u64 end),
+    if rate == 0u64 -> return true end,
+    cap_milli = (case atomic:array_load_u64(bucket, 1u64) of Ok(v) -> v; Err(_) -> 0u64 end),
+    need_milli = cost * 1000u64,
+    if need_milli > cap_milli -> return false end,
+    tries: u64 = 0u64,
+    while tries < 32u64 {
+        tries += 1u64,
+        now_m = time:monotonic_ms(),
+        last_m = (case atomic:array_load_u64(bucket, 3u64) of Ok(v) -> v; Err(_) -> now_m end),
+        cur_tok = (case atomic:array_load_u64(bucket, 2u64) of Ok(v) -> v; Err(_) -> 0u64 end),
+        refilled = if now_m > last_m ->
+            dt_clamped = if (now_m - last_m) > 60000u64 -> 60000u64; _ -> now_m - last_m end,
+            added = dt_clamped * rate,
+            sum = cur_tok + added,
+            if sum > cap_milli -> cap_milli; _ -> sum end;
+        _ ->
+            cur_tok
+        end,
+        if refilled < need_milli ->
+            return false
+        end,
+        if now_m > last_m ->
+            _ = atomic:array_compare_exchange_u64(bucket, 3u64, last_m, now_m)
+        end,
+        if (case atomic:array_compare_exchange_u64(bucket, 2u64, cur_tok, refilled - need_milli) of Ok(ok) -> ok; Err(_) -> false end) ->
+            return true
+        end
+    },
+    false.

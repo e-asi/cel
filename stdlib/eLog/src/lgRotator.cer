@@ -1,0 +1,205 @@
+//! `eLog` 文件大小 + BSD `newsyslog` 日期双触发原子轮转与外部删除自愈引擎（`lgRotator`）。
+//!
+//! 完整复刻 `ErlGameWorld/eLog` (`lgBkdFile.erl` & `lager_rotator_default`) 日期轮转语法：
+//! - `""`: 禁用定时日期轮转（仅按 `rot_size` 大小轮转）。
+//! - `"$H0"` .. `"$H59"`: 每小时在指定分钟触发轮转（如 `"$H30"` 为每小时 30 分）。
+//! - `"$D0"` .. `"$D23"` 或 `"$D23H30"`: 每天在指定小时（与可选分钟）触发轮转。
+//! - `"$W0D0"` .. `"$W6D23"`: 每周在指定星期（`0` = 周日，`1..6` = 周一..周六）与小时触发轮转。
+//! - `"$M1D0"` .. `"$M31D23"`（以及 `"$M0D0"` 表示每月最后一天）: 每月在指定日与小时触发轮转。
+module lgRotator.
+import calendar.
+import cel.
+import file.
+import fs.
+import string.
+export_all.
+
+/// 编译后的 `newsyslog` 日期轮转计划：
+/// - `mode`: `0` = 禁用，`1` = 每小时(`$H`)，`2` = 每天(`$D`)，`3` = 每周(`$W`)，`4` = 每月(`$M`)
+struct DateRotSpec {
+    mode: u64 = 0u64,
+    minute: i64 = 0,
+    hour: i64 = 0,
+    wday: i64 = 0,
+    mday: i64 = 1
+}
+
+ascii_digit_to_i64(c: u64): i64 ->
+    if
+        c == 48u64 -> 0;
+        c == 49u64 -> 1;
+        c == 50u64 -> 2;
+        c == 51u64 -> 3;
+        c == 52u64 -> 4;
+        c == 53u64 -> 5;
+        c == 54u64 -> 6;
+        c == 55u64 -> 7;
+        c == 56u64 -> 8;
+        c == 57u64 -> 9;
+        _ -> 0
+    end.
+
+parse_uint_digits(b: Binary, start: u64): {i64, u64} ->
+    n = b.len(),
+    val: i64 = 0,
+    pos = start,
+    while pos < n andalso b[pos] >= 48u64 andalso b[pos] <= 57u64 {
+        val = val * 10 + ascii_digit_to_i64(b[pos]),
+        pos += 1u64
+    },
+    {val, pos}.
+
+/// 解析 `ErlGameWorld/eLog` 日期轮转规则字符串（如 `"$D0"`、`"$H30"`、`"$W0D23"`、`"$M1D0"`、`"$M0D0"`）。
+parse_date_spec(spec: String): DateRotSpec ->
+    s = string:upper_ascii(string:trim(spec)),
+    b = string:to_bytes(s),
+    blen = b.len(),
+    if blen < 2u64 orelse b[0u64] != 36u64 ->
+        return DateRotSpec {}
+    end,
+    tag = b[1u64],
+    if tag == 72u64 ->
+        {mm, _} = parse_uint_digits(b, 2u64),
+        clamped_m = if mm < 0 -> 0; mm > 59 -> 59; _ -> mm end,
+        return DateRotSpec { mode: 1u64, minute: clamped_m }
+    end,
+    if tag == 68u64 ->
+        {hh, p1} = parse_uint_digits(b, 2u64),
+        mm = if p1 < blen andalso b[p1] == 72u64 ->
+            {m2, _} = parse_uint_digits(b, p1 + 1u64),
+            m2;
+        _ -> 0
+        end,
+        ch = if hh < 0 -> 0; hh > 23 -> 23; _ -> hh end,
+        cm = if mm < 0 -> 0; mm > 59 -> 59; _ -> mm end,
+        return DateRotSpec { mode: 2u64, hour: ch, minute: cm }
+    end,
+    if tag == 87u64 ->
+        {wd, p1} = parse_uint_digits(b, 2u64),
+        hh = if p1 < blen andalso b[p1] == 68u64 ->
+            {h2, _} = parse_uint_digits(b, p1 + 1u64),
+            h2;
+        _ -> 0
+        end,
+        cwd = if wd < 0 -> 0; wd > 6 -> 6; _ -> wd end,
+        ch = if hh < 0 -> 0; hh > 23 -> 23; _ -> hh end,
+        return DateRotSpec { mode: 3u64, wday: cwd, hour: ch, minute: 0 }
+    end,
+    if tag == 77u64 ->
+        {md, p1} = parse_uint_digits(b, 2u64),
+        hh = if p1 < blen andalso b[p1] == 68u64 ->
+            {h2, _} = parse_uint_digits(b, p1 + 1u64),
+            h2;
+        _ -> 0
+        end,
+        cmd = if md < 0 -> 0; md > 31 -> 31; _ -> md end,
+        ch = if hh < 0 -> 0; hh > 23 -> 23; _ -> hh end,
+        return DateRotSpec { mode: 4u64, mday: cmd, hour: ch, minute: 0 }
+    end,
+    DateRotSpec {}.
+
+/// 根据当前 Unix 秒级时间戳 `now_secs` 计算下一次日期轮转的精确 Unix 秒级截止时间（`0` 表示禁用）。
+next_rotation_unix_secs(spec: DateRotSpec, now_secs: i64): i64 ->
+    if spec.mode == 0u64 -> return 0 end,
+    {{y, mo, d}, {hh, mm, ss}} = calendar:unix_seconds_to_datetime(now_secs),
+    if spec.mode == 1u64 ->
+        cand = calendar:datetime_to_unix_seconds(y, mo, d, hh, spec.minute, 0),
+        return if cand > now_secs -> cand; _ -> cand + 3600 end
+    end,
+    if spec.mode == 2u64 ->
+        cand = calendar:datetime_to_unix_seconds(y, mo, d, spec.hour, spec.minute, 0),
+        return if cand > now_secs -> cand; _ -> cand + 86400 end
+    end,
+    if spec.mode == 3u64 ->
+        iso_wd = calendar:day_of_the_week(y, mo, d),
+        bsd_wd = if iso_wd == 7 -> 0; _ -> iso_wd end,
+        day_diff = (spec.wday - bsd_wd + 7) % 7,
+        base_today = calendar:datetime_to_unix_seconds(y, mo, d, spec.hour, 0, 0),
+        cand = base_today + day_diff * 86400,
+        _ = ss,
+        _ = mm,
+        return if cand > now_secs -> cand; _ -> cand + 7 * 86400 end
+    end,
+    last_this = calendar:last_day_of_the_month(y, mo),
+    eff_d = if spec.mday == 0 orelse spec.mday > last_this -> last_this; _ -> spec.mday end,
+    cand_this = calendar:datetime_to_unix_seconds(y, mo, eff_d, spec.hour, 0, 0),
+    if cand_this > now_secs ->
+        return cand_this
+    end,
+    next_y = if mo >= 12 -> y + 1; _ -> y end,
+    next_m = if mo >= 12 -> 1; _ -> mo + 1 end,
+    last_next = calendar:last_day_of_the_month(next_y, next_m),
+    eff_next_d = if spec.mday == 0 orelse spec.mday > last_next -> last_next; _ -> spec.mday end,
+    calendar:datetime_to_unix_seconds(next_y, next_m, eff_next_d, spec.hour, 0, 0).
+
+/// 打开（并自动创建父目录）常驻追加文件流并返回 `{fd_handle: u64 (0 表示未打开), 当前物理字节大小}`。
+open_append_stream(path: String): {u64, u64} ->
+    if path.len() == 0u64 ->
+        return {0u64, 0u64}
+    end,
+    _ = fs:ensure_dir(clone(path)),
+    sz_res: Result<u64, String> = fs:size(clone(path)),
+    cur_sz = case sz_res of
+        Ok(n) -> n;
+        Err(_) -> 0u64
+    end,
+    open_res: Result<file::File, String> = file:open(path, 'append'),
+    case open_res of
+        Ok(f) -> {f.handle, cur_sz};
+        Err(_) -> {0u64, 0u64}
+    end.
+
+close_fd_handle(fd_h: u64, do_sync: bool): void ->
+    if fd_h > 0u64 ->
+        if do_sync ->
+            _ = file:sync(file::File { handle: fd_h })
+        end,
+        _ = file:close(file::File { handle: fd_h })
+    end.
+
+backup_path(base: String, idx: u64): String ->
+    string:join([base, ".", cel:u64_to_string(idx)], "").
+
+/// 执行原子滚动备份轮转并返回新打开的 `{fd_handle, cur_size}`。
+rotate_files(path: String, cur_fd: u64, rot_count: u64): {u64, u64} ->
+    close_fd_handle(cur_fd, true),
+    if path.len() == 0u64 ->
+        return {0u64, 0u64}
+    end,
+    if rot_count == 0u64 ->
+        _ = fs:write(clone(path), <<>>),
+        return open_append_stream(path)
+    end,
+    oldest = backup_path(clone(path), rot_count - 1u64),
+    if (case fs:is_regular(clone(oldest)) of Ok(b) -> b; Err(_) -> false end) ->
+        _ = fs:delete(oldest)
+    end,
+    idx = rot_count - 1u64,
+    while idx > 0u64 {
+        src = backup_path(clone(path), idx - 1u64),
+        dst = backup_path(clone(path), idx),
+        if (case fs:is_regular(clone(src)) of Ok(b) -> b; Err(_) -> false end) ->
+            _ = file:rename(src, dst)
+        end,
+        idx -= 1u64
+    },
+    if (case fs:is_regular(clone(path)) of Ok(b) -> b; Err(_) -> false end) ->
+        _ = file:rename(clone(path), backup_path(clone(path), 0u64))
+    end,
+    open_append_stream(path).
+
+/// 外部运维删除 / `mv` 自愈检查：若磁盘上 `path` 已不存在，立即关闭悬空旧 fd 并重新在磁盘创建新文件句柄。
+ensure_file_healthy(path: String, cur_fd: u64, cur_size: u64): {u64, u64, bool} ->
+    if path.len() == 0u64 ->
+        return {cur_fd, cur_size, false}
+    end,
+    if cur_fd == 0u64 ->
+        {nf, nsz} = open_append_stream(path),
+        return {nf, nsz, true}
+    end,
+    if (case fs:is_regular(clone(path)) of Ok(b) -> b; Err(_) -> false end) ->
+        return {cur_fd, cur_size, false}
+    end,
+    close_fd_handle(cur_fd, false),
+    {nf2, nsz2} = open_append_stream(path),
+    {nf2, nsz2, true}.

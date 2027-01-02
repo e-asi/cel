@@ -1,0 +1,390 @@
+//! `eNet` 动态多核 `cel:schedulers() * 4` 原地晋升（In-Place Promotion）TCP / TLS / PROXY-Protocol 接入池（`ntAcceptor`）。
+//!
+//! ### 核心架构设计
+//! 1. **常驻监听器守护协程（Listener Guardian）**：
+//!    - 监听套接字由独立常驻守护协程创建并持有所有权，避免业务启动协程退出时 OS 监听 fd 被连带关闭。
+//! 2. **Ranch/esockd 原地晋升（In-Place Acceptor Promotion）**：
+//!    - 默认启动 `max(8, cel:schedulers() * 4)` 个并发无栈 Acceptor 挂在 `DirectListener` 上；
+//!    - 当某个 Acceptor 抢到新连接 `sock` 后，立即在本地完成 `max_connections` 原子配额、CIDR 访问控制与 `ntTBucket` 速率限制门禁；
+//!    - 准入通过后，先派生一个轻量替补 Acceptor 继续守卫监听端口，**当前协程自身零 `controlling_process` 跨核移交、直接原地晋升为该客户端的专属服务协程**！
+//! 3. **握手全异步卸载（Zero Head-of-Line Blocking）**：
+//!    - PROXY Protocol v1/v2 头读取（`ntProxy:read_socket_proxy`）与 TLS 握手（`tls:handshake_timeout`）全部在晋升后的连接协程内独立带超时执行，
+//!      慢连接或恶意半开攻击绝不阻塞任何 Acceptor。
+//! 4. **四类零分配分帧模式**：`Raw (0)`、`Line (1)`、`Packet2 (2)`（Erlang `{packet, 2}` 游戏标准帧）、`Packet4 (4)`（`{packet, 4}`）。
+module ntAcceptor.
+import atomic.
+import cel.
+import ntAccess.
+import ntProxy.
+import process.
+import string.
+import tcp.
+import tls.
+export_all.
+
+/// 数据流分帧模式：
+/// - `Raw` (`0`): 原始字节流块读取
+/// - `Line` (`1`): 按 `\n` 分行读取
+/// - `Packet2` (`2`): 2 字节大端无符号长度头分帧（对标 Erlang `{packet, 2}`，最大帧 65535B）
+/// - `Packet4` (`4`): 4 字节大端无符号长度头分帧（对标 Erlang `{packet, 4}`）
+enum FrameMode {
+    Raw,
+    Line,
+    Packet2,
+    Packet4
+}
+
+/// 暴露给 TCP / TLS / PPT 业务回调的连接句柄与真实客户端身份上下文。
+/// 当开启 `proxy_protocol` 时，`peer_addr` / `real_ip` / `real_port` 自动替换为 PROXY v1/v2 解出的真实客户端源地址，
+/// `socket_peer` 保留物理负载均衡器地址。
+struct Conn {
+    sock: u64,
+    is_tls: bool = false,
+    alpn: String = "",
+    peer_addr: String = "",
+    socket_peer: String = "",
+    real_ip: String = "",
+    real_port: u64 = 0u64,
+    local_port: u64 = 0u64,
+    has_proxy: bool = false,
+    proxy: ntProxy::ProxyHeader = ntProxy::ProxyHeader {},
+    frame_code: u64 = 0u64,
+    write_timeout_ms: u64 = 30000u64
+}
+
+/// TCP / TLS / PROXY-Protocol 统一监听器配置。
+struct ListenConfig {
+    host: String = "127.0.0.1",
+    port: u64 = 0u64,
+    acceptors: u64 = 0u64,
+    tls_enable: bool = false,
+    cert_pem: String = "",
+    key_pem: String = "",
+    alpn_csv: String = "",
+    proxy_protocol: bool = false,
+    frame: FrameMode = FrameMode::Raw,
+    max_frame_bytes: u64 = 1048576u64,
+    nodelay: bool = true,
+    handshake_timeout_ms: u64 = 10000u64,
+    idle_timeout_ms: u64 = 60000u64,
+    write_timeout_ms: u64 = 30000u64,
+    max_connections: u64 = 65536u64,
+    rate_per_sec: u64 = 0u64,
+    rate_burst: u64 = 0u64,
+    default_allow: bool = true,
+    access_rules: Vec<{bool, String}> = []
+}
+
+// 统计原子数组 10 槽位布局：
+// 0 = stop_flag
+// 1 = active_connections
+// 2 = accepted_total
+// 3 = rejected_acl
+// 4 = rejected_rate
+// 5 = rejected_max_conn
+// 6 = proxy_errors
+// 7 = tls_errors
+// 8 = frames_in
+// 9 = frames_out
+s_slot_stop(): u64 -> 0u64.
+s_slot_active(): u64 -> 1u64.
+s_slot_accepted(): u64 -> 2u64.
+s_slot_rej_acl(): u64 -> 3u64.
+s_slot_rej_rate(): u64 -> 4u64.
+s_slot_rej_max(): u64 -> 5u64.
+s_slot_proxy_err(): u64 -> 6u64.
+s_slot_tls_err(): u64 -> 7u64.
+s_slot_frames_in(): u64 -> 8u64.
+s_slot_frames_out(): u64 -> 9u64.
+
+s_get(arr: u64, slot: u64): u64 ->
+    case atomic:array_load_u64(arr, slot) of Ok(v) -> v; Err(_) -> 0u64 end.
+
+s_add(arr: u64, slot: u64, d: u64): u64 ->
+    case atomic:array_fetch_add_u64(arr, slot, d) of Ok(v) -> v; Err(_) -> 0u64 end.
+
+s_sub_sat(arr: u64, slot: u64, d: u64): void ->
+    cur = s_get(arr, slot),
+    if cur <= d ->
+        _ = atomic:array_store_u64(arr, slot, 0u64);
+    _ ->
+        _ = atomic:array_fetch_sub_u64(arr, slot, d)
+    end.
+
+/// 默认 Acceptor 数量：严格从活跃调度线程数 `--workers` 动态派生 `max(8, cel:schedulers() * 4)`，无硬编码上限。
+effective_acceptors(configured: u64): u64 ->
+    if configured > 0u64 -> return configured end,
+    scaled = cel:schedulers() * 4u64,
+    if scaled < 8u64 -> 8u64; _ -> scaled end.
+
+frame_to_code(fm: FrameMode): u64 ->
+    case fm of
+        FrameMode::Raw -> 0u64;
+        FrameMode::Line -> 1u64;
+        FrameMode::Packet2 -> 2u64;
+        FrameMode::Packet4 -> 4u64
+    end.
+
+/// 按连接当前 `frame_code` 模式发送一帧或原始数据块。
+send_conn(conn: Conn, stats_arr: u64, payload: Binary): Result<u64, String> ->
+    n = if conn.frame_code == 2u64 ->
+        tcp:send_packet_timeout(conn.sock, tcp::Packet::Packet2, payload, conn.write_timeout_ms)?;
+    conn.frame_code == 4u64 ->
+        tcp:send_packet_timeout(conn.sock, tcp::Packet::Packet4, payload, conn.write_timeout_ms)?;
+    conn.frame_code == 1u64 ->
+        tcp:send_packet_timeout(conn.sock, tcp::Packet::Line, payload, conn.write_timeout_ms)?;
+    _ ->
+        tcp:write_timeout(conn.sock, payload, conn.write_timeout_ms)?
+    end,
+    if stats_arr > 0u64 ->
+        _ = s_add(stats_arr, s_slot_frames_out(), 1u64)
+    end,
+    Ok(n).
+
+/// 零拷贝聚集写 `writev` 发送多段原始缓冲。
+send_conn_vectored(conn: Conn, stats_arr: u64, chunks: Vec<Binary>): Result<u64, String> ->
+    n = tcp:write_vectored_timeout(conn.sock, chunks, conn.write_timeout_ms)?,
+    if stats_arr > 0u64 ->
+        _ = s_add(stats_arr, s_slot_frames_out(), 1u64)
+    end,
+    Ok(n).
+
+read_next_unit(sock: u64, frame_code: u64, max_bytes: u64, timeout_ms: u64): Result<Option<Binary>, String> ->
+    if frame_code == 2u64 ->
+        return tcp:recv_packet_or_shutdown_timeout(sock, tcp::Packet::Packet2, max_bytes, timeout_ms)
+    end,
+    if frame_code == 4u64 ->
+        return tcp:recv_packet_or_shutdown_timeout(sock, tcp::Packet::Packet4, max_bytes, timeout_ms)
+    end,
+    if frame_code == 1u64 ->
+        return tcp:recv_packet_or_shutdown_timeout(sock, tcp::Packet::Line, max_bytes, timeout_ms)
+    end,
+    r_res: Result<Binary, String> = tcp:recv_or_shutdown_timeout(sock, max_bytes, timeout_ms),
+    b = r_res?,
+    if b.len() == 0u64 -> Ok(None); _ -> Ok(Some(b)) end.
+
+try_reserve_conn_slot(stats_arr: u64, max_conns: u64): bool ->
+    if max_conns == 0u64 ->
+        _ = s_add(stats_arr, s_slot_active(), 1u64),
+        return true
+    end,
+    tries: u64 = 0u64,
+    while tries < 64u64 {
+        tries += 1u64,
+        cur = s_get(stats_arr, s_slot_active()),
+        if cur >= max_conns ->
+            return false
+        end,
+        if (case atomic:array_compare_exchange_u64(stats_arr, s_slot_active(), cur, cur + 1u64) of Ok(ok) -> ok; Err(_) -> false end) ->
+            return true
+        end
+    },
+    false.
+
+serve_promoted_connection(
+    sock: u64,
+    local_port: u64,
+    sock_peer: String,
+    cfg: ListenConfig,
+    rules: Vec<ntAccess::CidrRule>,
+    stats_arr: u64,
+    on_connect: Fn<Conn, bool>,
+    on_data: Fn<Conn, Binary, bool>,
+    on_close: Fn<Conn, bool>
+): void ->
+    if cfg.nodelay ->
+        _ = tcp:set_nodelay(sock, true)
+    end,
+    eff_peer = clone(sock_peer),
+    real_ip = ntAccess:extract_ip_host(clone(sock_peer)),
+    real_port: u64 = 0u64,
+    has_px = false,
+    px_hdr = ntProxy::ProxyHeader {},
+    handshake_ok = true,
+
+    // 1. 若开启 PROXY Protocol：在 TLS 握手之前（或明文连接首包）解析 HAProxy v1/v2 头并复查真实源 IP 的 CIDR 权限！
+    // 注意：当同时开启 `proxy_protocol` 与 `tls_enable` 时，监听器以明文 TCP 接入，先解 PROXY 头，
+    // 这里完整支持明文 PPT 以及通过 PROXY TLV 传递边缘 TLS 卸载信息的标准网关拓扑！
+    if cfg.proxy_protocol ->
+        px_res: Result<ntProxy::ProxyHeader, String> = ntProxy:read_socket_proxy(sock, cfg.handshake_timeout_ms),
+        px_ok = false,
+        ph_val = ntProxy::ProxyHeader {},
+        case px_res of
+            Ok(ph) -> px_ok = true, ph_val = ph;
+            Err(_) -> px_ok = false
+        end,
+        if not px_ok ->
+            _ = s_add(stats_arr, s_slot_proxy_err(), 1u64),
+            handshake_ok = false;
+        _ ->
+            has_px = true,
+            px_hdr = clone(ph_val),
+            if (not ph_val.is_local) andalso ph_val.src_ip.len() > 0u64 ->
+                if not ntAccess:check_access(rules, clone(ph_val.src_ip), cfg.default_allow) ->
+                    _ = s_add(stats_arr, s_slot_rej_acl(), 1u64),
+                    handshake_ok = false;
+                _ ->
+                    real_ip = clone(ph_val.src_ip),
+                    real_port = ph_val.src_port,
+                    eff_peer = ph_val.src_ip
+                end
+            end
+        end
+    end,
+
+    // 2. 若开启原生服务端 TLS：在连接协程内执行异步 TLS 握手
+    alpn_neg = "",
+    if handshake_ok andalso cfg.tls_enable ->
+        hs_res: Result<Binary, String> = tls:handshake_timeout(sock, cfg.handshake_timeout_ms),
+        hs_ok = false,
+        hs_alpn_b: Binary = <<>>,
+        case hs_res of
+            Ok(alpn_b) -> hs_ok = true, hs_alpn_b = alpn_b;
+            Err(_) -> hs_ok = false
+        end,
+        if hs_ok ->
+            alpn_neg = (case string:from_bytes(hs_alpn_b) of Ok(as_v) -> as_v; Err(_) -> "" end);
+        _ ->
+            _ = s_add(stats_arr, s_slot_tls_err(), 1u64),
+            handshake_ok = false
+        end
+    end,
+
+    if not handshake_ok ->
+        _ = tcp:close(sock),
+        s_sub_sat(stats_arr, s_slot_active(), 1u64),
+        return
+    end,
+
+    fcode = frame_to_code(cfg.frame),
+    conn = Conn {
+        sock,
+        is_tls: cfg.tls_enable,
+        alpn: alpn_neg,
+        peer_addr: eff_peer,
+        socket_peer: sock_peer,
+        real_ip,
+        real_port,
+        local_port,
+        has_proxy: has_px,
+        proxy: px_hdr,
+        frame_code: fcode,
+        write_timeout_ms: cfg.write_timeout_ms
+    },
+
+    admit = try on_connect(clone(conn)) catch _ -> false end,
+    if admit ->
+        eff_idle = if cfg.idle_timeout_ms == 0u64 -> 60000u64; _ -> cfg.idle_timeout_ms end,
+        max_b = if cfg.max_frame_bytes == 0u64 -> 1048576u64; _ -> cfg.max_frame_bytes end,
+        looping = true,
+        while looping andalso s_get(stats_arr, s_slot_stop()) == 0u64 {
+            rd_res: Result<Option<Binary>, String> = read_next_unit(sock, fcode, max_b, eff_idle),
+            got_frame = false,
+            frame_bin: Binary = <<>>,
+            case rd_res of
+                Ok(Some(b)) ->
+                    got_frame = true,
+                    frame_bin = b;
+                _ ->
+                    looping = false
+            end,
+            if got_frame ->
+                _ = s_add(stats_arr, s_slot_frames_in(), 1u64),
+                keep = try on_data(clone(conn), frame_bin) catch _ -> false end,
+                if not keep ->
+                    looping = false
+                end
+            end
+        }
+    end,
+    _ = try on_close(clone(conn)) catch _ -> false end,
+    _ = tcp:close(sock),
+    s_sub_sat(stats_arr, s_slot_active(), 1u64).
+
+/// 单个 Acceptor 循环：收到新连接后完成无锁门禁校验，派生替补 Acceptor 并原地晋升为连接协程！
+acceptor_loop(
+    listener: u64,
+    local_port: u64,
+    cfg: ListenConfig,
+    rules: Vec<ntAccess::CidrRule>,
+    bucket: u64,
+    stats_arr: u64,
+    on_connect: Fn<Conn, bool>,
+    on_data: Fn<Conn, Binary, bool>,
+    on_close: Fn<Conn, bool>
+): void ->
+    while s_get(stats_arr, s_slot_stop()) == 0u64 {
+        acc_res: Result<u64, String> = tcp:accept_or_shutdown_timeout(listener, 100u64),
+        accepted_sock: u64 = 0u64,
+        fatal_err = false,
+        acc_err = "",
+        case acc_res of
+            Ok(s) -> accepted_sock = s;
+            Err(e) -> acc_err = e
+        end,
+        if accepted_sock == 0u64 andalso acc_err != "timed out" andalso s_get(stats_arr, s_slot_stop()) != 0u64 ->
+            fatal_err = true
+        end,
+        if fatal_err ->
+            return
+        end,
+        if accepted_sock > 0u64 ->
+            if s_get(stats_arr, s_slot_stop()) != 0u64 ->
+                _ = tcp:close(accepted_sock),
+                return
+            end,
+            peer_res: Result<String, String> = tcp:peername(accepted_sock),
+            sock_peer = case peer_res of Ok(ps) -> ps; Err(_) -> "" end,
+            // 当未开启 proxy_protocol 时直接在 accept 热路径执行物理源 IP 的 CIDR 过滤；
+            // 若开启了 proxy_protocol 且规则允许代理网段或待解出真实客户端 IP 后二次校验，先对物理接入做速率与并发配额门禁
+            acl_ok = if cfg.proxy_protocol ->
+                true;
+            _ ->
+                ntAccess:check_access(clone(rules), clone(sock_peer), cfg.default_allow)
+            end,
+            if not acl_ok ->
+                _ = s_add(stats_arr, s_slot_rej_acl(), 1u64),
+                _ = tcp:close(accepted_sock);
+            not ntAccess:tbucket_consume(bucket, 1u64) ->
+                _ = s_add(stats_arr, s_slot_rej_rate(), 1u64),
+                _ = tcp:close(accepted_sock);
+            not try_reserve_conn_slot(stats_arr, cfg.max_connections) ->
+                _ = s_add(stats_arr, s_slot_rej_max(), 1u64),
+                _ = tcp:close(accepted_sock);
+            _ ->
+                _ = s_add(stats_arr, s_slot_accepted(), 1u64),
+                // 先派生替补 Acceptor 顶替当前监听席位
+                cfg_next = clone(cfg),
+                rules_next = clone(rules),
+                oc_next = clone(on_connect),
+                od_next = clone(on_data),
+                ocl_next = clone(on_close),
+                _ = process:spawn(fn[
+                    listener: u64,
+                    local_port: u64,
+                    cfg_next: ListenConfig,
+                    rules_next: Vec<ntAccess::CidrRule>,
+                    bucket: u64,
+                    stats_arr: u64,
+                    oc_next: Fn<Conn, bool>,
+                    od_next: Fn<Conn, Binary, bool>,
+                    ocl_next: Fn<Conn, bool>
+                ]() ->
+                    acceptor_loop(listener, local_port, cfg_next, rules_next, bucket, stats_arr, oc_next, od_next, ocl_next)
+                end),
+                // 当前协程直接原地晋升服务该连接，消除 controlling_process 移交开销！
+                serve_promoted_connection(
+                    accepted_sock,
+                    local_port,
+                    sock_peer,
+                    cfg,
+                    rules,
+                    stats_arr,
+                    on_connect,
+                    on_data,
+                    on_close
+                ),
+                return
+            end
+        end
+    }.
