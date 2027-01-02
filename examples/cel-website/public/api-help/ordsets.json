@@ -35,7 +35,7 @@
       "en": "Look up an element by binary search in the ordered set."
     },
     "example": {
-      "source": "main(): bool ->\n    ordsets:is_element(2, vec_from([1, 2, 3])).\n",
+      "source": "main(): bool ->\n    ordsets:is_element(vec_from([1, 2, 3]), 2).\n",
       "execution": "online"
     }
   },
@@ -45,7 +45,7 @@
       "en": "Insert an element in ascending order, preserving uniqueness."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    ordsets:add_element(4, vec_from([1, 2, 3])).\n",
+      "source": "main(): Vec<i64> ->\n    ordsets:add_element(vec_from([1, 2, 3]), 4).\n",
       "execution": "online"
     }
   },
@@ -55,7 +55,7 @@
       "en": "Remove an element from the ordered set."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    ordsets:del_element(2, vec_from([1, 2, 3])).\n",
+      "source": "main(): Vec<i64> ->\n    ordsets:del_element(vec_from([1, 2, 3]), 2).\n",
       "execution": "online"
     }
   },
@@ -135,7 +135,7 @@
       "en": "Accumulate over the elements in ascending order."
     },
     "example": {
-      "source": "main(): i64 ->\n    ordsets:fold(fn (n: i64, total: i64): i64 -> total + n end, 0, vec_from([1, 2, 3])).\n",
+      "source": "main(): i64 ->\n    ordsets:fold(vec_from([1, 2, 3]), 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
@@ -145,7 +145,7 @@
       "en": "Keep elements satisfying the predicate, preserving ascending order and uniqueness."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    ordsets:filter(fn (n: i64): bool -> n % 2 == 0 end, vec_from([1, 2, 3])).\n",
+      "source": "main(): Vec<i64> ->\n    ordsets:filter(vec_from([1, 2, 3]), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   }

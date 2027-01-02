@@ -5,7 +5,7 @@
       "en": "Build a ZIP archive in memory from filename and content pairs."
     },
     "example": {
-      "source": "main() -> Result<Binary, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    return zip:create(files);\n}\n",
+      "source": "main(): Result<Binary, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    zip:create(files).\n",
       "execution": "online"
     }
   },
@@ -15,7 +15,7 @@
       "en": "Build an in-memory ZIP archive from filename and content pairs. Equivalent to create/1."
     },
     "example": {
-      "source": "main() -> Result<Binary, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    return zip:zip(files);\n}\n",
+      "source": "main(): Result<Binary, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    zip:zip(files).\n",
       "execution": "online"
     }
   },
@@ -25,7 +25,7 @@
       "en": "Read a ZIP archive into filename and uncompressed content pairs."
     },
     "example": {
-      "source": "main() -> Result<Vec<{String, Binary}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:extract(archive);\n}\n",
+      "source": "main(): Result<Vec<{String, Binary}>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:extract(archive).\n",
       "execution": "online"
     }
   },
@@ -35,7 +35,7 @@
       "en": "Extract filename and content pairs in memory. Equivalent to extract/1."
     },
     "example": {
-      "source": "main() -> Result<Vec<{String, Binary}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:unzip(archive);\n}\n",
+      "source": "main(): Result<Vec<{String, Binary}>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:unzip(archive).\n",
       "execution": "online"
     }
   },
@@ -45,7 +45,7 @@
       "en": "List each entry's name, uncompressed size in bytes, compressed size in bytes, and CRC-32."
     },
     "example": {
-      "source": "main() -> Result<Vec<{String, u64, u64, u64}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:list_dir(archive);\n}\n",
+      "source": "main(): Result<Vec<{String, u64, u64, u64}>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:list_dir(archive).\n",
       "execution": "online"
     }
   },
@@ -55,7 +55,7 @@
       "en": "Read the entry names, byte sizes, and CRC-32 checksums. Equivalent to list_dir/1."
     },
     "example": {
-      "source": "main() -> Result<Vec<{String, u64, u64, u64}>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:table(archive);\n}\n",
+      "source": "main(): Result<Vec<{String, u64, u64, u64}>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:table(archive).\n",
       "execution": "online"
     }
   },
@@ -65,7 +65,7 @@
       "en": "Return the filenames of the entries in the archive."
     },
     "example": {
-      "source": "main() -> Result<Vec<String>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:entry_names(archive);\n}\n",
+      "source": "main(): Result<Vec<String>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:entry_names(archive).\n",
       "execution": "online"
     }
   },
@@ -75,17 +75,17 @@
       "en": "Test whether the ZIP archive contains an entry with the supplied filename."
     },
     "example": {
-      "source": "main() -> Result<bool, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:contains(archive, \"intro.txt\");\n}\n",
+      "source": "main(): Result<bool, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:contains(archive, \"intro.txt\").\n",
       "execution": "online"
     }
   },
   "zip:extract_file/2": {
     "description": {
-      "zh": "从 ZIP 归档中按文件名提取单个条目内容，不存在返回 `Ok(None)`。",
+      "zh": "从 ZIP 归档中央目录按文件名直接解压单个目标条目，不存在返回 `Ok(None)`（零整包解压浪费）。",
       "en": "Read one entry by filename. Return Ok(None) when the name is absent."
     },
     "example": {
-      "source": "main() -> Result<Option<Binary>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:extract_file(archive, \"intro.txt\");\n}\n",
+      "source": "main(): Result<Option<Binary>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:extract_file(archive, \"intro.txt\").\n",
       "execution": "online"
     }
   },
@@ -95,7 +95,7 @@
       "en": "Read the named entry and decode its uncompressed bytes as UTF-8 text."
     },
     "example": {
-      "source": "main() -> Result<Option<String>, String> {\n    files: Vec<{String, Binary}> = vec:new();\n    vec:push(files, {\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")});\n    vec:push(files, {\"empty.bin\", <<>>});\n    archive = zip:create(files)?;\n    return zip:extract_text(archive, \"intro.txt\");\n}\n",
+      "source": "main(): Result<Option<String>, String> ->\n    files: Vec<{String, Binary}> = vec_from([{\"intro.txt\", binary:from_utf8(\"Hello, Cel!\")}, {\"empty.bin\", <<>>}]),\n    archive = zip:create(files)?,\n    zip:extract_text(archive, \"intro.txt\").\n",
       "execution": "online"
     }
   }

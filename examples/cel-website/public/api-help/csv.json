@@ -1,0 +1,42 @@
+{
+  "csv:parse_line/1": {
+    "description": {
+      "zh": "解析单行 CSV，支持双引号包裹字段与 `\"\"` 转义。",
+      "en": "Parse a single RFC 4180 CSV line, handling quoted fields and escaped double quotes."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    csv:parse_line(\"cel,\\\"fast, typed\\\",100\").\n",
+      "execution": "online"
+    }
+  },
+  "csv:parse/1": {
+    "description": {
+      "zh": "解析多行 CSV 文本（自动处理 CRLF/LF，跳过末尾空行）。",
+      "en": "Parse multi-line CSV text (LF or CRLF) into rows of string fields, skipping a trailing blank line."
+    },
+    "example": {
+      "source": "main(): Vec<Vec<String>> ->\n    csv:parse(\"name,port\\ngateway,8080\\n\").\n",
+      "execution": "online"
+    }
+  },
+  "csv:stringify_row/1": {
+    "description": {
+      "zh": "序列化单行 CSV 字段（单趟缓冲构建）。",
+      "en": "Serialize a single row of fields into an RFC 4180 CSV line in one pass."
+    },
+    "example": {
+      "source": "main(): String ->\n    csv:stringify_row(vec_from([\"cel\", \"fast, typed\", \"100\"])).\n",
+      "execution": "online"
+    }
+  },
+  "csv:stringify/1": {
+    "description": {
+      "zh": "序列化多行 CSV 表格（单趟缓冲构建，消除行内+行间双重 O(N^2) 拼接）。",
+      "en": "Serialize rows of fields into multi-line CSV text using a single-pass buffer builder."
+    },
+    "example": {
+      "source": "main(): String ->\n    csv:stringify(vec_from([vec_from([\"name\", \"port\"]), vec_from([\"gateway\", \"8080\"])])).\n",
+      "execution": "online"
+    }
+  }
+}

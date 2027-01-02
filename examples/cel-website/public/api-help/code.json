@@ -77,7 +77,7 @@
       "en": "Lists module names available in the current VM."
     },
     "example": {
-      "source": "main(): Result<bool,String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    names = code:all_loaded()?,\n    Ok(lists:member(\"colors\", names)).",
+      "source": "main(): Result<bool, String> ->\n    _ = code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    names = code:all_loaded()?,\n    Ok(lists:member(names, \"colors\")).",
       "execution": "online"
     }
   },
@@ -143,6 +143,48 @@
     "example": {
       "source": "main(): Result<String, String> ->\n    code:load_source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\").",
       "execution": "online"
+    }
+  },
+  "code:load_binary/3": {
+    "description": {
+      "zh": "直接加载内存中的预编译 `CCM2` (`.ccm`) 字节码二进制并记录来源标识，校验通过后发布新版本到当前 VM（对标 Erlang `code:load_binary/3`）。",
+      "en": "Loads precompiled CCM2 (.ccm) bytecode from memory, verifies its exports, and publishes the module image in this VM."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    art = compile:source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:load_binary(\"colors\", \"colors.cer\", art.ccm_bytes).",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "code:atomic_load/1": {
+    "description": {
+      "zh": "批量依次准备并原子切换多个模块的 `{module_name, filename, ccm_bytes}` 字节码映像（对标 Erlang `code:atomic_load/1`）。\n后台单线程逐个完成联合链接校验与 JIT 编译，任一模块失败则整批回滚，全部就绪后在单次写锁内同时切换所有模块指针。",
+      "en": "Verifies and JIT-compiles a batch of {module_name, filename, ccm_bytes} artifacts and switches all module images atomically, rolling back the whole batch on failure."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    art = compile:source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\")?,\n    code:atomic_load(vec_from([{\"colors\", \"colors.cer\", art.ccm_bytes}])).",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "code:atomic_load_files/1": {
+    "description": {
+      "zh": "按模块名列表从代码路径依次准备全部模块，全部校验通过后单次原子切换全部模块映像（对标 Erlang `code:atomic_load/1` 模块名列表模式）。",
+      "en": "Resolves and prepares a list of module names from the code path and switches all module images atomically once every module passes verification."
+    },
+    "example": {
+      "source": "main(): Result<Vec<String>, String> ->\n    code:atomic_load_files(vec_from([\"colors\"])).",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
     }
   },
   "code:soft_purge/1": {

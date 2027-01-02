@@ -75,7 +75,7 @@
       "en": "Construct a JSON array from a vector of Json values."
     },
     "example": {
-      "source": "main() -> Json {\n    items: Vec<Json> = vec:new();\n    vec:push(items, json:str(\"learn\"));\n    vec:push(items, json:str(\"build\"));\n    return json:array(items);\n}\n",
+      "source": "main(): Json ->\n    items: Vec<Json> = vec_from([json:str(\"learn\"), json:str(\"build\")]),\n    json:array(items).\n",
       "execution": "online"
     }
   },
@@ -105,7 +105,7 @@
       "en": "Read an array element by zero-based index. Return None for a non-array input or an invalid index."
     },
     "example": {
-      "source": "main() -> Option<Json> {\n    items: Vec<Json> = vec:new();\n    vec:push(items, json:str(\"learn\"));\n    vec:push(items, json:str(\"build\"));\n    return json:at(json:array(items), 1);\n}\n",
+      "source": "main(): Option<Json> ->\n    items: Vec<Json> = vec_from([json:str(\"learn\"), json:str(\"build\")]),\n    json:at(json:array(items), 1).\n",
       "execution": "online"
     }
   },
@@ -165,7 +165,7 @@
       "en": "Count the elements of an array or the fields of an object. Other types return None."
     },
     "example": {
-      "source": "main() -> Option<u64> {\n    items: Vec<Json> = vec:new();\n    vec:push(items, json:str(\"learn\"));\n    vec:push(items, json:str(\"build\"));\n    return json:size(json:array(items));\n}\n",
+      "source": "main(): Option<u64> ->\n    items: Vec<Json> = vec_from([json:str(\"learn\"), json:str(\"build\")]),\n    json:size(json:array(items)).\n",
       "execution": "online"
     }
   },

@@ -1,4 +1,59 @@
 {
+  "timer:send_after/3": {
+    "description": {
+      "zh": "在 `ms` 毫秒后向目标进程 `target: Pid` 异步投递消息 `msg`（挂载于当前 Worker 的 96B `biz_wheel` 分片），\n返回可跨任意核 $O(1)$ 取消与查询的 `TimerRef`。",
+      "en": "Schedule msg to be delivered to target Pid after ms milliseconds using the per-worker timing wheel."
+    },
+    "example": {
+      "source": "main(): TimerRef ->\n    tref = timer:send_after(500, process:self(), 'tick'),\n    _ = timer:cancel(tref),\n    tref.\n",
+      "previousDefault": "1ls6pd8",
+      "execution": "online"
+    }
+  },
+  "timer:cancel/1": {
+    "description": {
+      "zh": "通过 `TimerRef` 位域 $O(1)$ 定位所属分片摘除未触发的业务定时器；\n精确返回是否赶在到期投递前取消成功。",
+      "en": "Cancel a pending TimerRef in O(1) time and report whether it was cancelled before firing."
+    },
+    "example": {
+      "source": "main(): bool ->\n    tref = timer:send_after(500, process:self(), 'tick'),\n    timer:cancel(tref).\n",
+      "previousDefault": "p8du4w",
+      "execution": "online"
+    }
+  },
+  "timer:read_timer/1": {
+    "description": {
+      "zh": "通过 `TimerRef` 位域 $O(1)$ 无副作用读取尚未触发业务定时器的剩余毫秒数（对应 Erlang `erlang:read_timer/1`）；\n若已到期投递或已被取消则返回 `None`。",
+      "en": "Return the remaining milliseconds before tref fires, or None if already fired or cancelled."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    tref = timer:send_after(500, process:self(), 'tick'),\n    out = timer:read_timer(tref),\n    _ = timer:cancel(tref),\n    out.\n",
+      "previousDefault": "gqwcn4",
+      "execution": "online"
+    }
+  },
+  "timer:tref_to_u64/1": {
+    "description": {
+      "zh": "提取 `TimerRef` 的底层 64-bit 原始编码 `[worker:10 | odd_gen:30 | slot:24]`（便于存入 ETS `u64` 槽位）。",
+      "en": "Extract the packed 64-bit integer representation of a TimerRef."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    tref = timer:send_after(500, process:self(), 'tick'),\n    out = timer:tref_to_u64(tref),\n    _ = timer:cancel(tref),\n    out.\n",
+      "previousDefault": "1beup7y",
+      "execution": "online"
+    }
+  },
+  "timer:u64_to_tref/1": {
+    "description": {
+      "zh": "从 64-bit 原始编码零开销还原 `TimerRef` 值对象。",
+      "en": "Restore a TimerRef handle from its packed 64-bit integer encoding."
+    },
+    "example": {
+      "source": "main(): TimerRef ->\n    tref = timer:send_after(500, process:self(), 'tick'),\n    raw = timer:tref_to_u64(tref),\n    _ = timer:cancel(tref),\n    timer:u64_to_tref(raw).\n",
+      "previousDefault": "xmwy66",
+      "execution": "online"
+    }
+  },
   "timer:sleep/1": {
     "description": {
       "zh": "挂起当前任务/Actor 至少 `ms` 毫秒（不阻塞调度器线程），对应 Erlang `timer:sleep/1`。",

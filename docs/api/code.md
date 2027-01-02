@@ -108,6 +108,31 @@ load_source(module_name: String, source: String): Result<String, String>
 
 用给定的模块名编译内存中的源码，成功后将该版本发布到当前 VM。
 
+### `code:load_binary/3`
+
+```cer
+load_binary(module_name: String, filename: String, ccm_bytes: Binary): Result<String, String>
+```
+
+直接加载内存中的预编译 `CCM2` (`.ccm`) 字节码二进制并记录来源标识，校验通过后发布新版本到当前 VM（对标 Erlang `code:load_binary/3`）。
+
+### `code:atomic_load/1`
+
+```cer
+atomic_load(modules: Vec<{String, String, Binary}>): Result<Vec<String>, String>
+```
+
+批量依次准备并原子切换多个模块的 `{module_name, filename, ccm_bytes}` 字节码映像（对标 Erlang `code:atomic_load/1`）。
+后台单线程逐个完成联合链接校验与 JIT 编译，任一模块失败则整批回滚，全部就绪后在单次写锁内同时切换所有模块指针。
+
+### `code:atomic_load_files/1`
+
+```cer
+atomic_load_files(module_names: Vec<String>): Result<Vec<String>, String>
+```
+
+按模块名列表从代码路径依次准备全部模块，全部校验通过后单次原子切换全部模块映像（对标 Erlang `code:atomic_load/1` 模块名列表模式）。
+
 ### `code:soft_purge/1`
 
 ```cer

@@ -27,17 +27,17 @@
       "en": "Construct a node with the supplied value and left and right subtrees."
     },
     "example": {
-      "source": "main() -> Result<tree::Tree<i64>, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    return tree:node(7, clone(leaf), leaf);\n}\n",
+      "source": "main(): Result<tree::Tree<i64>, String> ->\n    leaf: tree::Tree<i64> = tree:new(),\n    tree:node(7, clone(leaf), leaf).\n",
       "execution": "online"
     }
   },
   "tree:split/1": {
     "description": {
-      "zh": "拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`。",
+      "zh": "拆分二叉树，空树返回 `Ok(None)`，非空返回 `Ok(Some({根值, 左子树, 右子树}))`（按值解构零冗余克隆）。",
       "en": "Split a node into its value and two subtrees. An empty tree returns Ok(None)."
     },
     "example": {
-      "source": "main() -> Result<Option<{i64, tree::Tree<i64>, tree::Tree<i64>}>, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:split(root);\n}\n",
+      "source": "main(): Result<Option<{i64, tree::Tree<i64>, tree::Tree<i64>}>, String> ->\n    leaf: tree::Tree<i64> = tree:new(),\n    root = tree:node(7, clone(leaf), leaf)?,\n    tree:split(root).\n",
       "execution": "online"
     }
   },
@@ -47,17 +47,17 @@
       "en": "Count the nodes in the binary tree."
     },
     "example": {
-      "source": "main() -> Result<u64, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:size(root);\n}\n",
+      "source": "main(): Result<u64, String> ->\n    leaf: tree::Tree<i64> = tree:new(),\n    root = tree:node(7, clone(leaf), leaf)?,\n    tree:size(root).\n",
       "execution": "online"
     }
   },
   "tree:fold/3": {
     "description": {
-      "zh": "中序遍历。依次处理左子树、当前值和右子树，堆读取错误向调用方传播。",
+      "zh": "中序遍历。依次处理左子树、当前值和右子树，回调接收 `(acc, value)`，堆读取错误向调用方传播。",
       "en": "Accumulate by visiting the left subtree, then the node, then the right subtree. Propagate heap read failures."
     },
     "example": {
-      "source": "main() -> Result<i64, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:fold(fn (n: i64, total: i64): i64 -> total + n end, 0, root);\n}\n",
+      "source": "main(): Result<i64, String> ->\n    leaf: tree::Tree<i64> = tree:new(),\n    root = tree:node(7, clone(leaf), leaf)?,\n    tree:fold(root, 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
@@ -67,7 +67,7 @@
       "en": "Collect the node values in order. An empty tree yields an empty vector."
     },
     "example": {
-      "source": "main() -> Result<Vec<i64>, String> {\n    leaf: tree::Tree<i64> = tree:new();\n    root = tree:node(7, clone(leaf), leaf)?;\n    return tree:to_list(root);\n}\n",
+      "source": "main(): Result<Vec<i64>, String> ->\n    leaf: tree::Tree<i64> = tree:new(),\n    root = tree:node(7, clone(leaf), leaf)?,\n    tree:to_list(root).\n",
       "execution": "online"
     }
   }

@@ -1,0 +1,32 @@
+{
+  "exception:throw/1": {
+    "description": {
+      "zh": "抛出 `'throw':reason` 非局部返回异常；未捕获到达进程或程序顶层时自动归一为 `'error':'nocatch'`。",
+      "en": "Raises a non-local 'throw':reason control-flow exception, unwinding registered defer and try ... after blocks in LIFO order."
+    },
+    "example": {
+      "source": "main(): atom ->\n    try exception:throw('demo'), 'ok' catch 'throw':tag -> tag end.",
+      "execution": "online"
+    }
+  },
+  "exception:raise/2": {
+    "description": {
+      "zh": "显式按类别（`'error' | 'exit' | 'throw'`）与原子原因抛出或重抛异常；字面量非法类别在编译期报 `InvalidExceptionClass`，动态非法原子在运行期触发 `'error':'badarg'`。",
+      "en": "Raises or re-raises an explicit exception class ('error', 'exit' or 'throw') with an atom reason."
+    },
+    "example": {
+      "source": "main(): atom ->\n    try exception:raise('error', 'badarg'), 'ok' catch _class:reason -> reason end.",
+      "execution": "online"
+    }
+  },
+  "exception:stacktrace/0": {
+    "description": {
+      "zh": "返回当前调用链（含异步 `await` 链、同步调用栈与源码位置）的格式化堆栈文本。",
+      "en": "Returns formatted stacktrace text for the current synchronous and asynchronous call chain."
+    },
+    "example": {
+      "source": "main(): String ->\n    exception:stacktrace().",
+      "execution": "online"
+    }
+  }
+}

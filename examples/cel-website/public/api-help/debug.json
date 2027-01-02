@@ -18,5 +18,25 @@
       "source": "main(): void ->\n    debug:print_stacktrace().",
       "execution": "online"
     }
+  },
+  "debug:trace_actor/2": {
+    "description": {
+      "zh": "开关指定 Actor 的运行时追踪标记（等价于 `sys:trace/2`）。",
+      "en": "Enables or disables the runtime trace flag on the specified actor (equivalent to sys:trace/2)."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    debug:trace_actor(sys:self_id()?, true).",
+      "execution": "online"
+    }
+  },
+  "debug:actor_state/1": {
+    "description": {
+      "zh": "非阻塞读取指定 Actor 的只读状态摘要（等价于 `sys:get_state/1`）。",
+      "en": "Reads a non-blocking read-only state summary of the specified actor (equivalent to sys:get_state/1)."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    debug:actor_state(sys:self_id()?).",
+      "execution": "online"
+    }
   }
 }

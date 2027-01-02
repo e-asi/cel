@@ -35,7 +35,7 @@
       "en": "Join a vector of binary parts in their original order."
     },
     "example": {
-      "source": "main() -> Result<Binary, String> {\n    parts: Vec<Binary> = vec:new();\n    vec:push(parts, <<67>>);\n    vec:push(parts, <<101>>);\n    vec:push(parts, <<108>>);\n    return hex:concat_parts(parts);\n}\n",
+      "source": "main(): Result<Binary, String> ->\n    parts: Vec<Binary> = vec_from([<<67>>, <<101>>, <<108>>]),\n    hex:concat_parts(parts).\n",
       "execution": "online"
     }
   }

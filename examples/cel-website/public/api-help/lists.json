@@ -25,7 +25,7 @@
       "en": "Flatten one level of nested vectors, preserving element order."
     },
     "example": {
-      "source": "main() -> Vec<i64> {\n    groups: Vec<Vec<i64>> = vec:new();\n    vec:push(groups, vec_from([1, 2, 3]));\n    vec:push(groups, vec_from([2, 3, 4]));\n    return lists:concat(groups);\n}\n",
+      "source": "main(): Vec<i64> ->\n    groups: Vec<Vec<i64>> = vec_from([vec_from([1, 2, 3]), vec_from([2, 3, 4])]),\n    lists:concat(groups).\n",
       "execution": "online"
     }
   },
@@ -35,7 +35,7 @@
       "en": "Test whether an element occurs in the vector."
     },
     "example": {
-      "source": "main(): bool ->\n    lists:member(3, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): bool ->\n    lists:member(vec_from([3, 1, 3, 2]), 3).\n",
       "execution": "online"
     }
   },
@@ -45,23 +45,23 @@
       "en": "Read the element at a one-based position. Invalid positions return None."
     },
     "example": {
-      "source": "main(): Option<i64> ->\n    lists:nth(2, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): Option<i64> ->\n    lists:nth(vec_from([3, 1, 3, 2]), 2).\n",
       "execution": "online"
     }
   },
   "lists:nthtail/2": {
     "description": {
-      "zh": "跳过前 `n` 个元素返回剩余尾部，对应 Erlang `lists:nthtail/2`。",
+      "zh": "跳过前 `n` 个元素返回剩余尾部（O(1) `VecStorage::Shared` 切片），对应 Erlang `lists:nthtail/2`。",
       "en": "Drop the first n elements and return the remaining suffix."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:nthtail(2, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): Vec<i64> ->\n    lists:nthtail(vec_from([3, 1, 3, 2]), 2).\n",
       "execution": "online"
     }
   },
   "lists:sublist/3": {
     "description": {
-      "zh": "从 1 基偏移 `start` 开始截取最多 `count` 个元素，对应 Erlang `lists:sublist/3`。",
+      "zh": "从 1 基偏移 `start` 开始截取最多 `count` 个元素（O(1) `VecStorage::Shared` 切片），对应 Erlang `lists:sublist/3`。",
       "en": "Take at most count elements starting at the one-based position start."
     },
     "example": {
@@ -155,7 +155,7 @@
       "en": "Remove the first equal element and keep the others in order."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:delete(3, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): Vec<i64> ->\n    lists:delete(vec_from([3, 1, 3, 2]), 3).\n",
       "execution": "online"
     }
   },
@@ -199,6 +199,16 @@
       "execution": "online"
     }
   },
+  "lists:uniq_hash/1": {
+    "description": {
+      "zh": "O(N) 哈希去重特化入口（由单态化器对所有合法 Map 键类型自动路由至此）。",
+      "en": "Remove duplicate elements in O(N) time while preserving first-seen order for hashable types."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    lists:uniq_hash(vec_from([3, 1, 3, 2])).\n",
+      "execution": "online"
+    }
+  },
   "lists:uniq/1": {
     "description": {
       "zh": "保持首次出现顺序去重，对应 Erlang `lists:uniq/1`。",
@@ -225,17 +235,17 @@
       "en": "Insert the separator element between adjacent elements."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:join(0, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): Vec<i64> ->\n    lists:join(vec_from([3, 1, 3, 2]), 0).\n",
       "execution": "online"
     }
   },
   "lists:split/2": {
     "description": {
-      "zh": "在位置 `n` 切分序列为 `{前n个, 剩余}`，对应 Erlang `lists:split/2`。",
+      "zh": "在位置 `n` 切分序列为 `{前n个, 剩余}`（O(1) `VecStorage::Shared` 共享切片），对应 Erlang `lists:split/2`。",
       "en": "Return the first n elements paired with the rest of the vector."
     },
     "example": {
-      "source": "main(): {Vec<i64>, Vec<i64>} ->\n    lists:split(2, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): {Vec<i64>, Vec<i64>} ->\n    lists:split(vec_from([3, 1, 3, 2]), 2).\n",
       "execution": "online"
     }
   },
@@ -245,7 +255,7 @@
       "en": "Test whether the first vector is a prefix of the second."
     },
     "example": {
-      "source": "main(): bool ->\n    lists:prefix(vec_from([1, 2]), lists:seq(1, 4)).\n",
+      "source": "main(): bool ->\n    lists:prefix(lists:seq(1, 4), vec_from([1, 2])).\n",
       "execution": "online"
     }
   },
@@ -255,7 +265,7 @@
       "en": "Test whether the first vector is a suffix of the second."
     },
     "example": {
-      "source": "main(): bool ->\n    lists:suffix(vec_from([3, 4]), lists:seq(1, 4)).\n",
+      "source": "main(): bool ->\n    lists:suffix(lists:seq(1, 4), vec_from([3, 4])).\n",
       "execution": "online"
     }
   },
@@ -265,17 +275,17 @@
       "en": "Find the first pair whose first field equals the key."
     },
     "example": {
-      "source": "main() -> Option<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return lists:keyfind(\"tea\", prices);\n}\n",
+      "source": "main(): Option<{String, i64}> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    lists:keyfind(prices, \"tea\").\n",
       "execution": "online"
     }
   },
   "lists:keymember/2": {
     "description": {
-      "zh": "判断按键是否存在于二元组列表中，对应 Erlang `lists:keymember/3`。",
+      "zh": "判断按键是否存在于二元组列表中，对应 Erlang `lists:keymember/3`（0 次值克隆）。",
       "en": "Test whether any pair has the requested key in its first field."
     },
     "example": {
-      "source": "main() -> bool {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return lists:keymember(\"tea\", prices);\n}\n",
+      "source": "main(): bool ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    lists:keymember(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -285,7 +295,7 @@
       "en": "Delete the first pair whose first field equals the key."
     },
     "example": {
-      "source": "main() -> Vec<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return lists:keydelete(\"tea\", prices);\n}\n",
+      "source": "main(): Vec<{String, i64}> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    lists:keydelete(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -295,7 +305,7 @@
       "en": "Replace the first pair whose first field equals the key."
     },
     "example": {
-      "source": "main() -> Vec<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return lists:keyreplace(\"tea\", prices, {\"tea\", 8});\n}\n",
+      "source": "main(): Vec<{String, i64}> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    lists:keyreplace(prices, \"tea\", {\"tea\", 8}).\n",
       "execution": "online"
     }
   },
@@ -305,17 +315,17 @@
       "en": "Apply the callback from left to right and return its results in input order."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:map(fn (n: i64): i64 -> n * 2 end, lists:seq(1, 4)).\n",
+      "source": "main(): Vec<i64> ->\n    lists:map(lists:seq(1, 4), fn (n: i64): i64 -> n * 2 end).\n",
       "execution": "online"
     }
   },
   "lists:filter/2": {
     "description": {
-      "zh": "保留使谓词为真的元素。",
+      "zh": "保留使谓词为真的元素（未命中项零克隆）。",
       "en": "Keep the elements for which the predicate returns true."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:filter(fn (n: i64): bool -> n % 2 == 0 end, lists:seq(1, 4)).\n",
+      "source": "main(): Vec<i64> ->\n    lists:filter(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   },
@@ -325,17 +335,17 @@
       "en": "Accumulate from left to right with f(element, accumulator). Empty input returns the initial accumulator."
     },
     "example": {
-      "source": "main(): i64 ->\n    lists:foldl(fn (n: i64, total: i64): i64 -> total + n end, 0, lists:seq(1, 4)).\n",
+      "source": "main(): i64 ->\n    lists:foldl(lists:seq(1, 4), 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
   "lists:foldr/3": {
     "description": {
-      "zh": "从右到左折叠，回调的元素参数仍在累加值之前。",
+      "zh": "从右到左折叠，回调接收 `(acc, elem)`（与 `vec:fold` 一致）。",
       "en": "Accumulate from right to left with f(element, accumulator)."
     },
     "example": {
-      "source": "main(): i64 ->\n    lists:foldr(fn (n: i64, total: i64): i64 -> total + n end, 0, lists:seq(1, 4)).\n",
+      "source": "main(): i64 ->\n    lists:foldr(lists:seq(1, 4), 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
@@ -345,7 +355,7 @@
       "en": "Call the supplied callback once per element, in input order, for its effects."
     },
     "example": {
-      "source": "main(): void ->\n    lists:foreach(fn (n: i64): void -> io:println_i64(n) end, lists:seq(1, 4)).\n",
+      "source": "main(): void ->\n    lists:foreach(lists:seq(1, 4), fn (n: i64): void -> io:println_i64(n) end).\n",
       "execution": "online"
     }
   },
@@ -355,7 +365,7 @@
       "en": "Stop at the first element satisfying the predicate. Empty input returns false."
     },
     "example": {
-      "source": "main(): bool ->\n    lists:any(fn (n: i64): bool -> n % 2 == 0 end, lists:seq(1, 4)).\n",
+      "source": "main(): bool ->\n    lists:any(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   },
@@ -365,7 +375,7 @@
       "en": "Stop at the first element failing the predicate. Empty input returns true."
     },
     "example": {
-      "source": "main(): bool ->\n    lists:all(fn (n: i64): bool -> n % 2 == 0 end, lists:seq(1, 4)).\n",
+      "source": "main(): bool ->\n    lists:all(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   },
@@ -375,7 +385,7 @@
       "en": "Split into elements that pass and fail the predicate, preserving order in both vectors."
     },
     "example": {
-      "source": "main(): {Vec<i64>, Vec<i64>} ->\n    lists:partition(fn (n: i64): bool -> n % 2 == 0 end, lists:seq(1, 4)).\n",
+      "source": "main(): {Vec<i64>, Vec<i64>} ->\n    lists:partition(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   },
@@ -385,7 +395,7 @@
       "en": "Concatenate the vectors produced by applying the callback to each element."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:flatmap(fn (n: i64): Vec<i64> -> vec_from([n, -n]) end, lists:seq(1, 4)).\n",
+      "source": "main(): Vec<i64> ->\n    lists:flatmap(lists:seq(1, 4), fn (n: i64): Vec<i64> -> vec_from([n, -n]) end).\n",
       "execution": "online"
     }
   },
@@ -395,7 +405,7 @@
       "en": "Keep y when the callback returns Some(y), and skip the element when it returns None."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:filtermap(fn (n: i64): Option<i64> -> if n % 2 == 0 -> Some(n); _ -> None end end, lists:seq(1, 4)).\n",
+      "source": "main(): Vec<i64> ->\n    lists:filtermap(lists:seq(1, 4), fn (n: i64): Option<i64> -> if n % 2 == 0 -> Some(n); _ -> None end end).\n",
       "execution": "online"
     }
   },
@@ -405,17 +415,17 @@
       "en": "Find the first element satisfying the predicate, or return None."
     },
     "example": {
-      "source": "main(): Option<i64> ->\n    lists:search(fn (n: i64): bool -> n % 2 == 0 end, lists:seq(1, 4)).\n",
+      "source": "main(): Option<i64> ->\n    lists:search(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   },
   "lists:takewhile/2": {
     "description": {
-      "zh": "取连续满足谓词的前缀，首个失配处停止。",
+      "zh": "取连续满足谓词的前缀，首个失配处停止（O(1) 共享切片）。",
       "en": "Take the leading run of elements satisfying the predicate."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:takewhile(fn (n: i64): bool -> n < 3 end, lists:seq(1, 4)).\n",
+      "source": "main(): Vec<i64> ->\n    lists:takewhile(lists:seq(1, 4), fn (n: i64): bool -> n < 3 end).\n",
       "execution": "online"
     }
   },
@@ -425,17 +435,67 @@
       "en": "Drop the leading run of matching elements. Keep the first nonmatching element and the rest."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:dropwhile(fn (n: i64): bool -> n < 3 end, lists:seq(1, 4)).\n",
+      "source": "main(): Vec<i64> ->\n    lists:dropwhile(lists:seq(1, 4), fn (n: i64): bool -> n < 3 end).\n",
       "execution": "online"
     }
   },
   "lists:sort/2": {
     "description": {
-      "zh": "按比较函数稳定排序。before(a,b) 在 a 应排在 b 前面或两者相等时返回 true。",
+      "zh": "按比较函数稳定排序。before(a,b) 在 a 应排在 b 前面或两者相等时返回 true（只读比较器零预克隆）。",
       "en": "Stably sort using before(a,b), which returns true when a precedes or equals b."
     },
     "example": {
-      "source": "main(): Vec<i64> ->\n    lists:sort(fn (a: i64, b: i64): bool -> a > b end, vec_from([3, 1, 3, 2])).\n",
+      "source": "main(): Vec<i64> ->\n    lists:sort(vec_from([3, 1, 3, 2]), fn (a: i64, b: i64): bool -> a > b end).\n",
+      "execution": "online"
+    }
+  },
+  "lists:keysort_first/1": {
+    "description": {
+      "zh": "按类型化二元组的第 1 个字段稳定排序（仅要求 K 可比较，V 可为任意载荷）。",
+      "en": "Stably sort 2-tuples by their first field in ascending order."
+    },
+    "example": {
+      "source": "main(): Vec<{i64, i64}> ->\n    lists:keysort_first(vec_from([{3, 8}, {1, 4}, {2, 6}])).\n",
+      "execution": "online"
+    }
+  },
+  "lists:keysort_second/1": {
+    "description": {
+      "zh": "按类型化二元组的第 2 个字段稳定排序（仅要求 V 可比较，K 可为任意载荷）。",
+      "en": "Stably sort 2-tuples by their second field in ascending order."
+    },
+    "example": {
+      "source": "main(): Vec<{i64, i64}> ->\n    lists:keysort_second(vec_from([{3, 8}, {1, 4}, {2, 6}])).\n",
+      "execution": "online"
+    }
+  },
+  "lists:keysort_first_result/1": {
+    "description": {
+      "zh": "内部包装：返回 Result 供单态化常量下标特化复用，避免无类型标注的 case 缺少 Result 期望类型。",
+      "en": "Stably sort 2-tuples by their first field and wrap the result in Ok."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{i64, i64}>, String> ->\n    lists:keysort_first_result(vec_from([{3, 8}, {1, 4}, {2, 6}])).\n",
+      "execution": "online"
+    }
+  },
+  "lists:keysort_second_result/1": {
+    "description": {
+      "zh": "按二元组第 2 个字段稳定排序并包装为 `Ok` 返回。",
+      "en": "Stably sort 2-tuples by their second field and wrap the result in Ok."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{i64, i64}>, String> ->\n    lists:keysort_second_result(vec_from([{3, 8}, {1, 4}, {2, 6}])).\n",
+      "execution": "online"
+    }
+  },
+  "lists:keysort_invalid_pos/1": {
+    "description": {
+      "zh": "返回非法二元组字段下标错误（合法下标为 `1` 或 `2`）。",
+      "en": "Return an Err reporting that a 2-tuple keysort index must be 1 or 2."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{i64, i64}>, String> ->\n    lists:keysort_invalid_pos(vec_from([{3, 8}, {1, 4}, {2, 6}])).\n",
       "execution": "online"
     }
   },
@@ -445,7 +505,7 @@
       "en": "Stably sort pairs by field 1 or 2. Any other field index returns Err."
     },
     "example": {
-      "source": "main(): Result<Vec<{i64, i64}>, String> ->\n    lists:keysort(1, vec_from([{3, 8}, {1, 4}, {2, 6}])).\n",
+      "source": "main(): Result<Vec<{i64, i64}>, String> ->\n    lists:keysort(vec_from([{3, 8}, {1, 4}, {2, 6}]), 1).\n",
       "execution": "online"
     }
   },

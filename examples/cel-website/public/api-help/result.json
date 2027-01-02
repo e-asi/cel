@@ -5,7 +5,7 @@
       "en": "Test whether the result contains a successful value."
     },
     "example": {
-      "source": "main() -> bool {\n    value: Result<i64, String> = Ok(7);\n    return result:is_ok(value);\n}\n",
+      "source": "main(): bool ->\n    value: Result<i64, String> = Ok(7),\n    result:is_ok(value).\n",
       "execution": "online"
     }
   },
@@ -15,7 +15,7 @@
       "en": "Test whether the result contains an error."
     },
     "example": {
-      "source": "main() -> bool {\n    value: Result<i64, String> = Err(\"missing price\");\n    return result:is_err(value);\n}\n",
+      "source": "main(): bool ->\n    value: Result<i64, String> = Err(\"missing price\"),\n    result:is_err(value).\n",
       "execution": "online"
     }
   },
@@ -25,7 +25,7 @@
       "en": "Extract the value from Ok, or return the supplied fallback for Err."
     },
     "example": {
-      "source": "main() -> i64 {\n    value: Result<i64, String> = Err(\"missing price\");\n    return result:unwrap_or(value, 0);\n}\n",
+      "source": "main(): i64 ->\n    value: Result<i64, String> = Err(\"missing price\"),\n    result:unwrap_or(value, 0).\n",
       "execution": "online"
     }
   },
@@ -35,7 +35,7 @@
       "en": "Keep the successful value as Some. An error becomes None."
     },
     "example": {
-      "source": "main() -> Option<i64> {\n    value: Result<i64, String> = Ok(7);\n    return result:ok(value);\n}\n",
+      "source": "main(): Option<i64> ->\n    value: Result<i64, String> = Ok(7),\n    result:ok(value).\n",
       "execution": "online"
     }
   },
@@ -45,7 +45,7 @@
       "en": "Keep the error as Some. A successful result becomes None."
     },
     "example": {
-      "source": "main() -> Option<String> {\n    value: Result<i64, String> = Err(\"missing price\");\n    return result:err(value);\n}\n",
+      "source": "main(): Option<String> ->\n    value: Result<i64, String> = Err(\"missing price\"),\n    result:err(value).\n",
       "execution": "online"
     }
   },
@@ -55,7 +55,7 @@
       "en": "Transform the success value, forwarding an error unchanged."
     },
     "example": {
-      "source": "main() -> Result<i64, String> {\n    value: Result<i64, String> = Ok(7);\n    return result:map(fn (n: i64): i64 -> n * 2 end, value);\n}\n",
+      "source": "main(): Result<i64, String> ->\n    value: Result<i64, String> = Ok(7),\n    result:map(fn (n: i64): i64 -> n * 2 end, value).\n",
       "execution": "online"
     }
   },
@@ -65,7 +65,7 @@
       "en": "Transform the error value, forwarding a successful result unchanged."
     },
     "example": {
-      "source": "main() -> Result<i64, String> {\n    value: Result<i64, String> = Err(\"missing price\");\n    return result:map_err(fn (reason: String): String -> string:concat(\"cart: \", reason) end, value);\n}\n",
+      "source": "main(): Result<i64, String> ->\n    value: Result<i64, String> = Err(\"missing price\"),\n    result:map_err(fn (reason: String): String -> string:concat(\"cart: \", reason) end, value).\n",
       "execution": "online",
       "note": {
         "zh": "输入是一个业务错误。运行后，Err 中的消息会带上 cart 前缀。",
@@ -79,7 +79,7 @@
       "en": "Pass a successful value to the next fallible operation. An existing error skips the callback."
     },
     "example": {
-      "source": "main() -> Result<i64, String> {\n    value: Result<i64, String> = Ok(7);\n    return result:and_then(fn (n: i64): Result<i64, String> -> Ok(n * 2) end, value);\n}\n",
+      "source": "main(): Result<i64, String> ->\n    value: Result<i64, String> = Ok(7),\n    result:and_then(fn (n: i64): Result<i64, String> -> Ok(n * 2) end, value).\n",
       "execution": "online"
     }
   }

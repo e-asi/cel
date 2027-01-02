@@ -27,7 +27,7 @@
       "en": "Prepend an element to the existing list, returning the new list."
     },
     "example": {
-      "source": "main() -> Result<list::List<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:cons(0, items);\n}\n",
+      "source": "main(): Result<list::List<i64>, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:cons(0, items).\n",
       "execution": "online"
     }
   },
@@ -37,7 +37,47 @@
       "en": "Split off the head and remaining tail. An empty list returns Ok(None)."
     },
     "example": {
-      "source": "main() -> Result<Option<{i64, list::List<i64>}>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:uncons(items);\n}\n",
+      "source": "main(): Result<Option<{i64, list::List<i64>}>, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:uncons(items).\n",
+      "execution": "online"
+    }
+  },
+  "list:length/1": {
+    "description": {
+      "zh": "计算链表长度，时间复杂度 O(n)。",
+      "en": "Count the elements in a linked list."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:length(items).\n",
+      "execution": "online"
+    }
+  },
+  "list:keyfind/2": {
+    "description": {
+      "zh": "在 `{K, V}` 键值链表中按首元查找匹配项，对齐 Erlang `lists:keyfind/3`。",
+      "en": "Find the first {key, value} pair matching key in a linked list."
+    },
+    "example": {
+      "source": "main(): Result<Option<{String, i64}>, String> ->\n    pair_list: list::List<{String, i64}> = [{\"tea\", 2}, {\"pear\", 3}],\n    list:keyfind(pair_list, \"tea\").\n",
+      "execution": "online"
+    }
+  },
+  "list:keyreplace/3": {
+    "description": {
+      "zh": "在 `{K, V}` 键值链表中替换首个键等于 `key` 的项为 `{key, new_value}`，未命中则原样返回。",
+      "en": "Replace the value of the first matching key in a linked list of pairs."
+    },
+    "example": {
+      "source": "main(): Result<list::List<{String, i64}>, String> ->\n    pair_list: list::List<{String, i64}> = [{\"tea\", 2}, {\"pear\", 3}],\n    list:keyreplace(pair_list, \"tea\", 8).\n",
+      "execution": "online"
+    }
+  },
+  "list:keydelete/2": {
+    "description": {
+      "zh": "在 `{K, V}` 键值链表中删除首个键等于 `key` 的项，对齐 Erlang `lists:keydelete/3`。",
+      "en": "Remove the first pair matching key from a linked list of pairs."
+    },
+    "example": {
+      "source": "main(): Result<list::List<{String, i64}>, String> ->\n    pair_list: list::List<{String, i64}> = [{\"tea\", 2}, {\"pear\", 3}],\n    list:keydelete(pair_list, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -57,47 +97,47 @@
       "en": "Collect elements into a vector in link order, propagating heap-node read errors."
     },
     "example": {
-      "source": "main() -> Result<Vec<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:to_vec(items);\n}\n",
+      "source": "main(): Result<Vec<i64>, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:to_vec(items).\n",
       "execution": "online"
     }
   },
   "list:foldl/3": {
     "description": {
-      "zh": "从表头开始累加，保留空表的初值。",
+      "zh": "从表头开始累加，回调接收 `(acc, elem)`，保留空表的初值。",
       "en": "Accumulate from the head forward. An empty list returns the initial accumulator."
     },
     "example": {
-      "source": "main() -> Result<i64, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:foldl(fn (n: i64, total: i64): i64 -> total + n end, 0, items);\n}\n",
+      "source": "main(): Result<i64, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:foldl(items, 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
   "list:foldr/3": {
     "description": {
-      "zh": "从尾部开始折叠，回调接收元素和累加值。",
+      "zh": "从尾部开始折叠，回调接收 `(acc, elem)`。",
       "en": "Accumulate from the tail backward, passing each element before the accumulator."
     },
     "example": {
-      "source": "main() -> Result<i64, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:foldr(fn (n: i64, total: i64): i64 -> total + n end, 0, items);\n}\n",
+      "source": "main(): Result<i64, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:foldr(items, 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
   "list:map/2": {
     "description": {
-      "zh": "转换链表元素并按原顺序构造结果链表。",
+      "zh": "转换链表元素并按原顺序构造结果链表（单趟收集零双 `Vec` 物化）。",
       "en": "Transform every element and build a new linked list in the original order."
     },
     "example": {
-      "source": "main() -> Result<list::List<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:map(fn (n: i64): i64 -> n * 2 end, items);\n}\n",
+      "source": "main(): Result<list::List<i64>, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:map(items, fn (n: i64): i64 -> n * 2 end).\n",
       "execution": "online"
     }
   },
   "list:filter/2": {
     "description": {
-      "zh": "返回满足谓词的元素组成的链表。",
+      "zh": "返回满足谓词的元素组成的链表（单趟过滤零双 `Vec` 物化）。",
       "en": "Build a list of the elements satisfying the predicate."
     },
     "example": {
-      "source": "main() -> Result<list::List<i64>, String> {\n    items: list::List<i64> = [1, 2, 3];\n    return list:filter(fn (n: i64): bool -> n % 2 == 0 end, items);\n}\n",
+      "source": "main(): Result<list::List<i64>, String> ->\n    items: list::List<i64> = [1, 2, 3],\n    list:filter(items, fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   }

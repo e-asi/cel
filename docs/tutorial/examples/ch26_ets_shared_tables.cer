@@ -14,7 +14,8 @@ main(): Result<Vec<String>, String> ->
     due_jobs: Vec<String> = vec:new(),
     for row in window {
         {_, job_bin} = row,
-        vec:push(due_jobs, string:from_binary(job_bin)?)
+        job = string:from_binary(job_bin)?,
+        vec:push(due_jobs, job)
     },
 
     cache = cache_table:new(64, 65536)?,
@@ -33,6 +34,7 @@ main(): Result<Vec<String>, String> ->
     top = zset_table:zrevrange(board, 0, 0)?,
     if len(top) > 0 ->
         {winner, _} = clone(top[0]),
-        io:println(string:from_binary(winner)?)
+        winner_name = string:from_binary(winner)?,
+        io:println(winner_name)
     end,
     Ok(due_jobs).

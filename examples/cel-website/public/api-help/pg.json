@@ -218,5 +218,25 @@
       "source": "main(): Result<{u64, Vec<{String, Vec<{String, u64, u64}>}>}, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:monitor_scope().",
       "execution": "online"
     }
+  },
+  "pg:get_local_pids/1": {
+    "description": {
+      "zh": "查询默认作用域中本节点的组成员并还原为 `Vec<Pid>`。",
+      "en": "Lists local group members on this node as Pid handles."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Pid>, String> ->\n    id = sys:self_id()?,\n    _ = pg:join(\"readers\", id)?,\n    pg:get_local_pids(\"readers\").",
+      "execution": "online"
+    }
+  },
+  "pg:get_local_pids/2": {
+    "description": {
+      "zh": "查询指定作用域中本节点的组成员并还原为 `Vec<Pid>`。",
+      "en": "Lists local group members on this node as Pid handles."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Pid>, String> ->\n    _ = pg:start('demo')?,\n    id = sys:self_id()?,\n    _ = pg:join('demo', \"readers\", id)?,\n    pg:get_local_pids('demo', \"readers\").",
+      "execution": "online"
+    }
   }
 }

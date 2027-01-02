@@ -9,11 +9,12 @@
 | [`bag_table`](bag_table.md) | 0 | 19 | 当前运行域的分片一键多值去重表（ETS `bag` 语义）。 |
 | [`base64`](base64.md) | 0 | 6 | 仿 Erlang `base64` 的 Base64 / Base64URL 编解码模块（直通 Rust `&[u8]` 零中间 `String` 转码）。 |
 | [`bigint`](bigint.md) | 1 | 11 | 任意精度十进制有符号大整数模块（低位在前的 base-10^9 紧凑数位肢数组表示）。 |
-| [`binary`](binary.md) | 0 | 38 | 二进制字节串的边界检查、拼接与编码。 |
+| [`binary`](binary.md) | 1 | 53 | 二进制字节串的边界检查、拼接、编码与预编译模式匹配（`Cp`）。 |
 | [`cache_table`](cache_table.md) | 0 | 21 | Redis 风格高性能分片缓存表（`cache_table`）：支持毫秒 TTL 过期与 O(1) 采样近似 LRU 淘汰。 |
 | [`calendar`](calendar.md) | 0 | 20 | 仿 Erlang `calendar` 的纯 `.cer` 格里高利历法与时间戳换算模块（100% 走 Cranelift JIT）。 |
-| [`cel`](cel.md) | 0 | 19 | Cel 核心基础转换与运行时辅助模块（对标 Erlang 的 `erlang` 模块）。 |
-| [`code`](code.md) | 0 | 15 | Per-VM module discovery and versioned loading. |
+| [`cel`](cel.md) | 0 | 20 | Cel 核心基础转换与运行时辅助模块（对标 Erlang 的 `erlang` 模块）。 |
+| [`code`](code.md) | 0 | 18 | Per-VM module discovery and versioned loading. |
+| [`compile`](compile.md) | 2 | 9 | 模块字节码编译器标准库（对标 Erlang `compile` 模块）。 |
 | [`config`](config.md) | 0 | 9 | 配置文本解析、合并和按键读取。 |
 | [`crypto`](crypto.md) | 1 | 21 | 仿 Erlang `crypto` 的哈希、HMAC 与常量时间比较模块。 |
 | [`csv`](csv.md) | 0 | 4 | RFC 4180 风格纯 `.cer` CSV 解析与序列化模块（`byte_at` 零分配扫描 + `CowText` 子切片 + 单趟构建器）。 |
@@ -39,7 +40,7 @@
 | [`http`](http.md) | 0 | 10 | HTTP/1.x 请求与响应的解析、HTTP/1.1 报文构造和分块解码。 |
 | [`http1`](http1.md) | 1 | 8 | 基于现有 TCP 或 TLS 连接的 HTTP/1.x 异步报文收发。 |
 | [`http2`](http2.md) | 0 | 18 | HTTP/2 客户端与服务端，支持明文直连及 TLS ALPN。 |
-| [`http3`](http3.md) | 0 | 18 | HTTP/3 客户端与服务端，基于 QUIC 和 TLS。 |
+| [`http3`](http3.md) | 0 | 22 | HTTP/3 客户端与服务端，基于 QUIC 和 TLS 1.3（RFC 9114）。 |
 | [`http_client`](http_client.md) | 0 | 2 | 单次 HTTP/1.1 客户端。http 使用 TCP，https 验证公开 CA 和服务名。 |
 | [`io`](io.md) | 1 | 16 | 标准输出（stdout）打印模块。 |
 | [`io_lib`](io_lib.md) | 0 | 2 | 格式化 Cel 数据，返回可继续拼接、记录或传输的 UTF-8 字符串。 |
@@ -70,18 +71,18 @@
 | [`stack`](stack.md) | 1 | 7 | 后进先出（LIFO）栈模块。 |
 | [`string`](string.md) | 0 | 24 | UTF-8 字符串常用工具模块。 |
 | [`supervisor`](supervisor.md) | 4 | 15 | OTP 声明式监督树（`Supervisor`）策略、子进程规格与声明式启动/停机入口。 |
-| [`sys`](sys.md) | 0 | 7 | 查询与控制当前运行域中的 Actor 状态（类似 Erlang `sys`）。 |
+| [`sys`](sys.md) | 0 | 8 | 查询与控制当前运行域中的 Actor 状态（类似 Erlang `sys`）。 |
 | [`table`](table.md) | 0 | 45 | [DEPRECATED 通用别名] 当前运行域的分片共享表。支持版本化条件更新、独立读取快照和批量操作。 |
-| [`tcp`](tcp.md) | 2 | 50 | TCP 字节流、长度帧及控制 Actor 的主动与被动收包。网络操作在等待期间挂起当前任务。 |
+| [`tcp`](tcp.md) | 2 | 51 | TCP 字节流、长度帧及控制 Actor 的主动与被动收包。网络操作在等待期间挂起当前任务。 |
 | [`template`](template.md) | 0 | 2 | 轻量级纯 `.cer` Mustache 风格模板引擎（`CowText` 零拷贝切片 + 单趟构建器，消除循环 `string:concat` O(N^2)）。 |
 | [`term`](term.md) | 1 | 58 | 动态纯数据模块，可在容器中混放数值、字符、atom、字符串、Binary 和嵌套 Term。 |
 | [`test`](test.md) | 0 | 15 | 单元测试断言与属性测试辅助模块。 |
 | [`time`](time.md) | 0 | 6 | 异步定时器与单调时钟模块（调用自动推导挂起）。 |
-| [`timer`](timer.md) | 0 | 15 | 仿 Erlang `timer` 的异步定时消息投递（Per-Worker `biz_wheel` 96B 节点）、时间单位换算与截止时间工具模块。 |
-| [`tls`](tls.md) | 0 | 6 | TLS 监听及连接。返回的句柄使用 `tcp` 接口收发与关闭。 |
+| [`timer`](timer.md) | 0 | 18 | 仿 Erlang `timer` 的异步定时消息投递（Per-Worker `biz_wheel` 96B 节点）、时间单位换算与截止时间工具模块。 |
+| [`tls`](tls.md) | 0 | 14 | TLS 监听、连接、ALPN 协商与代理隧道原地升级。返回的句柄使用 `tcp` 接口收发与关闭。 |
 | [`toml`](toml.md) | 0 | 3 | 轻量级纯 `.cer` TOML 配置解析与序列化模块（`byte_at` 零分配扫描 + 单趟构建器）。 |
 | [`tree`](tree.md) | 2 | 6 | 受托管堆承载的递归二叉树模块。 |
-| [`udp`](udp.md) | 0 | 6 | 被动 UDP 数据报。端口 0 由系统分配，地址接受 IPv4 和 IPv6 数字文本。 |
+| [`udp`](udp.md) | 0 | 7 | 被动 UDP 数据报。端口 0 由系统分配，地址接受 IPv4 和 IPv6 数字文本。 |
 | [`unicode`](unicode.md) | 0 | 2 | Unicode 文本规范化。输入为 UTF-8 String，输出为 UTF-8 Binary。 |
 | [`uri_string`](uri_string.md) | 0 | 11 | 仿 Erlang `uri_string` 的 RFC 3986 URI 解析、重组与百分比编解码模块（直通 Rust `&[u8]` 切片与零拷贝 `CowText`）。 |
 | [`utTc`](utTc.md) | 5 | 11 | 测量回调的单调时间、延迟分布、吞吐量和调用方指定的内存指标。 |

@@ -1,0 +1,242 @@
+{
+  "process:reason_to_atom/1": {
+    "description": {
+      "zh": "将 `ExitReason` 归一化为标准 `atom` 表示。",
+      "en": "Normalizes an ExitReason into its canonical atom representation."
+    },
+    "example": {
+      "source": "main(): atom ->\n    process:reason_to_atom(ExitReason::Normal).",
+      "execution": "online"
+    }
+  },
+  "process:self/0": {
+    "description": {
+      "zh": "返回当前执行进程的 64-bit `Pid`。",
+      "en": "Returns the 64-bit Pid of the currently executing lightweight process."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:self().",
+      "execution": "online"
+    }
+  },
+  "process:as_any/1": {
+    "description": {
+      "zh": "将静态类型或通用 `Pid` 零开销擦除为通用 `Pid`。",
+      "en": "Zero-cost erasure of a typed or generic Pid into a general Pid handle."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:as_any(process:self()).",
+      "execution": "online"
+    }
+  },
+  "process:spawn/1": {
+    "description": {
+      "zh": "创建独立无关联轻量进程，立即返回新进程 `Pid`。",
+      "en": "Spawns an independent lightweight process and immediately returns its Pid."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:spawn(fn (): void -> {} end).",
+      "execution": "online"
+    }
+  },
+  "process:spawn_link/1": {
+    "description": {
+      "zh": "创建与当前进程原子建立双向 `link` 的轻量进程（保证在子进程被调度前完成建边）。",
+      "en": "Atomically spawns a lightweight process and establishes a bidirectional exit link before scheduling it."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:spawn_link(fn (): void -> {} end).",
+      "execution": "online"
+    }
+  },
+  "process:spawn_monitor/1": {
+    "description": {
+      "zh": "创建由当前进程单向 `monitor` 监视的轻量进程（保证在子进程被调度前完成建边）。",
+      "en": "Atomically spawns a lightweight process and attaches a unidirectional monitor before scheduling it."
+    },
+    "example": {
+      "source": "main(): {Pid, MonitorRef} ->\n    process:spawn_monitor(fn (): void -> {} end).",
+      "execution": "online"
+    }
+  },
+  "process:send/2": {
+    "description": {
+      "zh": "向目标 `Pid` 异步非阻塞发送消息（目标不存在或已退出时静默丢弃；自动按队列深度施加发送背压）。",
+      "en": "Asynchronously sends a message to target Pid without blocking (silently dropped if the target has exited)."
+    },
+    "example": {
+      "source": "main(): void ->\n    process:send(process:self(), 'ping').",
+      "execution": "online"
+    }
+  },
+  "process:link/1": {
+    "description": {
+      "zh": "与目标进程建立双向异常传播关联（目标已退出时按 Erlang 语义投递 `'noproc'` 信号）。",
+      "en": "Creates a bidirectional exit-propagation link with target Pid (delivering 'noproc' if already dead)."
+    },
+    "example": {
+      "source": "main(): bool ->\n    worker = process:spawn(fn (): void -> {} end),\n    process:link(worker).",
+      "execution": "online"
+    }
+  },
+  "process:unlink/1": {
+    "description": {
+      "zh": "解除与目标进程的双向异常传播关联。",
+      "en": "Removes a bidirectional exit link with target Pid."
+    },
+    "example": {
+      "source": "main(): void ->\n    worker = process:spawn_link(fn (): void -> {} end),\n    process:unlink(worker).",
+      "execution": "online"
+    }
+  },
+  "process:trap_exit/1": {
+    "description": {
+      "zh": "开启或关闭当前进程的外部退出信号捕获（返回修改前的旧状态）。\n开启后，非 `'kill'` 的外部退出信号将转化为邮箱消息而非直接连带终止当前进程。",
+      "en": "Enables or disables trapping external non-'kill' exit signals as mailbox messages, returning the previous flag."
+    },
+    "example": {
+      "source": "main(): bool ->\n    process:trap_exit(true).",
+      "execution": "online"
+    }
+  },
+  "process:exit/2": {
+    "description": {
+      "zh": "向目标进程发送退出信号。若 `reason` 为 `'kill'` / `ExitReason::Kill`，目标不可捕获立即终止，\n且向下游关联进程广播时原因自动一步降级为 `'killed'`。",
+      "en": "Sends an exit signal to target Pid; 'kill' terminates untrappably and cascades downstream as 'killed'."
+    },
+    "example": {
+      "source": "main(): bool ->\n    worker = process:spawn(fn (): void -> {} end),\n    process:exit(worker, 'normal').",
+      "execution": "online"
+    }
+  },
+  "process:exit_self/1": {
+    "description": {
+      "zh": "立即以指定原因主动终止当前进程（自杀不受自身 `trap_exit` 拦截）。",
+      "en": "Immediately terminates the calling process with the given exit reason."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:spawn(fn (): void -> process:exit_self('normal') end).",
+      "execution": "online"
+    }
+  },
+  "process:monitor/1": {
+    "description": {
+      "zh": "单向监视目标进程；若目标已死或不存在，立即向当前进程邮箱投递 `Down(..., 'noproc')`。",
+      "en": "Establishes a unidirectional liveness monitor on target Pid, delivering Down immediately if already dead."
+    },
+    "example": {
+      "source": "main(): MonitorRef ->\n    process:monitor(process:self()).",
+      "execution": "online"
+    }
+  },
+  "process:demonitor/1": {
+    "description": {
+      "zh": "取消单向存活监视（不主动清理邮箱中可能已到达的残留 `Down` 消息）。",
+      "en": "Cancels a unidirectional process monitor without draining any Down message already in the mailbox."
+    },
+    "example": {
+      "source": "main(): bool ->\n    mref = process:monitor(process:self()),\n    process:demonitor(mref).",
+      "execution": "online"
+    }
+  },
+  "process:demonitor/2": {
+    "description": {
+      "zh": "取消单向存活监视；当 `flush == true` 时同步排空邮箱中同 `mref` 的残留 `Down` 消息。",
+      "en": "Cancels a unidirectional process monitor, optionally flushing a queued Down message for that handle when flush is true."
+    },
+    "example": {
+      "source": "main(): bool ->\n    mref = process:monitor(process:self()),\n    process:demonitor(mref, true).",
+      "execution": "online"
+    }
+  },
+  "process:register/2": {
+    "description": {
+      "zh": "在全局 O(1) `AtomPidTable` 中为存活进程注册唯一原子名。",
+      "en": "Registers a unique atom name for a live local Pid in the O(1) AtomPidTable."
+    },
+    "example": {
+      "source": "main(): bool ->\n    ok = process:register('demo_proc', process:self()),\n    _ = process:unregister('demo_proc'),\n    ok.",
+      "execution": "online"
+    }
+  },
+  "process:unregister/1": {
+    "description": {
+      "zh": "注销全局原子注册名。",
+      "en": "Removes a registered atom name from the global process registry."
+    },
+    "example": {
+      "source": "main(): bool ->\n    _ = process:register('demo_proc', process:self()),\n    process:unregister('demo_proc').",
+      "execution": "online"
+    }
+  },
+  "process:whereis/1": {
+    "description": {
+      "zh": "按原子名 O(1) 无锁查询当前存活进程 `Pid`。",
+      "en": "Looks up a registered atom name in O(1) lock-free time, returning Some(pid) when alive."
+    },
+    "example": {
+      "source": "main(): Option<Pid> ->\n    _ = process:register('demo_proc', process:self()),\n    found = process:whereis('demo_proc'),\n    _ = process:unregister('demo_proc'),\n    found.",
+      "execution": "online"
+    }
+  },
+  "process:is_alive/1": {
+    "description": {
+      "zh": "判断本地 `Pid` 当前是否存活。",
+      "en": "Checks whether a local Pid is currently alive."
+    },
+    "example": {
+      "source": "main(): bool ->\n    process:is_alive(process:self()).",
+      "execution": "online"
+    }
+  },
+  "process:hibernate/0": {
+    "description": {
+      "zh": "触发当前进程深度休眠压缩（释放溢出帧与临时缓冲容量，压降至 `<= 320 B` 常驻态）。",
+      "en": "Compacts the current process’s overflow frames and temporary buffers down to its <= 320 B resident footprint."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:spawn(fn (): void -> process:hibernate() end).",
+      "execution": "online"
+    }
+  },
+  "process:info/1": {
+    "description": {
+      "zh": "无锁读取目标进程的实时自省快照（存活位、近似邮箱深度、累计 Reductions、`trap_exit` 与驻留字节）。",
+      "en": "Reads a lock-free ProcessInfo snapshot (liveness, mailbox depth, reductions, trap_exit and resident bytes)."
+    },
+    "example": {
+      "source": "main(): Option<ProcessInfo> ->\n    process:info(process:self()).",
+      "execution": "online"
+    }
+  },
+  "process:make_ref/0": {
+    "description": {
+      "zh": "分配唯一请求关联 `Ref`，并在当前进程双槽 `recv_marks` 书签环登记当前邮箱尾位置，\n使后续带 `^ref` 的选择性 `receive` 可 $O(1)$ 跳过旧积压消息。",
+      "en": "Allocates a unique Ref and records a recv_marks mailbox tail bookmark for O(1) selective receive via ^ref."
+    },
+    "example": {
+      "source": "main(): Ref ->\n    process:make_ref().",
+      "execution": "online"
+    }
+  },
+  "process:pid_to_u64/1": {
+    "description": {
+      "zh": "提取 `Pid` 的底层 64-bit 原始编码 `[node:12 | gen:28 | slot:24]`。",
+      "en": "Extracts the raw 64-bit [node:12 | gen:28 | slot:24] encoding of a Pid."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    process:pid_to_u64(process:self()).",
+      "execution": "online"
+    }
+  },
+  "process:u64_to_pid/1": {
+    "description": {
+      "zh": "从 64-bit 原始编码还原 `Pid` 值对象。",
+      "en": "Reconstructs a Pid handle from its raw 64-bit integer encoding."
+    },
+    "example": {
+      "source": "main(): Pid ->\n    process:u64_to_pid(process:pid_to_u64(process:self())).",
+      "execution": "online"
+    }
+  }
+}

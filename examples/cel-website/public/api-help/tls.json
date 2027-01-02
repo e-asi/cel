@@ -14,6 +14,21 @@
       }
     }
   },
+  "tls:listen_alpn/4": {
+    "description": {
+      "zh": "使用 PEM 证书链、私钥与逗号分隔 ALPN 列表（如 `\"h2,http/1.1\"`）开启 TLS 监听。",
+      "en": "Listen for TLS connections with a comma-separated ALPN protocol preference list (such as h2,http/1.1)."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    tcp:sockname(listener).\n",
+      "previousDefault": "1eeh2j4",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
   "tls:listen_timeout/4": {
     "description": {
       "zh": "使用 PEM 证书链和私钥开启 TLS 监听。连接通过 `tcp:accept` 获取。 使用毫秒超时。",
@@ -35,8 +50,8 @@
       "en": "Establish TLS using the built-in public trust roots and verify the certificate against server_name."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    case tls:connect(address, \"localhost\") of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err(\"unexpected trusted certificate\"); } end.\n",
-      "previousDefault": "6zhwk0",
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    case tls:connect(address, \"localhost\") of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket), return Err(\"unexpected trusted certificate\") } end.\n",
+      "previousDefault": "1ldcbrg",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。 本例演示公共信任根拒绝这张私有测试证书，返回校验原因。",
@@ -50,8 +65,8 @@
       "en": "Establish TLS using the built-in public trust roots and verify the certificate against server_name. The timeout is in milliseconds."
     },
     "example": {
-      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    case tls:connect_timeout(address, \"localhost\", 2000) of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err(\"unexpected trusted certificate\"); } end.\n",
-      "previousDefault": "1vuiemi",
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String,String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    case tls:connect_timeout(address, \"localhost\", 2000) of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket), return Err(\"unexpected trusted certificate\") } end.\n",
+      "previousDefault": "1xr6ojm",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。 本例演示公共信任根拒绝这张私有测试证书，返回校验原因。",
@@ -82,6 +97,111 @@
     "example": {
       "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_with_ca_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = tcp:close(socket) },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
       "previousDefault": "1oi65s7",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:connect_opts/5": {
+    "description": {
+      "zh": "带可选 CA、`verify_none` 开关与 ALPN 协议列表（如 `\"h2,http/1.1\"`）连接 TLS 服务。",
+      "en": "Open a TLS client connection with custom CA PEM, optional verify_none, and ALPN negotiation."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_opts(address, \"localhost\", ca, false, \"http/1.1\")?,\n    defer { _ = tcp:close(socket) },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
+      "previousDefault": "bftuur",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:connect_opts_timeout/6": {
+    "description": {
+      "zh": "带可选 CA、`verify_none` 开关、ALPN 协议列表与毫秒超时连接 TLS 服务。",
+      "en": "Open a TLS client connection with custom CA PEM, optional verify_none, and ALPN negotiation. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_opts_timeout(address, \"localhost\", ca, false, \"http/1.1\", 2000)?,\n    defer { _ = tcp:close(socket) },\n    bytes = tcp:recv_exact_timeout(socket, 2, 2000)?,\n    binary:to_utf8(bytes).\n",
+      "previousDefault": "t0khlt",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:upgrade_client/5": {
+    "description": {
+      "zh": "将已连接的明文 TCP 套接字原地升级为客户端 TLS 会话（用于 HTTP CONNECT / SOCKS5 代理隧道），返回协商后的 ALPN 字节串。",
+      "en": "Upgrade an existing connected TCP socket to TLS in place and return any buffered cleartext prefix."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<Binary, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    raw = tcp:connect_timeout(address, 2000)?,\n    defer { _ = tcp:close(raw) },\n    tls:upgrade_client(raw, \"localhost\", ca, false, \"http/1.1\").\n",
+      "previousDefault": "1ftsj9h",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:upgrade_client_timeout/6": {
+    "description": {
+      "zh": "将已连接的明文 TCP 套接字原地升级为客户端 TLS 会话（带毫秒超时），返回协商后的 ALPN 字节串。",
+      "en": "Upgrade an existing connected TCP socket to TLS in place and return any buffered cleartext prefix. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<Binary, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    raw = tcp:connect_timeout(address, 2000)?,\n    defer { _ = tcp:close(raw) },\n    tls:upgrade_client_timeout(raw, \"localhost\", ca, false, \"http/1.1\", 2000).\n",
+      "previousDefault": "qjjwqf",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:handshake/1": {
+    "description": {
+      "zh": "主动完成服务端或升级态 TLS 握手并返回协商后的 ALPN 字节串（如 `<<\"h2\">>`、`<<\"http/1.1\">>` 或 `<<>>`）。",
+      "en": "Complete a deferred server-side TLS handshake and return any initial buffered payload."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<Binary, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_opts_timeout(address, \"localhost\", ca, false, \"http/1.1\", 2000)?,\n    defer { _ = tcp:close(socket) },\n    tls:handshake(socket).\n",
+      "previousDefault": "15sz99u",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:handshake_timeout/2": {
+    "description": {
+      "zh": "主动完成服务端或升级态 TLS 握手（带毫秒超时）并返回协商后的 ALPN 字节串。",
+      "en": "Complete a deferred server-side TLS handshake and return any initial buffered payload. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<Binary, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_opts_timeout(address, \"localhost\", ca, false, \"http/1.1\", 2000)?,\n    defer { _ = tcp:close(socket) },\n    tls:handshake_timeout(socket, 2000).\n",
+      "previousDefault": "cf7qgo",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "tls:alpn_protocol/1": {
+    "description": {
+      "zh": "查询已连接套接字协商的 ALPN 协议字符串（未协商或明文 TCP 返回 `\"\"`）。",
+      "en": "Return the ALPN protocol negotiated on a TLS socket, or an empty string if none was selected."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<u64, String> ->\n        socket = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(socket) },\n        tcp:write_timeout(socket, <<\"hi\">>, 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = tls:listen_alpn(\"127.0.0.1:0\", cert, key, \"http/1.1\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    socket = tls:connect_opts_timeout(address, \"localhost\", ca, false, \"http/1.1\", 2000)?,\n    defer { _ = tcp:close(socket) },\n    tls:alpn_protocol(socket).\n",
+      "previousDefault": "ovmb7z",
       "execution": "local",
       "note": {
         "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",

@@ -21,7 +21,27 @@
       "en": "Count the items currently on the stack."
     },
     "example": {
-      "source": "main() -> u64 {\n    empty: stack::Stack<i64> = stack:new();\n    stacked = stack:push(empty, 12);\n    return stack:size(stacked);\n}\n",
+      "source": "main(): u64 ->\n    empty: stack::Stack<i64> = stack:new(),\n    stacked = stack:push(empty, 12),\n    stack:size(stacked).\n",
+      "execution": "online"
+    }
+  },
+  "stack:is_empty/1": {
+    "description": {
+      "zh": "判断栈是否为空。",
+      "en": "Test whether the stack holds zero elements."
+    },
+    "example": {
+      "source": "main(): bool ->\n    empty: stack::Stack<i64> = stack:new(),\n    stacked = stack:push(empty, 12),\n    stack:is_empty(stacked).\n",
+      "execution": "online"
+    }
+  },
+  "stack:peek/1": {
+    "description": {
+      "zh": "读取栈顶元素但不弹出，空栈返回 `None`。",
+      "en": "Inspect the top element of the stack without removing it, or return None if empty."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    empty: stack::Stack<i64> = stack:new(),\n    stacked = stack:push(empty, 12),\n    stack:peek(stacked).\n",
       "execution": "online"
     }
   },
@@ -31,7 +51,7 @@
       "en": "Place an element on top and return the updated stack."
     },
     "example": {
-      "source": "main() -> stack::Stack<i64> {\n    empty: stack::Stack<i64> = stack:new();\n    stacked = stack:push(empty, 12);\n    return stack:push(stacked, 24);\n}\n",
+      "source": "main(): stack::Stack<i64> ->\n    empty: stack::Stack<i64> = stack:new(),\n    stacked = stack:push(empty, 12),\n    stack:push(stacked, 24).\n",
       "execution": "online"
     }
   },
@@ -41,7 +61,17 @@
       "en": "Remove the top element and return the updated stack paired with the optional element."
     },
     "example": {
-      "source": "main() -> {stack::Stack<i64>, Option<i64>} {\n    empty: stack::Stack<i64> = stack:new();\n    stacked = stack:push(empty, 12);\n    return stack:pop(stacked);\n}\n",
+      "source": "main(): {stack::Stack<i64>, Option<i64>} ->\n    empty: stack::Stack<i64> = stack:new(),\n    stacked = stack:push(empty, 12),\n    stack:pop(stacked).\n",
+      "execution": "online"
+    }
+  },
+  "stack:to_list/1": {
+    "description": {
+      "zh": "按从栈顶到栈底（LIFO）顺序导出元素列表。",
+      "en": "Return the stack elements from bottom to top as a Vec<T>."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    empty: stack::Stack<i64> = stack:new(),\n    stacked = stack:push(empty, 12),\n    stack:to_list(stacked).\n",
       "execution": "online"
     }
   }

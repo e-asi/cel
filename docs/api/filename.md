@@ -34,6 +34,8 @@ is_drive_root_prefix(bytes: Binary, n: u64): bool
 is_abs_str(path: String): bool
 ```
 
+判断字符串路径是否为绝对路径（以分隔符开头或为盘符根前缀）。
+
 ### `filename:trim_trailing_seps/1`
 
 ```cer

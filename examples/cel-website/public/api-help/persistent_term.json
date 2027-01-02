@@ -1,4 +1,14 @@
 {
+  "persistent_term:get/0": {
+    "description": {
+      "zh": "列出当前运行域内全部 `{键, 值}` 常量项，对应 Erlang `persistent_term:get/0`。",
+      "en": "Lists all {key, value} entries currently stored in this runtime domain."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{Binary, Binary}>, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:get().",
+      "execution": "online"
+    }
+  },
   "persistent_term:get/1": {
     "description": {
       "zh": "查找当前值，缺键时返回 None。运行域退出时释放全部常量。",
@@ -36,6 +46,16 @@
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:erase(<<\"theme\">>).",
+      "execution": "online"
+    }
+  },
+  "persistent_term:info/0": {
+    "description": {
+      "zh": "返回 `{条目总数, 已占用字节数}`，对应 Erlang `persistent_term:info/0`。",
+      "en": "Returns {entry_count, total_bytes} for persistent terms in this runtime domain."
+    },
+    "example": {
+      "source": "main(): Result<{u64, u64}, String> ->\n    _ = persistent_term:put(<<\"theme\">>, <<\"dark\">>)?,\n    persistent_term:info().",
       "execution": "online"
     }
   }

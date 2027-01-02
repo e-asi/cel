@@ -31,7 +31,7 @@
   },
   "uri_string:percent_encode/1": {
     "description": {
-      "zh": "RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`。",
+      "zh": "RFC 3986 百分比编码，保留 `A-Z a-z 0-9 - . _ ~`（直通 Rust 单趟缓冲）。",
       "en": "Percent-encode UTF-8 bytes using RFC 3986, leaving unreserved characters unchanged."
     },
     "example": {
@@ -41,7 +41,7 @@
   },
   "uri_string:percent_decode/1": {
     "description": {
-      "zh": "RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`。",
+      "zh": "RFC 3986 百分比解码（同时支持 UTF-8 字节序列），非法转义返回 `Err`（直通 Rust 单趟缓冲）。",
       "en": "Decode percent escapes to UTF-8 text. Malformed escapes return Err."
     },
     "example": {
@@ -61,7 +61,7 @@
   },
   "uri_string:recompose/1": {
     "description": {
-      "zh": "从 URI 部件映射重组完整 URI，对应 Erlang `uri_string:recompose/1`。",
+      "zh": "从 URI 部件映射单趟重组完整 URI，对应 Erlang `uri_string:recompose/1`。",
       "en": "Assemble a URI from a map of its components."
     },
     "example": {
@@ -75,7 +75,7 @@
       "en": "Encode key/value pairs into a query string."
     },
     "example": {
-      "source": "main() -> String {\n    params: Vec<{String, String}> = vec:new();\n    vec:push(params, {\"lang\", \"en\"});\n    vec:push(params, {\"q\", \"hello world\"});\n    return uri_string:compose_query(params);\n}\n",
+      "source": "main(): String ->\n    params: Vec<{String, String}> = vec_from([{\"lang\", \"en\"}, {\"q\", \"hello world\"}]),\n    uri_string:compose_query(params).\n",
       "execution": "online"
     }
   },

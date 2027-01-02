@@ -1,0 +1,140 @@
+{
+  "enum OptionItem": {
+    "description": {
+      "zh": "编译选项（对标 Erlang `compile:option()`）。",
+      "en": "Compilation options controlling binary-only output, output directory, include paths, debug metadata and deterministic builds."
+    }
+  },
+  "struct Artifact": {
+    "description": {
+      "zh": "单模块编译结果产物。",
+      "en": "Compiled module artifact containing the module name, CCM2 bytecode bytes and written output path (if any)."
+    }
+  },
+  "compile:file/1": {
+    "description": {
+      "zh": "读取 `.cer` 文件（可省略 `.cer` 后缀）并在进程内编译为同目录下的 `<module>.ccm` 字节码文件。",
+      "en": "Compiles a .cer file in-process and writes the resulting <module>.ccm bytecode file beside the source."
+    },
+    "example": {
+      "source": "main(): Result<compile::Artifact, String> ->\n    compile:file(\"colors.cer\").",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
+    }
+  },
+  "compile:file/2": {
+    "description": {
+      "zh": "按给定编译选项编译 `.cer` 文件（支持 `OptionItem::Binary` 纯内存字节码返回或 `OptionItem::Outdir(dir)` 指定输出目录）。",
+      "en": "Compiles a .cer file with explicit options such as OptionItem::Binary (in-memory only) or OptionItem::Outdir(dir)."
+    },
+    "example": {
+      "source": "main(): Result<compile::Artifact, String> ->\n    compile:file(\"colors.cer\", vec_from([compile::OptionItem::Binary])).",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
+    }
+  },
+  "compile:file_binary/1": {
+    "description": {
+      "zh": "读取 `.cer` 文件并仅在内存中编译为 `{module_name, ccm_bytes}`，不触发任何磁盘写入。",
+      "en": "Reads a .cer file and compiles it in memory into {module_name, ccm_bytes} without writing to disk."
+    },
+    "example": {
+      "source": "main(): Result<{String, Binary}, String> ->\n    compile:file_binary(\"colors.cer\").",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
+    }
+  },
+  "compile:files/2": {
+    "description": {
+      "zh": "按拓扑顺序依次在进程内批量编译多个 `.cer` 文件（共享同一套编译选项）。\n前序模块新产出的宏与函数签名自动在内存临时叠加层中对后续模块可见，不污染运行态 VM；\n任一模块编译失败则整批中止且不写出任何半成品 `.ccm` 文件。",
+      "en": "Compiles multiple .cer files in topological order under shared options; rolls back without writing partial .ccm files if any module fails."
+    },
+    "example": {
+      "source": "main(): Result<Vec<compile::Artifact>, String> ->\n    compile:files(vec_from([\"colors.cer\"]), vec_from([compile::OptionItem::Binary])).",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
+    }
+  },
+  "compile:files_batch/1": {
+    "description": {
+      "zh": "按拓扑顺序依次在进程内批量编译多个 `{path, opts}` 条目（支持每个模块指定独立的 `Outdir` 与 `IncludeDir`）。\n全部模块编译校验通过后才统一落盘（非 `Binary` 项），完美配合 `code:atomic_load/1`。",
+      "en": "Compiles {path, opts} entries in topological order with per-module output and include directories, writing artifacts only after the entire batch succeeds."
+    },
+    "example": {
+      "source": "main(): Result<Vec<compile::Artifact>, String> ->\n    compile:files_batch(vec_from([{\"colors.cer\", vec_from([compile::OptionItem::Binary])}])).",
+      "execution": "local",
+      "note": {
+        "zh": "将 module colors. export [double/1]. double(n: i64): i64 -> n * 2. 保存为同目录的 colors.cer，再运行 main.cer。",
+        "en": "Save module colors. export [double/1]. double(n: i64): i64 -> n * 2. as colors.cer beside main.cer before running."
+      }
+    }
+  },
+  "compile:source/2": {
+    "description": {
+      "zh": "将内存中的 `.cer` 源码编译为 `CCM2` 字节码产物（默认不落盘；若 `module_hint` 非空则同时校验 `module` 头一致）。",
+      "en": "Compiles in-memory .cer source text into a CCM2 Artifact without writing to disk, verifying the module header when module_hint is non-empty."
+    },
+    "example": {
+      "source": "main(): Result<compile::Artifact, String> ->\n    compile:source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\").",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "compile:source/3": {
+    "description": {
+      "zh": "按给定编译选项编译内存中的 `.cer` 源码；仅当显式传入 `OptionItem::Outdir(dir)` 且未设置 `OptionItem::Binary` 时落盘写出 `.ccm`。",
+      "en": "Compiles in-memory .cer source text with explicit compilation options."
+    },
+    "example": {
+      "source": "main(): Result<compile::Artifact, String> ->\n    compile:source(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\", vec_from([compile::OptionItem::Binary])).",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "compile:forms/2": {
+    "description": {
+      "zh": "对标 Erlang `compile:forms/1,2`：在内存中编译动态生成的 `.cer` 模块源码并返回 `Artifact`（纯内存，无磁盘写入）。",
+      "en": "Compiles dynamically generated .cer module source in memory and returns its CCM2 Artifact."
+    },
+    "example": {
+      "source": "main(): Result<compile::Artifact, String> ->\n    compile:forms(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\").",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  },
+  "compile:forms/3": {
+    "description": {
+      "zh": "对标 Erlang `compile:forms/2`：按给定选项编译动态生成的 `.cer` 模块源码。",
+      "en": "Compiles dynamically generated .cer module source in memory with explicit compilation options."
+    },
+    "example": {
+      "source": "main(): Result<compile::Artifact, String> ->\n    compile:forms(\"colors\", \"module colors. export [double/1]. double(n: i64): i64 -> n * 2.\", vec_from([compile::OptionItem::Binary])).",
+      "execution": "local",
+      "note": {
+        "zh": "在一个新的空目录中以 cel run main.cer 运行。",
+        "en": "Save as main.cer and run cel run main.cer in a fresh directory."
+      }
+    }
+  }
+}

@@ -730,5 +730,50 @@
         "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
       }
     }
+  },
+  "tcp:exchange/3": {
+    "description": {
+      "zh": "单次请求-响应短连接辅助：连接指定地址、发送请求并读取最多 `max_bytes` 字节响应后关闭。",
+      "en": "Connect to address, send request bytes, read up to max_bytes of response, and close the socket."
+    },
+    "example": {
+      "source": "actor EchoServer {\n    Serve(listener: u64): Result<u64, String> ->\n        peer = tcp:accept_timeout(listener, 2000)?,\n        defer { _ = tcp:close(peer) },\n        _ = tcp:recv_timeout(peer, 64, 2000)?,\n        tcp:write_timeout(peer, <<\"pong\">>, 2000).\n}\n\nmain(): Result<Binary, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    server = spawn(EchoServer),\n    defer { stop(server, EchoServer) },\n    send(server, EchoServer::Serve(listener)),\n    tcp:exchange(address, <<\"ping\">>, 64).\n",
+      "previousDefault": "1g8alde",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "tcp:controlling_process/2": {
+    "description": {
+      "zh": "将已连接套接字的控制权（所有权及后续主动投递目标）移交给另一个 C1M 进程 `Pid`。",
+      "en": "Transfer active event delivery ownership of a TCP socket to new_owner."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    defer { _ = tcp:close(listener) },\n    address = tcp:sockname(listener)?,\n    client = tcp:connect_timeout(clone(address), 1000)?,\n    defer { _ = tcp:close(client) },\n    peer = tcp:accept_timeout(listener, 1000)?,\n    defer { _ = tcp:close(peer) },\n    me = process:self(),\n    tcp:controlling_process(peer, me).\n",
+      "previousDefault": "1qelzod",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "tcp:linger_close/1": {
+    "description": {
+      "zh": "半关闭发送端并排空内核已到达字节后再关闭套接字（防止 HTTP 413/早关闭触发 TCP RST）。",
+      "en": "Perform an immediate RST close (SO_LINGER = 0) on the socket and release its handle."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    listener = tcp:listen(\"127.0.0.1:0\")?,\n    tcp:linger_close(listener).\n",
+      "previousDefault": "x3f976",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
   }
 }

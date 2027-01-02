@@ -409,5 +409,35 @@
         "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
       }
     }
+  },
+  "fs:exists/1": {
+    "description": {
+      "zh": "判断路径（文件或目录）是否存在。",
+      "en": "Test whether a file or directory exists inside the I/O root."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    defer { _ = fs:delete(clone(path)) },\n    _ = fs:write_text(clone(path), \"hello\\n\")?,\n    fs:exists(clone(path)).\n",
+      "previousDefault": "rj2g7o",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
+  },
+  "fs:remove_dir_all/1": {
+    "description": {
+      "zh": "递归删除文件或目录树（受 `--io-root` 沙箱约束）。路径不存在时返回 `Ok(false)`。",
+      "en": "Recursively delete a directory and all of its contents inside the I/O root."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    suffix = binary:to_hex(crypto:strong_rand_bytes(8)?),\n    folder = \"cel-example-${suffix}\",\n    _ = fs:make_dir(clone(folder))?,\n    defer { _ = fs:del_dir(clone(folder)) },\n    path = filename:join(clone(folder), \"notes.txt\"),\n    _ = fs:make_dir(clone(path))?,\n    fs:remove_dir_all(clone(path)).\n",
+      "previousDefault": "14umx7x",
+      "execution": "local",
+      "note": {
+        "zh": "新建空目录 demo-data，然后运行 cel run main.cer --io-root demo-data。示例在此目录中创建临时数据。",
+        "en": "Create an empty directory named demo-data, then run cel run main.cer --io-root demo-data. The example creates temporary data in that directory."
+      }
+    }
   }
 }

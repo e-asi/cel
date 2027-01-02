@@ -1,14 +1,14 @@
 {
   "enum CallReply<R, S>": {
     "description": {
-      "zh": "同步调用（`handle_call`）标准返回值。",
-      "en": "Reply, delay a reply, or stop after a synchronous call."
+      "zh": "传统 `actor` 同步调用返回值（向后兼容保留）。",
+      "en": "Reply, delay a reply, or stop after a synchronous legacy actor call."
     }
   },
   "enum CastReply<S>": {
     "description": {
-      "zh": "异步投递（`handle_cast` / `handle_info`）标准返回值。",
-      "en": "Continue with new state or stop after an asynchronous message."
+      "zh": "传统 `actor` 异步投递返回值（向后兼容保留）。",
+      "en": "Continue with new state or stop after an asynchronous legacy actor message."
     }
   },
   "enum CallError": {
@@ -21,6 +21,48 @@
     "description": {
       "zh": "`GenServer` 同步请求选项。",
       "en": "Options for a synchronous server call, including its timeout in milliseconds."
+    }
+  },
+  "struct FromAny": {
+    "description": {
+      "zh": "类型擦除同步调用回复凭据（`handle_call` 第 2 参数，16B `Copy`）。",
+      "en": "Type-erased 16-byte synchronous reply token passed as the second parameter of handle_call."
+    }
+  },
+  "struct From<R>": {
+    "description": {
+      "zh": "静态强类型同步调用回复凭据（可安全跨进程移交子 Worker 异步调用 `gen_server:reply_to`，16B `Copy`）。",
+      "en": "Statically typed 16-byte reply credential that can be handed off across processes to reply asynchronously via reply_to."
+    }
+  },
+  "enum Init<S>": {
+    "description": {
+      "zh": "`init(...)` 回调标准返回枚举。",
+      "en": "Standard return enum for behaviour(gen_server) init callbacks (Ok, OkTimeout, Continue, Hibernate, Ignore or Stop)."
+    }
+  },
+  "enum NextAction": {
+    "description": {
+      "zh": "单轮回调完成后的下一步调度指令。",
+      "en": "Next scheduling directive after a callback step (KeepInfinite, Timeout, Continue, Hibernate or Stop)."
+    }
+  },
+  "struct CallResult<S>": {
+    "description": {
+      "zh": "`handle_call` / `handle_cast` / `handle_info` / `handle_continue` 统一单态化步进结果。",
+      "en": "Monomorphized step outcome carrying the next state, scheduling action and reply status across gen_server callbacks."
+    }
+  },
+  "enum InfoPayload": {
+    "description": {
+      "zh": "非结构化 `Info::User` 消息载荷摘要。",
+      "en": "Typed payload summary carried inside an unstructured Info::User mailbox message."
+    }
+  },
+  "enum Info": {
+    "description": {
+      "zh": "`handle_info` 统一系统信号、空闲超时与非结构化消息枚举。",
+      "en": "Unified handle_info message enum covering Exit signals, Down monitor notifications, idle Timeout and User messages."
     }
   },
   "gen_server:default_timeout_ms/0": {
@@ -43,50 +85,220 @@
       "execution": "online"
     }
   },
+  "gen_server:init_ok/1": {
+    "description": {
+      "zh": "初始化成功并进入 `'infinity'` 零定时器等待态。",
+      "en": "Completes initialization with the initial state and enters infinite zero-timer wait."
+    },
+    "example": {
+      "source": "main(): gen_server::Init<i64> ->\n    gen_server:init_ok(0).",
+      "execution": "online"
+    }
+  },
+  "gen_server:init_timeout/2": {
+    "description": {
+      "zh": "初始化成功并挂载 `timeout_ms` 空闲超时。",
+      "en": "Completes initialization with the initial state and arms an idle timeout in milliseconds."
+    },
+    "example": {
+      "source": "main(): gen_server::Init<i64> ->\n    gen_server:init_timeout(0, 500).",
+      "execution": "online"
+    }
+  },
+  "gen_server:init_continue/2": {
+    "description": {
+      "zh": "初始化立即向调用方/Supervisor 返回 `Ok(pid)`，并在消费任何外部邮箱消息前优先执行 `handle_continue(tag, state)`。",
+      "en": "Completes initialization immediately and schedules handle_continue(tag, state) before consuming mailbox messages."
+    },
+    "example": {
+      "source": "main(): gen_server::Init<i64> ->\n    gen_server:init_continue(0, 'load').",
+      "execution": "online"
+    }
+  },
+  "gen_server:init_hibernate/1": {
+    "description": {
+      "zh": "初始化成功并立即收缩进入 `hibernate` 休眠等待态。",
+      "en": "Completes initialization and compacts the process into hibernate mode while waiting for its first message."
+    },
+    "example": {
+      "source": "main(): gen_server::Init<i64> ->\n    gen_server:init_hibernate(0).",
+      "execution": "online"
+    }
+  },
+  "gen_server:init_ignore/0": {
+    "description": {
+      "zh": "忽略本次启动请求（进程正常退出，启动方收到 `Err(ExitReason::Normal)`）。",
+      "en": "Aborts startup cleanly so the process exits normally without starting the server loop."
+    },
+    "example": {
+      "source": "main(): gen_server::Init<i64> ->\n    gen_server:init_ignore().",
+      "execution": "online"
+    }
+  },
+  "gen_server:init_stop/1": {
+    "description": {
+      "zh": "初始化中止并以 `reason` 失败返回。",
+      "en": "Aborts initialization and terminates immediately with the given exit reason."
+    },
+    "example": {
+      "source": "main(): gen_server::Init<i64> ->\n    gen_server:init_stop('normal').",
+      "execution": "online"
+    }
+  },
+  "gen_server:legacy_reply/2": {
+    "description": {
+      "zh": "传统 `actor` 同步回复构造器（非 `behaviour(gen_server)` 模块调用 `gen_server:reply` 时自动路由至此）。",
+      "en": "Builds a legacy CallReply::Reply pair for classic actor handlers."
+    },
+    "example": {
+      "source": "main(): gen_server::CallReply<i64, i64> ->\n    gen_server:legacy_reply(42, 1).",
+      "execution": "online"
+    }
+  },
   "gen_server:reply/2": {
     "description": {
-      "zh": "构造 `CallReply::Reply`，向调用方回复 `resp` 并提交新状态 `next_state`。",
-      "en": "Builds a reply containing a response and the next state."
+      "zh": "在 `handle_call` 中回复 `resp` 并提交新状态 `next_state`（无空闲超时，零时间轮开销）。",
+      "en": "Replies with a response and commits the next state without arming an idle timer."
     },
     "example": {
-      "source": "main(): gen_server::CallReply<i64,i64> ->\n    gen_server:reply(42, 1).",
+      "source": "main(): gen_server::CallReply<i64, i64> ->\n    gen_server:reply(42, 1).",
       "execution": "online"
     }
   },
-  "gen_server:noreply_call/1": {
+  "gen_server:reply_timeout/3": {
     "description": {
-      "zh": "构造 `CallReply::NoReply`，延迟回复并提交新状态 `next_state`。",
-      "en": "Defers the synchronous reply and supplies the next state."
+      "zh": "在 `handle_call` 中回复 `resp`、提交 `next_state` 并设置 `timeout_ms` 空闲超时。",
+      "en": "Replies with a response, commits the next state and arms an idle timeout in milliseconds."
     },
     "example": {
-      "source": "main(): gen_server::CallReply<i64,i64> ->\n    gen_server:noreply_call(1).",
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:reply_timeout(42, 1, 500).",
       "execution": "online"
     }
   },
-  "gen_server:stop_call/3": {
+  "gen_server:reply_continue/3": {
     "description": {
-      "zh": "构造 `CallReply::Stop`，回复 `resp` 后以 `reason` 优雅停止服务。",
-      "en": "Replies and requests termination with a reason and final state."
+      "zh": "在 `handle_call` 中回复 `resp`、提交 `next_state` 并排入下一顺位 `handle_continue(tag, state)`。",
+      "en": "Replies with a response, commits the next state and schedules handle_continue(tag, state) next."
     },
     "example": {
-      "source": "main(): gen_server::CallReply<i64,i64> ->\n    gen_server:stop_call('normal', 42, 1).",
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:reply_continue(42, 1, 'sync').",
+      "execution": "online"
+    }
+  },
+  "gen_server:reply_hibernate/2": {
+    "description": {
+      "zh": "在 `handle_call` 中回复 `resp`、提交 `next_state` 并进入 `hibernate` 内存压缩等待。",
+      "en": "Replies with a response, commits the next state and compacts the process into hibernate mode."
+    },
+    "example": {
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:reply_hibernate(42, 1).",
       "execution": "online"
     }
   },
   "gen_server:noreply/1": {
     "description": {
-      "zh": "构造 `CastReply::NoReply`，提交新状态 `next_state` 继续运行。",
-      "en": "Continues after a cast using the supplied state."
+      "zh": "不立即回复（或用于 `handle_cast` / `handle_info` / `handle_continue`），提交 `next_state` 继续运行。",
+      "en": "Continues without sending an immediate reply and commits the supplied next state."
     },
     "example": {
-      "source": "main(): gen_server::CastReply<i64> ->\n    gen_server:noreply(1).",
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:noreply(1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:noreply_timeout/2": {
+    "description": {
+      "zh": "不立即回复，提交 `next_state` 并设置 `timeout_ms` 空闲超时。",
+      "en": "Continues without replying, commits the next state and arms an idle timeout in milliseconds."
+    },
+    "example": {
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:noreply_timeout(1, 500).",
+      "execution": "online"
+    }
+  },
+  "gen_server:noreply_continue/2": {
+    "description": {
+      "zh": "不立即回复，提交 `next_state` 并在读取下一条外部消息前优先执行 `handle_continue(tag, state)`。",
+      "en": "Continues without replying, commits the next state and runs handle_continue(tag, state) before external mail."
+    },
+    "example": {
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:noreply_continue(1, 'sync').",
+      "execution": "online"
+    }
+  },
+  "gen_server:noreply_hibernate/1": {
+    "description": {
+      "zh": "不立即回复，提交 `next_state` 并触发 `hibernate` 收缩内存。",
+      "en": "Continues without replying, commits the next state and compacts the process into hibernate mode."
+    },
+    "example": {
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:noreply_hibernate(1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:stop/2": {
+    "description": {
+      "zh": "以 `reason` 触发 `terminate(reason, next_state)` 后优雅停止服务。",
+      "en": "Runs terminate(reason, next_state) and stops the server gracefully with the given reason."
+    },
+    "example": {
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:stop('normal', 1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:stop_reply/3": {
+    "description": {
+      "zh": "在 `handle_call` 中先执行 `terminate(reason, next_state)`，再向调用方提交 `resp` 并以 `reason` 停止服务。",
+      "en": "Runs terminate(reason, next_state), delivers the final synchronous reply and stops the server."
+    },
+    "example": {
+      "source": "main(): gen_server::CallResult<i64> ->\n    gen_server:stop_reply('normal', 42, 1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:bind_from/2": {
+    "description": {
+      "zh": "将 `FromAny` 与当前 `Call` 请求分支绑定为静态强类型的 `From<R>`（编译期校验 `R` 与变体声明 `-> ReplyTy` 一致）。",
+      "en": "Binds a type-erased FromAny token to the current Call variant to produce a statically typed From<R>."
+    },
+    "example": {
+      "source": "main(): gen_server::From<i64> ->\n    gen_server:bind_from(\"ping\", gen_server::FromAny { caller: process:self(), reply_token: 1 }).",
+      "execution": "online"
+    }
+  },
+  "gen_server:reply_to/2": {
+    "description": {
+      "zh": "通过强类型 `From<R>` 直接向调用方四态直通槽（`<= 24B` 零分配同缓存行）或回退信封投递回复。\n若调用方已超时或退出，自动在发送侧静默释放丢弃并返回 `false`。",
+      "en": "Delivers a typed synchronous reply directly through a From<R> slot, returning false if the caller already timed out or exited."
+    },
+    "example": {
+      "source": "main(): bool ->\n    from: gen_server::From<i64> = gen_server::From { caller: process:self(), reply_token: 1 },\n    gen_server:reply_to(from, 42).",
+      "execution": "online"
+    }
+  },
+  "gen_server:noreply_call/1": {
+    "description": {
+      "zh": "传统 `CallReply::NoReply` 辅助构造器（向后兼容保留）。",
+      "en": "Defers the synchronous reply and supplies the next state (legacy CallReply helper)."
+    },
+    "example": {
+      "source": "main(): gen_server::CallReply<i64, i64> ->\n    gen_server:noreply_call(1).",
+      "execution": "online"
+    }
+  },
+  "gen_server:stop_call/3": {
+    "description": {
+      "zh": "传统 `CallReply::Stop` 辅助构造器（向后兼容保留）。",
+      "en": "Replies and requests termination with a reason and final state (legacy CallReply helper)."
+    },
+    "example": {
+      "source": "main(): gen_server::CallReply<i64, i64> ->\n    gen_server:stop_call('normal', 42, 1).",
       "execution": "online"
     }
   },
   "gen_server:stop_cast/2": {
     "description": {
-      "zh": "构造 `CastReply::Stop`，以 `reason` 优雅停止服务。",
-      "en": "Stops after a cast with the supplied reason and state."
+      "zh": "传统 `CastReply::Stop` 辅助构造器（向后兼容保留）。",
+      "en": "Stops after a cast with the supplied reason and state (legacy CastReply helper)."
     },
     "example": {
       "source": "main(): gen_server::CastReply<i64> ->\n    gen_server:stop_cast('normal', 1).",
@@ -99,17 +311,17 @@
       "en": "Converts a receive result to a reply or a typed call error."
     },
     "example": {
-      "source": "main(): Result<i64,gen_server::CallError> ->\n    raw: Result<Option<i64>, String> = Ok(Some(42)),\n    gen_server:unwrap_call_result(raw).",
+      "source": "main(): Result<i64, gen_server::CallError> ->\n    raw: Result<Option<i64>, String> = Ok(Some(42)),\n    gen_server:unwrap_call_result(raw).",
       "execution": "online"
     }
   },
   "gen_server:finish_call/2": {
     "description": {
-      "zh": "完成一次调用，超时后取消等待中的请求。需要保留 Ref 以接收迟到回复时可使用 unwrap_call_result。",
+      "zh": "完成一次传统 `ActorRef` 调用，超时后取消等待中的请求。",
       "en": "Finishes a pending call, cancelling its request when the receive times out."
     },
     "example": {
-      "source": "actor Worker { Answer(): i64 -> 42. }\n\nmain(): Result<i64,gen_server::CallError> ->\n    worker = spawn(Worker),\n    pending = request(worker, Worker::Answer()),\n    raw = receive(pending, Worker::Answer, 500),\n    gen_server:finish_call(pending, raw).",
+      "source": "actor Worker { Answer(): i64 -> 42. }\n\nmain(): Result<i64, gen_server::CallError> ->\n    worker = spawn(Worker),\n    pending = request(worker, Worker::Answer()),\n    raw = receive(pending, Worker::Answer, 500),\n    gen_server:finish_call(pending, raw).",
       "execution": "online"
     }
   }

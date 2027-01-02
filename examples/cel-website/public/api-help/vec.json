@@ -1,0 +1,212 @@
+{
+  "vec:get/2": {
+    "description": {
+      "zh": "按 0 基下标安全读取元素，越界返回 `None`。",
+      "en": "Read an element at a zero-based index, returning None if out of bounds."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    vec:get(vec_from([1, 2, 3]), 2).\n",
+      "execution": "online"
+    }
+  },
+  "vec:first/1": {
+    "description": {
+      "zh": "返回第一个元素，空 `Vec` 返回 `None`。",
+      "en": "Return the first element of the vector, or None when empty."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    vec:first(vec_from([3, 1, 3, 2])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:last/1": {
+    "description": {
+      "zh": "返回最后一个元素，空 `Vec` 返回 `None`。",
+      "en": "Return the last element of the vector, or None when empty."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    vec:last(vec_from([3, 1, 3, 2])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:contains/2": {
+    "description": {
+      "zh": "判断 `xs` 是否包含等于 `target` 的元素。",
+      "en": "Test whether target equals any element in the vector."
+    },
+    "example": {
+      "source": "main(): bool ->\n    vec:contains(vec_from([3, 1, 3, 2]), 3).\n",
+      "execution": "online"
+    }
+  },
+  "vec:index_of/2": {
+    "description": {
+      "zh": "查找等于 `target` 的首个元素 0 基下标，未找到返回 `None`。",
+      "en": "Return the zero-based index of the first element equal to target, or None."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    vec:index_of(vec_from([3, 1, 3, 2]), 3).\n",
+      "execution": "online"
+    }
+  },
+  "vec:slice/3": {
+    "description": {
+      "zh": "按 0 基半开区间 `[start, stop)` 截取共享切片 `Vec<T>`（O(1) `VecStorage::Shared`，自动钳制越界边界）。",
+      "en": "Extract a shared O(1) slice over [start, stop), clamping out-of-range bounds automatically."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:slice(vec_from([3, 1, 3, 2]), 1, 3).\n",
+      "execution": "online"
+    }
+  },
+  "vec:take/2": {
+    "description": {
+      "zh": "取前 `count` 个元素组成新 `Vec<T>`。",
+      "en": "Return up to the first count elements as a Vec<T>."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:take(vec_from([1, 2, 3]), 2).\n",
+      "execution": "online"
+    }
+  },
+  "vec:drop/2": {
+    "description": {
+      "zh": "跳过前 `count` 个元素，返回剩余元素组成的新 `Vec<T>`。",
+      "en": "Skip the first count elements and return the remaining tail as a Vec<T>."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:drop(vec_from([1, 2, 3]), 2).\n",
+      "execution": "online"
+    }
+  },
+  "vec:repeat/2": {
+    "description": {
+      "zh": "重复 `value` 共 `count` 次生成 `Vec<T>`。",
+      "en": "Create a Vec<T> containing count copies of value."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:repeat(7, 3).\n",
+      "execution": "online"
+    }
+  },
+  "vec:concat/2": {
+    "description": {
+      "zh": "连接两个 `Vec<T>`，返回合并后的新 `Vec<T>`。",
+      "en": "Concatenate two vectors into a new Vec<T>."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:concat(vec_from([1, 2, 3]), vec_from([2, 3, 4])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:flatten/1": {
+    "description": {
+      "zh": "展平一层 `Vec<Vec<T>>`。",
+      "en": "Flatten one level of nested Vec<Vec<T>> into a single Vec<T>."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    groups: Vec<Vec<i64>> = vec_from([vec_from([1, 2, 3]), vec_from([2, 3, 4])]),\n    vec:flatten(groups).\n",
+      "execution": "online"
+    }
+  },
+  "vec:dedup_hash/1": {
+    "description": {
+      "zh": "O(N) 哈希去重特化入口（由单态化器对所有合法 Map 键类型自动路由至此）。",
+      "en": "Remove duplicates in O(N) time while preserving first-seen order for hashable element types."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:dedup_hash(vec_from([3, 1, 3, 2])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:dedup/1": {
+    "description": {
+      "zh": "保序去重，保留每个元素首次出现的位置（合法哈希键走 O(N) `dedup_hash`，非哈希键回退无预克隆扫描）。",
+      "en": "Remove duplicate elements while preserving their first-seen order."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:dedup(vec_from([3, 1, 3, 2])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:zip/2": {
+    "description": {
+      "zh": "将两个 `Vec` 按较短长度逐位配对为 `Vec<{A, B}>`。",
+      "en": "Pair elements from two vectors by index, stopping at the shorter length."
+    },
+    "example": {
+      "source": "main(): Vec<{i64, i64}> ->\n    vec:zip(vec_from([1, 2, 3]), vec_from([2, 3, 4])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:enumerate/1": {
+    "description": {
+      "zh": "为每个元素附带 0 基下标，返回 `Vec<{u64, T}>`。",
+      "en": "Pair each element with its zero-based index as {index, value}."
+    },
+    "example": {
+      "source": "main(): Vec<{u64, i64}> ->\n    vec:enumerate(vec_from([3, 1, 3, 2])).\n",
+      "execution": "online"
+    }
+  },
+  "vec:map/2": {
+    "description": {
+      "zh": "映射每个元素并构造新 `Vec<U>`。",
+      "en": "Apply f to each element and collect the results into a new Vec<U>."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:map(lists:seq(1, 4), fn (n: i64): i64 -> n * 2 end).\n",
+      "execution": "online"
+    }
+  },
+  "vec:filter/2": {
+    "description": {
+      "zh": "保留满足谓词 `pred` 的元素并构造新 `Vec<T>`（先借用执行 `pred`，仅命中项克隆）。",
+      "en": "Retain elements matching pred, cloning only matched elements."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    vec:filter(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
+      "execution": "online"
+    }
+  },
+  "vec:fold/3": {
+    "description": {
+      "zh": "从左到右折叠，回调签名为 `f(acc, item) -> next_acc`。",
+      "en": "Fold elements from left to right using f(acc, item) -> next_acc."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    vec:fold(lists:seq(1, 4), 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
+      "execution": "online"
+    }
+  },
+  "vec:find/2": {
+    "description": {
+      "zh": "查找首个满足谓词 `pred` 的元素，未找到返回 `None`（未命中项零克隆）。",
+      "en": "Return the first element satisfying pred without cloning unmatched items, or None."
+    },
+    "example": {
+      "source": "main(): Option<i64> ->\n    vec:find(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
+      "execution": "online"
+    }
+  },
+  "vec:any/2": {
+    "description": {
+      "zh": "判断是否存在至少一个元素满足谓词 `pred`。",
+      "en": "Test whether at least one element satisfies pred."
+    },
+    "example": {
+      "source": "main(): bool ->\n    vec:any(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
+      "execution": "online"
+    }
+  },
+  "vec:all/2": {
+    "description": {
+      "zh": "判断是否所有元素都满足谓词 `pred`（空 `Vec` 返回 `true`）。",
+      "en": "Test whether every element satisfies pred (true for an empty vector)."
+    },
+    "example": {
+      "source": "main(): bool ->\n    vec:all(lists:seq(1, 4), fn (n: i64): bool -> n % 2 == 0 end).\n",
+      "execution": "online"
+    }
+  }
+}

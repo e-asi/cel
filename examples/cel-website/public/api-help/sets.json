@@ -41,7 +41,7 @@
       "en": "Test membership in the set."
     },
     "example": {
-      "source": "main(): bool ->\n    sets:is_element(2, sets:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): bool ->\n    sets:is_element(sets:from_list(vec_from([1, 2, 3])), 2).\n",
       "execution": "online"
     }
   },
@@ -51,7 +51,7 @@
       "en": "Add an element and return the resulting set."
     },
     "example": {
-      "source": "main(): sets::Set<i64> ->\n    sets:add_element(4, sets:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): sets::Set<i64> ->\n    sets:add_element(sets:from_list(vec_from([1, 2, 3])), 4).\n",
       "execution": "online"
     }
   },
@@ -61,7 +61,7 @@
       "en": "Remove an element and return the resulting set."
     },
     "example": {
-      "source": "main(): sets::Set<i64> ->\n    sets:del_element(2, sets:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): sets::Set<i64> ->\n    sets:del_element(sets:from_list(vec_from([1, 2, 3])), 2).\n",
       "execution": "online"
     }
   },
@@ -87,7 +87,7 @@
   },
   "sets:union/2": {
     "description": {
-      "zh": "并集，对应 Erlang `sets:union/2`。",
+      "zh": "并集（零中间 `Vec` 物化），对应 Erlang `sets:union/2`。",
       "en": "Return the elements present in either input set."
     },
     "example": {
@@ -97,7 +97,7 @@
   },
   "sets:intersection/2": {
     "description": {
-      "zh": "交集，对应 Erlang `sets:intersection/2`。",
+      "zh": "交集（零中间 `Vec` 物化），对应 Erlang `sets:intersection/2`。",
       "en": "Return the elements present in both input sets."
     },
     "example": {
@@ -107,7 +107,7 @@
   },
   "sets:subtract/2": {
     "description": {
-      "zh": "差集（`a \\ b`），对应 Erlang `sets:subtract/2`。",
+      "zh": "差集（`a \\ b`，零中间 `Vec` 物化），对应 Erlang `sets:subtract/2`。",
       "en": "Return elements of the first set that are absent from the second."
     },
     "example": {
@@ -117,7 +117,7 @@
   },
   "sets:is_subset/2": {
     "description": {
-      "zh": "判断 `a` 是否为 `b` 的子集，对应 Erlang `sets:is_subset/2`。",
+      "zh": "判断 `a` 是否为 `b` 的子集（零中间 `Vec` 物化），对应 Erlang `sets:is_subset/2`。",
       "en": "Test whether every element of the first set belongs to the second."
     },
     "example": {
@@ -127,7 +127,7 @@
   },
   "sets:is_disjoint/2": {
     "description": {
-      "zh": "判断两个集合是否不相交，对应 Erlang `sets:is_disjoint/2`。",
+      "zh": "判断两个集合是否不相交（零中间 `Vec` 物化），对应 Erlang `sets:is_disjoint/2`。",
       "en": "Test whether the sets have no elements in common."
     },
     "example": {
@@ -137,21 +137,21 @@
   },
   "sets:fold/3": {
     "description": {
-      "zh": "按集合的遍历顺序累加；空集合返回 initial。",
+      "zh": "按集合的遍历顺序累加（零中间 `Vec` 物化）；空集合返回 initial。",
       "en": "Accumulate in set iteration order. An empty set returns the initial accumulator."
     },
     "example": {
-      "source": "main(): i64 ->\n    sets:fold(fn (n: i64, total: i64): i64 -> total + n end, 0, sets:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): i64 ->\n    sets:fold(sets:from_list(vec_from([1, 2, 3])), 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
   "sets:filter/2": {
     "description": {
-      "zh": "保留满足谓词的元素。",
+      "zh": "保留满足谓词的元素（零中间 `Vec` 物化）。",
       "en": "Keep only elements that satisfy the predicate."
     },
     "example": {
-      "source": "main(): sets::Set<i64> ->\n    sets:filter(fn (n: i64): bool -> n % 2 == 0 end, sets:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): sets::Set<i64> ->\n    sets:filter(sets:from_list(vec_from([1, 2, 3])), fn (n: i64): bool -> n % 2 == 0 end).\n",
       "execution": "online"
     }
   }

@@ -430,3 +430,11 @@ controlling_process<P>(socket: u64, new_owner: P): Result<bool, String>
 ```
 
 将已连接套接字的控制权（所有权及后续主动投递目标）移交给另一个 C1M 进程 `Pid`。
+
+### `tcp:linger_close/1`
+
+```cer
+linger_close(socket: u64): Result<bool, String>
+```
+
+半关闭发送端并排空内核已到达字节后再关闭套接字（防止 HTTP 413/早关闭触发 TCP RST）。

@@ -31,7 +31,7 @@
       "en": "Enters a new state, releasing postponed events and invalidating the previous timer when the state changes."
     },
     "example": {
-      "source": "main(): Option<u64> ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    queued = gen_statem:postpone(42, machine),\n    ready = gen_statem:next_state(1, queued),\n    {event, _} = gen_statem:next_event(ready),\n    event.",
+      "source": "actor Runner {\n    Step(): Option<u64> ->\n        machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n        queued = gen_statem:postpone(42, machine),\n        ready = gen_statem:next_state(1, queued),\n        {event, _} = gen_statem:next_event(ready),\n        event.\n}\n\nmain(): Option<u64> ->\n    runner = spawn(Runner),\n    res = call(runner, Runner::Step()),\n    stop(runner, Runner),\n    res.",
       "execution": "online"
     }
   },
@@ -41,7 +41,7 @@
       "en": "Returns the next ready event and the updated machine. An empty queue returns None."
     },
     "example": {
-      "source": "main(): Option<u64> ->\n    machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n    queued = gen_statem:postpone(42, machine),\n    ready = gen_statem:next_state(1, queued),\n    {event, _} = gen_statem:next_event(ready),\n    event.",
+      "source": "actor Runner {\n    Step(): Option<u64> ->\n        machine: gen_statem::Machine<u64,u64> = gen_statem:new(0),\n        queued = gen_statem:postpone(42, machine),\n        ready = gen_statem:next_state(1, queued),\n        {event, _} = gen_statem:next_event(ready),\n        event.\n}\n\nmain(): Option<u64> ->\n    runner = spawn(Runner),\n    res = call(runner, Runner::Step()),\n    stop(runner, Runner),\n    res.",
       "execution": "online"
     }
   },

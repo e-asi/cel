@@ -37,7 +37,7 @@
   },
   "http1:recv_request_head/2": {
     "description": {
-      "zh": "读取并解析请求头（与 `CEL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_request_head_limited`）。正常 EOF 返回 Ok(None)。",
+      "zh": "读取并解析请求头（与 `UCELL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_request_head_limited`）。正常 EOF 返回 Ok(None)。",
       "en": "Read and parse the request head under the configured header limit (256 KiB by default). A clean EOF returns Ok(None)."
     },
     "example": {
@@ -67,7 +67,7 @@
   },
   "http1:recv_response_head/2": {
     "description": {
-      "zh": "读取并解析响应头（与 `CEL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_response_head_limited`）。正常 EOF 返回 Ok(None)。",
+      "zh": "读取并解析响应头（与 `UCELL_HTTP_MAX_HEADER_BYTES` 配置联动，默认 256 KiB；自定义上限请用 `recv_response_head_limited`）。正常 EOF 返回 Ok(None)。",
       "en": "Read and parse the response head under the configured header limit (256 KiB by default). A clean EOF returns Ok(None)."
     },
     "example": {

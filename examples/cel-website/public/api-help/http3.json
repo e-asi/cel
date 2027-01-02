@@ -1,7 +1,7 @@
 {
   "http3:listen/3": {
     "description": {
-      "zh": "监听指定地址。",
+      "zh": "监听指定 UDP 地址并启用 QUIC + ALPN `\"h3\"`。",
       "en": "Listen on the given address for HTTP/3 sessions over QUIC and TLS."
     },
     "example": {
@@ -16,7 +16,7 @@
   },
   "http3:listen_timeout/4": {
     "description": {
-      "zh": "监听指定地址。使用毫秒超时。",
+      "zh": "监听指定 UDP 地址（带毫秒超时）。",
       "en": "Listen on the given address for HTTP/3 sessions over QUIC and TLS. The timeout is in milliseconds."
     },
     "example": {
@@ -31,7 +31,7 @@
   },
   "http3:local_addr/1": {
     "description": {
-      "zh": "返回监听地址和实际端口。",
+      "zh": "返回监听器或会话绑定的本地地址与实际端口。",
       "en": "Return the listener’s bound address and actual port."
     },
     "example": {
@@ -46,7 +46,7 @@
   },
   "http3:local_addr_timeout/2": {
     "description": {
-      "zh": "返回监听地址和实际端口。使用毫秒超时。",
+      "zh": "返回监听器或会话绑定的本地地址与实际端口（带毫秒超时）。",
       "en": "Return the listener’s bound address and actual port. The timeout is in milliseconds."
     },
     "example": {
@@ -59,9 +59,39 @@
       }
     }
   },
+  "http3:peer_addr/1": {
+    "description": {
+      "zh": "返回服务端会话、客户端会话或请求流的远端 QUIC 对端地址。",
+      "en": "Return the remote UDP socket address of an active HTTP/3 QUIC session."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    http3:peer_addr(session).\n",
+      "previousDefault": "1gf2jw8",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "http3:controlling_process/2": {
+    "description": {
+      "zh": "将 HTTP/3 监听器或会话的控制权移交给目标进程 `new_owner`。",
+      "en": "Transfer ownership of an HTTP/3 QUIC session handle to new_owner."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<bool, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_timeout(address, \"localhost\", ca, 2000)?,\n    defer { _ = http3:close(session) },\n    me = process:self(),\n    http3:controlling_process(session, me).\n",
+      "previousDefault": "1buoza2",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
   "http3:connect/3": {
     "description": {
-      "zh": "建立客户端会话。",
+      "zh": "建立客户端 QUIC + HTTP/3 会话（`ca == \"\"` 使用系统公共信任根，否则按 PEM CA 校验）。",
       "en": "Establish a client session and return its handle."
     },
     "example": {
@@ -76,7 +106,7 @@
   },
   "http3:connect_timeout/4": {
     "description": {
-      "zh": "建立客户端会话。使用毫秒超时。",
+      "zh": "建立客户端 QUIC + HTTP/3 会话（带毫秒超时）。",
       "en": "Establish a client session and return its handle. The timeout is in milliseconds."
     },
     "example": {
@@ -89,9 +119,39 @@
       }
     }
   },
+  "http3:connect_opts/4": {
+    "description": {
+      "zh": "带可选 PEM CA 与 `verify_none` 证书跳过开关（用于开发/自签名证书）建立客户端 HTTP/3 会话。",
+      "en": "Connect an HTTP/3 QUIC client session with custom CA PEM and optional verify_none."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_opts(address, \"localhost\", ca, false)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "1i9c0of",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
+  "http3:connect_opts_timeout/5": {
+    "description": {
+      "zh": "带可选 PEM CA、`verify_none` 开关与毫秒超时建立客户端 HTTP/3 会话。",
+      "en": "Connect an HTTP/3 QUIC client session with custom CA PEM and optional verify_none. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "actor Server {\n    Serve(listener: u64): Result<bool, String> ->\n        session = http3:accept_timeout(listener, 2000)?,\n        stream = http3:accept_request_timeout(session, 2000)?,\n        request_data = http3:read_request_timeout(stream, 2000)?,\n        http3:respond_timeout(stream, 200, lists:duplicate(0, <<0>>), request_data[2], 2000).\n}\n\nmain(): Result<String, String> ->\n    cert = fs:read_text(\"cert.pem\")?,\n    key = fs:read_text(\"key.pem\")?,\n    listener = http3:listen_timeout(\"127.0.0.1:0\", cert, key, 2000)?,\n    defer { _ = http3:close(listener) },\n    address = http3:local_addr_timeout(listener, 2000)?,\n    server = spawn(Server),\n    defer { stop(server, Server) },\n    send(server, Server::Serve(listener)),\n    ca = fs:read_text(\"ca.pem\")?,\n    session = http3:connect_opts_timeout(address, \"localhost\", ca, false, 2000)?,\n    defer { _ = http3:close(session) },\n    reply = http3:send_request_timeout(session, \"POST\", \"https://localhost/echo\", lists:duplicate(0, <<0>>), <<\"hi\">>, 2000)?,\n    binary:to_utf8(reply[1]).\n",
+      "previousDefault": "9e6ehp",
+      "execution": "local",
+      "note": {
+        "zh": "将 main.cer 保存在仓库根目录，运行 cel run main.cer --io-root examples/http-service/tls。示例使用仓库的 localhost 测试证书，只监听回环临时端口。",
+        "en": "Save main.cer at the repository root and run cel run main.cer --io-root examples/http-service/tls. The example uses the localhost test certificate and an ephemeral loopback port."
+      }
+    }
+  },
   "http3:accept/1": {
     "description": {
-      "zh": "接收并建立服务端会话。",
+      "zh": "接收并建立服务端 QUIC + HTTP/3 会话。",
       "en": "Accept a connection and return its server-side session handle."
     },
     "example": {
@@ -106,7 +166,7 @@
   },
   "http3:accept_timeout/2": {
     "description": {
-      "zh": "接收并建立服务端会话。使用毫秒超时。",
+      "zh": "接收并建立服务端 QUIC + HTTP/3 会话（带毫秒超时）。",
       "en": "Accept a connection and return its server-side session handle. The timeout is in milliseconds."
     },
     "example": {
@@ -121,7 +181,7 @@
   },
   "http3:send_request/5": {
     "description": {
-      "zh": "发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。",
+      "zh": "发送请求并读取响应，结果依次为 `[状态码 ASCII, 正文, 名0, 值0, ...]`。",
       "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs."
     },
     "example": {
@@ -136,7 +196,7 @@
   },
   "http3:send_request_timeout/6": {
     "description": {
-      "zh": "发送请求并读取响应，结果依次为状态码 ASCII、正文、重复的字段名与值。使用毫秒超时。",
+      "zh": "发送请求并读取响应（带毫秒超时），结果依次为 `[状态码 ASCII, 正文, 名0, 值0, ...]`。",
       "en": "Send a request and read its response. The returned binaries contain the ASCII status code, body, then header name and value pairs. The timeout is in milliseconds."
     },
     "example": {
@@ -151,7 +211,7 @@
   },
   "http3:accept_request/1": {
     "description": {
-      "zh": "取得下一个请求句柄。",
+      "zh": "从服务端会话取得下一个请求流句柄。",
       "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it."
     },
     "example": {
@@ -166,7 +226,7 @@
   },
   "http3:accept_request_timeout/2": {
     "description": {
-      "zh": "取得下一个请求句柄。使用毫秒超时。",
+      "zh": "从服务端会话取得下一个请求流句柄（带毫秒超时）。",
       "en": "Get a handle for the next incoming request. The accepting actor reads, answers or closes it. The timeout is in milliseconds."
     },
     "example": {
@@ -181,7 +241,7 @@
   },
   "http3:read_request/1": {
     "description": {
-      "zh": "读取请求的方法、URI、正文以及重复的字段名与值。",
+      "zh": "读取请求的方法、URI、正文以及扁平化小写名值对 `[method, uri, body, k0, v0, ...]`。",
       "en": "Read the request method, URI, body and header name and value pairs from the request handle."
     },
     "example": {
@@ -196,7 +256,7 @@
   },
   "http3:read_request_timeout/2": {
     "description": {
-      "zh": "读取请求的方法、URI、正文以及重复的字段名与值。使用毫秒超时。",
+      "zh": "读取请求的方法、URI、正文以及扁平化小写名值对（带毫秒超时）。",
       "en": "Read the request method, URI, body and header name and value pairs from the request handle. The timeout is in milliseconds."
     },
     "example": {
@@ -211,7 +271,7 @@
   },
   "http3:respond/4": {
     "description": {
-      "zh": "回复请求并释放请求句柄。",
+      "zh": "回复请求并释放请求流句柄。",
       "en": "Send the status, headers and body, then release the request handle."
     },
     "example": {
@@ -226,7 +286,7 @@
   },
   "http3:respond_timeout/5": {
     "description": {
-      "zh": "回复请求并释放请求句柄。使用毫秒超时。",
+      "zh": "回复请求并释放请求流句柄（带毫秒超时）。",
       "en": "Send the status, headers and body, then release the request handle. The timeout is in milliseconds."
     },
     "example": {
@@ -241,7 +301,7 @@
   },
   "http3:close/1": {
     "description": {
-      "zh": "释放监听器、会话或请求。",
+      "zh": "释放监听器、会话或未应答的请求流句柄。",
       "en": "Release the listener, session or request handle."
     },
     "example": {
@@ -256,7 +316,7 @@
   },
   "http3:close_timeout/2": {
     "description": {
-      "zh": "释放监听器、会话或请求。使用毫秒超时。",
+      "zh": "释放监听器、会话或未应答的请求流句柄（带毫秒超时）。",
       "en": "Release the listener, session or request handle. The timeout is in milliseconds."
     },
     "example": {

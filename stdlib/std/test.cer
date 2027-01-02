@@ -3,6 +3,7 @@ module test.
 import io_lib.
 export_all.
 
+/// 将断言说明、差异详情与当前调用栈拼接为失败报告文本。
 format_failure(msg: String, detail: String): String ->
     trace: String = std::debug::stacktrace(),
     "${msg}\n  ${detail}\nstacktrace:\n${trace}".

@@ -1,4 +1,10 @@
 {
+  "struct Cp": {
+    "description": {
+      "zh": "预编译二进制匹配模式（对应 Erlang `binary:cp()`），可存入 Actor 状态、`persistent_term` 或跨进程消息零重编译复用。",
+      "en": "A precompiled single- or multi-pattern binary search automaton cached in the runtime."
+    }
+  },
   "binary:length/1": {
     "description": {
       "zh": "返回字节数。",
@@ -55,7 +61,7 @@
       "en": "Join a vector of binary parts in their original order."
     },
     "example": {
-      "source": "main() -> Result<Binary, String> {\n    parts: Vec<Binary> = vec:new();\n    vec:push(parts, <<67>>);\n    vec:push(parts, <<101>>);\n    vec:push(parts, <<108>>);\n    return binary:concat_parts(parts);\n}\n",
+      "source": "main(): Result<Binary, String> ->\n    parts: Vec<Binary> = vec_from([<<67>>, <<101>>, <<108>>]),\n    binary:concat_parts(parts).\n",
       "execution": "online"
     }
   },
@@ -141,7 +147,7 @@
   },
   "binary:find/2": {
     "description": {
-      "zh": "返回首次匹配的字节偏移。空模式匹配偏移 0。",
+      "zh": "返回首次匹配的字节偏移。空模式匹配偏移 0。\n若同一固定非空模式需在循环/请求处理中高频重复匹配，或需在大包体中同时匹配多个分隔符，请优先使用预编译 `Cp`（`compile_pattern` / `compile_patterns`）。",
       "en": "Return the byte offset of the first match. An empty pattern matches at offset zero."
     },
     "example": {
@@ -366,6 +372,166 @@
     },
     "example": {
       "source": "main(): Option<{u64, u64}> ->\n    binary:match(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:read_i64/4": {
+    "description": {
+      "zh": "按字节偏移、位宽（8/16/32/64）和字节序读取有符号整数。",
+      "en": "Read a signed integer of 1 to 64 bits at the given byte offset using big- or little-endian order."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    binary:read_i64(<<255, 250>>, 0, 16, false).\n",
+      "execution": "online"
+    }
+  },
+  "binary:compile_pattern/1": {
+    "description": {
+      "zh": "预编译单个非空二进制模式（对应 Erlang `binary:compile_pattern(Bin)`）。\n空模式或超过 4096 字节上限时返回 `Err`。适合在初始化阶段或 `persistent_term` 中构建后跨请求高频复用。",
+      "en": "Compile a non-empty binary needle into a reusable Cp search pattern."
+    },
+    "example": {
+      "source": "main(): Result<binary::Cp, String> ->\n    binary:compile_pattern(binary:from_utf8(\"red\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:compile_patterns/1": {
+    "description": {
+      "zh": "预编译多个非空二进制模式为单个稠密 Aho-Corasick 自动机（对应 Erlang `binary:compile_pattern([Bin1, Bin2, ...])`）。\n支持 1..=256 个非空模式（总字节数 <= 4096），任一模式为空或列表为空返回 `Err`。\n适合同时按 `[<<\"\\r\\n\">>, <<\"\\n\">>]` 切分流文本、多关键字嗅探或单趟多词脱敏替换。",
+      "en": "Compile multiple non-empty binary needles into a single multi-pattern Cp automaton."
+    },
+    "example": {
+      "source": "main(): Result<binary::Cp, String> ->\n    binary:compile_patterns(vec_from([binary:from_utf8(\"red\"), binary:from_utf8(\"blue\")])).\n",
+      "execution": "online"
+    }
+  },
+  "binary:match_cp/2": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 查找首个匹配的 `{起始字节偏移, 匹配字节长度}`（对应 Erlang `binary:match(Subject, CP)`）。\n多模式下保证返回最左起始匹配；同一起始偏移命中多个模式时返回最长匹配。",
+      "en": "Find the first match of a precompiled Cp pattern and return its {offset, length}, or None."
+    },
+    "example": {
+      "source": "main(): Result<Option<{u64, u64}>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:match_cp(binary:from_utf8(\"red,red,blue\"), cp)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:match_cp/4": {
+    "description": {
+      "zh": "在 `subject[pos .. pos + length]` 指定区间内原地查找首个匹配的全局 `{起始偏移, 匹配长度}`（零子切片分配，对应 Erlang `binary:match(Subject, CP, [{scope, {Pos, Len}}])`）。\n若 `pos` 或 `length` 越界则返回 `None`，适合在大缓冲区上按游标增量推进扫描而不产生中间切片。",
+      "en": "Search a bounded slice [pos, pos + length) for the first Cp match and return {offset, length}, or None."
+    },
+    "example": {
+      "source": "main(): Result<Option<{u64, u64}>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:match_cp(binary:from_utf8(\"red,red,blue\"), cp, 0, 7)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:find_cp/2": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 查找首个匹配的起始字节偏移（`find/2` 的预编译加速版本）。",
+      "en": "Return the zero-based byte offset of the first Cp match, or None."
+    },
+    "example": {
+      "source": "main(): Result<Option<u64>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:find_cp(binary:from_utf8(\"red,red,blue\"), cp)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:matches_cp/2": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 查找所有不重叠匹配的 `{起始偏移, 匹配长度}`（对应 Erlang `binary:matches(Subject, CP)`）。",
+      "en": "Return the {offset, length} pairs of all non-overlapping Cp matches."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{u64, u64}>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:matches_cp(binary:from_utf8(\"red,red,blue\"), cp)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:matches_cp/4": {
+    "description": {
+      "zh": "在 `subject[pos .. pos + length]` 区间内查找所有不重叠匹配的全局 `{起始偏移, 匹配长度}`（对应 Erlang `binary:matches(Subject, CP, [{scope, {Pos, Len}}])`）。",
+      "en": "Return all non-overlapping Cp matches within [pos, pos + length)."
+    },
+    "example": {
+      "source": "main(): Result<Vec<{u64, u64}>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:matches_cp(binary:from_utf8(\"red,red,blue\"), cp, 0, 7)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:split_cp/2": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 按首个匹配将 `subject` 切分为零拷贝子切片（对应 Erlang `binary:split(Subject, CP)`）。",
+      "en": "Split the Binary at the first match of a precompiled Cp pattern."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Binary>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:split_cp(binary:from_utf8(\"red,red,blue\"), cp)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:split_all_cp/2": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 按所有不重叠匹配将 `subject` 全局切分为零拷贝子切片（对应 Erlang `binary:split(Subject, CP, [global])`）。\n典型场景：传入 `compile_patterns([<<\"\\r\\n\">>, <<\"\\n\">>])` 单趟切分混合换行符大文件或日志块。",
+      "en": "Split the Binary at every non-overlapping match of a precompiled Cp pattern."
+    },
+    "example": {
+      "source": "main(): Result<Vec<Binary>, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    Ok(binary:split_all_cp(binary:from_utf8(\"red,red,blue\"), cp)).\n",
+      "execution": "online"
+    }
+  },
+  "binary:replace_cp/3": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 替换首个匹配片段（对应 Erlang `binary:replace(Subject, CP, Replacement)`）。",
+      "en": "Replace the first Cp match with the replacement Binary."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    binary:replace_cp(binary:from_utf8(\"red,red,blue\"), cp, binary:from_utf8(\"green\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:replace_all_cp/3": {
+    "description": {
+      "zh": "使用预编译模式 `cp` 单趟全局替换所有不重叠匹配片段（对应 Erlang `binary:replace(Subject, CP, Replacement, [global])`）。",
+      "en": "Replace every non-overlapping Cp match with the replacement Binary."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    cp = binary:compile_pattern(binary:from_utf8(\"red\"))?,\n    binary:replace_all_cp(binary:from_utf8(\"red,red,blue\"), cp, binary:from_utf8(\"green\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:find_from/3": {
+    "description": {
+      "zh": "从字节偏移 `start` 起在 `bytes[start..]` 中原地执行 SIMD 子串搜索，返回命中处的全局字节偏移（零子切片分配）。\n若 `start > len(bytes)` 返回 `None`；空模式且 `start <= len(bytes)` 时返回 `Some(start)`。",
+      "en": "Find the first byte offset of pattern at or after start, or return None."
+    },
+    "example": {
+      "source": "main(): Option<u64> ->\n    binary:find_from(binary:from_utf8(\"red,red,blue\"), binary:from_utf8(\"red\"), 1).\n",
+      "execution": "online"
+    }
+  },
+  "binary:xor_mask4/2": {
+    "description": {
+      "zh": "按网络字节序 32-bit 周期掩码（`mask_be32` 低 32 位对应 `[m0, m1, m2, m3]`）对整个 `bytes` 执行 64-bit / SIMD 批量异或（如 RFC 6455 WebSocket 帧掩码与解掩码）。\n当 `mask_be32` 低 32 位为 `0` 或 `bytes` 为空时直接零拷贝返回视图；否则仅执行单次连续缓冲分配。",
+      "en": "Apply a 32-bit big-endian WebSocket XOR mask across the Binary using 64-bit word operations."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:xor_mask4(binary:from_utf8(\"Cel\"), 305419896).\n",
+      "execution": "online"
+    }
+  },
+  "binary:hpack_huffman_encode/1": {
+    "description": {
+      "zh": "使用 RFC 7541 / RFC 9204（HTTP/2 HPACK 与 HTTP/3 QPACK 通用静态表）规范 Huffman 编码字节串，自动填充高位全 1 EOS 补齐位。",
+      "en": "Encode raw header bytes using the RFC 7541 HPACK static Huffman table."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    binary:hpack_huffman_encode(binary:from_utf8(\"Cel\")).\n",
+      "execution": "online"
+    }
+  },
+  "binary:hpack_huffman_decode/1": {
+    "description": {
+      "zh": "使用 4-bit 半字节状态表高速解码 RFC 7541 / RFC 9204 规范 Huffman 字节串，严格校验 Section 5.2 EOS 与 `<= 7` 位全 1 补齐规则。",
+      "en": "Decode RFC 7541 HPACK Huffman-encoded bytes, rejecting invalid padding or EOS symbols."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    encoded = binary:hpack_huffman_encode(binary:from_utf8(\"Cel\"))?,\n    binary:hpack_huffman_decode(encoded).\n",
       "execution": "online"
     }
   }

@@ -1,0 +1,22 @@
+{
+  "template:render/2": {
+    "description": {
+      "zh": "渲染模板：将 `{{key}}` 替换为 `vars` 中对应值（缺键替换为空串），忽略 `{{! ... }}` 注释。",
+      "en": "Render a Mustache-style template, replacing {{key}} from vars (empty string if missing) and stripping {{! comments }}."
+    },
+    "example": {
+      "source": "main(): String ->\n    template:render(\"Hello {{name}} v{{version}}!\", #{\"name\" => \"Cel\", \"version\" => \"1.0\"}).\n",
+      "execution": "online"
+    }
+  },
+  "template:render_strict/2": {
+    "description": {
+      "zh": "严格模式渲染：遇到 `vars` 中未定义的 `{{key}}` 返回 `Err`。",
+      "en": "Render a Mustache-style template, returning Err if any referenced {{key}} is absent from vars."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    template:render_strict(\"Hello {{name}} v{{version}}!\", #{\"name\" => \"Cel\", \"version\" => \"1.0\"}).\n",
+      "execution": "online"
+    }
+  }
+}

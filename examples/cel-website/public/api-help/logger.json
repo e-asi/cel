@@ -69,6 +69,84 @@
       "execution": "online"
     }
   },
+  "logger:parse_level/1": {
+    "description": {
+      "zh": "将级别名字符串（`debug`/`info`/`notice`/`warn`/`warning`/`error`/`off`）解析为数字阈值，未知时默认 `INFO (20)`。",
+      "en": "Parses a level name (debug, info, notice, warn, warning, error or off) into its numeric threshold, defaulting to INFO (20)."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:parse_level(\"info\").",
+      "execution": "online"
+    }
+  },
+  "logger:set_level/1": {
+    "description": {
+      "zh": "设置当前运行域的全局默认日志阈值（写入 `persistent_term`，影响不带 `min_level` 的日志入口）。",
+      "en": "Sets the runtime-wide minimum log threshold in persistent_term."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    logger:set_level(logger:level_info()).",
+      "execution": "online"
+    }
+  },
+  "logger:reset_level/0": {
+    "description": {
+      "zh": "清除通过 `set_level` 设置的全局日志阈值，恢复读取 `CEL_LOG_LEVEL` 或默认 `INFO (20)`。",
+      "en": "Clears an explicit set_level override and restores CEL_LOG_LEVEL or the default INFO (20) threshold."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    logger:reset_level().",
+      "execution": "online"
+    }
+  },
+  "logger:global_level/0": {
+    "description": {
+      "zh": "返回当前生效的全局最小日志阈值：优先 `set_level` 设定，其次环境变量 `CEL_LOG_LEVEL`，默认 `INFO (20)`。",
+      "en": "Returns the active runtime-wide minimum log threshold."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    logger:global_level().",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
+  "logger:build_json_obj/4": {
+    "description": {
+      "zh": "构造包含级别、标签、消息与附加键值字段的结构化 JSON 映射对象。",
+      "en": "Builds a structured JSON object map containing level, tag, msg and key-value fields."
+    },
+    "example": {
+      "source": "main(): Map<String, Json> ->\n    logger:build_json_obj(logger:level_info(), \"demo\", \"ready\", vec_from([{\"port\", \"8080\"}])).",
+      "execution": "online"
+    }
+  },
+  "logger:format_json/4": {
+    "description": {
+      "zh": "格式化单行结构化 JSON 日志：`{\"level\":\"...\",\"tag\":\"...\",\"msg\":\"...\",\"fields\":{...}}`。",
+      "en": "Formats a single-line structured JSON log record."
+    },
+    "example": {
+      "source": "main(): String ->\n    logger:format_json(logger:level_info(), \"demo\", \"ready\", vec_from([{\"port\", \"8080\"}])).",
+      "execution": "online"
+    }
+  },
+  "logger:log_json/4": {
+    "description": {
+      "zh": "按全局阈值输出单行 JSON 日志（若 `level < global_level()` 则静默返回 `false`）。",
+      "en": "Emits a single-line JSON log record when severity meets global_level() and reports whether it was written."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:log_json(logger:level_info(), \"demo\", \"ready\", vec_from([{\"port\", \"8080\"}])).",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
   "logger:format/3": {
     "description": {
       "zh": "格式化单行分级日志：`[LEVEL] [tag] msg`。",
@@ -81,7 +159,7 @@
   },
   "logger:format_kv/4": {
     "description": {
-      "zh": "格式化带结构化 `key=value` 字段的日志行。",
+      "zh": "格式化带结构化 `key=value` 字段的日志行（单趟缓冲拼接，消除循环 4 层 `string:concat` O(N^2)）。",
       "en": "Adds structured key=value fields to a tagged log line."
     },
     "example": {
@@ -161,7 +239,7 @@
   },
   "logger:debug/2": {
     "description": {
-      "zh": "以 debug 级别记录格式化消息，自动追加换行。",
+      "zh": "以 debug 级别记录格式化消息，受全局阈值（`set_level` / `CEL_LOG_LEVEL`）过滤，自动追加换行。",
       "en": "Formats the supplied arguments and logs a DEBUG line."
     },
     "example": {
@@ -175,7 +253,7 @@
   },
   "logger:info/2": {
     "description": {
-      "zh": "以 info 级别记录格式化消息，自动追加换行。",
+      "zh": "以 info 级别记录格式化消息，受全局阈值过滤，自动追加换行。",
       "en": "Formats the supplied arguments and logs a INFO line."
     },
     "example": {
@@ -189,7 +267,7 @@
   },
   "logger:notice/2": {
     "description": {
-      "zh": "以 notice 级别记录格式化消息，自动追加换行。",
+      "zh": "以 notice 级别记录格式化消息，受全局阈值过滤，自动追加换行。",
       "en": "Formats the supplied arguments and logs a NOTICE line."
     },
     "example": {
@@ -203,7 +281,7 @@
   },
   "logger:warning/2": {
     "description": {
-      "zh": "以 warning 级别记录格式化消息，自动追加换行。",
+      "zh": "以 warning 级别记录格式化消息，受全局阈值过滤，自动追加换行。",
       "en": "Formats the supplied arguments and logs a WARNING line."
     },
     "example": {
@@ -217,7 +295,7 @@
   },
   "logger:error/2": {
     "description": {
-      "zh": "以 error 级别记录格式化消息，自动追加换行。",
+      "zh": "以 error 级别记录格式化消息，受全局阈值过滤，自动追加换行。",
       "en": "Formats the supplied arguments and logs a ERROR line."
     },
     "example": {
@@ -231,7 +309,7 @@
   },
   "logger:debug/1": {
     "description": {
-      "zh": "记录不带数据参数的 DEBUG 格式串，仍解释 ~~ 和 ~n。",
+      "zh": "记录不带数据参数的 DEBUG 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。",
       "en": "Logs a DEBUG line, interpreting ~~ and ~n without data arguments."
     },
     "example": {
@@ -245,7 +323,7 @@
   },
   "logger:info/1": {
     "description": {
-      "zh": "记录不带数据参数的 INFO 格式串，仍解释 ~~ 和 ~n。",
+      "zh": "记录不带数据参数的 INFO 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。",
       "en": "Logs a INFO line, interpreting ~~ and ~n without data arguments."
     },
     "example": {
@@ -259,7 +337,7 @@
   },
   "logger:notice/1": {
     "description": {
-      "zh": "记录不带数据参数的 NOTICE 格式串，仍解释 ~~ 和 ~n。",
+      "zh": "记录不带数据参数的 NOTICE 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。",
       "en": "Logs a NOTICE line, interpreting ~~ and ~n without data arguments."
     },
     "example": {
@@ -273,7 +351,7 @@
   },
   "logger:warning/1": {
     "description": {
-      "zh": "记录不带数据参数的 WARNING 格式串，仍解释 ~~ 和 ~n。",
+      "zh": "记录不带数据参数的 WARNING 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。",
       "en": "Logs a WARNING line, interpreting ~~ and ~n without data arguments."
     },
     "example": {
@@ -287,7 +365,7 @@
   },
   "logger:error/1": {
     "description": {
-      "zh": "记录不带数据参数的 ERROR 格式串，仍解释 ~~ 和 ~n。",
+      "zh": "记录不带数据参数的 ERROR 格式串，受全局阈值过滤，仍解释 ~~ 和 ~n。",
       "en": "Logs a ERROR line, interpreting ~~ and ~n without data arguments."
     },
     "example": {
@@ -347,10 +425,24 @@
       }
     }
   },
+  "logger:emit_raw/2": {
+    "description": {
+      "zh": "将单行日志文本输出到标准输出并投递至满足级别阈值的已注册日志设备。",
+      "en": "Writes a log line to standard output and forwards it to registered handlers whose threshold is met."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    logger:emit_raw(logger:level_info(), \"demo started\").",
+      "execution": "local",
+      "note": {
+        "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
+        "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
+      }
+    }
+  },
   "logger:emit/2": {
     "description": {
-      "zh": "将同一条日志连同当前 Actor 元数据写给各个已登记的设备。",
-      "en": "Sends a prepared log line to outputs whose severity threshold is satisfied."
+      "zh": "将同一条日志连同当前 Actor 已缓存规范化 JSON 元数据写给各个已登记的设备（零每条重解析/重序列化）。",
+      "en": "Sends a prepared log line with cached actor JSON metadata to outputs whose severity threshold is satisfied."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    _ = logger:add_handler(\"demo\", logger:level_info(), io::Device::Stdout)?,\n    _ = logger:emit(logger:level_info(), \"demo started\")?,\n    logger:remove_handler(\"demo\").",
@@ -359,6 +451,56 @@
         "zh": "这个重载使用宿主的输出设备。保存为 main.cer 后运行 cel run main.cer。",
         "en": "This overload writes to a host device. Save as main.cer and run cel run main.cer in your terminal."
       }
+    }
+  },
+  "logger:is_hex_range_nonzero/3": {
+    "description": {
+      "zh": "校验字符串指定字节区间是否全为合法十六进制字符且不全为 `'0'`。",
+      "en": "Checks whether a byte slice of a string consists solely of hexadecimal digits and is not all zeros."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:is_hex_range_nonzero(\"00112233\", 0, 8).",
+      "execution": "online"
+    }
+  },
+  "logger:is_valid_hex_id/2": {
+    "description": {
+      "zh": "校验字符串是否为指定长度的十六进制串且不全为 0。",
+      "en": "Checks whether a string has the expected byte length of hexadecimal digits and is not all zeros."
+    },
+    "example": {
+      "source": "main(): bool ->\n    logger:is_valid_hex_id(\"4bf92f3577b34da6a3ce929d0e0e4736\", 32).",
+      "execution": "online"
+    }
+  },
+  "logger:traceparent_format/3": {
+    "description": {
+      "zh": "构造 W3C `traceparent` 头（`00-<32hex>-<16hex>-<01|00>`）。",
+      "en": "Formats a W3C traceparent header (00-<32hex>-<16hex>-<01|00>) after validating trace and span IDs."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    logger:traceparent_format(\"4bf92f3577b34da6a3ce929d0e0e4736\", \"00f067aa0ba902b7\", true).",
+      "execution": "online"
+    }
+  },
+  "logger:traceparent_parse/1": {
+    "description": {
+      "zh": "解析 W3C `traceparent` 头，基于 `byte_at` 原地校验并仅在末尾切取 `trace_id/span_id` 2 段切片。",
+      "en": "Parses and validates a W3C traceparent header into {trace_id, span_id, sampled}."
+    },
+    "example": {
+      "source": "main(): Result<{String, String, bool}, String> ->\n    logger:traceparent_parse(\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\").",
+      "execution": "online"
+    }
+  },
+  "logger:set_trace_context/4": {
+    "description": {
+      "zh": "将跨节点请求关联上下文写入当前 Actor 日志元数据，后续 `emit` 自动携带。",
+      "en": "Attaches distributed request correlation and trace IDs to the current actor’s log metadata."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    logger:set_trace_context(\"req-1\", \"4bf92f3577b34da6a3ce929d0e0e4736\", \"00f067aa0ba902b7\", true).",
+      "execution": "online"
     }
   }
 }

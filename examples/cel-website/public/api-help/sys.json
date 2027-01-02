@@ -1,4 +1,14 @@
 {
+  "sys:schedulers/0": {
+    "description": {
+      "zh": "返回当前 VM 运行域配置的活跃调度器工作线程数（至少为 `1`）。",
+      "en": "Returns the number of active scheduler worker threads in this VM runtime domain (at least 1)."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    sys:schedulers().",
+      "execution": "online"
+    }
+  },
   "sys:self_id/0": {
     "description": {
       "zh": "获取当前 Actor 的数字标识。",
@@ -16,6 +26,56 @@
     },
     "example": {
       "source": "main(): Result<String, String> ->\n    sys:get_status(sys:self_id()?).",
+      "execution": "online"
+    }
+  },
+  "sys:suspend/1": {
+    "description": {
+      "zh": "挂起指定 Actor（仅挂起其后续调度，不影响系统消息与状态观测；禁止自挂起）。",
+      "en": "Suspends future user-message scheduling on the target actor while keeping system introspection active (self-suspend is rejected)."
+    },
+    "example": {
+      "source": "actor Worker { Id(): Result<u64, String> -> sys:self_id(). }\n\nmain(): Result<bool, String> ->\n    w = spawn(Worker),\n    id = call(w, Worker::Id())?,\n    res = sys:suspend(id),\n    _ = sys:resume(id),\n    stop(w, Worker),\n    res.",
+      "execution": "online"
+    }
+  },
+  "sys:resume/1": {
+    "description": {
+      "zh": "恢复已挂起的 Actor，使其继续处理邮箱中的待处理消息。",
+      "en": "Resumes a suspended actor so it continues processing queued mailbox messages."
+    },
+    "example": {
+      "source": "actor Worker { Id(): Result<u64, String> -> sys:self_id(). }\n\nmain(): Result<bool, String> ->\n    w = spawn(Worker),\n    id = call(w, Worker::Id())?,\n    _ = sys:suspend(id)?,\n    res = sys:resume(id),\n    stop(w, Worker),\n    res.",
+      "execution": "online"
+    }
+  },
+  "sys:is_suspended/1": {
+    "description": {
+      "zh": "查询指定 Actor 当前是否处于挂起状态。",
+      "en": "Checks whether the specified actor is currently suspended."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    sys:is_suspended(sys:self_id()?).",
+      "execution": "online"
+    }
+  },
+  "sys:trace/2": {
+    "description": {
+      "zh": "开关指定 Actor 的运行时追踪标记。",
+      "en": "Enables or disables runtime trace observation on the specified actor."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    sys:trace(sys:self_id()?, true).",
+      "execution": "online"
+    }
+  },
+  "sys:get_state/1": {
+    "description": {
+      "zh": "非阻塞获取指定 Actor 的只读状态摘要（含状态、邮箱深度、挂起/追踪标志与调度计数）。",
+      "en": "Reads a non-blocking read-only summary of the actor’s status, mailbox depth, suspend/trace flags and turn counter."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    sys:get_state(sys:self_id()?).",
       "execution": "online"
     }
   }

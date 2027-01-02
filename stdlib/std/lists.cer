@@ -428,7 +428,7 @@ foldl<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     n = len(xs),
     i: u64 = 0,
     while i < n {
-        acc = f(acc, xs[i]),
+        acc = f(acc, clone(xs[i])),
         i += 1
     },
     acc.
@@ -437,7 +437,7 @@ foldl<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
 foldr<T, A>(xs: Vec<T>, initial: A, f: Fn<A, T, A>): A ->
     acc = initial,
     i = len(xs),
-    while i > 0 { i -= 1, acc = f(acc, xs[i]) },
+    while i > 0 { i -= 1, acc = f(acc, clone(xs[i])) },
     acc.
 
 /// 按输入顺序调用副作用回调。
@@ -566,9 +566,11 @@ keysort_second<K, V>(xs: Vec<{K, V}>): Vec<{K, V}> ->
 keysort_first_result<K, V>(xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
     Ok(keysort_first(xs)).
 
+/// 按二元组第 2 个字段稳定排序并包装为 `Ok` 返回。
 keysort_second_result<K, V>(xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
     Ok(keysort_second(xs)).
 
+/// 返回非法二元组字段下标错误（合法下标为 `1` 或 `2`）。
 keysort_invalid_pos<K, V>(_xs: Vec<{K, V}>): Result<Vec<{K, V}>, String> ->
     Err("pair field index must be 1 or 2").
 

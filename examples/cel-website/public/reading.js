@@ -13,6 +13,24 @@
             ]
         },
         {
+            id: "language-overview",
+            group: "design",
+            title: text("Cel 语言的核心语法、类型所有权与 C1M 并发模型是如何协同工作的？", "How do Cel’s syntax, ownership model, and C1M actor concurrency fit together?"),
+            summary: text("用十分钟建立对 Cel 的完整心智模型：从扁平模块直调、O(1) 常量表模式匹配与寄存器级二进制位域，到免生命周期标注的确定性所有权、四段式 try/catch/after、C1M 轻量进程及签名热升级。", "Build a ten-minute mental model of Cel: flat module calls, O(1) lookup-table pattern matching, register-level bitfields, lifetime-free deterministic ownership, four-part try/catch/after, C1M lightweight concurrency, and signed live upgrades."),
+            sources: [
+                source("language-overview", "认识 Cel 语言：核心特性与编程模型导览", "What Is Cel: Language Tour and Programming Model")
+            ]
+        },
+        {
+            id: "ecosystem-overview",
+            group: "guides",
+            title: text("开发网关、游戏服或有状态服务时，Cel 有哪些标准库与官方生态组件可直接组合？", "Which built-in libraries and official ecosystem packages can I combine for gateways, game servers, and stateful backends?"),
+            summary: text("按三层架构梳理 89 个内置标准库模块、stdlib 下五大零回退高吞吐生产库（eWSrv、eWCli、eNet、eLog、gTimer），以及 e-asi 组织下 11 个纯 .cer 官方工程组件（五语言协议编译器、九目标配表编译器、MySQL/PostgreSQL 异步驱动、ACID 回写缓存、热同步与寻路/排行榜引擎）。", "Navigate Cel’s three-tier stack: 89 built-in standard library modules, five zero-fallback Tier-2 production frameworks (eWSrv, eWCli, eNet, eLog, gTimer), and 11 official pure-.cer e-asi packages covering protocol/config compilers, MySQL/PostgreSQL drivers, ACID write-back caching, live hot-sync, and gameplay engines."),
+            sources: [
+                source("ecosystem-overview", "Cel 标准库与官方生态全景：三层服务端组件矩阵", "Cel Standard Library and Ecosystem: The Three-Tier Backend Stack")
+            ]
+        },
+        {
             id: "first-project",
             group: "guides",
             title: text("怎样从 Shell 里的一行代码走到第一个项目？", "How do I turn a shell experiment into a project?"),

@@ -9,13 +9,33 @@
       "execution": "online"
     }
   },
+  "filename:is_drive_root_str/2": {
+    "description": {
+      "zh": "按传入的长度 n 检查路径字符串开头是否为盘符根前缀（如 `C:/` 或 `C:\\`）。",
+      "en": "Test whether the first n bytes of a path string start with an ASCII drive letter, colon, and separator."
+    },
+    "example": {
+      "source": "main(): bool ->\n    filename:is_drive_root_str(\"C:/docs\", 7).\n",
+      "execution": "online"
+    }
+  },
   "filename:is_drive_root_prefix/2": {
     "description": {
-      "zh": "按传入的长度 n 检查路径字节，判断开头是否为字符、冒号与路径分隔符组成的盘符根前缀。",
+      "zh": "兼容字节版盘符根前缀判断。",
       "en": "Test a byte prefix of length n for a drive colon followed by a slash or backslash."
     },
     "example": {
       "source": "main(): bool ->\n    filename:is_drive_root_prefix(binary:from_utf8(\"C:/\"), 3).\n",
+      "execution": "online"
+    }
+  },
+  "filename:is_abs_str/1": {
+    "description": {
+      "zh": "判断字符串路径是否为绝对路径（以分隔符开头或为盘符根前缀）。",
+      "en": "Test whether a path string begins with a root separator or a Windows drive root prefix."
+    },
+    "example": {
+      "source": "main(): bool ->\n    filename:is_abs_str(\"/docs/guide\").\n",
       "execution": "online"
     }
   },
@@ -41,11 +61,11 @@
   },
   "filename:join_list/1": {
     "description": {
-      "zh": "依次拼接路径片段列表，对应 Erlang `filename:join/1`。",
+      "zh": "单趟拼接路径片段列表（反向定位最后一段绝对路径起点，单次构建结果），对应 Erlang `filename:join/1`。",
       "en": "Join path segments from left to right. Empty input produces an empty path."
     },
     "example": {
-      "source": "main() -> String {\n    parts: Vec<String> = vec:new();\n    vec:push(parts, \"docs\");\n    vec:push(parts, \"guide\");\n    vec:push(parts, \"intro.cer\");\n    return filename:join_list(parts);\n}\n",
+      "source": "main(): String ->\n    parts: Vec<String> = vec_from([\"docs\", \"guide\", \"intro.cer\"]),\n    filename:join_list(parts).\n",
       "execution": "online"
     }
   },
@@ -71,7 +91,7 @@
   },
   "filename:extension/1": {
     "description": {
-      "zh": "返回扩展名（含前导 `.`），无扩展名返回 `\"\"`，对应 Erlang `filename:extension/1`。",
+      "zh": "返回包含点号的文件扩展名，对应 Erlang `filename:extension/1`。",
       "en": "Return the extension with its leading dot. A path without an extension yields an empty string."
     },
     "example": {

@@ -38,6 +38,14 @@ atom_count(): u64
 
 返回当前进程全局 atom 表中已登记的 atom 数量。
 
+### `cel:schedulers/0`
+
+```cer
+schedulers(): u64
+```
+
+返回当前 VM 运行域配置的活跃调度器工作线程数（`--workers` / `--schedulers`，默认等于宿主可用逻辑核数，至少为 `1`）。
+
 ### `cel:integer_to_string/1`
 
 ```cer

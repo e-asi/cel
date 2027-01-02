@@ -26,5 +26,15 @@
         "en": "Set CEL_DEMO_THEME in your terminal and run cel run main.cer --allow-env CEL_DEMO_THEME."
       }
     }
+  },
+  "os:args/0": {
+    "description": {
+      "zh": "返回启动时传递给程序的命令行参数列表（`--` 之后的参数）。",
+      "en": "Returns the command-line arguments passed to the program after --."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    os:args().",
+      "execution": "online"
+    }
   }
 }

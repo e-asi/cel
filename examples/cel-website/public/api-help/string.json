@@ -1,7 +1,7 @@
 {
   "string:length/1": {
     "description": {
-      "zh": "返回字符串的 UTF-8 字节长度。",
+      "zh": "返回字符串的 UTF-8 字节长度（`string:len/1` 的别名）。",
       "en": "Count the UTF-8 bytes in the string."
     },
     "example": {
@@ -9,83 +9,13 @@
       "execution": "online"
     }
   },
-  "string:is_empty/1": {
+  "string:byte_at/2": {
     "description": {
-      "zh": "判断字符串是否为空。",
-      "en": "Test whether the string contains zero bytes."
+      "zh": "按 0 基字节偏移读取单个 UTF-8 字节（0..=255），零切片分配。",
+      "en": "Read the raw UTF-8 byte (0–255) at a zero-based byte index without allocation."
     },
     "example": {
-      "source": "main(): bool ->\n    string:is_empty(\"\").\n",
-      "execution": "online"
-    }
-  },
-  "string:eq/2": {
-    "description": {
-      "zh": "比较两个字符串是否逐字节相等。",
-      "en": "Compare two strings byte for byte."
-    },
-    "example": {
-      "source": "main(): bool ->\n    string:eq(\"Cel\", \"cel\").\n",
-      "execution": "online"
-    }
-  },
-  "string:concat/2": {
-    "description": {
-      "zh": "拼接两个字符串。",
-      "en": "Append the second string to the first."
-    },
-    "example": {
-      "source": "main(): String ->\n    string:concat(\"Hello, \", \"Cel!\").\n",
-      "execution": "online"
-    }
-  },
-  "string:contains/2": {
-    "description": {
-      "zh": "判断字符串是否包含指定子串。",
-      "en": "Test whether the literal substring occurs in the input."
-    },
-    "example": {
-      "source": "main(): bool ->\n    string:contains(\"build-report.cer\", \"report\").\n",
-      "execution": "online"
-    }
-  },
-  "string:starts_with/2": {
-    "description": {
-      "zh": "判断字符串是否以指定前缀开头。",
-      "en": "Test whether the input begins with the given literal prefix."
-    },
-    "example": {
-      "source": "main(): bool ->\n    string:starts_with(\"build-report.cer\", \"build\").\n",
-      "execution": "online"
-    }
-  },
-  "string:ends_with/2": {
-    "description": {
-      "zh": "判断字符串是否以指定后缀结尾。",
-      "en": "Test whether the input ends with the given literal suffix."
-    },
-    "example": {
-      "source": "main(): bool ->\n    string:ends_with(\"build-report.cer\", \".cer\").\n",
-      "execution": "online"
-    }
-  },
-  "string:find/2": {
-    "description": {
-      "zh": "查找子串首次出现的 UTF-8 字节偏移，未找到返回 `None`。",
-      "en": "Return the UTF-8 byte offset of the first occurrence, or None if the substring is absent."
-    },
-    "example": {
-      "source": "main(): Option<u64> ->\n    string:find(\"build-report.cer\", \"report\").\n",
-      "execution": "online"
-    }
-  },
-  "string:slice/3": {
-    "description": {
-      "zh": "按 UTF-8 字节区间 `[start, stop)` 切片字符串。",
-      "en": "Extract the half-open UTF-8 byte range [start, stop). Use offsets at character boundaries."
-    },
-    "example": {
-      "source": "main(): String ->\n    string:slice(\"chapter-08\", 8, 10).\n",
+      "source": "main(): u64 ->\n    string:byte_at(\"Cel\", 0).\n",
       "execution": "online"
     }
   },
@@ -101,11 +31,11 @@
   },
   "string:join/2": {
     "description": {
-      "zh": "使用分隔符 `sep` 连接字符串向量中的所有元素。",
+      "zh": "使用分隔符 `sep` 单趟连接字符串向量中的所有元素（零 `Vec<Binary>` 绕转、零重复 UTF-8 校验）。",
       "en": "Join the strings in order, placing sep between adjacent values."
     },
     "example": {
-      "source": "main() -> String {\n    parts: Vec<String> = vec:new();\n    vec:push(parts, \"docs\");\n    vec:push(parts, \"guide\");\n    vec:push(parts, \"intro\");\n    return string:join(parts, \"/\");\n}\n",
+      "source": "main(): String ->\n    parts: Vec<String> = vec_from([\"docs\", \"guide\", \"intro\"]),\n    string:join(parts, \"/\").\n",
       "execution": "online"
     }
   },
@@ -225,7 +155,7 @@
       "en": "Split on the supplied set of grapheme clusters. Consecutive separators produce no empty tokens."
     },
     "example": {
-      "source": "main() -> Vec<String> {\n    separators: Vec<String> = vec:new();\n    vec:push(separators, \",\");\n    vec:push(separators, \" \");\n    vec:push(separators, \";\");\n    return string:lexemes(\"red, green;blue\", separators);\n}\n",
+      "source": "main(): Vec<String> ->\n    separators: Vec<String> = vec_from([\",\", \" \", \";\"]),\n    string:lexemes(\"red, green;blue\", separators).\n",
       "execution": "online"
     }
   },

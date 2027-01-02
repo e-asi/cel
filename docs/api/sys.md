@@ -4,6 +4,14 @@
 
 ## 导出函数
 
+### `sys:schedulers/0`
+
+```cer
+schedulers(): u64
+```
+
+返回当前 VM 运行域配置的活跃调度器工作线程数（至少为 `1`）。
+
 ### `sys:self_id/0`
 
 ```cer

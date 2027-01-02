@@ -1,0 +1,203 @@
+{
+  "struct RunResult": {
+    "description": {
+      "zh": "一次性外部命令执行结果，包含退出码、标准输出与标准错误。",
+      "en": "Captures the exit code, standard output, and standard error of a completed external command."
+    }
+  },
+  "port:open/3": {
+    "description": {
+      "zh": "打开受隔离的外部子进程，返回 Port 句柄。\n`framing` 可选 `\"line\"`、`\"packet4\"`/`\"p4\"`、`\"packet2\"`/`\"p2\"`、`\"packet1\"`/`\"p1\"` 或 `\"raw\"`。",
+      "en": "Spawn an isolated external program allowed by --allow-port using line, packet1/2/4, or raw framing."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    p = port:open(\"cat\", lists:duplicate(0, \"\"), \"line\")?,\n    defer { _ = port:close(p) },\n    port:os_pid(p).\n",
+      "previousDefault": "15wx7c0",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:open_line/2": {
+    "description": {
+      "zh": "以按行分帧（`line`）打开外部子进程。",
+      "en": "Spawn an allowed external program using newline-delimited (line) framing."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    port:os_pid(p).\n",
+      "previousDefault": "eg31lv",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:open_packet4/2": {
+    "description": {
+      "zh": "以 4 字节大端长度前缀（`packet4`）打开外部子进程。",
+      "en": "Spawn an allowed external program using 4-byte big-endian length-prefixed (packet4) framing."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    p = port:open_packet4(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    port:os_pid(p).\n",
+      "previousDefault": "1psl65f",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:send/2": {
+    "description": {
+      "zh": "向 Port 的标准输入发送一帧数据（受有界队列背压保护）。",
+      "en": "Write one framed binary payload to the port standard input with bounded queue backpressure."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    port:send(p, <<\"hello\">>).\n",
+      "previousDefault": "xu1auy",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:close_stdin/1": {
+    "description": {
+      "zh": "关闭 Port 的标准输入管道（向交互式子进程发送 EOF，同时继续读取其输出）。",
+      "en": "Close the port standard input pipe (sending EOF) while keeping standard output readable."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    port:close_stdin(p).\n",
+      "previousDefault": "1onlfzj",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:recv/1": {
+    "description": {
+      "zh": "从 Port 的标准输出读取下一帧数据；子进程退出时返回 `Err(\"port_closed:...\")`。",
+      "en": "Read the next framed binary payload from the port standard output."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    _ = port:send(p, <<\"hello\">>)?,\n    port:recv(p).\n",
+      "previousDefault": "1ld5ioh",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:recv_timeout/2": {
+    "description": {
+      "zh": "带毫秒超时的 Port 读取。",
+      "en": "Read the next framed binary payload from the port standard output. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<Binary, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    _ = port:send(p, <<\"hello\">>)?,\n    port:recv_timeout(p, 2000).\n",
+      "previousDefault": "1lpq9i7",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:exit_status/1": {
+    "description": {
+      "zh": "查询子进程状态：`\"running\"`、`\"exit:<code>\"` 或 `\"signal\"`。",
+      "en": "Query the external process state as running, exit:<code>, or signal."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    port:exit_status(p).\n",
+      "previousDefault": "1jn2bsw",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:os_pid/1": {
+    "description": {
+      "zh": "获取子进程 OS PID。",
+      "en": "Return the operating-system PID of the child process attached to the port."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    defer { _ = port:close(p) },\n    port:os_pid(p).\n",
+      "previousDefault": "eg31lv",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:close/1": {
+    "description": {
+      "zh": "关闭 Port 并终止对应外部子进程。",
+      "en": "Close the port handle and terminate its external child process tree."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    p = port:open_line(\"cat\", lists:duplicate(0, \"\"))?,\n    port:close(p).\n",
+      "previousDefault": "1e12cr2",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:run/2": {
+    "description": {
+      "zh": "一次性运行外部命令（无标准输入，默认 30s 超时），返回退出码、stdout 与 stderr。",
+      "en": "Execute an allowed external command once and capture its exit code, stdout, and stderr."
+    },
+    "example": {
+      "source": "main(): Result<port::RunResult, String> ->\n    port:run(\"echo\", vec_from([\"hello\"])).\n",
+      "previousDefault": "14tngie",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:run_timeout/3": {
+    "description": {
+      "zh": "一次性运行外部命令（指定毫秒超时），返回退出码、stdout 与 stderr。",
+      "en": "Execute an allowed external command once and capture its exit code, stdout, and stderr. The timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<port::RunResult, String> ->\n    port:run_timeout(\"echo\", vec_from([\"hello\"]), 2000).\n",
+      "previousDefault": "1c61ljo",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  },
+  "port:run_input/4": {
+    "description": {
+      "zh": "一次性运行外部命令，写入 `stdin_text` 后关闭 stdin 并等待退出（带毫秒超时）。",
+      "en": "Execute an allowed external command, feed stdin_text, close stdin, and await completion within timeout_ms."
+    },
+    "example": {
+      "source": "main(): Result<port::RunResult, String> ->\n    port:run_input(\"cat\", lists:duplicate(0, \"\"), \"hello\n\", 2000).\n",
+      "previousDefault": "1hwyclr",
+      "execution": "local",
+      "note": {
+        "zh": "保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。",
+        "en": "Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally."
+      }
+    }
+  }
+}

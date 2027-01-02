@@ -1,8 +1,18 @@
 {
+  "test:format_failure/2": {
+    "description": {
+      "zh": "将断言说明、差异详情与当前调用栈拼接为失败报告文本。",
+      "en": "Formats an assertion label, mismatch detail and current stacktrace into a failure report string."
+    },
+    "example": {
+      "source": "main(): String ->\n    test:format_failure(\"ordering\", \"expected 3 < 2\").",
+      "execution": "online"
+    }
+  },
   "test:assert_true/2": {
     "description": {
-      "zh": "断言条件为 `true`，失败时返回 `Err(msg)`。",
-      "en": "Checks that the condition is true, returning Err(msg) if the assertion fails."
+      "zh": "断言条件为 `true`，失败时返回含调用栈的 `Err`。",
+      "en": "Checks that the condition is true, returning Err(msg) with a stacktrace if it fails."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_true(3 < 5, \"expected ascending order\").",
@@ -11,8 +21,8 @@
   },
   "test:assert_false/2": {
     "description": {
-      "zh": "断言条件为 `false`，失败时返回 `Err(msg)`。",
-      "en": "Checks that the condition is false, returning Err(msg) if the assertion fails."
+      "zh": "断言条件为 `false`，失败时返回含调用栈的 `Err`。",
+      "en": "Checks that the condition is false, returning Err(msg) with a stacktrace if it fails."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_false(3 > 5, \"expected ascending order\").",
@@ -21,8 +31,8 @@
   },
   "test:assert_eq_i64/3": {
     "description": {
-      "zh": "断言两个 `i64` 值相等，失败时返回 `Err(msg)`。",
-      "en": "Checks two i64 values for equality and returns Err(msg) on a mismatch."
+      "zh": "断言两个 `i64` 值相等，失败时返回结构化 diff 与调用栈（防 `actual - expected` 溢出）。",
+      "en": "Checks two i64 values for equality without subtraction overflow, returning Err with diff and stacktrace on mismatch."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_eq_i64(2 + 3, 5, \"sum\").",
@@ -31,8 +41,8 @@
   },
   "test:assert_eq_u64/3": {
     "description": {
-      "zh": "断言两个 `u64` 值相等，失败时返回 `Err(msg)`。",
-      "en": "Checks two u64 values for equality and returns Err(msg) on a mismatch."
+      "zh": "断言两个 `u64` 值相等，失败时返回结构化 diff 与调用栈。",
+      "en": "Checks two u64 values for equality, returning Err with diff and stacktrace on mismatch."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_eq_u64(string:length(\"hello\"), 5, \"byte count\").",
@@ -41,8 +51,8 @@
   },
   "test:assert_eq_bool/3": {
     "description": {
-      "zh": "断言两个 `bool` 值相等，失败时返回 `Err(msg)`。",
-      "en": "Checks two bool values for equality and returns Err(msg) on a mismatch."
+      "zh": "断言两个 `bool` 值相等，失败时返回结构化 diff 与调用栈。",
+      "en": "Checks two bool values for equality, returning Err with diff and stacktrace on mismatch."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_eq_bool(math:is_even(4), true, \"even number\").",
@@ -51,8 +61,8 @@
   },
   "test:assert_eq_str/3": {
     "description": {
-      "zh": "断言两个 `String` 值相等，失败时返回 `Err(msg)`。",
-      "en": "Checks two str values for equality and returns Err(msg) on a mismatch."
+      "zh": "断言两个 `String` 值相等，失败时返回结构化 diff 与调用栈。",
+      "en": "Checks two String values for equality, returning Err with diff and stacktrace on mismatch."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_eq_str(string:upper_ascii(\"cel\"), \"CEL\", \"uppercase\").",
@@ -61,11 +71,81 @@
   },
   "test:assert_eq/3": {
     "description": {
-      "zh": "比较两个同型值。失败消息包含实际值和期望值的结构化表示。",
-      "en": "Compares two values of the same type and includes both in the failure message."
+      "zh": "比较两个同型值（断言通过快路径零克隆借用比对）。失败消息包含实际值、期望值的结构化表示与调用栈。",
+      "en": "Compares two values of the same type and includes structured values and stacktrace in any failure message."
     },
     "example": {
       "source": "main(): Result<bool, String> ->\n    test:assert_eq(2 + 3, 5, \"sum\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_ne/3": {
+    "description": {
+      "zh": "断言两个同型值不相等（重复模式绑定已消除内部二次克隆），相等时返回结构化 diff 与调用栈。",
+      "en": "Checks that two values of the same type are distinct, returning Err with stacktrace if they are equal."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_ne(2, 3, \"distinct values\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_ok/2": {
+    "description": {
+      "zh": "断言 `Result` 为 `Ok(_)`。",
+      "en": "Asserts that a Result value is Ok(_), returning Err(msg) otherwise."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    res: Result<i64, String> = Ok(42),\n    test:assert_ok(res, \"expected Ok\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_err/2": {
+    "description": {
+      "zh": "断言 `Result` 为 `Err(_)`。",
+      "en": "Asserts that a Result value is Err(_), returning Err(msg) otherwise."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    res: Result<i64, String> = Err(\"boom\"),\n    test:assert_err(res, \"expected Err\").",
+      "execution": "online"
+    }
+  },
+  "test:for_all_i64/6": {
+    "description": {
+      "zh": "确定性属性测试辅助：基于线性同余生成器在 `[min_val, max_val]` 内生成 `trials` 个 `i64` 样本验证谓词。\n失败时返回包含种子与反例值的结构化 `Err`（种子预先取模防止乘法溢出，大跨度区间防减法溢出）。",
+      "en": "Runs deterministic LCG property trials over [min_val, max_val] and reports the seed and counterexample on failure."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:for_all_i64(1, 8, 0, 100, fn (n: i64): bool -> n >= 0 end, \"non-negative\").",
+      "execution": "online"
+    }
+  },
+  "test:shrink_i64/3": {
+    "description": {
+      "zh": "二分收缩器：将失败的 `i64` 反例向 `target`（默认 0 或 `min_val`）收缩到最小失败样本。",
+      "en": "Binary-shrinks a failing i64 counterexample toward 0 or min_val to find a minimal failing input."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    test:shrink_i64(10, 0, fn (n: i64): bool -> n < 5 end).",
+      "execution": "online"
+    }
+  },
+  "test:for_all_i64_shrink/6": {
+    "description": {
+      "zh": "带自动收缩的属性测试：发现反例后先调用 `shrink_i64` 收缩到最小反例再报告。",
+      "en": "Runs deterministic i64 property trials and automatically shrinks any counterexample before reporting failure."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:for_all_i64_shrink(1, 8, 0, 100, fn (n: i64): bool -> n >= 0 end, \"non-negative\").",
+      "execution": "online"
+    }
+  },
+  "test:assert_snapshot/3": {
+    "description": {
+      "zh": "快照比对断言：逐行对比文本并在首个差异行给出结构化 diff。",
+      "en": "Compares multiline text line-by-line against an expected snapshot and reports the first differing line."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    test:assert_snapshot(\"cel\\n\", \"cel\\n\", \"banner\").",
       "execution": "online"
     }
   }

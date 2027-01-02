@@ -11,7 +11,7 @@ send_after<M>(ms: u64, target: Pid, msg: M): TimerRef
 ```
 
 在 `ms` 毫秒后向目标进程 `target: Pid` 异步投递消息 `msg`（挂载于当前 Worker 的 96B `biz_wheel` 分片），
-返回可跨任意核 $O(1)$ 取消的 `TimerRef`。
+返回可跨任意核 $O(1)$ 取消与查询的 `TimerRef`。
 
 ### `timer:cancel/1`
 
@@ -21,6 +21,31 @@ cancel(tref: TimerRef): bool
 
 通过 `TimerRef` 位域 $O(1)$ 定位所属分片摘除未触发的业务定时器；
 精确返回是否赶在到期投递前取消成功。
+
+### `timer:read_timer/1`
+
+```cer
+read_timer(tref: TimerRef): Option<u64>
+```
+
+通过 `TimerRef` 位域 $O(1)$ 无副作用读取尚未触发业务定时器的剩余毫秒数（对应 Erlang `erlang:read_timer/1`）；
+若已到期投递或已被取消则返回 `None`。
+
+### `timer:tref_to_u64/1`
+
+```cer
+tref_to_u64(tref: TimerRef): u64
+```
+
+提取 `TimerRef` 的底层 64-bit 原始编码 `[worker:10 | odd_gen:30 | slot:24]`（便于存入 ETS `u64` 槽位）。
+
+### `timer:u64_to_tref/1`
+
+```cer
+u64_to_tref(raw: u64): TimerRef
+```
+
+从 64-bit 原始编码零开销还原 `TimerRef` 值对象。
 
 ### `timer:sleep/1`
 

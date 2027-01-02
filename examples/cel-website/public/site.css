@@ -390,6 +390,10 @@ html[lang="zh-CN"] .hero h1 { font-size: clamp(43px, 5.05vw, 75px); line-height:
 .docs-lead-kicker { display: inline-flex; align-items: center; gap: 6px; margin-top: 14px; font: 600 12px/1.4 var(--mono); color: var(--accent); letter-spacing: .02em; }
 .docs-lead h3 { margin: 8px 0; font-size: clamp(21px, 2.2vw, 26px); }
 .docs-lead p { max-width: 82ch; }
+.docs-leads { align-items: stretch; margin-bottom: 18px; }
+.docs-leads .docs-lead { margin-bottom: 0; justify-content: space-between; }
+.docs-leads .docs-lead h3 { font-size: clamp(19px, 1.75vw, 22px); line-height: 1.35; }
+.stdlib-ecosystem-note { margin: -14px 0 22px; }
 .docs-portals { align-items: stretch; }
 .docs-finder { margin-block: 4px 25px; max-width: 650px; }
 .docs-finder label { display: block; margin-bottom: 7px; font-size: 14px; font-weight: 650; }

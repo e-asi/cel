@@ -528,6 +528,151 @@ const descriptions = {
   }
 };
 
+
+const extraDescriptions = {
+  string: {
+    "byte_at/2": "Read the raw UTF-8 byte (0–255) at a zero-based byte index without allocation."
+  },
+  binary: {
+    "struct Cp": "A precompiled single- or multi-pattern binary search automaton cached in the runtime.",
+    "read_i64/4": "Read a signed integer of 1 to 64 bits at the given byte offset using big- or little-endian order.",
+    "compile_pattern/1": "Compile a non-empty binary needle into a reusable Cp search pattern.",
+    "compile_patterns/1": "Compile multiple non-empty binary needles into a single multi-pattern Cp automaton.",
+    "match_cp/2": "Find the first match of a precompiled Cp pattern and return its {offset, length}, or None.",
+    "match_cp/4": "Search a bounded slice [pos, pos + length) for the first Cp match and return {offset, length}, or None.",
+    "find_cp/2": "Return the zero-based byte offset of the first Cp match, or None.",
+    "matches_cp/2": "Return the {offset, length} pairs of all non-overlapping Cp matches.",
+    "matches_cp/4": "Return all non-overlapping Cp matches within [pos, pos + length).",
+    "split_cp/2": "Split the Binary at the first match of a precompiled Cp pattern.",
+    "split_all_cp/2": "Split the Binary at every non-overlapping match of a precompiled Cp pattern.",
+    "replace_cp/3": "Replace the first Cp match with the replacement Binary.",
+    "replace_all_cp/3": "Replace every non-overlapping Cp match with the replacement Binary.",
+    "find_from/3": "Find the first byte offset of pattern at or after start, or return None.",
+    "xor_mask4/2": "Apply a 32-bit big-endian WebSocket XOR mask across the Binary using 64-bit word operations.",
+    "hpack_huffman_encode/1": "Encode raw header bytes using the RFC 7541 HPACK static Huffman table.",
+    "hpack_huffman_decode/1": "Decode RFC 7541 HPACK Huffman-encoded bytes, rejecting invalid padding or EOS symbols."
+  },
+  filename: {
+    "is_drive_root_str/2": "Test whether the first n bytes of a path string start with an ASCII drive letter, colon, and separator.",
+    "is_abs_str/1": "Test whether a path string begins with a root separator or a Windows drive root prefix."
+  },
+  bigint: {
+    "parse_bytes/1": "Parse ASCII decimal bytes (with optional leading + or -) directly into a BigInt.",
+    "format_scaled/2": "Format a BigInt coefficient with a decimal point inserted scale digits from the right."
+  },
+  lists: {
+    "uniq_hash/1": "Remove duplicate elements in O(N) time while preserving first-seen order for hashable types.",
+    "keysort_first/1": "Stably sort 2-tuples by their first field in ascending order.",
+    "keysort_second/1": "Stably sort 2-tuples by their second field in ascending order.",
+    "keysort_first_result/1": "Stably sort 2-tuples by their first field and wrap the result in Ok.",
+    "keysort_second_result/1": "Stably sort 2-tuples by their second field and wrap the result in Ok.",
+    "keysort_invalid_pos/1": "Return an Err reporting that a 2-tuple keysort index must be 1 or 2."
+  },
+  proplists: {
+    "get_keys_hash/1": "Collect distinct keys in first-seen order in O(N) time for hashable key types."
+  },
+  maps: {
+    "get_or/3": "Look up key in the map and return its value, or default_val when absent.",
+    "fetch/2": "Look up key in the map and return Ok(value), or Err when the key is missing."
+  },
+  stack: {
+    "is_empty/1": "Test whether the stack holds zero elements.",
+    "peek/1": "Inspect the top element of the stack without removing it, or return None if empty.",
+    "to_list/1": "Return the stack elements from bottom to top as a Vec<T>."
+  },
+  list: {
+    "length/1": "Count the elements in a linked list.",
+    "keyfind/2": "Find the first {key, value} pair matching key in a linked list.",
+    "keyreplace/3": "Replace the value of the first matching key in a linked list of pairs.",
+    "keydelete/2": "Remove the first pair matching key from a linked list of pairs."
+  },
+  gb_trees: {
+    "struct Node<K, V>": "An internal balanced binary search tree node storing key, value, child indices, and height.",
+    "update/3": "Update an existing key's value in the balanced tree without changing tree structure.",
+    "delete_any/2": "Delete key from the tree if present, leaving the tree unchanged when absent.",
+    "to_list/1": "Return all {key, value} pairs in ascending key order.",
+    "keys/1": "Return all keys in ascending order.",
+    "values/1": "Return all values ordered by their corresponding ascending keys."
+  },
+  term: {
+    "eq/2": "Test structural equality between two dynamic Term values."
+  },
+  cel: {
+    "atom_to_string/1": "Return the UTF-8 name of an atom as a String.",
+    "string_to_atom/1": "Intern a String into the global atom table, returning Err if the table capacity is exceeded.",
+    "string_to_existing_atom/1": "Look up an already interned atom by name without allocating a new entry.",
+    "atom_count/0": "Return the number of atoms currently registered in the runtime atom table.",
+    "schedulers/0": "Return the number of active scheduler worker threads configured for this runtime.",
+    "integer_to_string/1": "Format a signed 64-bit integer as base-10 text.",
+    "u64_to_string/1": "Format an unsigned 64-bit integer as base-10 text.",
+    "float_to_string/1": "Format a 64-bit floating-point number as text.",
+    "bool_to_string/1": "Format a boolean as \"true\" or \"false\".",
+    "string_to_integer/1": "Parse a complete base-10 integer string into an i64, returning Err on trailing or invalid characters.",
+    "string_to_float/1": "Parse a complete floating-point string into an f64, returning Err on trailing or invalid characters.",
+    "max/2": "Return the larger of two i64 integers.",
+    "min/2": "Return the smaller of two i64 integers.",
+    "abs/1": "Return the absolute value of an i64 integer.",
+    "hd/1": "Return Ok with the first element of a Vec<T>, or Err(\"empty list\") when empty.",
+    "tl/1": "Return Ok with all elements after the first, or Err(\"empty list\") when empty.",
+    "length/1": "Return the number of elements in a Vec<T>.",
+    "reverse/1": "Return a new Vec<T> with elements in reverse order.",
+    "append/2": "Concatenate two Vec<T> sequences in order.",
+    "member/2": "Test whether item occurs in the Vec<T>."
+  },
+  vec: {
+    "get/2": "Read an element at a zero-based index, returning None if out of bounds.",
+    "first/1": "Return the first element of the vector, or None when empty.",
+    "last/1": "Return the last element of the vector, or None when empty.",
+    "contains/2": "Test whether target equals any element in the vector.",
+    "index_of/2": "Return the zero-based index of the first element equal to target, or None.",
+    "slice/3": "Extract a shared O(1) slice over [start, stop), clamping out-of-range bounds automatically.",
+    "take/2": "Return up to the first count elements as a Vec<T>.",
+    "drop/2": "Skip the first count elements and return the remaining tail as a Vec<T>.",
+    "repeat/2": "Create a Vec<T> containing count copies of value.",
+    "concat/2": "Concatenate two vectors into a new Vec<T>.",
+    "flatten/1": "Flatten one level of nested Vec<Vec<T>> into a single Vec<T>.",
+    "dedup_hash/1": "Remove duplicates in O(N) time while preserving first-seen order for hashable element types.",
+    "dedup/1": "Remove duplicate elements while preserving their first-seen order.",
+    "zip/2": "Pair elements from two vectors by index, stopping at the shorter length.",
+    "enumerate/1": "Pair each element with its zero-based index as {index, value}.",
+    "map/2": "Apply f to each element and collect the results into a new Vec<U>.",
+    "filter/2": "Retain elements matching pred, cloning only matched elements.",
+    "fold/3": "Fold elements from left to right using f(acc, item) -> next_acc.",
+    "find/2": "Return the first element satisfying pred without cloning unmatched items, or None.",
+    "any/2": "Test whether at least one element satisfies pred.",
+    "all/2": "Test whether every element satisfies pred (true for an empty vector)."
+  },
+  csv: {
+    "parse_line/1": "Parse a single RFC 4180 CSV line, handling quoted fields and escaped double quotes.",
+    "parse/1": "Parse multi-line CSV text (LF or CRLF) into rows of string fields, skipping a trailing blank line.",
+    "stringify_row/1": "Serialize a single row of fields into an RFC 4180 CSV line in one pass.",
+    "stringify/1": "Serialize rows of fields into multi-line CSV text using a single-pass buffer builder."
+  },
+  toml: {
+    "parse/1": "Parse TOML configuration text into a flat Map<String, String> (using section.key for table entries).",
+    "get/2": "Look up a key in a parsed flat TOML map.",
+    "stringify/1": "Serialize a flat key-value map into TOML text in one pass."
+  },
+  yaml: {
+    "parse_flat/1": "Parse key-value YAML mappings into a flat dotted Map<String, String>.",
+    "stringify_flat/1": "Serialize a flat key-value map into YAML text in one pass."
+  },
+  xml: {
+    "escape/1": "Escape &, <, >, \", and ' as XML character entities.",
+    "unescape/1": "Unescape standard XML character entities back into plain text.",
+    "element/2": "Build a <tag>body</tag> XML element with automatic body escaping.",
+    "element_with_attrs/3": "Build an XML element with escaped attributes and body text in a single pass.",
+    "extract_tag/2": "Extract and unescape the inner text of the first matching <tag>...</tag>, or return None."
+  },
+  template: {
+    "render/2": "Render a Mustache-style template, replacing {{key}} from vars (empty string if missing) and stripping {{! comments }}.",
+    "render_strict/2": "Render a Mustache-style template, returning Err if any referenced {{key}} is absent from vars."
+  }
+};
+for (const [mod, entries] of Object.entries(extraDescriptions)) {
+  descriptions[mod] = Object.assign(descriptions[mod] || {}, entries);
+}
+
 export function pureEnglish(moduleName, key) {
   const prefix = moduleName + ':';
   const symbol = key.startsWith(prefix) ? key.slice(prefix.length) : key;

@@ -1,0 +1,22 @@
+{
+  "yaml:parse_flat/1": {
+    "description": {
+      "zh": "解析 YAML 映射为扁平 `Map<String, String>`（缩进嵌套 `a:\\n  b: 1` 映射为 `a.b => \"1\"`）。",
+      "en": "Parse key-value YAML mappings into a flat dotted Map<String, String>."
+    },
+    "example": {
+      "source": "main(): Result<Map<String, String>, String> ->\n    yaml:parse_flat(\"server:\\n  host: 127.0.0.1\\n  port: 8080\\n\").\n",
+      "execution": "online"
+    }
+  },
+  "yaml:stringify_flat/1": {
+    "description": {
+      "zh": "将扁平键值对单趟序列化为 YAML 文本。",
+      "en": "Serialize a flat key-value map into YAML text in one pass."
+    },
+    "example": {
+      "source": "main(): String ->\n    yaml:stringify_flat(#{\"server.host\" => \"127.0.0.1\", \"server.port\" => \"8080\"}).\n",
+      "execution": "online"
+    }
+  }
+}

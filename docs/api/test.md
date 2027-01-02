@@ -10,6 +10,8 @@
 format_failure(msg: String, detail: String): String
 ```
 
+将断言说明、差异详情与当前调用栈拼接为失败报告文本。
+
 ### `test:assert_true/2`
 
 ```cer

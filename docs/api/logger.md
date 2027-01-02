@@ -98,6 +98,8 @@ global_level(): u64
 build_json_obj(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): Map<String, Json>
 ```
 
+构造包含级别、标签、消息与附加键值字段的结构化 JSON 映射对象。
+
 ### `logger:format_json/4`
 
 ```cer
@@ -289,6 +291,8 @@ remove_handler(id: String): Result<bool, String>
 emit_raw(level: u64, line: String): Result<bool, String>
 ```
 
+将单行日志文本输出到标准输出并投递至满足级别阈值的已注册日志设备。
+
 ### `logger:emit/2`
 
 ```cer
@@ -302,6 +306,8 @@ emit(level: u64, line: String): Result<bool, String>
 ```cer
 is_hex_range_nonzero(s: String, start: u64, count: u64): bool
 ```
+
+校验字符串指定字节区间是否全为合法十六进制字符且不全为 `'0'`。
 
 ### `logger:is_valid_hex_id/2`
 

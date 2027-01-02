@@ -7,7 +7,7 @@
   },
   "decimal:parse/1": {
     "description": {
-      "zh": "解析十进制小数文本（如 `\"-0.1500\"`）。",
+      "zh": "解析十进制小数文本（如 `\"-0.1500\"`），直接通过字节流进入 `bigint:parse_bytes` 免除二次 UTF-8 往返。",
       "en": "Parse a decimal number written as text, preserving its scale."
     },
     "example": {
@@ -17,7 +17,7 @@
   },
   "decimal:format/1": {
     "description": {
-      "zh": "将 `Decimal` 格式化为保留末尾零的小数字符串。",
+      "zh": "单趟将 `Decimal` 格式化为保留末尾零的小数字符串（零二次 UTF-8 转码）。",
       "en": "Format the decimal as text with its trailing zeroes."
     },
     "example": {

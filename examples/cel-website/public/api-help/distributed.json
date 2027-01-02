@@ -74,5 +74,75 @@
         "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
       }
     }
+  },
+  "distributed:connect/1": {
+    "description": {
+      "zh": "主动连接指定远程节点（如 `\"beta@127.0.0.1\"`）；若已连接则直接返回 `Ok(true)`。",
+      "en": "Actively connects to the named remote node, returning Ok(true) immediately when already connected."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    distributed:connect(\"peer@localhost\").",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:disconnect/1": {
+    "description": {
+      "zh": "主动断开与指定远程节点的连接；若当前未连接返回 `Ok(false)`。",
+      "en": "Disconnects from the named remote node, returning Ok(false) when not currently connected."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    distributed:disconnect(\"peer@localhost\").",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:watch/1": {
+    "description": {
+      "zh": "监视指定远程节点的存活状态，返回可用于等待 `nodedown` 的监视句柄（对应内建原语 `monitor_node`）。",
+      "en": "Monitors a remote node for disconnection and returns a NodeMonitorRef handle."
+    },
+    "example": {
+      "source": "main(): NodeMonitorRef ->\n    distributed:watch(\"peer@localhost\").",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:await_down/2": {
+    "description": {
+      "zh": "等待被监视节点掉线事件，超时（毫秒）返回 `None`（对应内建原语 `node_down`）。",
+      "en": "Waits up to timeout_ms for a NodeDown event on a monitored node, returning None on timeout."
+    },
+    "example": {
+      "source": "main(): Option<NodeDown> ->\n    mon = distributed:watch(\"peer@localhost\"),\n    distributed:await_down(mon, 10).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
+  },
+  "distributed:unwatch/1": {
+    "description": {
+      "zh": "取消节点监视；若句柄有效返回 `true`（对应内建原语 `demonitor_node`）。",
+      "en": "Cancels a remote node monitor handle and reports whether it was active."
+    },
+    "example": {
+      "source": "main(): bool ->\n    mon = distributed:watch(\"peer@localhost\"),\n    distributed:unwatch(mon).",
+      "execution": "local",
+      "note": {
+        "zh": "在本机打开三个终端。① 启动 cel-noded。② 新建 peer.cer，内容为 actor Peer { Ping(): i64 -> 7. }，运行 cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev 并保持运行。③ 将本示例保存为 main.cer，运行 cel run main.cer --node demo@localhost --connect peer@localhost --local-dev。",
+        "en": "Use three terminals on the same machine. (1) Start cel-noded. (2) Save actor Peer { Ping(): i64 -> 7. } as peer.cer and leave cel serve peer.cer --actor Peer --node peer@localhost --accept demo@localhost --local-dev running. (3) Save this example as main.cer and run cel run main.cer --node demo@localhost --connect peer@localhost --local-dev."
+      }
+    }
   }
 }

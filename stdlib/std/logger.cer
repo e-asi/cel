@@ -80,6 +80,7 @@ global_level(): u64 ->
         end
     end.
 
+/// 构造包含级别、标签、消息与附加键值字段的结构化 JSON 映射对象。
 build_json_obj(level: u64, tag: String, msg: String, fields: Vec<{String, String}>): Map<String, Json> ->
     fmap: Map<String, Json> = maps:new(),
     n = len(fields),
@@ -241,6 +242,7 @@ add_handler(id: String, minimum: u64, device: io::Device): Result<bool,String> -
 /// 注销一个日志设备，返回是否存在该名称。
 remove_handler(id: String): Result<bool,String> -> std::logger::remove(id).
 
+/// 将单行日志文本输出到标准输出并投递至满足级别阈值的已注册日志设备。
 emit_raw(level: u64, line: String): Result<bool,String> ->
     line = string:concat(line,"\n"), print(line),
     targets = std::logger::targets(level)?,
@@ -266,6 +268,7 @@ emit(level: u64, line: String): Result<bool,String> ->
     end,
     emit_raw(level, line).
 
+/// 校验字符串指定字节区间是否全为合法十六进制字符且不全为 `'0'`。
 is_hex_range_nonzero(s: String, start: u64, count: u64): bool ->
     all_zero: bool = true,
     end_idx = start + count,

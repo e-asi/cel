@@ -121,7 +121,7 @@
   },
   "calendar:digit_str/1": {
     "description": {
-      "zh": "将十进制数字 0 到 9 转为对应的单字符字符串。",
+      "zh": "将十进制数字 0 到 9 转为对应的单字符字符串（对负值先取绝对值防误输出 `\"9\"`）。",
       "en": "Format one decimal digit as a character string."
     },
     "example": {
@@ -131,7 +131,7 @@
   },
   "calendar:pad2/1": {
     "description": {
-      "zh": "将非负整数的末两位写成两位十进制数，不足两位时在左侧补零。",
+      "zh": "将整数的末两位写成两位十进制数，不足两位时在左侧补零。",
       "en": "Format the last two decimal digits of a nonnegative value, adding a leading zero if needed."
     },
     "example": {
@@ -141,7 +141,7 @@
   },
   "calendar:pad4/1": {
     "description": {
-      "zh": "将非负整数的末四位写成四位十进制数，不足四位时在左侧补零。",
+      "zh": "将整数的末四位写成四位十进制数，不足四位时在左侧补零。",
       "en": "Format the last four decimal digits of a nonnegative value, adding leading zeroes if needed."
     },
     "example": {
@@ -151,7 +151,7 @@
   },
   "calendar:rfc3339_format/6": {
     "description": {
-      "zh": "格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`）。",
+      "zh": "格式化为 UTC RFC 3339 字符串（`YYYY-MM-DDTHH:MM:SSZ`，20–21B 落入 `CowText::Inline` 单趟构建零堆重分配）。",
       "en": "Format a UTC date and time as YYYY-MM-DDTHH:MM:SSZ."
     },
     "example": {

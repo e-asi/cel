@@ -148,8 +148,9 @@ foldl<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
     done: bool = false,
     while not done {
         page = select_page(table, "*", 64, cursor)?,
+        next_opt = page.continuation,
         acc = lists:foldl(page.rows, acc, f),
-        case page.continuation of
+        case next_opt of
             Some(next_c) -> cursor = next_c;
             None -> done = true
         end
@@ -159,7 +160,8 @@ foldl<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
 /// 反向遍历表中全部行，空表返回 initial。小表走单页流式，大表按分页逆序归约。
 foldr<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
     first_page = select_page(table, "*", 64, 0)?,
-    case first_page.continuation of
+    first_next = first_page.continuation,
+    case first_next of
         None -> Ok(lists:foldr(first_page.rows, initial, f));
         Some(next_c) -> {
             pages: Vec<Vec<Term>> = vec:new(),
@@ -168,8 +170,9 @@ foldr<A>(table: u64, initial: A, f: Fn<A, Term, A>): Result<A, String> ->
             done: bool = false,
             while not done {
                 page = select_page(table, "*", 64, cursor)?,
+                next_opt = page.continuation,
                 vec:push(pages, page.rows),
-                case page.continuation of
+                case next_opt of
                     Some(nc) -> cursor = nc;
                     None -> done = true
                 end

@@ -1,7 +1,7 @@
 {
   "struct BigInt": {
     "description": {
-      "zh": "任意精度十进制大整数。零值满足 `digits` 为空且 `negative` 为 `false`。",
+      "zh": "任意精度大整数。零值满足 `digits` 为空且 `negative` 为 `false`；\n每个 `digits[i]` 存储一个 `0..999_999_999` 的 base-10^9 肢（`digits[0] % 2` 仍精确反映奇偶性）。",
       "en": "An arbitrary-precision decimal integer. Zero has an empty digit sequence and a nonnegative sign."
     }
   },
@@ -15,6 +15,16 @@
       "execution": "online"
     }
   },
+  "bigint:parse_bytes/1": {
+    "description": {
+      "zh": "直接从 ASCII 数字字节流解析可选 `+`/`-` 号的十进制整数（零额外 UTF-8 往返）。",
+      "en": "Parse ASCII decimal bytes (with optional leading + or -) directly into a BigInt."
+    },
+    "example": {
+      "source": "main(): Result<bigint::BigInt, String> ->\n    bigint:parse_bytes(binary:from_utf8(\"12345678901234567890\")).\n",
+      "execution": "online"
+    }
+  },
   "bigint:parse/1": {
     "description": {
       "zh": "解析可选 `+`/`-` 号的十进制整数字符串。",
@@ -22,6 +32,16 @@
     },
     "example": {
       "source": "main(): Result<bigint::BigInt, String> ->\n    bigint:parse(\"1234567890123456789012345\").\n",
+      "execution": "online"
+    }
+  },
+  "bigint:format_scaled/2": {
+    "description": {
+      "zh": "单趟将 `BigInt` 按小数刻度 `scale` 格式化为十进制字符串（`scale == 0` 即整数格式化，消除双重 UTF-8 往返）。",
+      "en": "Format a BigInt coefficient with a decimal point inserted scale digits from the right."
+    },
+    "example": {
+      "source": "main(): Result<String, String> ->\n    bigint:format_scaled(bigint:from_u64(1995), 2).\n",
       "execution": "online"
     }
   },
@@ -67,7 +87,7 @@
   },
   "bigint:multiply/2": {
     "description": {
-      "zh": "计算两个 `BigInt` 之积。",
+      "zh": "计算两个 `BigInt` 之积（base-10^9 肢乘法，基本运算次数降低 81 倍）。",
       "en": "Return the product of two arbitrary-precision integers."
     },
     "example": {
@@ -87,7 +107,7 @@
   },
   "bigint:divmod/2": {
     "description": {
-      "zh": "带余除法，返回 `Ok({商, 余数})`（商朝零截断，除数为零返回 `Err`）。",
+      "zh": "带余除法（归一化 Knuth Algorithm D 试商），返回 `Ok({商, 余数})`。",
       "en": "Return the quotient and remainder. Quotient rounding is toward zero. A zero divisor returns Err."
     },
     "example": {

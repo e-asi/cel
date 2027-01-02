@@ -1,0 +1,202 @@
+{
+  "cel:atom_to_string/1": {
+    "description": {
+      "zh": "将 `atom` 转换为其 UTF-8 字符串名称。",
+      "en": "Return the UTF-8 name of an atom as a String."
+    },
+    "example": {
+      "source": "main(): String ->\n    cel:atom_to_string('ready').\n",
+      "execution": "online"
+    }
+  },
+  "cel:string_to_atom/1": {
+    "description": {
+      "zh": "将字符串转为 `atom`（受全局 atom 表容量上限保护，超限返回 `Err`）。\n处理不可信外部输入时请优先使用 `string_to_existing_atom`。",
+      "en": "Intern a String into the global atom table, returning Err if the table capacity is exceeded."
+    },
+    "example": {
+      "source": "main(): Result<atom, String> ->\n    cel:string_to_atom(\"ok\").\n",
+      "execution": "online"
+    }
+  },
+  "cel:string_to_existing_atom/1": {
+    "description": {
+      "zh": "仅查找已存在的 `atom`，不会分配新表项；不存在时返回 `Err`。",
+      "en": "Look up an already interned atom by name without allocating a new entry."
+    },
+    "example": {
+      "source": "main(): Result<atom, String> ->\n    cel:string_to_existing_atom(\"ok\").\n",
+      "execution": "online"
+    }
+  },
+  "cel:atom_count/0": {
+    "description": {
+      "zh": "返回当前进程全局 atom 表中已登记的 atom 数量。",
+      "en": "Return the number of atoms currently registered in the runtime atom table."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    cel:atom_count().\n",
+      "execution": "online"
+    }
+  },
+  "cel:schedulers/0": {
+    "description": {
+      "zh": "返回当前 VM 运行域配置的活跃调度器工作线程数（`--workers` / `--schedulers`，默认等于宿主可用逻辑核数，至少为 `1`）。",
+      "en": "Return the number of active scheduler worker threads configured for this runtime."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    cel:schedulers().\n",
+      "execution": "online"
+    }
+  },
+  "cel:integer_to_string/1": {
+    "description": {
+      "zh": "将 `i64` 转为十进制字符串。",
+      "en": "Format a signed 64-bit integer as base-10 text."
+    },
+    "example": {
+      "source": "main(): String ->\n    cel:integer_to_string(-42).\n",
+      "execution": "online"
+    }
+  },
+  "cel:u64_to_string/1": {
+    "description": {
+      "zh": "将 `u64` 转为十进制字符串。",
+      "en": "Format an unsigned 64-bit integer as base-10 text."
+    },
+    "example": {
+      "source": "main(): String ->\n    cel:u64_to_string(42).\n",
+      "execution": "online"
+    }
+  },
+  "cel:float_to_string/1": {
+    "description": {
+      "zh": "将 `f64` 转为字符串。",
+      "en": "Format a 64-bit floating-point number as text."
+    },
+    "example": {
+      "source": "main(): String ->\n    cel:float_to_string(3.5).\n",
+      "execution": "online"
+    }
+  },
+  "cel:bool_to_string/1": {
+    "description": {
+      "zh": "将 `bool` 转为 `\"true\"` 或 `\"false\"`。",
+      "en": "Format a boolean as \"true\" or \"false\"."
+    },
+    "example": {
+      "source": "main(): String ->\n    cel:bool_to_string(true).\n",
+      "execution": "online"
+    }
+  },
+  "cel:string_to_integer/1": {
+    "description": {
+      "zh": "将完整整数字符串解析为 `i64`（若存在尾部非数字字符则返回 `Err`）。",
+      "en": "Parse a complete base-10 integer string into an i64, returning Err on trailing or invalid characters."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cel:string_to_integer(\"42\").\n",
+      "execution": "online"
+    }
+  },
+  "cel:string_to_float/1": {
+    "description": {
+      "zh": "将完整浮点数字符串解析为 `f64`（若存在尾部非数字字符则返回 `Err`）。",
+      "en": "Parse a complete floating-point string into an f64, returning Err on trailing or invalid characters."
+    },
+    "example": {
+      "source": "main(): Result<f64, String> ->\n    cel:string_to_float(\"3.5\").\n",
+      "execution": "online"
+    }
+  },
+  "cel:max/2": {
+    "description": {
+      "zh": "返回两个 `i64` 中的较大值。",
+      "en": "Return the larger of two i64 integers."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    cel:max(8, 13).\n",
+      "execution": "online"
+    }
+  },
+  "cel:min/2": {
+    "description": {
+      "zh": "返回两个 `i64` 中的较小值。",
+      "en": "Return the smaller of two i64 integers."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    cel:min(8, 13).\n",
+      "execution": "online"
+    }
+  },
+  "cel:abs/1": {
+    "description": {
+      "zh": "返回 `i64` 的绝对值。",
+      "en": "Return the absolute value of an i64 integer."
+    },
+    "example": {
+      "source": "main(): i64 ->\n    cel:abs(-42).\n",
+      "execution": "online"
+    }
+  },
+  "cel:hd/1": {
+    "description": {
+      "zh": "返回序列 `Vec<T>` 的首元素；空表返回 `Err(\"empty list\")`。",
+      "en": "Return Ok with the first element of a Vec<T>, or Err(\"empty list\") when empty."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    cel:hd(vec_from([1, 2, 3])).\n",
+      "execution": "online"
+    }
+  },
+  "cel:tl/1": {
+    "description": {
+      "zh": "返回序列 `Vec<T>` 除去首元素后的尾序列；空表返回 `Err(\"empty list\")`。",
+      "en": "Return Ok with all elements after the first, or Err(\"empty list\") when empty."
+    },
+    "example": {
+      "source": "main(): Result<Vec<i64>, String> ->\n    cel:tl(vec_from([1, 2, 3])).\n",
+      "execution": "online"
+    }
+  },
+  "cel:length/1": {
+    "description": {
+      "zh": "返回序列 `Vec<T>` 的元素个数。",
+      "en": "Return the number of elements in a Vec<T>."
+    },
+    "example": {
+      "source": "main(): u64 ->\n    cel:length(vec_from([1, 2, 3])).\n",
+      "execution": "online"
+    }
+  },
+  "cel:reverse/1": {
+    "description": {
+      "zh": "反转序列 `Vec<T>`。",
+      "en": "Return a new Vec<T> with elements in reverse order."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    cel:reverse(vec_from([1, 2, 3])).\n",
+      "execution": "online"
+    }
+  },
+  "cel:append/2": {
+    "description": {
+      "zh": "拼接两个序列 `Vec<T>`。",
+      "en": "Concatenate two Vec<T> sequences in order."
+    },
+    "example": {
+      "source": "main(): Vec<i64> ->\n    cel:append(vec_from([1, 2, 3]), vec_from([2, 3, 4])).\n",
+      "execution": "online"
+    }
+  },
+  "cel:member/2": {
+    "description": {
+      "zh": "判断元素是否存在于序列 `Vec<T>` 中。",
+      "en": "Test whether item occurs in the Vec<T>."
+    },
+    "example": {
+      "source": "main(): bool ->\n    cel:member(vec_from([1, 2, 3]), 2).\n",
+      "execution": "online"
+    }
+  }
+}

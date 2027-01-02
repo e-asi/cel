@@ -52,3 +52,11 @@ close(socket: u64): Result<bool, String>
 ```
 
 由持有者关闭套接字，重复关闭返回 Ok(false)。
+
+### `udp:controlling_process/2`
+
+```cer
+controlling_process<P>(socket: u64, new_owner: P): Result<bool, String>
+```
+
+将 UDP 套接字的控制权（所有权及 `recv` 读取权限）原子移交给另一个 C1M 进程 `Pid`。

@@ -485,6 +485,16 @@
       "execution": "online"
     }
   },
+  "term:eq/2": {
+    "description": {
+      "zh": "在竞技场槽位上直接递归结构判等，零序列化开销。",
+      "en": "Test structural equality between two dynamic Term values."
+    },
+    "example": {
+      "source": "main(): bool ->\n    term:eq(term:int(42), term:int(42)).\n",
+      "execution": "online"
+    }
+  },
   "term:term_to_binary/1": {
     "description": {
       "zh": "将纯数据 Term 编码成 UCT v1（受配置化的 codec 字节、节点与深度预算约束）。",

@@ -5,7 +5,7 @@
       "en": "Test whether the option contains a value."
     },
     "example": {
-      "source": "main() -> bool {\n    value: Option<i64> = Some(3);\n    return option:is_some(value);\n}\n",
+      "source": "main(): bool ->\n    value: Option<i64> = Some(3),\n    option:is_some(value).\n",
       "execution": "online"
     }
   },
@@ -15,7 +15,7 @@
       "en": "Test whether the option is None."
     },
     "example": {
-      "source": "main() -> bool {\n    value: Option<i64> = None;\n    return option:is_none(value);\n}\n",
+      "source": "main(): bool ->\n    value: Option<i64> = None,\n    option:is_none(value).\n",
       "execution": "online"
     }
   },
@@ -25,7 +25,7 @@
       "en": "Extract the value from Some, or return the fallback for None."
     },
     "example": {
-      "source": "main() -> i64 {\n    value: Option<i64> = None;\n    return option:unwrap_or(value, 7);\n}\n",
+      "source": "main(): i64 ->\n    value: Option<i64> = None,\n    option:unwrap_or(value, 7).\n",
       "execution": "online"
     }
   },
@@ -35,7 +35,7 @@
       "en": "Keep the first option if it contains a value. Otherwise use the supplied fallback option."
     },
     "example": {
-      "source": "main() -> Option<i64> {\n    value: Option<i64> = None;\n    return option:or_else(value, Some(7));\n}\n",
+      "source": "main(): Option<i64> ->\n    value: Option<i64> = None,\n    option:or_else(value, Some(7)).\n",
       "execution": "online"
     }
   },
@@ -45,7 +45,7 @@
       "en": "Transform the value inside Some. None passes through unchanged."
     },
     "example": {
-      "source": "main() -> Option<i64> {\n    value: Option<i64> = Some(3);\n    return option:map(fn (n: i64): i64 -> n * 2 end, value);\n}\n",
+      "source": "main(): Option<i64> ->\n    value: Option<i64> = Some(3),\n    option:map(fn (n: i64): i64 -> n * 2 end, value).\n",
       "execution": "online"
     }
   },
@@ -55,7 +55,7 @@
       "en": "Pass a present value to an operation returning another option. A missing value skips the callback."
     },
     "example": {
-      "source": "main() -> Option<i64> {\n    value: Option<i64> = Some(3);\n    return option:and_then(fn (n: i64): Option<i64> -> Some(n * 2) end, value);\n}\n",
+      "source": "main(): Option<i64> ->\n    value: Option<i64> = Some(3),\n    option:and_then(fn (n: i64): Option<i64> -> Some(n * 2) end, value).\n",
       "execution": "online"
     }
   }

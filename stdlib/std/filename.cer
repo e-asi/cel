@@ -13,6 +13,7 @@ is_drive_root_str(path: String, n: u64): bool ->
 is_drive_root_prefix(bytes: Binary, n: u64): bool ->
     n >= 3 andalso bytes[1] == 58 andalso is_sep(bytes[2]).
 
+/// 判断字符串路径是否为绝对路径（以分隔符开头或为盘符根前缀）。
 is_abs_str(path: String): bool ->
     n = string:len(path),
     if n >= 1 andalso is_sep(std::text::byte_at(path, 0)) -> return true end,

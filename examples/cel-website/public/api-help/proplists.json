@@ -5,7 +5,7 @@
       "en": "Return the first value associated with the key, or the supplied default."
     },
     "example": {
-      "source": "main() -> i64 {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_value(\"tea\", prices, 0);\n}\n",
+      "source": "main(): i64 ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:get_value(prices, \"tea\", 0).\n",
       "execution": "online"
     }
   },
@@ -15,7 +15,7 @@
       "en": "Return the first key/value pair with a matching key."
     },
     "example": {
-      "source": "main() -> Option<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:lookup(\"tea\", prices);\n}\n",
+      "source": "main(): Option<{String, i64}> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:lookup(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -25,7 +25,7 @@
       "en": "Return every key/value pair with a matching key."
     },
     "example": {
-      "source": "main() -> Vec<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:lookup_all(\"tea\", prices);\n}\n",
+      "source": "main(): Vec<{String, i64}> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:lookup_all(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -35,7 +35,17 @@
       "en": "Return all values associated with the key."
     },
     "example": {
-      "source": "main() -> Vec<i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_all_values(\"tea\", prices);\n}\n",
+      "source": "main(): Vec<i64> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:get_all_values(prices, \"tea\").\n",
+      "execution": "online"
+    }
+  },
+  "proplists:get_keys_hash/1": {
+    "description": {
+      "zh": "O(N) 哈希键去重特化入口（由单态化器对所有合法 Map 键类型自动路由至此）。",
+      "en": "Collect distinct keys in first-seen order in O(N) time for hashable key types."
+    },
+    "example": {
+      "source": "main(): Vec<String> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:get_keys_hash(prices).\n",
       "execution": "online"
     }
   },
@@ -45,7 +55,7 @@
       "en": "Return the distinct keys in the property list."
     },
     "example": {
-      "source": "main() -> Vec<String> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_keys(prices);\n}\n",
+      "source": "main(): Vec<String> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:get_keys(prices).\n",
       "execution": "online"
     }
   },
@@ -55,7 +65,7 @@
       "en": "Test whether the property list contains the key."
     },
     "example": {
-      "source": "main() -> bool {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:is_defined(\"tea\", prices);\n}\n",
+      "source": "main(): bool ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:is_defined(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -65,7 +75,7 @@
       "en": "Remove every entry with the specified key."
     },
     "example": {
-      "source": "main() -> Vec<{String, i64}> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:delete(\"tea\", prices);\n}\n",
+      "source": "main(): Vec<{String, i64}> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:delete(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -75,7 +85,7 @@
       "en": "Return the first value for the key, or None if it is missing."
     },
     "example": {
-      "source": "main() -> Option<i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:get_value(\"tea\", prices);\n}\n",
+      "source": "main(): Option<i64> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:get_value(prices, \"tea\").\n",
       "execution": "online"
     }
   },
@@ -85,7 +95,7 @@
       "en": "Build a map, keeping the first value found for each repeated key."
     },
     "example": {
-      "source": "main() -> Map<String, i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return proplists:to_map(prices);\n}\n",
+      "source": "main(): Map<String, i64> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    proplists:to_map(prices).\n",
       "execution": "online"
     }
   }

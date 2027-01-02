@@ -18,14 +18,26 @@ function networkExample({ moduleName, name, returnType, call }) {
     if (name === 'open' || name === 'sockname') return render('Result<{String,u64},String>', steps, 'udp:sockname(socket)', local);
     if (name === 'send' || name === 'recv') steps.push('{ip, port} = udp:sockname(socket)?;');
     if (name === 'recv') steps.push('_ = udp:send(socket, ip, port, <<"hello">>)?;');
-    return render(returnType, steps, call({ socket: 'socket', ip: 'ip', port: 'port', data: '<<"hello">>', limit: '64', timeout_ms: '1000' }), local);
+    if (name === 'controlling_process') steps.push('me = process:self();');
+    return render(returnType, steps, call({ socket: 'socket', ip: 'ip', port: 'port', data: '<<"hello">>', limit: '64', timeout_ms: '1000', new_owner: 'me' }), local);
   }
   const listener = name === 'listen_timeout' ? 'tcp:listen_timeout("127.0.0.1:0", 1000)' : 'tcp:listen("127.0.0.1:0")';
   const steps = [`listener = ${listener}?;`];
-  if (moduleName === 'tcp' && name.startsWith('close')) return render(returnType, steps, call({ socket: 'listener', timeout_ms: '1000' }), local);
+  if (moduleName === 'tcp' && (name.startsWith('close') || name === 'linger_close')) return render(returnType, steps, call({ socket: 'listener', timeout_ms: '1000' }), local);
   steps.push('defer { _ = tcp:close(listener) }');
   if (moduleName === 'tcp' && /^(listen|sockname)/.test(name)) return render('Result<String,String>', steps, name.startsWith('sockname') ? call({ socket: 'listener', timeout_ms: '1000' }) : 'tcp:sockname(listener)', local);
   steps.push('address = tcp:sockname(listener)?;');
+  if (moduleName === 'tcp' && name === 'exchange') {
+    const prefix = `actor EchoServer {
+    Serve(listener: u64): Result<u64, String> ->
+        peer = tcp:accept_timeout(listener, 2000)?,
+        defer { _ = tcp:close(peer) },
+        _ = tcp:recv_timeout(peer, 64, 2000)?,
+        tcp:write_timeout(peer, <<"pong">>, 2000).
+}`;
+    steps.push('server = spawn(EchoServer);', 'defer { stop(server, EchoServer) }', 'send(server, EchoServer::Serve(listener));');
+    return render(returnType, steps, call({ address: 'address', request: '<<"ping">>', max_bytes: '64' }), { ...local, prefix });
+  }
   if (moduleName === 'http_client') {
     const prefix = `actor LocalServer {
     Serve(listener: u64): Result<u64, String> ->
@@ -99,6 +111,7 @@ function networkExample({ moduleName, name, returnType, call }) {
       : name.includes('packet') ? `tcp:send_packet(client, ${packet}, <<"hello">>)` : 'tcp:write(client, <<"hello", 10>>)';
     steps.push(`_ = ${write}?;`);
   }
+  if (name === 'controlling_process') steps.push('me = process:self();');
   return render(returnType, steps, call({
     socket: 'peer',
     timeout_ms: '1000',
@@ -110,7 +123,8 @@ function networkExample({ moduleName, name, returnType, call }) {
     enabled: 'true',
     packet: name.startsWith('active') ? 'tcp::ActivePacket::Line' : packet,
     chunks: frames,
-    messages: frames
+    messages: frames,
+    new_owner: 'me'
   }), local);
 }
 
@@ -134,6 +148,12 @@ function wireExample({ name, call, returnType }) {
 }
 
 function clockExample({ name, call, returnType }) {
+  if (['send_after', 'cancel', 'read_timer', 'tref_to_u64', 'u64_to_tref'].includes(name)) {
+    if (name === 'send_after') return render('TimerRef', ["tref = timer:send_after(500, process:self(), 'tick');", '_ = timer:cancel(tref);'], 'tref');
+    if (name === 'cancel') return render(returnType, ["tref = timer:send_after(500, process:self(), 'tick');"], 'timer:cancel(tref)');
+    if (name === 'u64_to_tref') return render(returnType, ["tref = timer:send_after(500, process:self(), 'tick');", 'raw = timer:tref_to_u64(tref);', '_ = timer:cancel(tref);'], 'timer:u64_to_tref(raw)');
+    return render(returnType, ["tref = timer:send_after(500, process:self(), 'tick');", `out = ${call({ tref: 'tref' })};`, '_ = timer:cancel(tref);'], 'out');
+  }
   if (name === 'sleep' || name === 'sleep_ms') return render('u64', ['started = time:monotonic_ms();', `${call({ ms: '5' })};`], 'timer:elapsed_ms(started)');
   return render(returnType, [], call({
     n: '2',
@@ -223,9 +243,9 @@ function diskExample({ moduleName, name, call, returnType }) {
     if (name === 'open' || name === 'open_file') return render('Result<bool,String>', steps, `${moduleName}:sync(handle)`, options);
     return render(returnType, steps, call(args), options);
   }
-  if (['make_dir', 'del_dir', 'is_dir', 'ensure_dir'].includes(name)) {
-    if (name === 'del_dir' || name === 'is_dir') steps.push('_ = fs:make_dir(clone(path))?;');
-    if (name !== 'del_dir') steps.push('defer { _ = fs:del_dir(clone(path)) }');
+  if (['make_dir', 'del_dir', 'remove_dir_all', 'is_dir', 'ensure_dir'].includes(name)) {
+    if (['del_dir', 'remove_dir_all', 'is_dir'].includes(name)) steps.push('_ = fs:make_dir(clone(path))?;');
+    if (!['del_dir', 'remove_dir_all'].includes(name)) steps.push('defer { _ = fs:del_dir(clone(path)) }');
     if (name === 'ensure_dir' && moduleName === 'filelib') args.path = 'filename:join(clone(path), "notes.txt")';
     return render(returnType, steps, call(args), options);
   }
@@ -265,7 +285,7 @@ function callExample(moduleName, key, signature) {
   const params = Array.from(signature.slice(0, signature.lastIndexOf('):')).matchAll(/(\w+): /g), moduleName => moduleName[1]);
   const returnType = signature.slice(signature.lastIndexOf('):') + 2).trim()
     .replace(/(?<!::)\bTerm\b/g, 'term::Term')
-    .replace(/(?<!::)\b(VersionedRow|SelectPage|Page|Info|Message|FileInfo|LockKey|HashState)\b/g, type => `${type === 'FileInfo' ? 'fs' : moduleName}::${type}`);
+    .replace(/(?<!::)\b(VersionedRow|SelectPage|Page|Info|Message|FileInfo|LockKey|HashState|RunResult)\b/g, type => `${type === 'FileInfo' ? 'fs' : moduleName}::${type}`);
   function call(values) {
     const args = params.map(param => values[param]);
     if (args.some(value => value === undefined)) throw new Error(`${key} needs an example argument for ${params.find(param => values[param] === undefined)}`);
@@ -347,6 +367,12 @@ function tableExample({ moduleName, name, arity, params, call, returnType }) {
 }
 
 function atomicExample({ name, returnType, call }) {
+  if (name.includes('array')) {
+    const type = name.includes('i64') ? 'i64' : 'u64';
+    const steps = [`arr = atomic:new_${type}_array(4)?;`, 'defer { _ = atomic:close(arr) }'];
+    if (name.startsWith('new_')) return render('Result<u64, String>', steps, 'atomic:array_len(arr)');
+    return render(returnType, steps, call({ handle: 'arr', index: '0', expected: '0', value: '12', delta: '2' }));
+  }
   const type = name.endsWith('_bool') ? 'bool' : name.endsWith('_i64') ? 'i64' : 'u64';
   const initial = type === 'bool' ? 'false' : '10', value = type === 'bool' ? 'true' : '12';
   const steps = [`cell = atomic:new_${type}(${initial})?;`];
@@ -423,11 +449,11 @@ function etsExample({ name, arity, returnType, call }) {
     if (!/^(insert|update_counter_default)/.test(name)) setup.push('_ = ets:insert(t, clone(row))?;');
   }
   if (name === 'compare_exchange') {
-    setup.push('current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> { return Err("missing row"); } end;');
+    setup.push('current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> return Err("missing row") end;');
     args.version = 'current.version';
   }
   if (name === 'foldl' || name === 'foldr') {
-    const prefix = 'count_row(row: term::Term, total: u64): u64 -> total + 1.';
+    const prefix = 'count_row(total: u64, row: term::Term): u64 -> total + 1.';
     const oldPrefix = 'fn count_row(row: term::Term, total: u64) -> u64 { return total + 1; }';
     setup.push('initial: u64 = 0;');
     return render('Result<u64, String>', setup, call({ ...args, f: 'fn_ref(count_row)', initial: 'initial' }), { prefix, oldPrefix });
@@ -435,7 +461,7 @@ function etsExample({ name, arity, returnType, call }) {
   if (name === 'select_rows' && arity === 1) {
     setup.push(`next_row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(2))?, term:uint(20))?;`,
       '_ = ets:insert(t, next_row)?;', 'first = ets:select_rows(t, "col1 >= 10", 1)?;',
-      'cursor = case first.next of Some(next) -> next; None -> { return Err("missing next page"); } end;');
+      'cursor = case first.next of Some(next) -> next; None -> return Err("missing next page") end;');
     args.cursor = 'cursor';
   }
   return render(returnType, setup, call(args));
@@ -458,7 +484,9 @@ function protocolExample({ moduleName, name }) {
     const useTimeout = name !== base;
     return `${module}:${base}${useTimeout ? '_timeout' : ''}(${args}${useTimeout ? ', 2000' : ''})`;
   }
-  const listener = method('listen', `"127.0.0.1:0", ${tls || h3 ? 'cert, key' : '"", ""'}`);
+  const listener = tls && (name === 'listen_alpn' || name === 'alpn_protocol' || name.startsWith('connect_opts') || name.startsWith('upgrade_client') || name.startsWith('handshake'))
+    ? 'tls:listen_alpn("127.0.0.1:0", cert, key, "http/1.1")'
+    : method('listen', `"127.0.0.1:0", ${tls || h3 ? 'cert, key' : '"", ""'}`);
   const steps = [...prefixSteps, `listener = ${listener}?;`];
   if (name === 'close' || name === 'close_timeout') return render('Result<bool, String>', steps, method('close', 'listener'), { note });
   steps.push(`defer { _ = ${network}:close(listener) }`);
@@ -487,8 +515,29 @@ function protocolExample({ moduleName, name }) {
       );
       return render('Result<String, String>', steps, 'binary:to_utf8(bytes)', { prefix, note });
     }
+    if (name.startsWith('connect_opts') || name === 'alpn_protocol' || name.startsWith('handshake')) {
+      steps.push(
+        'ca = fs:read_text("ca.pem")?;',
+        `socket = ${name === 'connect_opts' ? 'tls:connect_opts(address, "localhost", ca, false, "http/1.1")' : 'tls:connect_opts_timeout(address, "localhost", ca, false, "http/1.1", 2000)'}?;`,
+        'defer { _ = tcp:close(socket) }'
+      );
+      if (name === 'alpn_protocol') return render('Result<String, String>', steps, 'tls:alpn_protocol(socket)', { prefix, note });
+      if (name.startsWith('handshake')) return render('Result<Binary, String>', steps, name === 'handshake' ? 'tls:handshake(socket)' : 'tls:handshake_timeout(socket, 2000)', { prefix, note });
+      steps.push('bytes = tcp:recv_exact_timeout(socket, 2, 2000)?;');
+      return render('Result<String, String>', steps, 'binary:to_utf8(bytes)', { prefix, note });
+    }
+    if (name.startsWith('upgrade_client')) {
+      steps.push(
+        'ca = fs:read_text("ca.pem")?;',
+        'raw = tcp:connect_timeout(address, 2000)?;',
+        'defer { _ = tcp:close(raw) }'
+      );
+      return render('Result<Binary, String>', steps, name === 'upgrade_client'
+        ? 'tls:upgrade_client(raw, "localhost", ca, false, "http/1.1")'
+        : 'tls:upgrade_client_timeout(raw, "localhost", ca, false, "http/1.1", 2000)', { prefix, note });
+    }
     const untrusted = { zh: note.zh + ' 本例演示公共信任根拒绝这张私有测试证书，返回校验原因。', en: note.en + ' The public root store rejects this private test certificate. The program returns the verification error.' };
-    return render('Result<String,String>', steps, `case ${method('connect', 'address, "localhost"')} of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket); return Err("unexpected trusted certificate"); } end`, { prefix, note: untrusted });
+    return render('Result<String,String>', steps, `case ${method('connect', 'address, "localhost"')} of Err(reason) -> Ok(reason); Ok(socket) -> { _ = tcp:close(socket), return Err("unexpected trusted certificate") } end`, { prefix, note: untrusted });
   }
   const protocols = 'lists:duplicate(1, "demo.v1")', empty = 'lists:duplicate(0, <<0>>)';
   const negotiated = name.includes('protocols');
@@ -518,11 +567,16 @@ function protocolExample({ moduleName, name }) {
     return render('Result<String, String>', steps, 'binary:to_utf8(message[1])', { note, prefix });
   }
   if (h3) steps.push('ca = fs:read_text("ca.pem")?;');
+  const h3Connect = h3 && name.startsWith('connect_opts')
+    ? (name === 'connect_opts' ? 'http3:connect_opts(address, "localhost", ca, false)' : 'http3:connect_opts_timeout(address, "localhost", ca, false, 2000)')
+    : method('connect', h3 ? 'address, "localhost", ca' : 'address, "", ""');
   steps.push(
-    `session = ${method('connect', h3 ? 'address, "localhost", ca' : 'address, "", ""')}?;`,
-
-    `defer { _ = ${moduleName}:close(session) }`,
-
+    `session = ${h3Connect}?;`,
+    `defer { _ = ${moduleName}:close(session) }`
+  );
+  if (h3 && name === 'peer_addr') return render('Result<String, String>', steps, 'http3:peer_addr(session)', { note, prefix });
+  if (h3 && name === 'controlling_process') { steps.push('me = process:self();'); return render('Result<bool, String>', steps, 'http3:controlling_process(session, me)', { note, prefix }); }
+  steps.push(
     `reply = ${method('send_request', `session, "POST", "${h3 ? 'https' : 'http'}://localhost/echo", ${empty}, <<"hi">>`)}?;`
   );
   return render('Result<String, String>', steps, 'binary:to_utf8(reply[1])', { note, prefix });
@@ -566,6 +620,29 @@ function keyedLockExample({ name, returnType, call }) {
   return render(returnType, steps, call(args));
 }
 
+
+function portExample({ name, returnType, call }) {
+  const note = {
+    zh: '保存为 main.cer，在本机运行 cel run main.cer --allow-port cat（run 示例可使用 --allow-port echo）。',
+    en: 'Save as main.cer and run cel run main.cer --allow-port cat (or --allow-port echo for run examples) locally.'
+  };
+  const emptyArgs = 'vec_from([""])';
+  if (name === 'run') return render(returnType, [], 'port:run("echo", vec_from(["hello"]))', { note });
+  if (name === 'run_timeout') return render(returnType, [], 'port:run_timeout("echo", vec_from(["hello"]), 2000)', { note });
+  if (name === 'run_input') return render(returnType, [], 'port:run_input("cat", lists:duplicate(0, ""), "hello\n", 2000)', { note });
+  const openExpr = name === 'open' ? 'port:open("cat", lists:duplicate(0, ""), "line")'
+    : name === 'open_packet4' ? 'port:open_packet4("cat", lists:duplicate(0, ""))'
+    : 'port:open_line("cat", lists:duplicate(0, ""))';
+  const steps = [`p = ${openExpr}?;`];
+  if (name === 'close') return render(returnType, steps, 'port:close(p)', { note });
+  steps.push('defer { _ = port:close(p) }');
+  if (name.startsWith('open') || name === 'os_pid') return render('Result<u64, String>', steps, 'port:os_pid(p)', { note });
+  if (name === 'exit_status' || name === 'close_stdin') return render(returnType, steps, call({ handle: 'p' }), { note });
+  if (name === 'send') return render(returnType, steps, 'port:send(p, <<"hello">>)', { note });
+  steps.push('_ = port:send(p, <<"hello">>)?;');
+  return render(returnType, steps, call({ handle: 'p', timeout_ms: '2000' }), { note });
+}
+
 export function resourceExample(moduleName, key, signature) {
   const context = callExample(moduleName, key, signature);
   if (!context) return;
@@ -581,5 +658,6 @@ export function resourceExample(moduleName, key, signature) {
     case 'http': return wireExample(context);
     case 'crypto': return cryptoExample(context);
     case 'time': case 'timer': return clockExample(context);
+    case 'port': return portExample(context);
   }
 }

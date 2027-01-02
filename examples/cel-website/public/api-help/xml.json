@@ -1,0 +1,52 @@
+{
+  "xml:escape/1": {
+    "description": {
+      "zh": "转义 XML 特殊字符（`&`, `<`, `>`, `\"`, `'`）。",
+      "en": "Escape &, <, >, \", and ' as XML character entities."
+    },
+    "example": {
+      "source": "main(): String ->\n    xml:escape(\"<tag attr=\\\"a&b\\\">\").\n",
+      "execution": "online"
+    }
+  },
+  "xml:unescape/1": {
+    "description": {
+      "zh": "反转义常见 XML 实体。",
+      "en": "Unescape standard XML character entities back into plain text."
+    },
+    "example": {
+      "source": "main(): String ->\n    xml:unescape(\"&lt;tag&gt;Cel &amp; OTP&lt;/tag&gt;\").\n",
+      "execution": "online"
+    }
+  },
+  "xml:element/2": {
+    "description": {
+      "zh": "构建 `<tag>body</tag>` 元素（自动转义文本内容）。",
+      "en": "Build a <tag>body</tag> XML element with automatic body escaping."
+    },
+    "example": {
+      "source": "main(): String ->\n    xml:element(\"title\", \"Cel & OTP\").\n",
+      "execution": "online"
+    }
+  },
+  "xml:element_with_attrs/3": {
+    "description": {
+      "zh": "构建带属性的 XML 元素（属性值和正文均自动转义，单趟缓冲拼接）。",
+      "en": "Build an XML element with escaped attributes and body text in a single pass."
+    },
+    "example": {
+      "source": "main(): String ->\n    xml:element_with_attrs(\"node\", vec_from([{\"id\", \"n1\"}, {\"role\", \"core\"}]), \"ready\").\n",
+      "execution": "online"
+    }
+  },
+  "xml:extract_tag/2": {
+    "description": {
+      "zh": "提取首个 `<tag>...</tag>` 内部的反转义文本内容。",
+      "en": "Extract and unescape the inner text of the first matching <tag>...</tag>, or return None."
+    },
+    "example": {
+      "source": "main(): Option<String> ->\n    xml:extract_tag(\"<app><title>Cel &amp; OTP</title></app>\", \"title\").\n",
+      "execution": "online"
+    }
+  }
+}

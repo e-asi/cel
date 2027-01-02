@@ -44,6 +44,21 @@
       }
     }
   },
+  "udp:recv/2": {
+    "description": {
+      "zh": "等待一个数据报（无超时），返回发送者地址、端口和内容。limit 为 0 使用运行时上限。",
+      "en": "Read one datagram and return its sender address, port and payload. A zero limit uses the runtime bound. Oversized datagrams are discarded with Err and the timeout is in milliseconds."
+    },
+    "example": {
+      "source": "main(): Result<{String, u64, Binary}, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket) },\n    {ip, port} = udp:sockname(socket)?,\n    _ = udp:send(socket, ip, port, <<\"hello\">>)?,\n    udp:recv(socket, 64).\n",
+      "previousDefault": "1uewd2j",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
   "udp:recv/3": {
     "description": {
       "zh": "等待一个数据报，返回发送者地址、端口和内容。limit 为 0 使用运行时上限。\n数据报超过 limit 时丢弃该报并返回 Err。超时单位为毫秒。",
@@ -67,6 +82,21 @@
     "example": {
       "source": "main(): Result<bool, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    udp:close(socket).\n",
       "previousDefault": "1rj623p",
+      "execution": "local",
+      "note": {
+        "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",
+        "en": "Run cel run main.cer locally. The example uses an ephemeral loopback port."
+      }
+    }
+  },
+  "udp:controlling_process/2": {
+    "description": {
+      "zh": "将 UDP 套接字的控制权（所有权及 `recv` 读取权限）原子移交给另一个 C1M 进程 `Pid`。",
+      "en": "Transfer active UDP packet delivery ownership to new_owner."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    socket = udp:open(0, \"127.0.0.1\")?,\n    defer { _ = udp:close(socket) },\n    me = process:self(),\n    udp:controlling_process(socket, me).\n",
+      "previousDefault": "ycfg5t",
       "execution": "local",
       "note": {
         "zh": "在本机运行 cel run main.cer。示例在回环地址使用临时端口。",

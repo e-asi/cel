@@ -141,7 +141,7 @@
   },
   "glock:holders/2": {
     "description": {
-      "zh": "按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None。",
+      "zh": "按输入键的顺序查询各自锁槽的持有者，空闲槽对应 None（JIT 编译期自动消去只读克隆）。",
       "en": "Return the optional holder ID for every input key, preserving input order."
     },
     "example": {

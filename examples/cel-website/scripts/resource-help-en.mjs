@@ -444,6 +444,63 @@ Object.assign(modules.table, {
   get_str_by_u64: 'Read a UTF-8 string by its eight-byte big-endian u64 key.'
 });
 
+
+Object.assign(modules.fs, {
+  exists: 'Test whether a file or directory exists inside the I/O root.',
+  remove_dir_all: 'Recursively delete a directory and all of its contents inside the I/O root.'
+});
+Object.assign(modules.timer, {
+  send_after: 'Schedule msg to be delivered to target Pid after ms milliseconds using the per-worker timing wheel.',
+  cancel: 'Cancel a pending TimerRef in O(1) time and report whether it was cancelled before firing.',
+  read_timer: 'Return the remaining milliseconds before tref fires, or None if already fired or cancelled.',
+  tref_to_u64: 'Extract the packed 64-bit integer representation of a TimerRef.',
+  u64_to_tref: 'Restore a TimerRef handle from its packed 64-bit integer encoding.'
+});
+Object.assign(modules.tcp, {
+  exchange: 'Connect to address, send request bytes, read up to max_bytes of response, and close the socket.',
+  controlling_process: 'Transfer active event delivery ownership of a TCP socket to new_owner.',
+  linger_close: 'Perform an immediate RST close (SO_LINGER = 0) on the socket and release its handle.'
+});
+Object.assign(modules.udp, {
+  controlling_process: 'Transfer active UDP packet delivery ownership to new_owner.'
+});
+Object.assign(modules.tls, {
+  listen_alpn: 'Listen for TLS connections with a comma-separated ALPN protocol preference list (such as h2,http/1.1).',
+  connect_opts: 'Open a TLS client connection with custom CA PEM, optional verify_none, and ALPN negotiation.',
+  upgrade_client: 'Upgrade an existing connected TCP socket to TLS in place and return any buffered cleartext prefix.',
+  handshake: 'Complete a deferred server-side TLS handshake and return any initial buffered payload.',
+  alpn_protocol: 'Return the ALPN protocol negotiated on a TLS socket, or an empty string if none was selected.'
+});
+Object.assign(modules.http3, {
+  peer_addr: 'Return the remote UDP socket address of an active HTTP/3 QUIC session.',
+  controlling_process: 'Transfer ownership of an HTTP/3 QUIC session handle to new_owner.',
+  connect_opts: 'Connect an HTTP/3 QUIC client session with custom CA PEM and optional verify_none.'
+});
+modules.atomic.array_len = 'Return the element count of an atomic integer array.';
+for (const scalar of ['i64', 'u64']) {
+  modules.atomic['new_' + scalar + '_array'] = 'Allocate a zero-initialized sequentially consistent ' + scalar + ' atomic array of length size.';
+  modules.atomic['array_load_' + scalar] = 'Atomically load the ' + scalar + ' element at zero-based index.';
+  modules.atomic['array_store_' + scalar] = 'Atomically store value into the ' + scalar + ' array at zero-based index.';
+  modules.atomic['array_exchange_' + scalar] = 'Atomically replace the ' + scalar + ' element at index and return its previous value.';
+  modules.atomic['array_compare_exchange_' + scalar] = 'Atomically store value at index if the current element equals expected, returning whether it succeeded.';
+  modules.atomic['array_fetch_add_' + scalar] = 'Atomically add delta to the ' + scalar + ' element at index and return its previous value.';
+  modules.atomic['array_fetch_sub_' + scalar] = 'Atomically subtract delta from the ' + scalar + ' element at index and return its previous value.';
+}
+modules.port = {
+  'struct RunResult': 'Captures the exit code, standard output, and standard error of a completed external command.',
+  open: 'Spawn an isolated external program allowed by --allow-port using line, packet1/2/4, or raw framing.',
+  open_line: 'Spawn an allowed external program using newline-delimited (line) framing.',
+  open_packet4: 'Spawn an allowed external program using 4-byte big-endian length-prefixed (packet4) framing.',
+  send: 'Write one framed binary payload to the port standard input with bounded queue backpressure.',
+  close_stdin: 'Close the port standard input pipe (sending EOF) while keeping standard output readable.',
+  recv: 'Read the next framed binary payload from the port standard output.',
+  exit_status: 'Query the external process state as running, exit:<code>, or signal.',
+  os_pid: 'Return the operating-system PID of the child process attached to the port.',
+  close: 'Close the port handle and terminate its external child process tree.',
+  run: 'Execute an allowed external command once and capture its exit code, stdout, and stderr.',
+  run_input: 'Execute an allowed external command, feed stdin_text, close stdin, and await completion within timeout_ms.'
+};
+
 export function resourceEnglish(mod, key) {
   const entries = modules[mod];
   if (!entries) return undefined;

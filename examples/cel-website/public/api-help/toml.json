@@ -1,0 +1,32 @@
+{
+  "toml:parse/1": {
+    "description": {
+      "zh": "解析 TOML 文档为扁平 `Map<String, String>`（`[section]` 下的 `k` 存为 `section.k`）。",
+      "en": "Parse TOML configuration text into a flat Map<String, String> (using section.key for table entries)."
+    },
+    "example": {
+      "source": "main(): Result<Map<String, String>, String> ->\n    toml:parse(\"[server]\\nhost = \\\"127.0.0.1\\\"\\nport = 8080\\n\").\n",
+      "execution": "online"
+    }
+  },
+  "toml:get/2": {
+    "description": {
+      "zh": "按键查询 TOML 值。",
+      "en": "Look up a key in a parsed flat TOML map."
+    },
+    "example": {
+      "source": "main(): Option<String> ->\n    toml:get(#{\"server.host\" => \"127.0.0.1\", \"server.port\" => \"8080\"}, \"server.port\").\n",
+      "execution": "online"
+    }
+  },
+  "toml:stringify/1": {
+    "description": {
+      "zh": "将扁平键值对单趟序列化为 TOML 文本。",
+      "en": "Serialize a flat key-value map into TOML text in one pass."
+    },
+    "example": {
+      "source": "main(): String ->\n    toml:stringify(#{\"server.host\" => \"127.0.0.1\", \"server.port\" => \"8080\"}).\n",
+      "execution": "online"
+    }
+  }
+}

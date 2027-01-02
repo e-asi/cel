@@ -61,7 +61,7 @@
       "en": "Insert the supplied element at the rear of the queue."
     },
     "example": {
-      "source": "main(): queue::Queue<i64> ->\n    queue:in_back(4, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): queue::Queue<i64> ->\n    queue:in_back(queue:from_list(vec_from([1, 2, 3])), 4).\n",
       "execution": "online"
     }
   },
@@ -71,7 +71,7 @@
       "en": "Insert the supplied element at the front of the queue."
     },
     "example": {
-      "source": "main(): queue::Queue<i64> ->\n    queue:in_r(4, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): queue::Queue<i64> ->\n    queue:in_r(queue:from_list(vec_from([1, 2, 3])), 4).\n",
       "execution": "online"
     }
   },
@@ -161,17 +161,17 @@
       "en": "Test whether an element occurs in the queue."
     },
     "example": {
-      "source": "main(): bool ->\n    queue:member(2, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): bool ->\n    queue:member(queue:from_list(vec_from([1, 2, 3])), 2).\n",
       "execution": "online"
     }
   },
   "queue:fold/3": {
     "description": {
-      "zh": "按出队顺序累加，空队列返回 initial。",
+      "zh": "按出队顺序累加（双栈直接遍历，零 `to_list` 临时 `Vec` 物化），空队列返回 initial。",
       "en": "Accumulate in dequeue order. An empty queue returns the initial accumulator."
     },
     "example": {
-      "source": "main(): i64 ->\n    queue:fold(fn (n: i64, total: i64): i64 -> total + n end, 0, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): i64 ->\n    queue:fold(queue:from_list(vec_from([1, 2, 3])), 0, fn (total: i64, n: i64): i64 -> total + n end).\n",
       "execution": "online"
     }
   },
@@ -181,7 +181,7 @@
       "en": "Split in dequeue order after n elements. A count greater than the queue length returns Err."
     },
     "example": {
-      "source": "main(): Result<{queue::Queue<i64>, queue::Queue<i64>}, String> ->\n    queue:split(2, queue:from_list(vec_from([1, 2, 3]))).\n",
+      "source": "main(): Result<{queue::Queue<i64>, queue::Queue<i64>}, String> ->\n    queue:split(queue:from_list(vec_from([1, 2, 3])), 2).\n",
       "execution": "online"
     }
   }

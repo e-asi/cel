@@ -208,9 +208,174 @@
       "execution": "online"
     }
   },
+  "atomic:new_u64_array/1": {
+    "description": {
+      "zh": "创建长度为 size、初值全 0 的连续 u64 原子数组，返回单句柄（对应 Erlang `atomics:new/2` 无符号模式）。",
+      "en": "Allocate a zero-initialized sequentially consistent u64 atomic array of length size."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_len(arr).\n",
+      "previousDefault": "lq0pot",
+      "execution": "online"
+    }
+  },
+  "atomic:new_i64_array/1": {
+    "description": {
+      "zh": "创建长度为 size、初值全 0 的连续 i64 原子数组，返回单句柄（对应 Erlang `atomics:new/2` 有符号模式）。",
+      "en": "Allocate a zero-initialized sequentially consistent i64 atomic array of length size."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_len(arr).\n",
+      "previousDefault": "z2zb7l",
+      "execution": "online"
+    }
+  },
+  "atomic:array_len/1": {
+    "description": {
+      "zh": "返回原子数组长度。",
+      "en": "Return the element count of an atomic integer array."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_len(arr).\n",
+      "previousDefault": "lq0pot",
+      "execution": "online"
+    }
+  },
+  "atomic:array_load_u64/2": {
+    "description": {
+      "zh": "读取 u64 原子数组零基下标 index 处的值。",
+      "en": "Atomically load the u64 element at zero-based index."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_load_u64(arr, 0).\n",
+      "previousDefault": "1auiyrg",
+      "execution": "online"
+    }
+  },
+  "atomic:array_store_u64/3": {
+    "description": {
+      "zh": "向 u64 原子数组零基下标 index 写入 value。",
+      "en": "Atomically store value into the u64 array at zero-based index."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_store_u64(arr, 0, 12).\n",
+      "previousDefault": "ye85qh",
+      "execution": "online"
+    }
+  },
+  "atomic:array_exchange_u64/3": {
+    "description": {
+      "zh": "原子替换 u64 原子数组零基下标 index 处的值并返回旧值。",
+      "en": "Atomically replace the u64 element at index and return its previous value."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_exchange_u64(arr, 0, 12).\n",
+      "previousDefault": "m5p5vo",
+      "execution": "online"
+    }
+  },
+  "atomic:array_compare_exchange_u64/4": {
+    "description": {
+      "zh": "比较并交换 u64 原子数组零基下标 index 处的值。",
+      "en": "Atomically store value at index if the current element equals expected, returning whether it succeeded."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_compare_exchange_u64(arr, 0, 0, 12).\n",
+      "previousDefault": "v09mbp",
+      "execution": "online"
+    }
+  },
+  "atomic:array_fetch_add_u64/3": {
+    "description": {
+      "zh": "对 u64 原子数组零基下标 index 加上 delta 并返回旧值（溢出返回 Err）。",
+      "en": "Atomically add delta to the u64 element at index and return its previous value."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_fetch_add_u64(arr, 0, 2).\n",
+      "previousDefault": "12738m8",
+      "execution": "online"
+    }
+  },
+  "atomic:array_fetch_sub_u64/3": {
+    "description": {
+      "zh": "对 u64 原子数组零基下标 index 减去 delta 并返回旧值（下溢返回 Err）。",
+      "en": "Atomically subtract delta from the u64 element at index and return its previous value."
+    },
+    "example": {
+      "source": "main(): Result<u64, String> ->\n    arr = atomic:new_u64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_fetch_sub_u64(arr, 0, 2).\n",
+      "previousDefault": "11davlj",
+      "execution": "online"
+    }
+  },
+  "atomic:array_load_i64/2": {
+    "description": {
+      "zh": "读取 i64 原子数组零基下标 index 处的值。",
+      "en": "Atomically load the i64 element at zero-based index."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_load_i64(arr, 0).\n",
+      "previousDefault": "vo8ieg",
+      "execution": "online"
+    }
+  },
+  "atomic:array_store_i64/3": {
+    "description": {
+      "zh": "向 i64 原子数组零基下标 index 写入 value。",
+      "en": "Atomically store value into the i64 array at zero-based index."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_store_i64(arr, 0, 12).\n",
+      "previousDefault": "18d250h",
+      "execution": "online"
+    }
+  },
+  "atomic:array_exchange_i64/3": {
+    "description": {
+      "zh": "原子替换 i64 原子数组零基下标 index 处的值并返回旧值。",
+      "en": "Atomically replace the i64 element at index and return its previous value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_exchange_i64(arr, 0, 12).\n",
+      "previousDefault": "cvg3eo",
+      "execution": "online"
+    }
+  },
+  "atomic:array_compare_exchange_i64/4": {
+    "description": {
+      "zh": "比较并交换 i64 原子数组零基下标 index 处的值。",
+      "en": "Atomically store value at index if the current element equals expected, returning whether it succeeded."
+    },
+    "example": {
+      "source": "main(): Result<bool, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_compare_exchange_i64(arr, 0, 0, 12).\n",
+      "previousDefault": "16kse7x",
+      "execution": "online"
+    }
+  },
+  "atomic:array_fetch_add_i64/3": {
+    "description": {
+      "zh": "对 i64 原子数组零基下标 index 加上 delta 并返回旧值（溢出返回 Err）。",
+      "en": "Atomically add delta to the i64 element at index and return its previous value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_fetch_add_i64(arr, 0, 2).\n",
+      "previousDefault": "1bu48nw",
+      "execution": "online"
+    }
+  },
+  "atomic:array_fetch_sub_i64/3": {
+    "description": {
+      "zh": "对 i64 原子数组零基下标 index 减去 delta 并返回旧值（溢出返回 Err）。",
+      "en": "Atomically subtract delta from the i64 element at index and return its previous value."
+    },
+    "example": {
+      "source": "main(): Result<i64, String> ->\n    arr = atomic:new_i64_array(4)?,\n    defer { _ = atomic:close(arr) },\n    atomic:array_fetch_sub_i64(arr, 0, 2).\n",
+      "previousDefault": "1o8i263",
+      "execution": "online"
+    }
+  },
   "atomic:close/1": {
     "description": {
-      "zh": "创建者关闭原子量，所有别名同时失效。",
+      "zh": "创建者关闭原子量或原子数组，所有别名同时失效。",
       "en": "Close the atomic value as its creator, invalidating every handle to it."
     },
     "example": {

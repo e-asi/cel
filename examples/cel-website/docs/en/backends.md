@@ -1,33 +1,26 @@
-# Execution paths and backend contracts
+# Execution Paths and Backend Contracts
 
 ## Entry points and support
 
-| Path | Entry and scope |
-| --- | --- |
-| Cranelift native stack | Supported synchronous entries of `run`, `eval`, `run-project`, and Shell. |
-| Cranelift resumable frames | Managed async entries and actors, including `serve` and `serve-node`. Frames support yielding, waiting, and resuming. |
-| LLVM checkpoint segments | A managed entry configured with `--native-segments DIR`. The host retains continuation, budget, and lifetime control. Preparation supports 64-bit Windows and Linux when the segment plan and tools qualify. |
-| Standalone LLVM AOT | `cel build` and `cel build-project` link a synchronous program launched by the OS. |
-| MIR, bytecode, and tiered engines | Explicit Rust `Engine` selection for comparison, testing, and measurement. |
-| Whole-function LLVM JIT prototype | Explicit experimental Rust entry for scalar benchmarks. Reports can indicate unaccounted execution. |
+The Cel runtime has retired external LLVM AOT (`cel build`) and dynamic LLVM checkpoint segments (`--native-segments`), executing all user programs inside the managed VM through the embedded Cranelift JIT or reference engines:
 
-With `--json`, set `CEL_BACKEND_OBSERVABILITY=1` to see `backend` and `jitFrames`. Cranelift reports `native-stack` or `resumable`. Managed LLVM segments report `llvm-owned-checkpoints-v2`. Execute the case to verify which path actually ran.
+| Execution Path | Entry Points | Supported Scope |
+| --- | --- | --- |
+| Cranelift native stack (`native-stack`) | Purely synchronous, non-suspending entries in `cel run`, `eval`, `run-project`, `test`, and Shell | Verified synchronous functions and funded scalar loops running directly on the host call stack with guard-page and depth metering. |
+| Cranelift resumable frames (`resumable`) | Suspending async functions, Actor handlers, `serve`, `serve-node`, and `publish serve` | Explicit logical frames and resumable state-machine cut points supporting Reductions time-slice preemption, selective mailbox waits, timers, and async I/O resumption. |
+| MIR, bytecode, and reference engines | Explicit Rust host `Engine` selection or constrained fallback paths | Semantic reference checking, regression verification, fallback evaluation for non-JIT profiles, and deterministic metering. |
+
+Set `CEL_BACKEND_OBSERVABILITY=1` alongside `--json` to inspect the active `backend` (such as `"cranelift-jit"`) and `jitFrames` (`"native-stack"` or `"resumable"`) in the output `stats`. Passing `--check` performs frontend and link verification only, leaving `stats` empty; run the target case or `cel check FILE.cer --explain-jit` to confirm frame lowering.
 
 ## Shared semantics
 
-1. Valid programs in the same supported profile produce the same logical values and implement the same rules for overflow, division by zero, indexing, and assertions.
-2. Evaluation order, short-circuiting, and observable effects agree. Faults skip remaining operations. Committed external effects follow their own commit points.
-3. A managed actor commits a normal turn, including a business `Err`. Fault, resource exhaustion, or cancellation discards candidate state.
-4. Managed paths check call depth, logical memory, output, deadline, and cancellation. Relevant diagnostics include `E_DEPTH`, `E_MEMORY`, `E_OUTPUT`, `E_DEADLINE`, and `E_CANCELLED`. Slice exhaustion yields resumable work. `fuelUsed` counts work.
-5. Resumable paths preserve the code image, logical location, and live values. Completion must match the ticket, generation, and expected shape.
-6. Managed values, heap and resource handles, and native pointers cross their boundaries through checked representations. A local handle stays with its runtime domain.
-
-## Standalone AOT and managed native segments
-
-Standalone AOT uses target ABI I/O and maps its entry result to the process exit status. The linker checks supported entry results and required libraries. Inline values, explicit stack objects, and codecs have separate [layout and resource limits](../language/语义契约.md#value-layout-and-resource-budgets).
-
-Managed segments are prepared and validated before execution. Strict mode requires successful preparation. Preferred mode can select Cranelift for a preparation-time platform or toolchain failure and reports the reason. Active native segments must supply their checkpoint descriptors. The VM still owns waits, actor commits, and service shutdown.
+1. **Value and fault equivalence**. Every valid program produces identical logical values across `native-stack`, `resumable`, and the MIR/bytecode reference engines. Integer overflow, division by zero, out-of-bounds indexing, and failed assertions follow unified fault codes and supervision/exception propagation rules.
+2. **Evaluation order and observable effects**. Argument evaluation order, short-circuit operators, prior output, and external I/O effects match across engines. Uncaught faults abort remaining statements in the current flow while preserving already committed external I/O.
+3. **Actor turn atomicity**. A managed Actor commits updated state only when its message turn returns normally (including normal domain `Result::Err` values). Runtime faults, resource budget exhaustion, or external cancellation discard uncommitted state mutations. For cross-handler mailbox ordering, timeouts, and `Ref` matching, see [Actors, Supervision, and Requests](../services/actor.md).
+4. **Managed budgets and time-slice preemption**. All managed paths enforce call depth, logical memory, stdout byte limits, deadlines, and cancellation checks (`E_DEPTH`, `E_MEMORY`, `E_OUTPUT`, `E_DEADLINE`, `E_CANCELLED`). `fuelUsed` tracks cumulative work, while time-slice exhaustion yields and re-enqueues the Actor rather than terminating it.
+5. **Wait registration and exact resumption**. Resumable frames record a pinned `CodeImage` reference, logical function/block/op coordinates, and live slot snapshots. Wakeups must match the `WaitRegistry` single-winner ticket, generation/epoch, and expected value shape; late completions are discarded cleanly.
+6. **Boundary value isolation**. Scalars, aggregates, `Heap<T>` handles, and shared table or port handles cross runtime boundaries through checked interfaces; domain-local handles cannot be persisted or sent across nodes without wire codecs.
 
 ## Statistics that can vary
 
-`steps`, `fuelUsed`, and `peakLogicalMemoryBytes` depend on optimization, frame representation, batched accounting, and temporary values. A report with `accounted: false` cannot establish zero cost. Benchmark reports should identify the selected backend, target, and entry point. See [validation](../validation/README.md).
+`steps`, `fuelUsed`, and `peakLogicalMemoryBytes` may differ slightly across frame representations (`native-stack` register residency versus `resumable` frame slots), register allocation, and batched accounting checkpoints. Scheduling slice granularity is an internal runtime detail while observable program results adhere strictly to the shared semantic contract above. Performance benchmarks should record the entry command, target platform, and `CEL_BACKEND_OBSERVABILITY=1` tier. See [Validation](../validation/README.md).

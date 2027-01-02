@@ -67,7 +67,7 @@
   },
   "re:compile/1": {
     "description": {
-      "zh": "验证并缓存捕获模式。模式最长 4096 字节。",
+      "zh": "验证并缓存捕获模式（携带 O(1) 预编译槽 `cache_id`）。模式最长 4096 字节。",
       "en": "Validate and cache a capture pattern. The pattern may contain at most 4,096 UTF-8 bytes."
     },
     "example": {
@@ -81,7 +81,7 @@
       "en": "Search from a UTF-8 character boundary at the given byte offset. Group zero is the full match. Unmatched capture groups are None."
     },
     "example": {
-      "source": "main() -> Result<Option<Vec<Option<{u64, u64}>>>, String> {\n    compiled = re:compile(\"task-([0-9]+)\")?;\n    return re:run(\"task-12-retry-3\", compiled, 0);\n}\n",
+      "source": "main(): Result<Option<Vec<Option<{u64, u64}>>>, String> ->\n    compiled = re:compile(\"task-([0-9]+)\")?,\n    re:run(\"task-12-retry-3\", compiled, 0).\n",
       "execution": "online"
     }
   }

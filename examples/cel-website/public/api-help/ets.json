@@ -387,8 +387,8 @@
       "en": "Replace the complete row only if its stored version still matches the supplied version."
     },
     "example": {
-      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> { return Err(\"missing row\"); } end,\n    ets:compare_exchange(t, current.version, row).\n",
-      "previousDefault": "hvzna0",
+      "source": "main(): Result<bool, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    current = case ets:lookup_versioned_row(t, term:uint(1))? of Some(found) -> found; None -> return Err(\"missing row\") end,\n    ets:compare_exchange(t, current.version, row).\n",
+      "previousDefault": "1sfab1h",
       "execution": "online"
     }
   },
@@ -614,23 +614,23 @@
   },
   "ets:foldl/3": {
     "description": {
-      "zh": "从 tab2list 返回的首行到末行累加。表关闭或无权读取时返回 Err。",
+      "zh": "按分片游标流式累加全部行，免除 tab2list 全表一次性物化。表关闭或无权读取时返回 Err。",
       "en": "Accumulate complete rows from first to last in tab2list order. A closed or unreadable table returns Err."
     },
     "example": {
-      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldl(fn_ref(count_row), initial, t).\n",
-      "previousDefault": "885nrg",
+      "source": "count_row(total: u64, row: term::Term): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldl(t, initial, fn_ref(count_row)).\n",
+      "previousDefault": "1xc3mzg",
       "execution": "online"
     }
   },
   "ets:foldr/3": {
     "description": {
-      "zh": "反向遍历 tab2list 返回的行，空表返回 initial。",
+      "zh": "反向遍历表中全部行，空表返回 initial。小表走单页流式，大表按分页逆序归约。",
       "en": "Accumulate complete rows in reverse tab2list order. An empty table returns the initial value."
     },
     "example": {
-      "source": "count_row(row: term::Term, total: u64): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldr(fn_ref(count_row), initial, t).\n",
-      "previousDefault": "somory",
+      "source": "count_row(total: u64, row: term::Term): u64 -> total + 1.\n\nmain(): Result<u64, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    initial: u64 = 0,\n    ets:foldr(t, initial, fn_ref(count_row)).\n",
+      "previousDefault": "hrs69a",
       "execution": "online"
     }
   },
@@ -684,14 +684,14 @@
       "en": "Resume the same query from its continuation. Concurrent updates remain visible according to select_page semantics."
     },
     "example": {
-      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    next_row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(2))?, term:uint(20))?,\n    _ = ets:insert(t, next_row)?,\n    first = ets:select_rows(t, \"col1 >= 10\", 1)?,\n    cursor = case first.next of Some(next) -> next; None -> { return Err(\"missing next page\"); } end,\n    ets:select_rows(cursor).\n",
-      "previousDefault": "o1nd8p",
+      "source": "main(): Result<ets::Page, String> ->\n    t = ets:new_ordered_set(\"u64,u64\", 0)?,\n    defer { _ = ets:close(t) },\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    _ = ets:insert(t, clone(row))?,\n    next_row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(2))?, term:uint(20))?,\n    _ = ets:insert(t, next_row)?,\n    first = ets:select_rows(t, \"col1 >= 10\", 1)?,\n    cursor = case first.next of Some(next) -> next; None -> return Err(\"missing next page\") end,\n    ets:select_rows(cursor).\n",
+      "previousDefault": "1gnzmo2",
       "execution": "online"
     }
   },
   "ets:match_object/2": {
     "description": {
-      "zh": "在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。\nMap 模式只要求列出的键存在。返回完整行。",
+      "zh": "在动态元组、列表与 Map 中递归匹配。'_' 匹配任意值，'$0'、'$1' 等变量的重复出现要求值相同。\nMap 模式只要求列出的键存在。按分片游标流式扫描，仅收集匹配行。",
       "en": "Collect rows whose nested tuple, list or map matches the pattern. The _ atom matches any value, and repeated variable atoms require equal values."
     },
     "example": {
@@ -724,12 +724,12 @@
   },
   "ets:bind_object/3": {
     "description": {
-      "zh": "递归匹配动态值并累积模式变量的编码绑定，匹配失败返回 None。",
+      "zh": "递归匹配动态值并直接在竞技场槽上以 term:eq 判等，零序列化开销。",
       "en": "Match one value using the supplied variable bindings. Return the updated bindings on success or None on a mismatch."
     },
     "example": {
-      "source": "main(): Result<Option<Map<atom, Binary>>, String> ->\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:bind_object(clone(row), clone(row), #{}).\n",
-      "previousDefault": "14s73c0",
+      "source": "main(): Result<Option<Map<atom, term::Term>>, String> ->\n    row = term:tuple_push(term:tuple_push(term:empty_tuple(), term:uint(1))?, term:uint(10))?,\n    ets:bind_object(clone(row), clone(row), #{}).\n",
+      "previousDefault": "cplrzx",
       "execution": "online"
     }
   },
@@ -739,8 +739,8 @@
       "en": "Match the fields in order, carrying bindings from each field to the next and stopping at the first mismatch."
     },
     "example": {
-      "source": "items(): Result<Vec<Heap<term::Term>>, String> ->\n    Ok(lists:duplicate(1, term:box_term(term:uint(1))?)).\n\nmain(): Result<Option<Map<atom, Binary>>, String> ->\n    row = term:tuple_push(term:empty_tuple(), term:uint(1))?,\n    ets:bind_sequence(items()?, row, #{}).\n",
-      "previousDefault": "5l99ip",
+      "source": "items(): Result<Vec<Heap<term::Term>>, String> ->\n    Ok(lists:duplicate(1, term:box_term(term:uint(1))?)).\n\nmain(): Result<Option<Map<atom, term::Term>>, String> ->\n    row = term:tuple_push(term:empty_tuple(), term:uint(1))?,\n    ets:bind_sequence(items()?, row, #{}).\n",
+      "previousDefault": "1jqtskw",
       "execution": "online"
     }
   }

@@ -394,11 +394,15 @@ keysort_first_result<K, V>(xs: Vec<{K, V}>): Result<Vec<{K, V}>, String>
 keysort_second_result<K, V>(xs: Vec<{K, V}>): Result<Vec<{K, V}>, String>
 ```
 
+按二元组第 2 个字段稳定排序并包装为 `Ok` 返回。
+
 ### `lists:keysort_invalid_pos/1`
 
 ```cer
 keysort_invalid_pos<K, V>(_xs: Vec<{K, V}>): Result<Vec<{K, V}>, String>
 ```
+
+返回非法二元组字段下标错误（合法下标为 `1` 或 `2`）。
 
 ### `lists:keysort/2`
 

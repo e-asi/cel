@@ -1,23 +1,13 @@
 {
   "struct Iterator<K, V>": {
     "description": {
-      "zh": "迭代器持有创建时的键值快照。迭代过程中不依赖原 Map 的生命周期。",
+      "zh": "迭代器持有创建时的 O(1) CoW Map 快照与当前游标。",
       "en": "A snapshot iterator over key/value pairs. Iteration is independent of later changes to the original map."
-    }
-  },
-  "maps:new/0": {
-    "description": {
-      "zh": "创建空 Map，对应 Erlang `maps:new/0`。",
-      "en": "Create an empty map."
-    },
-    "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:new().\n",
-      "execution": "online"
     }
   },
   "maps:size/1": {
     "description": {
-      "zh": "返回 Map 键数量，对应 Erlang `maps:size/1`。",
+      "zh": "返回 Map 键数量（等价于 `maps:len(m)` / `len(m)`）。",
       "en": "Count the keys in the map."
     },
     "example": {
@@ -25,69 +15,29 @@
       "execution": "online"
     }
   },
-  "maps:is_key/2": {
+  "maps:get_or/3": {
     "description": {
-      "zh": "判断键是否存在，对应 Erlang `maps:is_key/2`。",
-      "en": "Test whether the key is present."
+      "zh": "查找键值，不存在时返回 `default_val`。",
+      "en": "Look up key in the map and return its value, or default_val when absent."
     },
     "example": {
-      "source": "main(): bool ->\n    maps:is_key(\"tea\", #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): i64 ->\n    maps:get_or(#{\"tea\" => 2, \"pear\" => 3}, \"apple\", 0).\n",
       "execution": "online"
     }
   },
-  "maps:find/2": {
+  "maps:fetch/2": {
     "description": {
-      "zh": "查找键值，不存在返回 `None`，对应 Erlang `maps:find/2`。",
-      "en": "Look up a key, returning None if it is absent."
+      "zh": "查找必需键，缺键时返回 `Err`。可选读取请直接使用 `maps:get(m, key)`。",
+      "en": "Look up key in the map and return Ok(value), or Err when the key is missing."
     },
     "example": {
-      "source": "main(): Option<i64> ->\n    maps:find(\"tea\", #{\"tea\" => 2, \"pear\" => 3}).\n",
-      "execution": "online"
-    }
-  },
-  "maps:get/3": {
-    "description": {
-      "zh": "查找键值，不存在返回 `default_val`，对应 Erlang `maps:get/3`。",
-      "en": "Look up a key, using the supplied default when it is absent."
-    },
-    "example": {
-      "source": "main(): i64 ->\n    maps:get(\"apple\", #{\"tea\" => 2, \"pear\" => 3}, 0).\n",
-      "execution": "online"
-    }
-  },
-  "maps:put/3": {
-    "description": {
-      "zh": "写入或更新键值并返回新 Map，对应 Erlang `maps:put/3`。",
-      "en": "Insert or overwrite the key/value pair and return the updated map."
-    },
-    "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:put(\"tea\", 4, #{\"tea\" => 2, \"pear\" => 3}).\n",
-      "execution": "online"
-    }
-  },
-  "maps:remove/2": {
-    "description": {
-      "zh": "删除键并返回新 Map，对应 Erlang `maps:remove/2`。",
-      "en": "Remove the key and return the updated map."
-    },
-    "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:remove(\"tea\", #{\"tea\" => 2, \"pear\" => 3}).\n",
-      "execution": "online"
-    }
-  },
-  "maps:take/2": {
-    "description": {
-      "zh": "取出并删除指定键，对应 Erlang `maps:take/2`。",
-      "en": "Look up and remove the key in one operation."
-    },
-    "example": {
-      "source": "main(): Option<{i64, Map<String, i64>}> ->\n    maps:take(\"tea\", #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Result<i64, String> ->\n    maps:fetch(#{\"tea\" => 2, \"pear\" => 3}, \"tea\").\n",
       "execution": "online"
     }
   },
   "maps:keys/1": {
     "description": {
-      "zh": "返回所有键列表，对应 Erlang `maps:keys/1`。",
+      "zh": "返回所有键列表（按插入顺序）。",
       "en": "Return the map's keys in a vector."
     },
     "example": {
@@ -97,7 +47,7 @@
   },
   "maps:values/1": {
     "description": {
-      "zh": "返回所有值列表，对应 Erlang `maps:values/1`。",
+      "zh": "返回所有值列表（按插入顺序）。",
       "en": "Return the map's values in a vector."
     },
     "example": {
@@ -107,7 +57,7 @@
   },
   "maps:to_list/1": {
     "description": {
-      "zh": "转换为 `{K, V}` 列表，对应 Erlang `maps:to_list/1`。",
+      "zh": "转换为 `{K, V}` 列表（按插入顺序）。",
       "en": "Convert the map to a vector of key/value pairs."
     },
     "example": {
@@ -117,17 +67,17 @@
   },
   "maps:from_list/1": {
     "description": {
-      "zh": "从 `{K, V}` 列表构造 Map，对应 Erlang `maps:from_list/1`。",
+      "zh": "从 `{K, V}` 列表构造 Map。",
       "en": "Build a map from a vector of key/value pairs."
     },
     "example": {
-      "source": "main() -> Map<String, i64> {\n    prices: Vec<{String, i64}> = vec:new();\n    vec:push(prices, {\"tea\", 2});\n    vec:push(prices, {\"pear\", 3});\n    vec:push(prices, {\"tea\", 1});\n    return maps:from_list(prices);\n}\n",
+      "source": "main(): Map<String, i64> ->\n    prices: Vec<{String, i64}> = vec_from([{\"tea\", 2}, {\"pear\", 3}, {\"tea\", 1}]),\n    maps:from_list(prices).\n",
       "execution": "online"
     }
   },
   "maps:merge/2": {
     "description": {
-      "zh": "合并两个 Map（`b` 覆盖 `a` 的同名键），对应 Erlang `maps:merge/2`。",
+      "zh": "将 `other` 原地合并进 `m`（同名键由 `other` 覆盖，零中间 `Vec` 物化）并返回 `m`。",
       "en": "Merge two maps. For shared keys, take the value from the second map."
     },
     "example": {
@@ -137,107 +87,97 @@
   },
   "maps:with/2": {
     "description": {
-      "zh": "仅保留 `ks` 中出现的键，对应 Erlang `maps:with/2`。",
+      "zh": "构造仅保留 `ks` 中出现键的新 Map。",
       "en": "Keep only entries whose keys occur in the supplied collection."
     },
     "example": {
-      "source": "main() -> Map<String, i64> {\n    keys: Vec<String> = vec:new();\n    vec:push(keys, \"tea\");\n    return maps:with(keys, #{\"tea\" => 2, \"pear\" => 3});\n}\n",
+      "source": "main(): Map<String, i64> ->\n    keys: Vec<String> = vec_from([\"tea\"]),\n    maps:with(#{\"tea\" => 2, \"pear\" => 3}, keys).\n",
       "execution": "online"
     }
   },
   "maps:without/2": {
     "description": {
-      "zh": "排除 `ks` 中出现的键，对应 Erlang `maps:without/2`。",
+      "zh": "从 `m` 中原地排除 `ks` 中出现的键并返回 `m`。",
       "en": "Remove every entry whose key occurs in the supplied collection."
     },
     "example": {
-      "source": "main() -> Map<String, i64> {\n    keys: Vec<String> = vec:new();\n    vec:push(keys, \"tea\");\n    return maps:without(keys, #{\"tea\" => 2, \"pear\" => 3});\n}\n",
-      "execution": "online"
-    }
-  },
-  "maps:get/2": {
-    "description": {
-      "zh": "查找必需键，缺键返回 Err。可选读取使用 find/2。",
-      "en": "Look up a required key. Return Err if the key is absent."
-    },
-    "example": {
-      "source": "main(): Result<i64, String> ->\n    maps:get(\"tea\", #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Map<String, i64> ->\n    keys: Vec<String> = vec_from([\"tea\"]),\n    maps:without(#{\"tea\" => 2, \"pear\" => 3}, keys).\n",
       "execution": "online"
     }
   },
   "maps:update/3": {
     "description": {
-      "zh": "只更新已有键，缺键时返回 Err。",
+      "zh": "只更新已有键，缺键时返回 `Err`。",
       "en": "Replace an existing value. Return Err if the key is absent."
     },
     "example": {
-      "source": "main(): Result<Map<String, i64>, String> ->\n    maps:update(\"tea\", 4, #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Result<Map<String, i64>, String> ->\n    maps:update(#{\"tea\" => 2, \"pear\" => 3}, \"tea\", 4).\n",
       "execution": "online"
     }
   },
   "maps:update_with/3": {
     "description": {
-      "zh": "对已有值应用回调，缺键时返回 Err。",
+      "zh": "对已有值原地应用回调，缺键时返回 `Err`。",
       "en": "Apply the callback to an existing value. A missing key returns Err."
     },
     "example": {
-      "source": "main(): Result<Map<String, i64>, String> ->\n    maps:update_with(\"tea\", fn (n: i64): i64 -> n + 1 end, #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Result<Map<String, i64>, String> ->\n    maps:update_with(#{\"tea\" => 2, \"pear\" => 3}, \"tea\", fn (n: i64): i64 -> n + 1 end).\n",
       "execution": "online"
     }
   },
   "maps:update_with/4": {
     "description": {
-      "zh": "缺键时直接插入 initial，只有命中时调用 f。",
+      "zh": "缺键时直接插入 `initial`，命中时调用 `f(old)` 原地更新并返回 `m`。",
       "en": "Apply the callback to an existing value, or insert initial directly if the key is absent."
     },
     "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:update_with(\"apple\", fn (n: i64): i64 -> n + 1 end, 1, #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Map<String, i64> ->\n    maps:update_with(#{\"tea\" => 2, \"pear\" => 3}, \"apple\", fn (n: i64): i64 -> n + 1 end, 1).\n",
       "execution": "online"
     }
   },
   "maps:merge_with/3": {
     "description": {
-      "zh": "合并两张表，仅在键冲突时调用 f(key, left, right)。",
+      "zh": "原地合并两张表到 `left`，仅在键冲突时调用 `f(key, left_val, right_val)`（零中间 `Vec` 物化）。",
       "en": "Merge the maps, calling f(key, left, right) only for keys present in both."
     },
     "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:merge_with(fn (key: String, left: i64, right: i64): i64 -> left + right end, #{\"tea\" => 2, \"pear\" => 3}, #{\"tea\" => 1}).\n",
+      "source": "main(): Map<String, i64> ->\n    maps:merge_with(#{\"tea\" => 2, \"pear\" => 3}, #{\"tea\" => 1}, fn (key: String, left: i64, right: i64): i64 -> left + right end).\n",
       "execution": "online"
     }
   },
   "maps:map/2": {
     "description": {
-      "zh": "用 f(key, value) 转换值，保留所有键。",
+      "zh": "用 `f(key, value)` 转换值并构造新 Map，保留所有键（零中间 `Vec` 物化）。",
       "en": "Replace each value with f(key, value), preserving all keys."
     },
     "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:map(fn (key: String, price: i64): i64 -> price * 2 end, #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Map<String, i64> ->\n    maps:map(#{\"tea\" => 2, \"pear\" => 3}, fn (key: String, price: i64): i64 -> price * 2 end).\n",
       "execution": "online"
     }
   },
   "maps:filter/2": {
     "description": {
-      "zh": "保留 f(key, value) 为真的条目。",
+      "zh": "保留 `f(key, value)` 为真的条目并构造新 Map（零中间 `Vec` 物化）。",
       "en": "Keep entries for which f(key, value) returns true."
     },
     "example": {
-      "source": "main(): Map<String, i64> ->\n    maps:filter(fn (key: String, price: i64): bool -> price > 2 end, #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): Map<String, i64> ->\n    maps:filter(#{\"tea\" => 2, \"pear\" => 3}, fn (key: String, price: i64): bool -> price > 2 end).\n",
       "execution": "online"
     }
   },
   "maps:fold/3": {
     "description": {
-      "zh": "逐项调用 f(key, value, acc)，调用方不应依赖键的遍历顺序。",
+      "zh": "按插入顺序折叠，回调签名为 `f(acc, key, value) -> next_acc`（零中间 `Vec` 物化）。",
       "en": "Accumulate with f(key, value, accumulator). The caller must allow for unspecified key traversal order."
     },
     "example": {
-      "source": "main(): i64 ->\n    maps:fold(fn (key: String, price: i64, total: i64): i64 -> total + price end, 0, #{\"tea\" => 2, \"pear\" => 3}).\n",
+      "source": "main(): i64 ->\n    maps:fold(#{\"tea\" => 2, \"pear\" => 3}, 0, fn (total: i64, key: String, price: i64): i64 -> total + price end).\n",
       "execution": "online"
     }
   },
   "maps:iterator/1": {
     "description": {
-      "zh": "创建一个可逐项消费的快照迭代器。",
+      "zh": "创建一个可逐项消费的惰性快照迭代器（O(1) 初始化，零 `Vec` 预物化）。",
       "en": "Create an iterator over a snapshot of the current entries."
     },
     "example": {
