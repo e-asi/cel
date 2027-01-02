@@ -823,7 +823,10 @@ impl Server {
                 .map_err(|e| e.0)?;
         self.build_image(ast, exports, dependencies)
     }
-    fn compile_for_load_file(&self, name: &str) -> Result<(Image, bool)> {
+    fn compile_for_load_file(
+        &self,
+        name: &str,
+    ) -> Result<(Image, bool, Option<Sources>, Option<BTreeMap<String, Vec<u8>>>)> {
         let has_disk = code_path::which(&self.dirs, name)
             .ok()
             .flatten()
@@ -835,7 +838,49 @@ impl Server {
             code_path::library_with_ccm(&self.dirs, overlay.as_ref(), ccms.as_ref(), name)
                 .map_err(|e| e.0)?;
         let image = self.build_image(ast, exports, dependencies)?;
-        Ok((image, has_disk))
+        Ok((image, has_disk, overlay, ccms))
+    }
+    fn relink_loaded_dependents(
+        &self,
+        updated: &BTreeSet<String>,
+        staged_sources: Option<&Sources>,
+        staged_ccms: Option<&BTreeMap<String, Vec<u8>>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<(String, Arc<Image>)>> {
+        let mut affected: Vec<String> = Vec::new();
+        for (mod_name, slot) in &self.images {
+            if updated.contains(mod_name) {
+                continue;
+            }
+            if slot
+                .current
+                .dependencies
+                .iter()
+                .any(|dep| updated.contains(dep))
+            {
+                let resolvable = staged_sources.is_some_and(|s| s.contains_key(mod_name))
+                    || staged_ccms.is_some_and(|c| c.contains_key(mod_name))
+                    || code_path::which(&self.dirs, mod_name)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if resolvable {
+                    affected.push(mod_name.clone());
+                }
+            }
+        }
+        let mut relinked = Vec::with_capacity(affected.len());
+        for dep_mod in affected {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("dependent module relink expired".into());
+            }
+            let (ast, exports, dependencies) =
+                code_path::library_with_ccm(&self.dirs, staged_sources, staged_ccms, &dep_mod)
+                    .map_err(|e| e.0)?;
+            let image = self.build_image(ast, exports, dependencies)?;
+            relinked.push((dep_mod, Arc::new(image)));
+        }
+        Ok(relinked)
     }
     fn compile_source(&self, name: &str, source: &str) -> Result<Image> {
         if name.is_empty() || code_path::is_bundled_key(name) {
@@ -1250,6 +1295,9 @@ impl Server {
                 let image = self.build_image(ast, exports, dependencies)?;
                 prepared_images.push((name.clone(), Arc::new(image)));
             }
+            let relinked =
+                self.relink_loaded_dependents(&seen, src_ref, Some(&staged_ccms), options.deadline)?;
+            prepared_images.extend(relinked);
             let mut loaded_names: Vec<String> = Vec::with_capacity(specs.len());
             for (name, recorded, ccm) in specs {
                 self.dynamic_sources.remove(&name);
@@ -1312,6 +1360,9 @@ impl Server {
                 let image = self.build_image(ast, exports, dependencies)?;
                 prepared_images.push((name.clone(), Arc::new(image)));
             }
+            let relinked =
+                self.relink_loaded_dependents(&seen, src_ref, ccm_ref, options.deadline)?;
+            prepared_images.extend(relinked);
             let mut loaded_names: Vec<String> = Vec::with_capacity(names.len());
             for (name, has_disk) in names {
                 if has_disk {
@@ -1444,6 +1495,16 @@ impl Server {
                     return Err("load_source expects module name and source string".into());
                 };
                 let image = self.compile_source(name, source)?;
+                let overlay = self.merged_sources(Some((name, source)), None);
+                let ccms = self.merged_ccms(None, Some(name));
+                let updated = BTreeSet::from([name.to_owned()]);
+                let mut batch = vec![(name.to_owned(), Arc::new(image))];
+                batch.extend(self.relink_loaded_dependents(
+                    &updated,
+                    overlay.as_ref(),
+                    ccms.as_ref(),
+                    options.deadline,
+                )?);
                 if options
                     .deadline
                     .is_some_and(|d| std::time::Instant::now() >= d)
@@ -1453,7 +1514,7 @@ impl Server {
                 self.dynamic_ccm.remove(name);
                 self.dynamic_filenames.remove(name);
                 self.dynamic_sources.insert(name.to_owned(), source.clone());
-                self.publish_image(name, image);
+                self.publish_images_atomic(batch);
                 return Ok(Value::Text(name.to_owned()));
             }
             "std::code::load_binary" => {
@@ -1464,6 +1525,16 @@ impl Server {
                     );
                 };
                 let image = self.compile_binary(name, ccm)?;
+                let overlay = self.merged_sources(None, Some(name));
+                let ccms = self.merged_ccms(Some((name, ccm)), None);
+                let updated = BTreeSet::from([name.to_owned()]);
+                let mut batch = vec![(name.to_owned(), Arc::new(image))];
+                batch.extend(self.relink_loaded_dependents(
+                    &updated,
+                    overlay.as_ref(),
+                    ccms.as_ref(),
+                    options.deadline,
+                )?);
                 if options
                     .deadline
                     .is_some_and(|d| std::time::Instant::now() >= d)
@@ -1478,7 +1549,7 @@ impl Server {
                     filename.clone()
                 };
                 self.dynamic_filenames.insert(name.to_owned(), recorded);
-                self.publish_image(name, image);
+                self.publish_images_atomic(batch);
                 return Ok(Value::Text(name.to_owned()));
             }
             "std::code::ensure_loaded"
@@ -1494,7 +1565,15 @@ impl Server {
             _ => return Err("unknown code operation".into()),
         }
         if op == "std::code::load_file" {
-            let (image, from_disk) = self.compile_for_load_file(name)?;
+            let (image, from_disk, overlay, ccms) = self.compile_for_load_file(name)?;
+            let updated = BTreeSet::from([name.to_owned()]);
+            let mut batch = vec![(name.to_owned(), Arc::new(image))];
+            batch.extend(self.relink_loaded_dependents(
+                &updated,
+                overlay.as_ref(),
+                ccms.as_ref(),
+                options.deadline,
+            )?);
             if options
                 .deadline
                 .is_some_and(|d| std::time::Instant::now() >= d)
@@ -1506,7 +1585,7 @@ impl Server {
                 self.dynamic_ccm.remove(name);
                 self.dynamic_filenames.remove(name);
             }
-            self.publish_image(name, image);
+            self.publish_images_atomic(batch);
         } else if !self.images.contains_key(name) {
             let image = self.compile(name)?;
             if options

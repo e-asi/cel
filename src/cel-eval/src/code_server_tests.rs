@@ -1199,3 +1199,116 @@ fn atomic_load_and_compile_files_commit_joint_signature_upgrades_and_rollback_on
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reloading_leaf_ccm_in_source_free_prod_automatically_relinks_loaded_dependents_atomically() {
+    let dir = std::env::temp_dir().join(format!("cel-ccm-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let build_dir = dir.join("build");
+    let deploy_cbin = dir.join("deploy/cbin");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::create_dir_all(&deploy_cbin).unwrap();
+
+    std::fs::write(
+        build_dir.join("leaf_rate.cer"),
+        "module leaf_rate.\nexport [rate/0].\nrate(): i64 -> return 10.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        build_dir.join("upper_svc.cer"),
+        "module upper_svc.\nimport leaf_rate.\nexport [quote/1].\nquote(x: i64): i64 -> return x * leaf_rate:rate().\n",
+    )
+    .unwrap();
+
+    let runtime = Runtime {
+        code_root: Some(dir.clone()),
+        io: Some(cel_nested_vm::std_io::Config {
+            root: dir.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let driver_src = r#"
+        import std.compile.
+        import std.code.
+        import std.fs.
+        import std.option.
+        import std.term.
+        import std.vec.
+
+        async main(): Result<{i64, i64, i64}, String> ->
+            // 1. Compile initial v1 .ccm files into deploy/cbin, then DELETE all .cer source files!
+            arts_res: Result<Vec<compile::Artifact>, String> = await compile:files(
+                ["build/leaf_rate.cer", "build/upper_svc.cer"],
+                [compile::OptionItem::Outdir("deploy/cbin"), compile::OptionItem::IncludeDir("build")]
+            ),
+            _ = arts_res?,
+            d1_res: Result<bool, String> = await fs:delete("build/leaf_rate.cer"),
+            _ = d1_res?,
+            d2_res: Result<bool, String> = await fs:delete("build/upper_svc.cer"),
+            _ = d2_res?,
+
+            pa_res: Result<bool, String> = await code:add_patha("deploy/cbin"),
+            _ = pa_res?,
+            lf_res: Result<Vec<String>, String> = await code:atomic_load_files(["leaf_rate", "upper_svc"]),
+            _ = lf_res?,
+
+            args1: Vec<Term> = vec:from([term:int(7)]),
+            c1_res: Result<Term, String> = code:apply('upper_svc', 'quote', args1),
+            t1 = c1_res?,
+            v1 = option:unwrap_or(term:as_int(t1), -1),
+
+            // 2. Source-free single-file hotfix: replace ONLY deploy/cbin/leaf_rate.ccm (rate 10 -> 50)
+            //    without touching upper_svc.ccm or having any .cer files on disk!
+            v2_art_res: Result<compile::Artifact, String> = await compile:forms(
+                "leaf_rate",
+                "module leaf_rate. export [rate/0]. rate(): i64 -> return 50.",
+                [compile::OptionItem::Outdir("deploy/cbin")]
+            ),
+            _ = v2_art_res?,
+            rl_leaf_res: Result<String, String> = await code:load_file("leaf_rate"),
+            _ = rl_leaf_res?,
+
+            // upper_svc must automatically see leaf_rate v2 (7 * 50 = 350)!
+            args2: Vec<Term> = vec:from([term:int(7)]),
+            c2_res: Result<Term, String> = code:apply('upper_svc', 'quote', args2),
+            t2 = c2_res?,
+            v2 = option:unwrap_or(term:as_int(t2), -1),
+
+            // 3. Incompatible leaf hotfix (removing rate/0 without updating upper_svc) must be
+            //    rejected at load time so upper_svc and leaf_rate both remain safely on v2 (350)!
+            broken_art_res: Result<compile::Artifact, String> = await compile:forms(
+                "leaf_rate",
+                "module leaf_rate. export [other/0]. other(): i64 -> return 999."
+            ),
+            broken_art = broken_art_res?,
+            bad_ld_res: Result<String, String> = await code:load_binary(
+                "leaf_rate",
+                "deploy/cbin/leaf_rate.ccm",
+                broken_art.ccm_bytes
+            ),
+            case bad_ld_res of
+                Ok(_) -> return Err("expected incompatible leaf_rate reload to be rejected");
+                Err(_) -> _ = false
+            end,
+            args3: Vec<Term> = vec:from([term:int(7)]),
+            c3_res: Result<Term, String> = code:apply('upper_svc', 'quote', args3),
+            t3 = c3_res?,
+            v3 = option:unwrap_or(term:as_int(t3), -1),
+            return Ok({v1, v2, v3}).
+    "#;
+
+    let run = evaluate_with_runtime(driver_src, Mode::Program, Options::default(), runtime).unwrap();
+    assert_eq!(
+        run.outcome.reply,
+        Some(Value::Ok(Box::new(Value::Record(vec![
+            Value::I64(70),
+            Value::I64(350),
+            Value::I64(350),
+        ])))),
+        "{:?}",
+        run.outcome.error
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
