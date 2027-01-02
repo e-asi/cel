@@ -294,6 +294,10 @@ cleanup_log_dir(dir: String): void ->
     },
     _ = fs:del_dir(dir).
 
+elog_lazy_boom(ctr: u64): String ->
+    _ = atomic:fetch_add_u64(ctr, 1u64),
+    "must-not-evaluate-when-disabled".
+
 verify_elog(): i64 ->
     // 2.1 位掩码与 newsyslog 日期解析单元测试
     if lgFmt:parse_level_mask("info") != 127u64 -> return 201 end,
@@ -325,6 +329,12 @@ verify_elog(): i64 ->
     // debug 被 persistent_term 前置快拒拦截，不应被计数
     if eLog:debug("must-be-rejected-at-zero-cost") -> return 208 end,
 
+    // 2.2b 宏惰性求值短路验证：debug 关闭时 `?eLog::DEBUG(...)` 绝不能求值实参表达式！
+    lazy_ctr = ok_u64(atomic:new_u64(0u64), 0u64),
+    if ?eLog::DEBUG(elog_lazy_boom(lazy_ctr)) -> return 218 end,
+    if ?eLog::DEBUG("interp-${elog_lazy_boom(lazy_ctr)}", [{"k", "v"}]) -> return 219 end,
+    if ok_u64(atomic:load_u64(lazy_ctr), 99u64) != 0u64 -> return 220 end,
+
     eLog:md_put("role_id", "10086"),
     // UTF-8 多字节字符边界截断（中文 3B/字，在 32B 处绝不能切出非法 UTF-8！）
     long_zh = "这是一段超过三十二字节限制的中文战斗日志消息用于验证UTF8边界安全截断",
@@ -341,18 +351,23 @@ verify_elog(): i64 ->
         return 210
     end,
 
-    // 2.3 模拟运维外部 rm 删除当前活跃文件，验证 Flush / 自愈重开句柄不丢日志
+    // 2.3 模拟运维外部 rm 删除当前活跃文件，验证 Flush / 自愈重开句柄不丢日志 + 宏调用点注入（文本）
     _ = fs:delete("t2_test_logs/app.log"),
-    _ = eLog:error("recovered-after-external-rm"),
+    tag_id: u64 = 42u64,
+    _ = ?eLog::ERROR("recovered-after-external-rm-${tag_id}"),
     if not eLog:flush() -> return 211 end,
     rt_res: Result<String, String> = fs:read_text("t2_test_logs/app.log"),
     rec_txt = ok_str(rt_res),
-    rec_sp = string:split(rec_txt, "recovered-after-external-rm", 'all'),
+    rec_sp = string:split(clone(rec_txt), "recovered-after-external-rm-42", 'all'),
     if rec_sp.len() < 2u64 ->
         return 212
     end,
+    loc_sp = string:split(rec_txt, "tier2_enet_elog_gtimer_test:verify_elog/0:", 'all'),
+    if loc_sp.len() < 2u64 ->
+        return 221
+    end,
 
-    // 2.4 多 Sink (NDJSON audit) + 动态运行期 Trace 劫持指定玩家 debug 日志
+    // 2.4 多 Sink (NDJSON audit) + 动态运行期 Trace 劫持指定玩家 debug 日志 + 宏调用点 JSON 注入
     _ = ok_bool(eLog:open_sink("audit_json", eLog::Config {
         level: "debug",
         file_path: "t2_test_logs/audit.ndjson",
@@ -361,15 +376,22 @@ verify_elog(): i64 ->
     }), false),
     _ = ok_bool(eLog:add_trace("role_id", "10086", "debug", "audit_json"), false),
     // 此时全局 default 仍是 info，但 role_id=10086 的 debug 日志必须被动态分流进 audit.ndjson！
-    if not eLog:debug_kv("traced-player-secret-step", [{" quote ", "a\"b"}]) ->
+    if not ?eLog::DEBUG("traced-player-secret-step-${tag_id}", [{" quote ", "a\"b"}]) ->
         return 213
+    end,
+    if not ?eLog::LOG_TO("audit_json", "info", "audit-macro-sink-${tag_id}", [{"op", "login"}]) ->
+        return 222
     end,
     _ = eLog:flush_sink("audit_json"),
     nd_res: Result<String, String> = fs:read_text("t2_test_logs/audit.ndjson"),
     ndjson_txt = ok_str(nd_res),
-    nd_sp = string:split(ndjson_txt, "\"level\":\"debug\"", 'all'),
+    nd_sp = string:split(clone(ndjson_txt), "\"level\":\"debug\"", 'all'),
     if nd_sp.len() < 2u64 ->
         return 214
+    end,
+    nd_mod_sp = string:split(clone(ndjson_txt), "\"mod\":\"tier2_enet_elog_gtimer_test\",\"fun\":\"verify_elog\",\"arity\":0,\"line\":", 'all'),
+    if nd_mod_sp.len() < 3u64 ->
+        return 223
     end,
     _ = eLog:clear_traces(),
 
@@ -379,6 +401,10 @@ verify_elog(): i64 ->
         file_path: "t2_test_logs/storm.log",
         hwm: 5u64
     }), false),
+    // 命名 Sink 级别关闭时的 `?eLog::LOG_TO` 宏同样必须惰性短路
+    if ?eLog::LOG_TO("storm_sink", "debug", elog_lazy_boom(lazy_ctr)) -> return 224 end,
+    if ok_u64(atomic:load_u64(lazy_ctr), 99u64) != 0u64 -> return 225 end,
+    _ = atomic:close(lazy_ctr),
     si: u64 = 0u64,
     while si < 20u64 {
         _ = eLog:log_to("storm_sink", "info", "flood", []),

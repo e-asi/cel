@@ -1,13 +1,14 @@
 //! `eLog` 高性能异步缓冲轮转与风暴防爆多 Sink 日志标准库（Cel Tier-2 官方标准库，原生复刻并增强自 `ErlGameWorld/eLog`）。
 //!
 //! ### 核心能力概览
-//! - **8 级位掩码 + `persistent_term` 零分配前置快拒门禁**：
-//!   被禁用的日志级别（如线上关闭 `debug`）在调用者协程内经一次 `persistent_term` 8-bit 位与判断直接短路返回，
-//!   **零字符串拼接、零时间查询、零进程字典读取、零邮箱消息分配**。
+//! - **编译期宏入口（推荐：`?eLog::DEBUG` / `INFO` / `NOTICE` / `WARN` / `WARNING` / `ERROR` / `CRITICAL` / `ALERT` / `EMERGENCY` / `LOG_TO`）**：
+//!   - 编译期自动注入调用点 `?MODULE_STRING`、`?FUNC_NAME`、`?FUNC_ARITY`、`?LINE`（文本输出 `mod:fun/arity:line`，JSON 输出 `"mod"/"fun"/"arity"/"line"`）；
+//!   - 在调用点经 `eLog:would_log(Bit)` 前置短路，**被禁用的日志级别彻底跳过 `Msg`（含 `"\${expr}"` 字符串插值）与 `Kvs` 参数求值**，做到真正零字符串拼接、零分配、零邮箱投递。
+//! - **8 级位掩码 + `persistent_term` 零锁快拒门禁**（同时保留 `eLog:debug/1`、`eLog:info_kv/2` 等函数接口用于动态分发与向后兼容）。
 //! - **常驻 `file::File` 句柄 + `64 KiB` / `1s` 自适应微批合并 + `error` 直刷 `fsync`**：
 //!   高并发下自动排空邮箱聚合为单次 `64 KiB` `write()` 系统调用；低频时邮箱一排空立即落盘；`error` 及以上级别强制 `fsync`。
 //! - **文件大小 + BSD `newsyslog` 日期（`$H` / `$D` / `$W` / `$M`）双触发滚动备份轮转 + 外部 `mv`/`rm` 句柄自愈**。
-//! - **四重过载防爆保护**：`4096 B` UTF-8 边界安全截断（`*_unsafe` 可显式绕过）、每秒 `hwm` 令牌限流、
+//! - **四重过载防爆保护**：`4096 B` UTF-8 边界安全截断（`*_UNSAFE` / `*_unsafe` 可显式绕过）、每秒 `hwm` 令牌限流、
 //!   `async_threshold` / `async_window` 同步背压滞回窗口、`flush_threshold` 洪峰削峰防 OOM。
 //! - **多 Sink 隔离与动态运行期 `Trace` 定向分流**：支持 `default` 与任意命名业务 Sink（如 `"audit"`、`"battle"`），
 //!   并支持按 Actor 元数据或日志 KV（如 `role_id == "10086"`）在运行期动态劫持指定实体的 `debug` 日志直投独立追踪文件。
@@ -663,11 +664,35 @@ kv_matches(md: Vec<{String, String}>, kvs: Vec<{String, String}>, want_k: String
     },
     false.
 
+/// $O(1)$ 无锁快拒检查（供宏在求值 `Msg`/`Kvs` 前短路调用）：
+/// 若 `default` Sink 开启了 `level_bit` 或存在活跃动态 `TraceRule` 则返回 `true`。
+would_log(level_bit: u64): bool ->
+    gate = read_fast_gate(),
+    ((gate band level_bit) != 0u64) orelse ((gate band 256u64) != 0u64).
+
+/// $O(1)$ 无锁快拒检查指定命名 Sink 是否接受该级别（供 `?eLog::LOG_TO` 宏前置短路）。
+would_log_sink(sink_name: String, level_name: String): bool ->
+    lvl_bit = lgFmt:level_bit_from_name(level_name),
+    if sink_name == "default" ->
+        return would_log(lvl_bit)
+    end,
+    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
+    case sh_opt of
+        Some(h) ->
+            mask = lgSink:arr_get(h.atomics, lgSink:slot_mask()),
+            (mask band lvl_bit) != 0u64;
+        None -> false
+    end.
+
 emit_to_handle(
     h: lgSink::SinkHandle,
     level_bit: u64,
     now_ms: i64,
     pid_raw: u64,
+    loc_mod: String,
+    loc_fun: atom,
+    loc_arity: i64,
+    loc_line: i64,
     md: Vec<{String, String}>,
     raw_msg_bin: Binary,
     kvs: Vec<{String, String}>,
@@ -679,13 +704,30 @@ emit_to_handle(
         raw_msg_bin
     end,
     line = if h.json_mode ->
-        lgFmt:format_json_line(now_ms, level_bit, pid_raw, clone(h.name), md, eff_msg, kvs);
+        lgFmt:format_json_line_at(
+            now_ms, level_bit, pid_raw, clone(h.name),
+            loc_mod, loc_fun, loc_arity, loc_line,
+            md, eff_msg, kvs
+        );
     _ ->
-        lgFmt:format_text_line(now_ms, level_bit, pid_raw, md, eff_msg, kvs, h.colored)
+        lgFmt:format_text_line_at(
+            now_ms, level_bit, pid_raw,
+            loc_mod, loc_fun, loc_arity, loc_line,
+            md, eff_msg, kvs, h.colored
+        )
     end,
     lgSink:submit_line(h, level_bit, now_ms, line, next_req_id()).
 
-dispatch_default(level_bit: u64, msg: String, kvs: Vec<{String, String}>, safe_trunc: bool): bool ->
+dispatch_default_at(
+    level_bit: u64,
+    loc_mod: String,
+    loc_fun: atom,
+    loc_arity: i64,
+    loc_line: i64,
+    msg: String,
+    kvs: Vec<{String, String}>,
+    safe_trunc: bool
+): bool ->
     gate = read_fast_gate(),
     default_pass = (gate band level_bit) != 0u64,
     has_traces = (gate band 256u64) != 0u64,
@@ -729,17 +771,51 @@ dispatch_default(level_bit: u64, msg: String, kvs: Vec<{String, String}>, safe_t
     ti: u64 = 0u64,
     while ti < tn {
         th_item = clone(targets[ti]),
-        if emit_to_handle(th_item, level_bit, now_ms, pid_raw, clone(md), clone(msg_bin), clone(kvs), safe_trunc) ->
+        if emit_to_handle(
+            th_item, level_bit, now_ms, pid_raw,
+            clone(loc_mod), loc_fun, loc_arity, loc_line,
+            clone(md), clone(msg_bin), clone(kvs), safe_trunc
+        ) ->
             wrote_any = true
         end,
         ti += 1u64
     },
     wrote_any.
 
-/// 向指定命名业务 Sink 投递结构化日志（对标 `ErlGameWorld/eLog` `extra_sinks` 独立模块调用，如 `audit` / `crash`）。
-log_to(sink_name: String, level_name: String, msg: String, kvs: Vec<{String, String}>): bool ->
+dispatch_default(level_bit: u64, msg: String, kvs: Vec<{String, String}>, safe_trunc: bool): bool ->
+    dispatch_default_at(level_bit, "", 'none', -1, 0, msg, kvs, safe_trunc).
+
+/// 带调用点信息的底层投递入口（由 `?eLog::DEBUG/INFO/...` 宏展开调用）。
+emit_at(
+    level_bit: u64,
+    loc_mod: String,
+    loc_fun: atom,
+    loc_arity: i64,
+    loc_line: i64,
+    msg: String,
+    kvs: Vec<{String, String}>,
+    safe_trunc: bool
+): bool ->
+    dispatch_default_at(level_bit, loc_mod, loc_fun, loc_arity, loc_line, msg, kvs, safe_trunc).
+
+/// 带调用点信息的指定命名 Sink 投递入口（由 `?eLog::LOG_TO` / `?eLog::LOG_TO_UNSAFE` 宏展开调用）。
+log_to_at(
+    sink_name: String,
+    level_name: String,
+    loc_mod: String,
+    loc_fun: atom,
+    loc_arity: i64,
+    loc_line: i64,
+    msg: String,
+    kvs: Vec<{String, String}>,
+    safe_trunc: bool
+): bool ->
     if sink_name == "default" ->
-        return dispatch_default(lgFmt:level_bit_from_name(level_name), msg, kvs, true)
+        return dispatch_default_at(
+            lgFmt:level_bit_from_name(level_name),
+            loc_mod, loc_fun, loc_arity, loc_line,
+            msg, kvs, safe_trunc
+        )
     end,
     sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
     h = case sh_opt of
@@ -756,40 +832,26 @@ log_to(sink_name: String, level_name: String, msg: String, kvs: Vec<{String, Str
         lvl_bit,
         lgFmt:now_unix_ms(),
         lgFmt:self_pid_raw(),
+        loc_mod,
+        loc_fun,
+        loc_arity,
+        loc_line,
         lgFmt:md_get(),
         string:to_bytes(msg),
         kvs,
-        true
+        safe_trunc
     ).
+
+/// 向指定命名业务 Sink 投递结构化日志（对标 `ErlGameWorld/eLog` `extra_sinks` 独立模块调用，如 `audit` / `crash`）。
+log_to(sink_name: String, level_name: String, msg: String, kvs: Vec<{String, String}>): bool ->
+    log_to_at(sink_name, level_name, "", 'none', -1, 0, msg, kvs, true).
 
 /// 向指定命名业务 Sink 投递不截断（`_unsafe`）日志。
 log_to_unsafe(sink_name: String, level_name: String, msg: String, kvs: Vec<{String, String}>): bool ->
-    if sink_name == "default" ->
-        return dispatch_default(lgFmt:level_bit_from_name(level_name), msg, kvs, false)
-    end,
-    sh_opt: Option<lgSink::SinkHandle> = lookup_sink(sink_name),
-    h = case sh_opt of
-        Some(sh) -> sh;
-        None -> return false
-    end,
-    lvl_bit = lgFmt:level_bit_from_name(level_name),
-    mask = lgSink:arr_get(h.atomics, lgSink:slot_mask()),
-    if (mask band lvl_bit) == 0u64 ->
-        return false
-    end,
-    emit_to_handle(
-        h,
-        lvl_bit,
-        lgFmt:now_unix_ms(),
-        lgFmt:self_pid_raw(),
-        lgFmt:md_get(),
-        string:to_bytes(msg),
-        kvs,
-        false
-    ).
+    log_to_at(sink_name, level_name, "", 'none', -1, 0, msg, kvs, false).
 
 // ===========================================================================
-// 8 级标准安全截断日志接口 + 结构化 KV 重载 + `*_unsafe` 无截断直通接口
+// 8 级标准安全截断日志函数 + 结构化 KV 重载 + `*_unsafe` 无截断直通函数（兼容/动态分发）
 // ===========================================================================
 
 debug(msg: String): bool -> dispatch_default(lgFmt:lvl_debug(), msg, [], true).
@@ -823,3 +885,235 @@ alert_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_alert(), msg, [], 
 emergency(msg: String): bool -> dispatch_default(lgFmt:lvl_emergency(), msg, [], true).
 emergency_kv(msg: String, kvs: Vec<{String, String}>): bool -> dispatch_default(lgFmt:lvl_emergency(), msg, kvs, true).
 emergency_unsafe(msg: String): bool -> dispatch_default(lgFmt:lvl_emergency(), msg, [], false).
+
+// ===========================================================================
+// 推荐入口：编译期调用点注入 + 惰性求值短路导出宏（`?eLog::DEBUG(...)` 等）
+// - 自动注入调用点 `?MODULE_STRING`、`?FUNC_NAME`、`?FUNC_ARITY`、`?LINE`
+// - 先执行 `eLog:would_log(Bit)`，级别关闭时完全不求值 `Msg`（含 `"${expr}"` 插值）和 `Kvs`
+// ===========================================================================
+
+-define(DEBUG(Msg),
+    case eLog:would_log(128u64) of
+        true -> eLog:emit_at(128u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(DEBUG(Msg, Kvs),
+    case eLog:would_log(128u64) of
+        true -> eLog:emit_at(128u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(DEBUG_UNSAFE(Msg),
+    case eLog:would_log(128u64) of
+        true -> eLog:emit_at(128u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(DEBUG_UNSAFE(Msg, Kvs),
+    case eLog:would_log(128u64) of
+        true -> eLog:emit_at(128u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(INFO(Msg),
+    case eLog:would_log(64u64) of
+        true -> eLog:emit_at(64u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(INFO(Msg, Kvs),
+    case eLog:would_log(64u64) of
+        true -> eLog:emit_at(64u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(INFO_UNSAFE(Msg),
+    case eLog:would_log(64u64) of
+        true -> eLog:emit_at(64u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(INFO_UNSAFE(Msg, Kvs),
+    case eLog:would_log(64u64) of
+        true -> eLog:emit_at(64u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(NOTICE(Msg),
+    case eLog:would_log(32u64) of
+        true -> eLog:emit_at(32u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(NOTICE(Msg, Kvs),
+    case eLog:would_log(32u64) of
+        true -> eLog:emit_at(32u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(NOTICE_UNSAFE(Msg),
+    case eLog:would_log(32u64) of
+        true -> eLog:emit_at(32u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(NOTICE_UNSAFE(Msg, Kvs),
+    case eLog:would_log(32u64) of
+        true -> eLog:emit_at(32u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(WARNING(Msg),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(WARNING(Msg, Kvs),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(WARNING_UNSAFE(Msg),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(WARNING_UNSAFE(Msg, Kvs),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(WARN(Msg),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(WARN(Msg, Kvs),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(WARN_UNSAFE(Msg),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(WARN_UNSAFE(Msg, Kvs),
+    case eLog:would_log(16u64) of
+        true -> eLog:emit_at(16u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(ERROR(Msg),
+    case eLog:would_log(8u64) of
+        true -> eLog:emit_at(8u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(ERROR(Msg, Kvs),
+    case eLog:would_log(8u64) of
+        true -> eLog:emit_at(8u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(ERROR_UNSAFE(Msg),
+    case eLog:would_log(8u64) of
+        true -> eLog:emit_at(8u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(ERROR_UNSAFE(Msg, Kvs),
+    case eLog:would_log(8u64) of
+        true -> eLog:emit_at(8u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(CRITICAL(Msg),
+    case eLog:would_log(4u64) of
+        true -> eLog:emit_at(4u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(CRITICAL(Msg, Kvs),
+    case eLog:would_log(4u64) of
+        true -> eLog:emit_at(4u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(CRITICAL_UNSAFE(Msg),
+    case eLog:would_log(4u64) of
+        true -> eLog:emit_at(4u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(CRITICAL_UNSAFE(Msg, Kvs),
+    case eLog:would_log(4u64) of
+        true -> eLog:emit_at(4u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(ALERT(Msg),
+    case eLog:would_log(2u64) of
+        true -> eLog:emit_at(2u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(ALERT(Msg, Kvs),
+    case eLog:would_log(2u64) of
+        true -> eLog:emit_at(2u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(ALERT_UNSAFE(Msg),
+    case eLog:would_log(2u64) of
+        true -> eLog:emit_at(2u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(ALERT_UNSAFE(Msg, Kvs),
+    case eLog:would_log(2u64) of
+        true -> eLog:emit_at(2u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(EMERGENCY(Msg),
+    case eLog:would_log(1u64) of
+        true -> eLog:emit_at(1u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+        false -> false
+    end).
+-define(EMERGENCY(Msg, Kvs),
+    case eLog:would_log(1u64) of
+        true -> eLog:emit_at(1u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+        false -> false
+    end).
+-define(EMERGENCY_UNSAFE(Msg),
+    case eLog:would_log(1u64) of
+        true -> eLog:emit_at(1u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+        false -> false
+    end).
+-define(EMERGENCY_UNSAFE(Msg, Kvs),
+    case eLog:would_log(1u64) of
+        true -> eLog:emit_at(1u64, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+        false -> false
+    end).
+
+-define(LOG_TO(Sink, Level, Msg),
+    begin
+        _elog_s = Sink,
+        _elog_l = Level,
+        case eLog:would_log_sink(clone(_elog_s), clone(_elog_l)) of
+            true -> eLog:log_to_at(_elog_s, _elog_l, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], true);
+            false -> false
+        end
+    end).
+-define(LOG_TO(Sink, Level, Msg, Kvs),
+    begin
+        _elog_s = Sink,
+        _elog_l = Level,
+        case eLog:would_log_sink(clone(_elog_s), clone(_elog_l)) of
+            true -> eLog:log_to_at(_elog_s, _elog_l, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, true);
+            false -> false
+        end
+    end).
+-define(LOG_TO_UNSAFE(Sink, Level, Msg),
+    begin
+        _elog_s = Sink,
+        _elog_l = Level,
+        case eLog:would_log_sink(clone(_elog_s), clone(_elog_l)) of
+            true -> eLog:log_to_at(_elog_s, _elog_l, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, [], false);
+            false -> false
+        end
+    end).
+-define(LOG_TO_UNSAFE(Sink, Level, Msg, Kvs),
+    begin
+        _elog_s = Sink,
+        _elog_l = Level,
+        case eLog:would_log_sink(clone(_elog_s), clone(_elog_l)) of
+            true -> eLog:log_to_at(_elog_s, _elog_l, ?MODULE_STRING, ?FUNC_NAME, ?FUNC_ARITY, ?LINE, Msg, Kvs, false);
+            false -> false
+        end
+    end).

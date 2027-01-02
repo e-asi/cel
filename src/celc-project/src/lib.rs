@@ -1177,6 +1177,39 @@ fn import_statem_call_support(program: &mut Program) {
   program.imports.push("std.gen_server".into());
  }
 }
+/// Preload exported macros from any modules referenced via `?mod::MACRO` in `source`
+/// using the given code-path directories (zero work when `source` contains no `?mod::`).
+pub fn load_source_macros(
+ source:&str,
+ directories:Vec<PathBuf>,
+)->Result<celc_parser::MacroDefinitions>{
+ let refs=discovery::scan_macro_module_refs(source);
+ if refs.is_empty(){
+  return Ok(celc_parser::MacroDefinitions::default());
+ }
+ let mut loader=Loader{
+  root:None,
+  directories,
+  in_memory:None,
+  in_memory_ccm:None,
+  parse_cache:None,
+  visiting:HashSet::new(),
+  loaded:HashSet::new(),
+  modules:Vec::new(),
+  exported_macros:celc_parser::MacroDefinitions::default(),
+  needs_module_info:false,
+ };
+ for macro_mod in refs{
+  if valid_module(&macro_mod)&&loader.module_exists(&macro_mod)?{
+   loader.visit(&macro_mod)?;
+  }
+ }
+ Ok(loader.exported_macros)
+}
+/// Preload exported macros referenced via `?mod::MACRO` in `source` against the bundled SDK/stdlib.
+pub fn load_standard_source_macros(source:&str)->Result<celc_parser::MacroDefinitions>{
+ load_source_macros(source,code_path::sdk_cbin_directories())
+}
 /// Link a parsed standalone program against the bundled standard library.
 /// Keep the entry's own names so selectors, diagnostics and nominal types
 /// still refer to the declarations in the input file.

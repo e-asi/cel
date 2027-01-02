@@ -243,15 +243,22 @@ pub fn evaluate_with_runtime(source:&str,mode:Mode,options:Options,runtime:Runti
 }
 fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:Runtime)->Result<Execution>{
  if mode==Mode::Program&&runtime.async_snippet{return Err(vec![Diagnostic::new("arguments","E_ARGUMENTS","async snippet mode requires a snippet")]);}
- let ast=if mode==Mode::Program{
-  parse_checked_program(source,file)?
+ let paths=if mode==Mode::Program{
+  runtime.code_path.directories(runtime.code_root.as_deref()).map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?
  }else{
-  check_source(source)?;
+  celc_project::code_path::sdk_cbin_directories()
+ };
+ let external_macros=celc_project::load_source_macros(source,paths.clone())
+  .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ let ast=if mode==Mode::Program{
+  parse_checked_program_with_macros(source,file,&external_macros)?
+ }else{
+  checked_conditionals(source,&source_tokens(source)?,&external_macros)?;
   let prefix=if runtime.async_snippet{"async __cel_eval_entry() ->\n"}else{SNIPPET_PREFIX};
   let wrapped=format!("{prefix}{source}\n.");
   let offset=prefix.len();
   let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:offset,snippet:true};
-  let (ast,_)=celc_parser::parse_source(&wrapped,context,&[],&Default::default())
+  let (ast,_)=celc_parser::parse_source(&wrapped,context,&[],&external_macros)
    .map_err(|errors|errors.into_iter().map(|error|{
     Diagnostic::source("parse","E_PARSE",error.message,source,
      error.span.start.saturating_sub(offset)..error.span.end.saturating_sub(offset))
@@ -262,7 +269,7 @@ fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:R
   celc_hir::check_unused_vars(&ast).into_iter().map(Diagnostic::from_hir).collect::<Vec<_>>()
  }else{Vec::new()};
  let (ast,names)=if mode==Mode::Program{
-  runtime.code_path.directories(runtime.code_root.as_deref()).and_then(|paths|celc_project::link_code_image(ast,paths))
+  celc_project::link_code_image(ast,paths)
  }else{celc_project::link_standard_snippet(ast)}.map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
  runtime.code_modules=names.into();
  let result=dispatch(ast,mode,options,runtime);
@@ -276,12 +283,17 @@ fn evaluate_source(source:&str,file:&str,mode:Mode,options:Options,mut runtime:R
  }
  result
 }
-fn parse_checked_program(source:&str,file:&str)->Result<Program>{
+fn parse_checked_program_with_macros(source:&str,file:&str,external_macros:&celc_parser::MacroDefinitions)->Result<Program>{
  let tokens=source_tokens(source)?;
- checked_conditionals(source,&tokens,&Default::default())?;
+ checked_conditionals(source,&tokens,external_macros)?;
  let context=celc_parser::SourceContext{file,synthetic_prefix_bytes:0,snippet:false};
- celc_parser::parse_source_tokens(source,context,tokens).map(|(ast,_)|ast)
+ celc_parser::parse_source(source,context,&[],external_macros).map(|(ast,_)|ast)
   .map_err(|errors|errors.into_iter().map(|e|Diagnostic::source("parse","E_PARSE",e.message,source,e.span)).collect())
+}
+fn parse_checked_program(source:&str,file:&str)->Result<Program>{
+ let external_macros=celc_project::load_standard_source_macros(source)
+  .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ parse_checked_program_with_macros(source,file,&external_macros)
 }
 /// Evaluate a bounded, linked synchronous or async-main project. Its loader
 /// retains its own module/path limits; diagnostics without spans stay unlocated.
@@ -307,9 +319,12 @@ pub fn evaluate_in_memory_project_with_runtime(modules:&std::collections::BTreeM
  eval_package_modules(std::sync::Arc::new(modules.clone()),entry_module,options,runtime)
 }
 pub(crate) fn evaluate_entry_with_runtime(source:&str,entry:&str,options:Options,mut runtime:Runtime)->Result<Execution>{
- let ast=parse_checked_program(source,"<input>")?;
- let (ast,names)=runtime.code_path.directories(runtime.code_root.as_deref())
-  .and_then(|paths|celc_project::link_code_image(ast,paths))
+ let paths=runtime.code_path.directories(runtime.code_root.as_deref())
+  .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ let external_macros=celc_project::load_source_macros(source,paths.clone())
+  .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
+ let ast=parse_checked_program_with_macros(source,"<input>",&external_macros)?;
+ let (ast,names)=celc_project::link_code_image(ast,paths)
   .map_err(|error|vec![Diagnostic::new("link","E_LINK",error.0)])?;
  runtime.code_modules=names.into();
  dispatch_entry(ast,Mode::Program,entry,options,runtime)
@@ -594,7 +609,9 @@ pub fn emit_mir_cli(args: &[String]) -> std::result::Result<(), String> {
  }
  let path = std::path::Path::new(input);
  let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
- let parsed = celc_parser::parse_file(&source, path).map_err(|errors| {
+ let external_macros = celc_project::load_standard_source_macros(&source)
+  .map_err(|error| format!("module macro load: {}", error.0))?;
+ let (parsed, _) = celc_parser::parse_module_file_with_macros(&source, path, &external_macros).map_err(|errors| {
   errors
    .iter()
    .map(|error| {

@@ -353,11 +353,16 @@ format_timestamp_ms(unix_ms_val: i64): Binary ->
         Err(_) -> <<"1970-01-01 00:00:00.000">>
     end.
 
-/// 格式化单行结构化文本日志：`2027-01-01 12:00:00.123 [info] <pid:123> [role=1001] msg k=v\n`。
-format_text_line(
+/// 格式化单行结构化文本日志（带可选编译期调用点 `mod:fun/arity:line`）：
+/// `2027-01-01 12:00:00.123 [info] <123> mod:fun/2:88 [role=1001] msg k=v\n`。
+format_text_line_at(
     unix_ms_val: i64,
     level_bit: u64,
     pid_raw: u64,
+    loc_mod: String,
+    loc_fun: atom,
+    loc_arity: i64,
+    loc_line: i64,
     md: Vec<{String, String}>,
     msg_bin: Binary,
     kvs: Vec<{String, String}>,
@@ -376,6 +381,23 @@ format_text_line(
     parts.push(<<"] <">>),
     parts.push(pid_b),
     parts.push(<<">">>),
+    if loc_mod.len() > 0u64 ->
+        parts.push(<<" ">>),
+        parts.push(string:to_bytes(loc_mod)),
+        fn_str = cel:atom_to_string(loc_fun),
+        if fn_str.len() > 0u64 ->
+            parts.push(<<":">>),
+            parts.push(string:to_bytes(fn_str)),
+            if loc_arity >= 0 ->
+                parts.push(<<"/">>),
+                parts.push(string:to_bytes(cel:integer_to_string(loc_arity)))
+            end
+        end,
+        if loc_line > 0 ->
+            parts.push(<<":">>),
+            parts.push(string:to_bytes(cel:integer_to_string(loc_line)))
+        end
+    end,
     md_len = md.len(),
     if md_len > 0u64 ->
         parts.push(<<" [">>),
@@ -410,6 +432,18 @@ format_text_line(
         Ok(line) -> line;
         Err(_) -> <<"\n">>
     end.
+
+/// 格式化单行结构化文本日志（无调用点位置，兼容函数直调路径）。
+format_text_line(
+    unix_ms_val: i64,
+    level_bit: u64,
+    pid_raw: u64,
+    md: Vec<{String, String}>,
+    msg_bin: Binary,
+    kvs: Vec<{String, String}>,
+    colored: bool
+): Binary ->
+    format_text_line_at(unix_ms_val, level_bit, pid_raw, "", 'none', -1, 0, md, msg_bin, kvs, colored).
 
 /// RFC 8259 JSON 字符串安全转义（处理 `"`、`\`、`\n`、`\r`、`\t` 及控制字节）。
 escape_json_bin(raw: Binary): Binary ->
@@ -456,12 +490,17 @@ escape_json_bin(raw: Binary): Binary ->
         Err(_) -> <<>>
     end.
 
-/// 格式化单行 NDJSON 结构化日志：`{"ts":"...","level":"...","pid":...,"sink":"...","msg":"...","md":{...},"kv":{...}}\n`。
-format_json_line(
+/// 格式化单行 NDJSON 结构化日志（带可选调用点 `"mod"` / `"fun"` / `"arity"` / `"line"`）：
+/// `{"ts":"...","level":"...","pid":...,"sink":"...","mod":"...","fun":"...","arity":2,"line":88,"msg":"...","md":{...},"kv":{...}}\n`。
+format_json_line_at(
     unix_ms_val: i64,
     level_bit: u64,
     pid_raw: u64,
     sink_name: String,
+    loc_mod: String,
+    loc_fun: atom,
+    loc_arity: i64,
+    loc_line: i64,
     md: Vec<{String, String}>,
     msg_bin: Binary,
     kvs: Vec<{String, String}>
@@ -474,9 +513,30 @@ format_json_line(
         <<"\",\"level\":\"">>, lvl_b,
         <<"\",\"pid\":">>, pid_b,
         <<",\"sink\":\"">>, escape_json_bin(string:to_bytes(sink_name)),
-        <<"\",\"msg\":\"">>, escape_json_bin(msg_bin),
         <<"\"">>
     ],
+    if loc_mod.len() > 0u64 ->
+        parts.push(<<",\"mod\":\"">>),
+        parts.push(escape_json_bin(string:to_bytes(loc_mod))),
+        parts.push(<<"\"">>),
+        fn_str = cel:atom_to_string(loc_fun),
+        if fn_str.len() > 0u64 ->
+            parts.push(<<",\"fun\":\"">>),
+            parts.push(escape_json_bin(string:to_bytes(fn_str))),
+            parts.push(<<"\"">>),
+            if loc_arity >= 0 ->
+                parts.push(<<",\"arity\":">>),
+                parts.push(string:to_bytes(cel:integer_to_string(loc_arity)))
+            end
+        end,
+        if loc_line > 0 ->
+            parts.push(<<",\"line\":">>),
+            parts.push(string:to_bytes(cel:integer_to_string(loc_line)))
+        end
+    end,
+    parts.push(<<",\"msg\":\"">>),
+    parts.push(escape_json_bin(msg_bin)),
+    parts.push(<<"\"">>),
     md_len = md.len(),
     if md_len > 0u64 ->
         parts.push(<<",\"md\":{">>),
@@ -514,6 +574,18 @@ format_json_line(
         Ok(line) -> line;
         Err(_) -> <<"{}\n">>
     end.
+
+/// 格式化单行 NDJSON 结构化日志（无调用点位置，兼容函数直调路径）。
+format_json_line(
+    unix_ms_val: i64,
+    level_bit: u64,
+    pid_raw: u64,
+    sink_name: String,
+    md: Vec<{String, String}>,
+    msg_bin: Binary,
+    kvs: Vec<{String, String}>
+): Binary ->
+    format_json_line_at(unix_ms_val, level_bit, pid_raw, sink_name, "", 'none', -1, 0, md, msg_bin, kvs).
 
 /// 读取当前 Unix 毫秒时间戳。
 now_unix_ms(): i64 ->
