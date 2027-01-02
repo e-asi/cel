@@ -5434,6 +5434,7 @@ pub(crate) fn detach_const_texts_in_slots(
             if idx >= ctx.vecs.len() {
                 return;
             }
+            vec::sync_vec_len(ctx, idx);
             let es = ctx.vecs[idx].elem_slots;
             let has_tagged = ctx.vecs[idx]
                 .data

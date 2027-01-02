@@ -741,6 +741,7 @@ pub(super) extern "C" fn jit_value_codec(raw: *mut JitContext, id: u32) -> u8 {
         }
         ValueBuiltin::JsonArray => {
             let vec_idx = ctx.arg_slots[0] as usize;
+            super::vec::sync_vec_len(ctx, vec_idx);
             let Some(vlen) = ctx.vecs.get(vec_idx).map(|v| {
                 ctx.vec_headers.get(vec_idx).map_or(v.len(), |h| h.len as usize)
             }) else {

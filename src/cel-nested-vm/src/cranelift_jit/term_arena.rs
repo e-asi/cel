@@ -383,6 +383,7 @@ pub(in crate::cranelift_jit) fn try_decode_uct_arena(
     let mut extra_map: Option<HashMap<String, AtomId>> = None;
     if let Some(av_h) = allowed_vec_handle {
         let av_idx = av_h as usize;
+        vec::sync_vec_len(ctx, av_idx);
         let av = ctx.vecs.get(av_idx)?;
         if av.elem_slots != 1 {
             return None;
