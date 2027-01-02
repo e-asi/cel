@@ -11788,7 +11788,6 @@ fn try_proc_sync_std_io(
                     | builtins::FS_MAKE_DIR
                     | builtins::FS_DEL_DIR
                     | builtins::FS_RENAME
-                    | builtins::FS_ENSURE_DIR
             );
             if require_child
                 && !rel_path
@@ -11910,6 +11909,9 @@ fn try_proc_sync_std_io(
                     if data.len() > max_bytes {
                         return mk_err("payload exceeds max_bytes".into());
                     }
+                    if dir.metadata(rel_path).is_ok_and(|m| !m.is_file()) {
+                        return mk_err("expected regular file".into());
+                    }
                     let is_append = matches!(base, builtins::FS_APPEND | builtins::FS_APPEND_TEXT);
                     let mut opts = cap_std::fs::OpenOptions::new();
                     opts.write(true).create(true);
@@ -11918,9 +11920,15 @@ fn try_proc_sync_std_io(
                     } else {
                         opts.truncate(true);
                     }
-                    let res = dir
-                        .open_with(rel_path, &opts)
-                        .and_then(|mut f| f.write_all(data));
+                    let res = dir.open_with(rel_path, &opts).and_then(|mut f| {
+                        if !f.metadata()?.is_file() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "expected regular file",
+                            ));
+                        }
+                        f.write_all(data)
+                    });
                     match res {
                         Ok(()) => mk_ok(Value::U64(data.len() as u64)),
                         Err(e) => mk_err(e.to_string()),

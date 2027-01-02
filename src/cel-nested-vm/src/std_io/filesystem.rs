@@ -135,7 +135,9 @@ pub(super) fn run(
                 FS_DEL_DIR => dir.remove_dir(path)?,
                 FS_DELETE => dir.remove_file(path)?,
                 FS_ENSURE_DIR => {
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if name.ends_with('/') || name.ends_with('\\') {
+                        dir.create_dir_all(path)?;
+                    } else if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         dir.create_dir_all(parent)?;
                     }
                 }

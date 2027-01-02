@@ -5324,6 +5324,9 @@ pub(crate) fn build_initial_heap_from_unboxed(
         .unwrap_or_else(|| ProcJitRunner::new(256, 64));
     let mut guard = RunnerCheckoutGuard { runner: Some(runner_box), arenas_unmounted: false };
     let runner = guard.runner.as_mut().unwrap();
+    // Pooled runners may still hold raw const-table pointers from a previously bound
+    // (and possibly dropped) StacklessProcTable; unbind before unpacking maps/text keys.
+    runner.unbind_table();
     let mut out_words = vec![0u64; width];
     runner.ctx.unpack_msg(shape, msg, &mut out_words)?;
     let heap = if ActorJitHeap::ctx_has_any_heap(&runner.ctx) {
@@ -5353,6 +5356,9 @@ pub(crate) fn build_initial_heap_from_values(
         .unwrap_or_else(|| ProcJitRunner::new(256, 64));
     let mut guard = RunnerCheckoutGuard { runner: Some(runner_box), arenas_unmounted: false };
     let runner = guard.runner.as_mut().unwrap();
+    // Pooled runners may still hold raw const-table pointers from a previously bound
+    // (and possibly dropped) StacklessProcTable; unbind before encoding entry values.
+    runner.unbind_table();
     let mut out_words = Vec::new();
     for (shape, val) in param_shapes.iter().zip(param_values.iter()) {
         encode_entry_value(&mut runner.ctx, shape, val, &mut out_words)?;

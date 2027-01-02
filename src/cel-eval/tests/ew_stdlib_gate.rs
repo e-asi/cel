@@ -183,3 +183,118 @@ main(): bool ->
         "binary::Cp across C1M actors must execute with (0, 0) zero fallbacks"
     );
 }
+
+#[test]
+fn ew_audit_hardening_regression_zero_c1m_fallback() {
+    std::thread::Builder::new()
+        .name("ew-audit-regression".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let tmp_root = std::env::temp_dir().join(format!(
+                "cel_ew_audit_fs_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            std::fs::create_dir_all(&tmp_root).expect("create temp io root");
+
+            let src = r#"
+module ew_audit_regression_test.
+
+main(): u64 ->
+    // 1. Multipart Content-Disposition must close filename quote when content_type is also set
+    {_mp_ct, mp_body} = case wcStream:encode_multipart([
+        wcStream::MultipartPart {
+            name: "upload",
+            filename: "hello.txt",
+            content_type: "text/plain",
+            data: <<"abc">>
+        }
+    ], "") of
+        Ok(pair) -> pair;
+        Err(_) -> return 11u64
+    end,
+    if not option:is_some(binary:find_from(mp_body, <<"filename=\"hello.txt\"\r\nContent-Type: text/plain\r\n\r\n">>, 0u64)) ->
+        return 12u64
+    end,
+
+    // 2. RFC 9110 tchar rejects delimiters like '(', ',', '/'
+    if not wsProto:is_valid_tchar_range(<<"X-Custom-Header">>, 0u64, 15u64) -> return 21u64 end,
+    if wsProto:is_valid_tchar_range(<<"Bad(Header)">>, 0u64, 11u64) -> return 22u64 end,
+    if wsProto:is_valid_tchar_range(<<"Bad/Header">>, 0u64, 10u64) -> return 23u64 end,
+
+    // 3. auto_gzip must NOT compress 206 Partial Content responses
+    big_txt = binary:from_utf8(string:repeat("compressible-range-data-", 80u64)),
+    {st206, hdrs206, body206, _cl206} = wsProto:normalize_final_response(
+        <<"GET">>,
+        206u64,
+        [{<<"content-type">>, <<"text/plain">>}, {<<"content-range">>, <<"bytes 0-1919/4000">>}],
+        clone(big_txt),
+        true,
+        [{<<"accept-encoding">>, <<"gzip">>}]
+    ),
+    if st206 != 206u64 orelse body206.len() != big_txt.len() -> return 31u64 end,
+    if option:is_some(wsProto:find_header_ci(hdrs206, <<"content-encoding">>)) -> return 32u64 end,
+
+    // 4. Alt-Svc rejects non-empty alt-host and does not leak ma= across comma-separated entries
+    if option:is_some(wcAltSvc:parse_alt_proto_entry(<<"h3=\"evil.example:8443\"; ma=3600">>, <<"h3=\"">>)) -> return 41u64 end,
+    case wcAltSvc:parse_alt_proto_entry(<<"h3=\":443\", h2=\":8443\"; ma=0">>, <<"h3=\"">>) of
+        Some({p, ttl}) -> if p != 443u64 orelse ttl != 3600u64 -> return 42u64 end;
+        None -> return 43u64
+    end,
+
+    // 5. Redirect URL resolution: uppercase scheme normalized, ?query keeps path, non-HTTP rejected
+    u_base = case wcUrl:parse_wire("https://origin.example/api/items") of
+        Ok(u) -> u;
+        Err(_) -> return 51u64
+    end,
+    ok52 = case eWCli:resolve_redirect_url(clone(u_base), "HTTPS://other.example/new") of
+        Some(s) -> s == "https://other.example/new";
+        None -> false
+    end,
+    if not ok52 -> return 52u64 end,
+    ok53 = case eWCli:resolve_redirect_url(clone(u_base), "?page=2") of
+        Some(s) -> s == "https://origin.example:443/api/items?page=2";
+        None -> false
+    end,
+    if not ok53 -> return 53u64 end,
+    if option:is_some(eWCli:resolve_redirect_url(u_base, "ftp://other.example/file")) -> return 54u64 end,
+
+    // 6. configure_shards must handle ResetShards without hitting 500ms guardian timeout
+    orig_shards = eWCli:effective_shards(),
+    t0 = time:monotonic_ms(),
+    if eWCli:configure_shards(12u64) != 12u64 -> return 61u64 end,
+    if eWCli:configure_shards(orig_shards) != orig_shards -> return 62u64 end,
+    if time:monotonic_ms() - t0 >= 400u64 -> return 63u64 end,
+
+    // 7. fs:ensure_dir trailing slash creates directory itself and blocks parent traversal
+    if result:is_err(fs:ensure_dir("nested/dir/")) -> return 71u64 end,
+    ok72 = case fs:is_dir("nested/dir") of Ok(b) -> b; Err(_) -> false end,
+    if not ok72 -> return 72u64 end,
+    if result:is_ok(fs:ensure_dir("../escape/")) -> return 73u64 end,
+    0u64.
+"#;
+
+            let rt = Runtime {
+                io: Some(cel_nested_vm::std_io::Config {
+                    root: tmp_root.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let exec = evaluate_with_runtime(src, Mode::Program, Options::default(), rt)
+                .unwrap_or_else(|errs| panic!("ew_audit_regression_test failed: {errs:?}"));
+            let _ = std::fs::remove_dir_all(&tmp_root);
+
+            assert_eq!(exec.outcome.error, None, "runtime error: {:?}", exec.outcome);
+            assert_eq!(exec.outcome.reply, Some(Value::U64(0)));
+            assert_eq!(
+                cel_nested_vm::proc_engine::last_c1m_fallback_counts(),
+                (0, 0),
+                "ew_audit_hardening_regression must execute with (0, 0) zero fallbacks"
+            );
+        })
+        .expect("spawn ew-audit-regression thread")
+        .join()
+        .expect("ew-audit-regression panicked");
+}
+

@@ -136,6 +136,7 @@ ets_guardian_loop(): void ->
             GuardianCmd::EnsureU64(a) -> GuardianCmd::EnsureU64(a);
             GuardianCmd::ClaimInit(c) -> GuardianCmd::ClaimInit(c);
             GuardianCmd::ClaimShards(s) -> GuardianCmd::ClaimShards(s);
+            GuardianCmd::ResetShards(r) -> GuardianCmd::ResetShards(r);
             GuardianCmd::Stop -> GuardianCmd::Stop
         end,
         case cmd of
@@ -175,8 +176,16 @@ ets_guardian_loop(): void ->
                     if bin_eq(sk, clone(pt_key)) ->
                         found_idx = si,
                         if sb.len() == want_len andalso is_valid_shards_bin(clone(sb)) ->
-                            p0 = process:u64_to_pid(unpack_u64_be(clone(sb), 0u64)),
-                            if process:is_alive(p0) ->
+                            all_alive = true,
+                            scnt = sb.len() / 8u64,
+                            for pi in 0u64..scnt {
+                                sp = process:u64_to_pid(unpack_u64_be(clone(sb), pi * 8u64)),
+                                if not process:is_alive(sp) ->
+                                    all_alive = false,
+                                    break
+                                end
+                            },
+                            if all_alive ->
                                 existing_bin = sb
                             end
                         end

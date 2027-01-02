@@ -55,7 +55,8 @@ struct H3KnownEntry {
 enum H3DirCmd {
     Acquire({Pid, u64, u64, Binary, u64, String, u64, bool, String, u64}),
     DialResult({u64, Binary, u64, bool, u64, String}),
-    Evict({u64, u64})
+    Evict({u64, u64}),
+    Stop
 }
 
 enum H3DirReply {
@@ -372,14 +373,24 @@ h3_director_loop(): void ->
     tid = ensure_h3_pool_table(),
     inflight: Vec<H3DirInflight> = [],
     known: Vec<H3KnownEntry> = [],
-    while true {
+    running = true,
+    while running {
         cmd: H3DirCmd = receive
-            msg -> msg
+            H3DirCmd::Acquire(a) -> H3DirCmd::Acquire(a);
+            H3DirCmd::DialResult(r) -> H3DirCmd::DialResult(r);
+            H3DirCmd::Evict(e) -> H3DirCmd::Evict(e);
+            H3DirCmd::Stop -> H3DirCmd::Stop
         end,
         if tid == 0u64 ->
             tid = ensure_h3_pool_table()
         end,
         case cmd of
+            H3DirCmd::Stop ->
+                for ki_s in 0u64..known.len() {
+                    kes = clone(known[ki_s]),
+                    if kes.sess > 0u64 -> _ = http3:close(kes.sess) end
+                },
+                running = false;
             H3DirCmd::Acquire({caller, rid_in, pk_in, pk_bin, vtag_in, host, pnum_in, vn_in, ca_pem, ct_in}) ->
                 req_id: u64 = rid_in,
                 pool_key: u64 = pk_in,
@@ -563,6 +574,15 @@ ensure_h3_directors(): Vec<Pid> ->
         }
     end,
     out.
+
+/// 停止由二进制 PID 列表编码的旧全局 H3 协调器分片。
+stop_h3_shards_bin(b: Binary): void ->
+    if not wcUrl:is_valid_shards_bin(clone(b)) -> return end,
+    scnt = b.len() bsr 3,
+    for i in 0u64..scnt {
+        sp = process:u64_to_pid(unpack_u64_be(clone(b), i * 8u64)),
+        process:send(sp, H3DirCmd::Stop)
+    }.
 
 acquire_shared_h3_session(
     tid_in: u64,

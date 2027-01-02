@@ -293,7 +293,7 @@ encode_multipart(parts: Vec<MultipartPart>, boundary: String): Result<{Binary, B
         _ ->
             chunks.push(<<"\"; filename=\"">>),
             chunks.push(safe_fn),
-            chunks.push(<<"\r\nContent-Type: ">>),
+            chunks.push(<<"\"\r\nContent-Type: ">>),
             chunks.push(ct_bin),
             chunks.push(<<"\r\n\r\n">>)
         end,

@@ -780,6 +780,12 @@ drain_h2_sending(
     },
     {out_frames, out_bytes, conn_win_b, kept}.
 
+has_out_win_sid(wins: Vec<H2OutWinEntry>, sid: u64): bool ->
+    for i in 0u64..wins.len() {
+        if wins[i].stream_id == sid -> return true end
+    },
+    false.
+
 /// 编码业务响应首部并在遵守连接级与流级发送窗口的前提下推送或排队 `DATA` 帧（窗口充足时零排队直出）。
 push_h2_response_flow(
     out_frames_in: Vec<Binary>,
@@ -811,7 +817,8 @@ push_h2_response_flow(
     for i in 0u64..n {
         {k, v} = clone(norm_headers[i]),
         kl = wsProto:ascii_lower(k),
-        if not bin_eq(clone(kl), <<"connection">>) andalso not bin_eq(clone(kl), <<"keep-alive">>)
+        if wsProto:is_valid_tchar_range(clone(kl), 0u64, kl.len()) andalso wsProto:header_safe(clone(v))
+            andalso not bin_eq(clone(kl), <<"connection">>) andalso not bin_eq(clone(kl), <<"keep-alive">>)
             andalso not bin_eq(clone(kl), <<"transfer-encoding">>) andalso not bin_eq(clone(kl), <<"upgrade">>)
             andalso not bin_eq(clone(kl), <<"proxy-connection">>) ->
             if bin_eq(clone(kl), <<"content-length">>) -> has_cl = true end,
@@ -1266,6 +1273,10 @@ serve_h2_conn(
                                         case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                         running = false;
                                     Ok(hfrag) ->
+                                        if hfrag.len() > 65536u64 ->
+                                            case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                            running = false;
+                                        _ ->
                                         end_headers = (flags band 4u64) != 0u64,
                                         end_stream = (flags band 1u64) != 0u64,
                                         existing_opt = find_stream_idx(clone(streams), sid),
@@ -1467,9 +1478,14 @@ serve_h2_conn(
                                                     end
                                                 end
                                         end
+                                        end
                                 end
                             end;
                         ftype == 9u64 ->
+                            if continuation_sid == 0u64 orelse sid != continuation_sid ->
+                                case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                running = false;
+                            _ ->
                             case find_stream_idx(clone(streams), sid) of
                                 None ->
                                     case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
@@ -1650,9 +1666,14 @@ serve_h2_conn(
                                                 end
                                             end
                                     end
+                            end
                             end;
+                        ftype == 5u64 ->
+                            // RFC 9113 §8.4：客户端严禁发送 PUSH_PROMISE
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
                         ftype == 0u64 ->
-                            if sid == 0u64 orelse sid > last_sid ->
+                            if sid == 0u64 orelse (sid % 2u64) == 0u64 orelse sid > last_sid ->
                                 case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                 running = false;
                             _ ->
@@ -2222,6 +2243,10 @@ serve_h2_conn_async(
                                     case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                                     running = false;
                                 Ok(hfrag) ->
+                                    if hfrag.len() > 65536u64 ->
+                                        case build_goaway(last_sid, 11u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                                        running = false;
+                                    _ ->
                                     end_headers = (flags band 4u64) != 0u64,
                                     end_stream = (flags band 1u64) != 0u64,
                                     existing_opt = find_stream_idx(clone(streams), sid),
@@ -2402,9 +2427,14 @@ serve_h2_conn_async(
                                                 end
                                             end
                                     end
+                                    end
                             end
                         end;
                     ftype == 9u64 ->
+                        if continuation_sid == 0u64 orelse sid != continuation_sid ->
+                            case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                            running = false;
+                        _ ->
                         case find_stream_idx(clone(streams), sid) of
                             None ->
                                 case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
@@ -2563,9 +2593,14 @@ serve_h2_conn_async(
                                             end
                                         end
                                 end
+                        end
                         end;
+                    ftype == 5u64 ->
+                        // RFC 9113 §8.4：客户端严禁发送 PUSH_PROMISE
+                        case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
+                        running = false;
                     ftype == 0u64 ->
-                        if sid == 0u64 orelse sid > last_sid ->
+                        if sid == 0u64 orelse (sid % 2u64) == 0u64 orelse sid > last_sid ->
                             case build_goaway(last_sid, 1u64) of Ok(gf) -> out_frames.push(gf); Err(_) -> _ = 0u64 end,
                             running = false;
                         _ ->
@@ -2727,16 +2762,18 @@ serve_h2_conn_async(
                 None -> draining_done = false;
                 Some(rep) ->
                     if in_flight > 0u64 -> in_flight -= 1u64 end,
-                    if q_head < queued_reqs.len() andalso in_flight < eff_conc ->
+                    while not peer_closed andalso q_head < queued_reqs.len() andalso in_flight < eff_conc {
                         next_req = clone(queued_reqs[q_head]),
                         q_head += 1u64,
                         if q_head >= queued_reqs.len() ->
                             queued_reqs = [],
                             q_head = 0u64
                         end,
-                        in_flight += 1u64,
-                        spawn_h2_stream_worker(clone(me), next_req, auto_gzip, clone(on_req))
-                    end,
+                        if has_out_win_sid(clone(out_wins), next_req.stream_id) ->
+                            in_flight += 1u64,
+                            spawn_h2_stream_worker(clone(me), next_req, auto_gzip, clone(on_req))
+                        end
+                    },
                     {ow_rest, swin_opt} = take_out_win_by_sid(out_wins, rep.stream_id),
                     out_wins = ow_rest,
                     case swin_opt of
@@ -2813,7 +2850,9 @@ serve_h2_conn_async(
             case ev of
                 H2MuxEvent::NetChunk(chunk) ->
                     if chunk.len() == 0u64 ->
-                        peer_closed = true;
+                        peer_closed = true,
+                        queued_reqs = [],
+                        q_head = 0u64;
                     buf.len() == 0u64 andalso rx_extra_bytes == 0u64 ->
                         buf = chunk;
                     _ ->
@@ -2824,26 +2863,33 @@ serve_h2_conn_async(
                     if not peer_closed ->
                         case tcp:active_n(sock, 256u64, tcp::ActivePacket::Raw, 65536u64) of
                             Ok(true) -> _ = 0u64;
-                            _ -> peer_closed = true
+                            _ ->
+                                peer_closed = true,
+                                queued_reqs = [],
+                                q_head = 0u64
                         end
                     end;
                 H2MuxEvent::NetClosed ->
                     peer_closed = true,
-                    if in_flight == 0u64 andalso q_head >= queued_reqs.len() -> running = false end;
+                    queued_reqs = [],
+                    q_head = 0u64,
+                    if in_flight == 0u64 -> running = false end;
                 H2MuxEvent::IdleTimeout ->
                     if in_flight == 0u64 andalso q_head >= queued_reqs.len() -> running = false end;
                 H2MuxEvent::StreamDone(rep) ->
                     if in_flight > 0u64 -> in_flight -= 1u64 end,
-                    if q_head < queued_reqs.len() andalso in_flight < eff_conc ->
+                    while not peer_closed andalso q_head < queued_reqs.len() andalso in_flight < eff_conc {
                         next_req = clone(queued_reqs[q_head]),
                         q_head += 1u64,
                         if q_head >= queued_reqs.len() ->
                             queued_reqs = [],
                             q_head = 0u64
                         end,
-                        in_flight += 1u64,
-                        spawn_h2_stream_worker(clone(me), next_req, auto_gzip, clone(on_req))
-                    end,
+                        if has_out_win_sid(clone(out_wins), next_req.stream_id) ->
+                            in_flight += 1u64,
+                            spawn_h2_stream_worker(clone(me), next_req, auto_gzip, clone(on_req))
+                        end
+                    },
                     {ow_rest, swin_opt} = take_out_win_by_sid(out_wins, rep.stream_id),
                     out_wins = ow_rest,
                     case swin_opt of

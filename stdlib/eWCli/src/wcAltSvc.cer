@@ -43,9 +43,9 @@ check_hash_fast(kh: u64): {bool, bool} ->
         Ok(Some(s)) -> s;
         Ok(None) -> 0u64;
         Err(_) ->
-            tid2 = heal_breaker_table(),
-            if tid2 == 0u64 -> 0u64;
-               _ -> case ets:lookup_element_u64(tid2, kh, 1u64) of Ok(Some(s2)) -> s2; _ -> 0u64 end
+            tid = heal_breaker_table(),
+            if tid == 0u64 -> 0u64;
+               _ -> case ets:lookup_element_u64(tid, kh, 1u64) of Ok(Some(s2)) -> s2; _ -> 0u64 end
             end
     end,
     if strikes == 0u64 -> return {false, false} end,
@@ -149,6 +149,10 @@ parse_alt_proto_entry(alt_val: Binary, tag: Binary): Option<{u64, u64}> ->
         Some(c) -> c;
         None -> return None
     end,
+    // 仅接受同源 ":port" 替代服务，拒绝跨主机 alt-host 防止端口误挂源站
+    if colon != 0u64 ->
+        return None
+    end,
     pbin = binary_slice(spec, colon + 1u64, spec.len()),
     alt_port = case wcUrl:parse_u64_dec(pbin) of
         Some(pn) -> pn;
@@ -159,9 +163,14 @@ parse_alt_proto_entry(alt_val: Binary, tag: Binary): Option<{u64, u64}> ->
     end,
     max_ttl_sec: u64 = 604800u64,
     ttl_sec: u64 = 3600u64,
-    case std::binary::find(clone(rest), <<"ma=">>) of
+    params_tail = binary_slice(rest, qend + 1u64, rest.len()),
+    entry_params = case std::binary::find(clone(params_tail), <<44>>) of
+        Some(comma_pos) -> binary_slice(params_tail, 0u64, comma_pos);
+        None -> params_tail
+    end,
+    case std::binary::find(clone(entry_params), <<"ma=">>) of
         Some(mpos) ->
-            mtail = binary_slice(rest, mpos + 3u64, rest.len()),
+            mtail = binary_slice(entry_params, mpos + 3u64, entry_params.len()),
             mend: u64 = 0u64,
             while mend < mtail.len() andalso mtail[mend] >= 48u64 andalso mtail[mend] <= 57u64 {
                 mend += 1u64

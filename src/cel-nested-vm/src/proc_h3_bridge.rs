@@ -551,11 +551,17 @@ struct H3Driver {
     task: JoinHandle<()>,
 }
 
-impl Drop for H3Driver {
-    fn drop(&mut self) {
+impl H3Driver {
+    fn close_now(&self) {
         self.connection
             .close(VarInt::from_u32(0x100), b"session closed");
         self.task.abort();
+    }
+}
+
+impl Drop for H3Driver {
+    fn drop(&mut self) {
+        self.close_now();
     }
 }
 
@@ -689,10 +695,11 @@ pub(crate) struct H3ListenerEntry {
     inbox: Arc<Mutex<H3ListenerInboxState>>,
     accept_tasks: Vec<JoinHandle<()>>,
     bridge_weak: Weak<ProcH3BridgeState>,
+    proc_handle: ProcHandle,
 }
 
-impl Drop for H3ListenerEntry {
-    fn drop(&mut self) {
+impl H3ListenerEntry {
+    fn close_and_wake(&self) {
         for t in &self.accept_tasks {
             t.abort();
         }
@@ -705,10 +712,21 @@ impl Drop for H3ListenerEntry {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.local_addr);
         }
-        let mut g = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        g.closed = true;
-        g.queue.clear();
-        g.waiters.clear();
+        let waiters: Vec<H3AcceptReqWaiter> = {
+            let mut g = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            g.queue.clear();
+            g.waiters.drain(..).collect()
+        };
+        for w in waiters {
+            let _ = self.proc_handle.notify_io_ready(w.pid);
+        }
+    }
+}
+
+impl Drop for H3ListenerEntry {
+    fn drop(&mut self) {
+        self.close_and_wake();
     }
 }
 
@@ -731,6 +749,29 @@ pub(crate) struct H3ServerEntry {
     session_closed: Arc<AtomicBool>,
     inbox: Arc<Mutex<H3ServerInboxState>>,
     _driver: H3Driver,
+    proc_handle: ProcHandle,
+}
+
+impl H3ServerEntry {
+    fn close_and_wake(&self) {
+        self.session_closed.store(true, Ordering::Release);
+        self._driver.close_now();
+        let waiters: Vec<H3AcceptReqWaiter> = {
+            let mut g = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            g.queue.clear();
+            g.waiters.drain(..).collect()
+        };
+        for w in waiters {
+            let _ = self.proc_handle.notify_io_ready(w.pid);
+        }
+    }
+}
+
+impl Drop for H3ServerEntry {
+    fn drop(&mut self) {
+        self.close_and_wake();
+    }
 }
 
 struct QueuedClientReq {
@@ -760,6 +801,27 @@ pub(crate) struct H3ClientEntry {
     _endpoint: Endpoint,
 }
 
+impl H3ClientEntry {
+    fn close_and_wake(&self) {
+        self._driver.close_now();
+        let leftover: Vec<QueuedClientReq> = {
+            let mut g = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            std::mem::take(&mut g.pending)
+        };
+        for qreq in leftover {
+            qreq.slot
+                .complete_val(Err("HTTP/3 session closed".into()));
+        }
+    }
+}
+
+impl Drop for H3ClientEntry {
+    fn drop(&mut self) {
+        self.close_and_wake();
+    }
+}
+
 pub(crate) struct H3RequestEntry {
     parent_session: u64,
     owner_pid: AtomicU64,
@@ -776,6 +838,14 @@ enum H3Entry {
 }
 
 impl H3Entry {
+    fn close_and_wake(&self) {
+        match self {
+            Self::Listener(e) => e.close_and_wake(),
+            Self::Server(e) => e.close_and_wake(),
+            Self::Client(e) => e.close_and_wake(),
+        }
+    }
+
     fn owner_raw(&self) -> u64 {
         match self {
             Self::Listener(e) => e.owner_pid.load(Ordering::Acquire),
@@ -1147,9 +1217,10 @@ impl ProcH3BridgeState {
         if let Some(entry) = removed {
             let owner_raw = entry.owner_raw();
             let _ = proc_handle.detach_owned_resource(Pid::from_raw(owner_raw), handle);
-            if let H3Entry::Server(srv) = entry {
-                self.drain_server_requests(&srv, proc_handle);
+            if let H3Entry::Server(ref srv) = entry {
+                self.drain_server_requests(srv, proc_handle);
             }
+            entry.close_and_wake();
         }
     }
 }
@@ -1172,7 +1243,15 @@ impl ProcH3Bridge {
             req_shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         for shard in self.state.shards.iter() {
-            shard.write().unwrap_or_else(|e| e.into_inner()).clear();
+            let drained: Vec<H3Entry> = shard
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            for entry in drained {
+                entry.close_and_wake();
+            }
         }
         self.state
             .bound_addrs
@@ -1232,9 +1311,10 @@ impl ProcH3Bridge {
                 }
             };
             if let Some(entry) = removed {
-                if let H3Entry::Server(srv) = entry {
-                    self.state.drain_server_requests(&srv, &self.proc_handle);
+                if let H3Entry::Server(ref srv) = entry {
+                    self.state.drain_server_requests(srv, &self.proc_handle);
                 }
+                entry.close_and_wake();
                 true
             } else {
                 false
@@ -1322,6 +1402,7 @@ impl ProcH3Bridge {
             inbox: listener_inbox,
             accept_tasks,
             bridge_weak: Arc::downgrade(&self.state),
+            proc_handle: self.proc_handle.clone(),
         });
         self.state.insert(handle, H3Entry::Listener(entry));
         if !self
@@ -1468,9 +1549,10 @@ impl ProcH3Bridge {
                     .proc_handle
                     .detach_owned_resource(Pid::from_raw(prev_owner), handle);
             }
-            if let H3Entry::Server(srv) = entry {
-                self.state.drain_server_requests(&srv, &self.proc_handle);
+            if let H3Entry::Server(ref srv) = entry {
+                self.state.drain_server_requests(srv, &self.proc_handle);
             }
+            entry.close_and_wake();
             Ok(true)
         } else {
             Ok(false)
@@ -1594,6 +1676,15 @@ impl ProcH3Bridge {
                 let conn_drv = connection.clone();
                 let sender_drv = sender;
                 let task = tokio::spawn(async move {
+                    struct SlotCloseGuard(Option<Arc<H3AsyncSlot<Vec<SharedBytes>>>>);
+                    impl Drop for SlotCloseGuard {
+                        fn drop(&mut self) {
+                            if let Some(slot) = self.0.take() {
+                                slot.complete_val(Err("HTTP/3 session closed".into()));
+                            }
+                        }
+                    }
+
                     type StreamTask = Pin<Box<dyn Future<Output = ()> + Send>>;
                     let mut in_flight: FuturesUnordered<StreamTask> = FuturesUnordered::new();
                     let wait_idle = driver.wait_idle();
@@ -1614,15 +1705,23 @@ impl ProcH3Bridge {
                                 let payload = qreq.payload;
                                 let limit = qreq.limit;
                                 in_flight.push(Box::pin(async move {
+                                    let mut close_guard = SlotCloseGuard(Some(Arc::clone(&slot_fut)));
                                     let cancel_fut = slot_fut.cancel_notify.notified();
                                     tokio::pin!(cancel_fut);
+                                    // Register the waiter before checking `cancelled` so a
+                                    // concurrent `notify_waiters()` cannot be missed.
+                                    cancel_fut.as_mut().enable();
                                     if slot_fut.cancelled.load(Ordering::Acquire) {
+                                        close_guard.0 = None;
                                         return;
                                     }
                                     tokio::select! {
                                         biased;
-                                        () = &mut cancel_fut => {}
+                                        () = &mut cancel_fut => {
+                                            close_guard.0 = None;
+                                        }
                                         r = exchange_owned(s, head, payload, limit) => {
+                                            close_guard.0 = None;
                                             slot_fut.complete_val(r);
                                         }
                                     }
@@ -1695,6 +1794,7 @@ impl ProcH3Bridge {
             session_closed: Arc::new(AtomicBool::new(false)),
             inbox: accepted.inbox,
             _driver: accepted.driver,
+            proc_handle: self.proc_handle.clone(),
         });
         self.state.insert(handle, H3Entry::Server(srv_entry));
         if !self

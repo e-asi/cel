@@ -164,9 +164,22 @@ impl<S: Read + Write> TlsStream<S> {
 
 impl<S: Read + Write> Read for TlsStream<S> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         match self {
-            Self::Server(session) => session.read(buffer),
-            Self::Client(session) => session.read(buffer),
+            Self::Server(inner) => {
+                if let Some(n) = drain_pending_rx_conn(&mut inner.session.conn, &mut inner.pending_rx, buffer)? {
+                    return Ok(n);
+                }
+                inner.session.read(buffer)
+            }
+            Self::Client(inner) => {
+                if let Some(n) = drain_pending_rx_conn(&mut inner.session.conn, &mut inner.pending_rx, buffer)? {
+                    return Ok(n);
+                }
+                inner.session.read(buffer)
+            }
         }
     }
 }
@@ -267,6 +280,74 @@ thread_local! {
         std::cell::RefCell::new(Box::new([0u8; TLS_READ_SCRATCH_CAP]));
 }
 
+fn drain_pending_rx_conn<D>(
+    conn: &mut rustls::ConnectionCommon<D>,
+    pending_rx: &mut Option<(Vec<u8>, usize)>,
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
+    let Some((buf, pos)) = pending_rx.as_mut() else {
+        return Ok(None);
+    };
+    if *pos >= buf.len() {
+        buf.clear();
+        *pos = 0;
+        return Ok(None);
+    }
+    match conn.reader().read(buffer) {
+        Ok(n) => return Ok(Some(n)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+    let mut filled = 0usize;
+    while *pos < buf.len() {
+        let mut slice = &buf[*pos..];
+        let consumed = conn.read_tls(&mut slice)?;
+        if consumed == 0 {
+            break;
+        }
+        *pos += consumed;
+        conn.process_new_packets()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        while filled < buffer.len() {
+            match conn.reader().read(&mut buffer[filled..]) {
+                Ok(0) => {
+                    if *pos >= buf.len() {
+                        buf.clear();
+                        *pos = 0;
+                    }
+                    return Ok(Some(filled));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    if *pos >= buf.len() {
+                        buf.clear();
+                        *pos = 0;
+                    }
+                    if filled > 0 {
+                        return Ok(Some(filled));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let still_unread = if *pos >= buf.len() {
+        buf.clear();
+        *pos = 0;
+        false
+    } else {
+        true
+    };
+    if filled > 0 {
+        return Ok(Some(filled));
+    }
+    if still_unread {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    Ok(None)
+}
+
 fn read_nonblocking_conn<D, S: Read + Write>(
     conn: &mut rustls::ConnectionCommon<D>,
     sock: &mut S,
@@ -281,55 +362,10 @@ fn read_nonblocking_conn<D, S: Read + Write>(
     if conn.wants_write() {
         let _ = drain_tls_writes(conn, sock);
     }
-    let mut filled = 0usize;
-    if let Some((buf, pos)) = pending_rx.as_mut() {
-        while *pos < buf.len() {
-            let mut slice = &buf[*pos..];
-            let consumed = conn.read_tls(&mut slice)?;
-            if consumed == 0 {
-                break;
-            }
-            *pos += consumed;
-            conn.process_new_packets()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            while filled < buffer.len() {
-                match conn.reader().read(&mut buffer[filled..]) {
-                    Ok(0) => {
-                        if *pos >= buf.len() {
-                            buf.clear();
-                            *pos = 0;
-                        }
-                        return Ok(filled);
-                    }
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        if *pos >= buf.len() {
-                            buf.clear();
-                            *pos = 0;
-                        }
-                        if filled > 0 {
-                            return Ok(filled);
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        let still_unread = if *pos >= buf.len() {
-            buf.clear();
-            *pos = 0;
-            false
-        } else {
-            true
-        };
-        if filled > 0 {
-            return Ok(filled);
-        }
-        if still_unread {
-            return Err(io::Error::from(io::ErrorKind::WouldBlock));
-        }
+    if let Some(n) = drain_pending_rx_conn(conn, pending_rx, buffer)? {
+        return Ok(n);
     }
+    let mut filled = 0usize;
     TLS_READ_SCRATCH.with(|cell| {
         let mut raw = cell.borrow_mut();
         loop {
@@ -663,15 +699,16 @@ pub fn client_config_opts(
 ) -> Result<Arc<ClientConfig>, String> {
     use std::collections::HashMap;
     use std::sync::RwLock;
-    type CacheKey = (bool, Vec<u8>, Vec<Vec<u8>>);
+    type CacheKey = (bool, Option<Vec<u8>>, Vec<Vec<u8>>);
     static OPT_CACHE: OnceLock<RwLock<HashMap<CacheKey, Arc<ClientConfig>>>> = OnceLock::new();
 
     if !verify_none && ca_pem.is_none() && alpn_protocols.is_empty() {
         return client_config_public();
     }
-    let ca_key: Vec<u8> = match ca_pem {
-        Some(b) if !verify_none => b.to_vec(),
-        _ => Vec::new(),
+    let ca_key: Option<Vec<u8>> = if verify_none {
+        None
+    } else {
+        ca_pem.map(<[u8]>::to_vec)
     };
     let key: CacheKey = (verify_none, ca_key, alpn_protocols.to_vec());
     let cache = OPT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -713,9 +750,10 @@ pub fn client_config_opts(
     }
     let arc = Arc::new(cfg);
     let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-    if guard.len() < 128 {
-        guard.insert(key, Arc::clone(&arc));
+    if guard.len() >= 256 {
+        guard.clear();
     }
+    guard.insert(key, Arc::clone(&arc));
     Ok(arc)
 }
 
@@ -862,5 +900,91 @@ mod mtls_validation_tests {
         assert!(client_config_mtls(b"", b"c", b"k").is_err());
         assert!(client_config_mtls(b"ca", b"", b"k").is_err());
         assert!(client_config_mtls(b"ca", b"c", b"").is_err());
+    }
+
+    #[test]
+    fn client_config_opts_does_not_alias_empty_ca_pem_with_none() {
+        let alpn = [b"h2".to_vec()];
+        let pub_cfg = client_config_opts(None, false, &alpn);
+        assert!(pub_cfg.is_ok(), "None ca_pem should use public roots: {pub_cfg:?}");
+        let empty_ca = client_config_opts(Some(b""), false, &alpn);
+        assert!(
+            empty_ca.is_err(),
+            "Some(b\"\") ca_pem must not hit None cache entry and must fail with no trust anchors"
+        );
+    }
+
+    #[test]
+    fn mixed_read_nonblocking_and_std_read_preserves_pending_rx() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+
+        let cert_pem = include_bytes!("../../../examples/http-service/tls/cert.pem");
+        let key_pem = include_bytes!("../../../examples/http-service/tls/key.pem");
+        let ca_pem = include_bytes!("../../../examples/http-service/tls/ca.pem");
+        let srv_cfg = server_config(cert_pem, key_pem).unwrap();
+        let cli_cfg = client_config_opts(Some(ca_pem), false, &[]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c_tcp = TcpStream::connect(addr).unwrap();
+        let (s_tcp, _) = listener.accept().unwrap();
+        c_tcp.set_nodelay(true).unwrap();
+        s_tcp.set_nodelay(true).unwrap();
+        c_tcp.set_nonblocking(true).unwrap();
+        s_tcp.set_nonblocking(true).unwrap();
+
+        let mut srv = accept(&srv_cfg, s_tcp).unwrap();
+        let mut cli = connect(&cli_cfg, "localhost", c_tcp).unwrap();
+
+        // Send >32 KiB (multiple TLS records) so read_nonblocking with a small buffer stashes
+        // trailing ciphertext in pending_rx, then switch to std::io::Read::read.
+        let payload: Vec<u8> = (0..40_000usize).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let send_payload = payload.clone();
+        let writer = std::thread::spawn(move || {
+            let mut off = 0;
+            while off < send_payload.len() {
+                match cli.write_nonblocking(&send_payload[off..]) {
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                    Err(e) => panic!("client write failed: {e}"),
+                }
+            }
+            loop {
+                match cli.flush_nonblocking() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                    Err(e) => panic!("client flush failed: {e}"),
+                }
+            }
+            cli
+        });
+
+        let mut got = Vec::with_capacity(payload.len());
+        let mut small = [0u8; 1024];
+        // First read via read_nonblocking with small buffer to populate pending_rx.
+        loop {
+            match srv.read_nonblocking(&mut small) {
+                Ok(n) if n > 0 => {
+                    got.extend_from_slice(&small[..n]);
+                    break;
+                }
+                Ok(_) => panic!("unexpected EOF"),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("read_nonblocking failed: {e}"),
+            }
+        }
+        // Now read the remainder via Read::read; if pending_rx were skipped, TLS framing would fail.
+        let mut rest_buf = [0u8; 4096];
+        while got.len() < payload.len() {
+            match srv.read(&mut rest_buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&rest_buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("Read::read failed after read_nonblocking: {e}"),
+            }
+        }
+        let _cli = writer.join().unwrap();
+        assert_eq!(got, payload);
     }
 }

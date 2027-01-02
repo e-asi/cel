@@ -3180,20 +3180,22 @@ impl DirectTcp{
     self.write_armed_state.store(READ_ARMED,Ordering::SeqCst);
     if wants_write||!wants_read{self.arm_epollout(handle);}
     std::sync::atomic::fence(Ordering::SeqCst);
-    let (recheck,alpn2)={
+    let (recheck,alpn2,recheck_wants_write)={
      let mut state=lock_direct(&self.inner);
      match state.stream.as_mut(){
       Some(s)=>{
        let res=connect_progress_stream(s);
-       if matches!(res,Ok(Progress::Blocked|Progress::More))&&s.wants_read(){
-        self.tls_write_wants_read.store(true,Ordering::Release);
+       let recheck_wants_write=matches!(res,Ok(Progress::Blocked|Progress::More))&&s.wants_write();
+       if matches!(res,Ok(Progress::Blocked|Progress::More)){
+        self.tls_write_wants_read.store(s.wants_read(),Ordering::Release);
        }
        let proto=if matches!(res,Ok(Progress::Complete(_))){s.alpn_protocol()}else{None};
-       (res,proto)
+       (res,proto,recheck_wants_write)
       }
-      None=>(Err(closed()),None),
+      None=>(Err(closed()),None,false),
      }
     };
+    if recheck_wants_write{self.arm_epollout(handle);}
     match recheck{
      Ok(Progress::Complete(_))=>{
       self.cancel_direct_writer();
@@ -3332,13 +3334,21 @@ impl DirectTcp{
     if wants_write||!wants_read{self.arm_epollout(handle);}
     if let Some(dl)=deadline{self.ensure_wheel_deadline(handle,dl,dl_ns);}
     std::sync::atomic::fence(Ordering::SeqCst);
-    let recheck={
+    let (recheck,recheck_wants_write)={
      let mut state=lock_direct(&self.inner);
      match state.stream.as_mut(){
-      Some(s)=>connect_progress_stream(s),
-      None=>Err(closed()),
+      Some(s)=>{
+       let res=connect_progress_stream(s);
+       let wants_w=matches!(res,Ok(Progress::Blocked|Progress::More))&&s.wants_write();
+       if matches!(res,Ok(Progress::Blocked|Progress::More)){
+        self.tls_write_wants_read.store(s.wants_read(),Ordering::Release);
+       }
+       (res,wants_w)
+      }
+      None=>(Err(closed()),false),
      }
     };
+    if recheck_wants_write{self.arm_epollout(handle);}
     match recheck{
      Ok(Progress::Complete(_))=>{
       self.cancel_direct_writer();

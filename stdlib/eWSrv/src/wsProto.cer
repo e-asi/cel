@@ -505,7 +505,10 @@ is_valid_tchar_range(buf: Binary, start: u64, stop: u64): bool ->
     i = start,
     while i < stop {
         c = buf[i],
-        if c <= 32u64 orelse c >= 127u64 orelse c == 58u64 ->
+        if c <= 32u64 orelse c >= 127u64
+            orelse c == 34u64 orelse c == 40u64 orelse c == 41u64 orelse c == 44u64
+            orelse c == 47u64 orelse (c >= 58u64 andalso c <= 64u64)
+            orelse (c >= 91u64 andalso c <= 93u64) orelse c == 123u64 orelse c == 125u64 ->
             return false
         end,
         i += 1u64
@@ -1137,8 +1140,9 @@ normalize_final_response(
     headers = headers_in,
     body = body_in,
     gzipped = false,
-    if auto_gzip andalso body.len() >= 1024u64 andalso status != 204u64 andalso status != 205u64 andalso status != 304u64 ->
-        already_enc = option:is_some(find_header_ci(clone(headers), <<"content-encoding">>)),
+    if auto_gzip andalso body.len() >= 1024u64 andalso status != 204u64 andalso status != 205u64 andalso status != 206u64 andalso status != 304u64 ->
+        already_enc = option:is_some(find_header_ci(clone(headers), <<"content-encoding">>))
+            orelse option:is_some(find_header_ci(clone(headers), <<"content-range">>)),
         if not already_enc andalso is_compressible_response(clone(headers)) ->
             case find_header(req_headers, <<"accept-encoding">>) of
                 Some(ae) ->

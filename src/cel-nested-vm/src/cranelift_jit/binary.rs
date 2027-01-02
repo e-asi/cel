@@ -782,18 +782,15 @@ pub(super) fn sync_binary_len(ctx: &mut JitContext, idx: usize) {
         return;
     }
     let hdr_len = ctx.binary_headers[idx].len as usize;
-    match ctx.binaries.get_mut(idx) {
-        Some(CowBinary::Inline { len, .. }) => {
-            if (*len as usize) != hdr_len {
-                if hdr_len <= INLINE_BIN_CAP {
-                    *len = hdr_len as u8;
-                } else {
-                    ctx.fault = FAULT_INVALID_VALUE;
-                }
+    if let Some(CowBinary::Inline { len, .. }) = ctx.binaries.get_mut(idx) {
+        if (*len as usize) != hdr_len {
+            if hdr_len <= INLINE_BIN_CAP {
+                *len = hdr_len as u8;
+            } else {
+                ctx.fault = FAULT_INVALID_VALUE;
             }
-            return;
         }
-        _ => {}
+        return;
     }
     if let Some(CowBinary::Shared { data, start, end }) = ctx.binaries.get_mut(idx) {
         if *start == 0 && *end != hdr_len {

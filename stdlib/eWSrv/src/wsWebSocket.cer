@@ -92,21 +92,7 @@ next_ws_req_id(): u64 ->
 
 ws_reg_guardian_loop(): void ->
     tname = "ewsrv_ws_conns_v1",
-    tid: u64 = case ets:whereis(clone(tname)) of
-        Ok(Some(e)) -> e;
-        _ ->
-            case ets:new_set("u64,u64,u64,u64", 0u64) of
-                Ok(t) ->
-                    _ = ets:set_access(t, "public"),
-                    case ets:register_name(t, clone(tname)) of
-                        Ok(true) -> t;
-                        _ ->
-                            _ = ets:close(t),
-                            case ets:whereis(tname) of Ok(Some(e2)) -> e2; _ -> 0u64 end
-                    end;
-                Err(_) -> 0u64
-            end
-    end,
+    tid: u64 = 0u64,
     running = true,
     while running {
         cmd: WsRegGuardianCmd = receive
@@ -117,6 +103,23 @@ ws_reg_guardian_loop(): void ->
             WsRegGuardianCmd::Stop -> running = false;
             WsRegGuardianCmd::Ensure({caller, rid_in}) ->
                 rid: u64 = rid_in,
+                if tid == 0u64 ->
+                    tid = case ets:whereis(clone(tname)) of
+                        Ok(Some(e)) -> e;
+                        _ ->
+                            case ets:new_set("u64,u64,u64,u64", 0u64) of
+                                Ok(t) ->
+                                    _ = ets:set_access(t, "public"),
+                                    case ets:register_name(t, clone(tname)) of
+                                        Ok(true) -> t;
+                                        _ ->
+                                            _ = ets:close(t),
+                                            case ets:whereis(clone(tname)) of Ok(Some(e2)) -> e2; _ -> 0u64 end
+                                    end;
+                                Err(_) -> 0u64
+                            end
+                    end
+                end,
                 process:send(caller, WsRegGuardianReply { req_id: rid, tid })
         end
     }.
@@ -711,6 +714,12 @@ serve_ws_loop(
                             if not close_sent ->
                                 close_sent = true,
                                 _ = write_server_frame_direct(sock, 8u64, <<1007:16, "invalid utf8">>, write_timeout_ms)
+                            end,
+                            running = false;
+                        frag_parts.len() >= 1024u64 ->
+                            if not close_sent ->
+                                close_sent = true,
+                                _ = write_server_frame_direct(sock, 8u64, <<1009:16, "too many fragments">>, write_timeout_ms)
                             end,
                             running = false;
                         _ ->

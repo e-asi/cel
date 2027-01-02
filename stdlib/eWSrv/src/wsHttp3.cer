@@ -216,7 +216,10 @@ h3_stream_worker_loop(
                             auto_gzip: bool,
                             cb_sib: Fn<wsProto::WsReq, {u64, Vec<{Binary, Binary}>, Binary}>
                         ](): void ->
-                            defer { _ = atomic:fetch_sub_u64(alive_ctr, 1u64) },
+                            defer {
+                                _ = atomic:fetch_sub_u64(worker_ctr, 1u64),
+                                _ = atomic:fetch_sub_u64(alive_ctr, 1u64)
+                            },
                             h3_stream_worker_loop(
                                 sess, stop_flag, busy_ctr, worker_ctr, alive_ctr,
                                 max_workers, max_uri_bytes, max_headers, max_body_bytes,
@@ -296,12 +299,15 @@ serve_h3_session(
     ),
 
     if busy_ctr > 0u64 ->
-        waited: u64 = 0u64,
-        while waited < 200u64 {
+        drain_budget = body_timeout_ms + write_timeout_ms,
+        max_wait_ms: u64 = if drain_budget > 2000u64 -> drain_budget; _ -> 2000u64 end,
+        drain_deadline = time:monotonic_ms() + max_wait_ms,
+        while time:monotonic_ms() < drain_deadline {
+            stopping = case atomic:load_bool(stop_flag) of Ok(b) -> b; Err(_) -> true end,
+            if stopping -> break end,
             rem_b = case atomic:load_u64(busy_ctr) of Ok(v) -> v; Err(_) -> 0u64 end,
             if rem_b == 0u64 -> break end,
-            time:sleep_ms(1u64),
-            waited += 1u64
+            time:sleep_ms(5u64)
         }
     end.
 

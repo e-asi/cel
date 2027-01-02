@@ -453,6 +453,7 @@ pub(crate) enum PendingIoOp {
         bytes: SharedBytes,
         written: usize,
         reported_len: u64,
+        prior_written: bool,
     },
     UdpSend {
         udp: Arc<DirectUdp>,
@@ -504,10 +505,13 @@ impl PendingIoOp {
                 }
             }
             Self::Write {
-                direct, written, ..
+                direct,
+                written,
+                prior_written,
+                ..
             } => {
                 direct.cancel_direct_writer();
-                if *written > 0 {
+                if *prior_written || *written > 0 {
                     direct.close_now();
                 }
             }
@@ -963,6 +967,11 @@ impl ProcIoBridge {
             .proc_handle
             .attach_owned_resource(owner, handle, on_proc_socket_owner_exit)
         {
+            if let Some(taken) = self.take_listener(handle) {
+                taken.listener.close_now();
+                taken.wake_all_waiters(&self.proc_handle);
+                self.release_handle(handle);
+            }
             return Err("owning process already exiting".into());
         }
         Ok(handle)
@@ -1010,6 +1019,11 @@ impl ProcIoBridge {
             .proc_handle
             .attach_owned_resource(owner, handle, on_proc_socket_owner_exit)
         {
+            if let Some(taken) = self.take_listener(handle) {
+                taken.listener.close_now();
+                taken.wake_all_waiters(&self.proc_handle);
+                self.release_handle(handle);
+            }
             return Err("owning process already exiting".into());
         }
         Ok(handle)
@@ -1232,6 +1246,11 @@ impl ProcIoBridge {
             .attach_owned_resource(new_owner, handle, on_proc_socket_owner_exit)
         {
             let _ = self.proc_handle.detach_owned_resource(caller, handle);
+            if let Some(taken) = self.take_stream(handle) {
+                taken.is_active.store(false, Ordering::Release);
+                taken.direct.close_now();
+                self.release_handle(handle);
+            }
             return Err("target controlling process is not alive".into());
         }
         let _ = self.proc_handle.detach_owned_resource(caller, handle);
@@ -1603,32 +1622,40 @@ impl ProcIoBridge {
                     invocation: 1,
                     ordinal: 1,
                 };
-                if let DirectReadActiveOutcome::Immediate(chunk) =
-                    entry.direct.try_read_or_arm_active(
-                        owner_raw,
-                        4096,
-                        ticket,
-                        || {
-                            Arc::new(ActivePumpHook {
-                                bridge: weak_bridge,
-                                handle: sock,
-                            })
-                        },
-                        SharedBytes::from_slice_pooled,
-                    )
-                {
-                    if chunk.is_empty() {
+                match entry.direct.try_read_or_arm_active(
+                    owner_raw,
+                    4096,
+                    ticket,
+                    || {
+                        Arc::new(ActivePumpHook {
+                            bridge: weak_bridge,
+                            handle: sock,
+                        })
+                    },
+                    SharedBytes::from_slice_pooled,
+                ) {
+                    DirectReadActiveOutcome::Immediate(chunk) => {
+                        if chunk.is_empty() {
+                            entry.is_active.store(false, Ordering::Release);
+                            let _ = entry.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            entry.direct.clear_hook();
+                            let _ = self.send_tcp_status(
+                                Pid::from_raw(owner_raw),
+                                self.atom_tcp_closed,
+                                sock,
+                            );
+                        } else {
+                            entry.direct.stash_unread(chunk.as_slice());
+                            entry.repump.store(true, Ordering::Release);
+                        }
+                    }
+                    DirectReadActiveOutcome::IoError(err_str) => {
                         entry.is_active.store(false, Ordering::Release);
                         let _ = entry.active.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        let _ = self.send_tcp_status(
-                            Pid::from_raw(owner_raw),
-                            self.atom_tcp_closed,
-                            sock,
-                        );
-                    } else {
-                        entry.direct.stash_unread(chunk.as_slice());
-                        entry.repump.store(true, Ordering::Release);
+                        entry.direct.clear_hook();
+                        let _ = self.send_tcp_error(Pid::from_raw(owner_raw), sock, err_str);
                     }
+                    DirectReadActiveOutcome::Armed | DirectReadActiveOutcome::Fallback => {}
                 }
             }
         }
@@ -1705,6 +1732,10 @@ impl ProcIoBridge {
                     allocated_handle,
                     on_proc_socket_owner_exit,
                 ) {
+                    if let Some(taken) = self.take_stream(allocated_handle) {
+                        taken.direct.close_now();
+                        self.release_handle(allocated_handle);
+                    }
                     return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
                 }
                 IoPollOutcome::ReadyU64(Ok(allocated_handle))
@@ -1732,6 +1763,10 @@ impl ProcIoBridge {
                     allocated_handle,
                     on_proc_socket_owner_exit,
                 ) {
+                    if let Some(taken) = self.take_stream(allocated_handle) {
+                        taken.direct.close_now();
+                        self.release_handle(allocated_handle);
+                    }
                     return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
                 }
                 self.proc_handle
@@ -1819,6 +1854,10 @@ impl ProcIoBridge {
                     allocated_handle,
                     on_proc_socket_owner_exit,
                 ) {
+                    if let Some(taken) = self.take_stream(allocated_handle) {
+                        taken.direct.close_now();
+                        self.release_handle(allocated_handle);
+                    }
                     return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
                 }
                 IoPollOutcome::ReadyU64(Ok(allocated_handle))
@@ -1846,6 +1885,10 @@ impl ProcIoBridge {
                     allocated_handle,
                     on_proc_socket_owner_exit,
                 ) {
+                    if let Some(taken) = self.take_stream(allocated_handle) {
+                        taken.direct.close_now();
+                        self.release_handle(allocated_handle);
+                    }
                     return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
                 }
                 self.proc_handle
@@ -2141,6 +2184,10 @@ impl ProcIoBridge {
             sock_handle,
             on_proc_socket_owner_exit,
         ) {
+            if let Some(taken) = self.take_stream(sock_handle) {
+                taken.direct.close_now();
+                self.release_handle(sock_handle);
+            }
             return IoPollOutcome::ReadyU64(Err("owning process exiting".into()));
         }
         IoPollOutcome::ReadyU64(Ok(sock_handle))
@@ -2644,6 +2691,7 @@ impl ProcIoBridge {
                 chunks[idx].clone(),
                 0,
                 total as u64,
+                false,
                 timeout_ms == 0,
             );
         }
@@ -2684,6 +2732,7 @@ impl ProcIoBridge {
             SharedBytes::from_vec(rem),
             0,
             total as u64,
+            skip > 0,
             timeout_ms == 0,
         )
     }
@@ -2705,7 +2754,7 @@ impl ProcIoBridge {
         if entry.owner_pid.load(Ordering::Acquire) != owner.raw() {
             return IoPollOutcome::ReadyU64(Err("not current socket controller".into()));
         }
-        self.poll_write(owner, &entry.direct, bytes, 0, len as u64, timeout_ms == 0)
+        self.poll_write(owner, &entry.direct, bytes, 0, len as u64, false, timeout_ms == 0)
     }
 
     pub(crate) fn write_packet_start(
@@ -2763,10 +2812,12 @@ impl ProcIoBridge {
             framed,
             0,
             reported as u64,
+            false,
             timeout_ms == 0,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll_write(
         &self,
         owner: Pid,
@@ -2774,6 +2825,7 @@ impl ProcIoBridge {
         bytes: SharedBytes,
         written: usize,
         reported_len: u64,
+        prior_written: bool,
         timed_out: bool,
     ) -> IoPollOutcome {
         direct.cancel_direct_writer();
@@ -2798,13 +2850,14 @@ impl ProcIoBridge {
                 bytes,
                 written: next_written,
                 reported_len,
+                prior_written,
             }),
             DirectWriteArm::Armed {
                 written: next_written,
             } => {
                 if timed_out {
                     direct.cancel_direct_writer();
-                    if next_written > 0 {
+                    if prior_written || next_written > 0 {
                         direct.close_now();
                     }
                     IoPollOutcome::ReadyU64(Err("timed out".into()))
@@ -2816,13 +2869,14 @@ impl ProcIoBridge {
                         bytes,
                         written: next_written,
                         reported_len,
+                        prior_written,
                     })
                 }
             }
             DirectWriteArm::Fallback {
                 written: next_written,
             } => {
-                if next_written > 0 {
+                if prior_written || next_written > 0 {
                     direct.close_now();
                 }
                 IoPollOutcome::ReadyU64(Err("socket closed or write failed".into()))
@@ -3087,7 +3141,16 @@ impl ProcIoBridge {
                 bytes,
                 written,
                 reported_len,
-            } => self.poll_write(owner, &direct, bytes, written, reported_len, timed_out),
+                prior_written,
+            } => self.poll_write(
+                owner,
+                &direct,
+                bytes,
+                written,
+                reported_len,
+                prior_written,
+                timed_out,
+            ),
             PendingIoOp::UdpSend { udp, target, bytes } => {
                 self.poll_udp_send(&udp, target, bytes, timed_out)
             }

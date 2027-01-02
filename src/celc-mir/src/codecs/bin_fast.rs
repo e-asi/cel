@@ -387,7 +387,7 @@ pub fn xor_mask4(data: &[u8], mask_be32: u64, max_bytes: usize) -> Result<Vec<u8
 
 #[inline]
 pub fn xor_mask4_into(src: &[u8], dst: &mut [u8], mask_be32: u64) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     let [m0, m1, m2, m3] = (mask_be32 as u32).to_be_bytes();
     if (m0 | m1 | m2 | m3) == 0 || src.is_empty() {
         dst.copy_from_slice(src);

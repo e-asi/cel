@@ -77,7 +77,10 @@ struct H2PendingStream {
 struct WsClientConn {
     sock: u64,
     buf: Binary,
-    closed: bool
+    closed: bool,
+    frag_op: u64 = 0u64,
+    frag_total: u64 = 0u64,
+    frags: Vec<Binary> = []
 }
 
 /// 客户端 WebSocket 消息帧（kind: 1 = Text, 2 = Binary, 8 = Close, 9 = Ping, 10 = Pong）。
@@ -165,7 +168,8 @@ struct H2KnownEntry {
 /// H2 冷启动协调器命令。
 enum H2DirCmd {
     Acquire({Pid, u64, u64, Binary, Binary, u64, bool, bool, String, bool, Binary, u64, u64}),
-    DialResult({u64, Binary, u64, u64, String})
+    DialResult({u64, Binary, u64, u64, String}),
+    Stop
 }
 
 /// H2 冷启动协调器回复（携带 `req_id` 关联）。
@@ -1085,6 +1089,9 @@ h1_stream_exchange(
                                 buf = <<>>,
                                 done = true;
                             _ ->
+                                if csz > 16777216u64 ->
+                                    return {h.status, clone(h.headers), false, stream_started, chunks_cnt, "HTTP/1.1 stream chunk exceeds 16 MiB limit"}
+                                end,
                                 data_start = crlf + 2u64,
                                 need = data_start + csz + 2u64,
                                 bl_now = buf.len(),
@@ -1380,14 +1387,19 @@ encode_h2_req_headers_only(
     ],
     has_ae = false,
     has_ua = false,
+    has_cl = false,
     for hi in 0u64..headers.len() {
         {hk, hv} = clone(headers[hi]),
         kl = ascii_lower(hk),
-        if not bin_eq(clone(kl), <<"host">>) andalso not bin_eq(clone(kl), <<"connection">>)
-            andalso not bin_eq(clone(kl), <<"transfer-encoding">>) andalso not bin_eq(clone(kl), <<"keep-alive">>)
-            andalso not bin_eq(clone(kl), <<"upgrade">>) ->
+        is_forbidden_h2 = bin_eq(clone(kl), <<"host">>) orelse bin_eq(clone(kl), <<"connection">>)
+            orelse bin_eq(clone(kl), <<"proxy-connection">>)
+            orelse bin_eq(clone(kl), <<"transfer-encoding">>) orelse bin_eq(clone(kl), <<"keep-alive">>)
+            orelse bin_eq(clone(kl), <<"upgrade">>)
+            orelse (bin_eq(clone(kl), <<"te">>) andalso not bin_eq(ascii_lower(clone(hv)), <<"trailers">>)),
+        if not is_forbidden_h2 ->
             if bin_eq(clone(kl), <<"accept-encoding">>) -> has_ae = true end,
             if bin_eq(clone(kl), <<"user-agent">>) -> has_ua = true end,
+            if bin_eq(clone(kl), <<"content-length">>) -> has_cl = true end,
             hlist.push({kl, hv})
         end
     },
@@ -1397,7 +1409,7 @@ encode_h2_req_headers_only(
     if auto_decompress andalso not has_ae ->
         hlist.push({<<"accept-encoding">>, <<"gzip">>})
     end,
-    if body_len > 0u64 ->
+    if body_len > 0u64 andalso not has_cl ->
         hlist.push({<<"content-length">>, u64_to_bin(body_len)})
     end,
     {hblock, nenc} = wcHpack:encode_headers(enc_in, hlist, false)?,
@@ -1680,7 +1692,13 @@ h2_exchange_batch(
                         end_hdrs = (flags band 4u64) != 0u64,
                         end_strm = (flags band 1u64) != 0u64,
                         case fast_pending_idx(base_sid, nreq, sid) of
-                            None -> _ = 0u64;
+                            None ->
+                                if not end_hdrs orelse hfrag.len() > 65536u64 ->
+                                    client.healthy = false,
+                                    return Err("H2 fragmented or oversized HEADERS for unknown stream")
+                                end,
+                                {_, ndec_unk} = wcHpack:decode_headers(clone(client.dec_ctx), hfrag, 128u64)?,
+                                client.dec_ctx = ndec_unk;
                             Some(pidx) ->
                                 {pst, ptmp} = take_pending_at(pending, pidx),
                                 pending = ptmp,
@@ -2360,7 +2378,10 @@ h2_shared_mux_loop(
                 buf = case binary:concat_parts(mp) of Ok(nb) -> nb; Err(_) -> <<>> end;
             _ ->
                 need_fl = buf[0u64] * 65536u64 + buf[1u64] * 256u64 + buf[2u64],
-                if buf.len() + rx_extra_bytes >= 9u64 + need_fl ->
+                if need_fl > 1048576u64 ->
+                    close_err = "H2 frame exceeds 1 MiB SETTINGS_MAX_FRAME_SIZE",
+                    running = false;
+                buf.len() + rx_extra_bytes >= 9u64 + need_fl ->
                     mp2: Vec<Binary> = vec:with_capacity(rx_chunks.len() + 1u64),
                     mp2.push(buf),
                     for mi2 in 0u64..rx_chunks.len() {
@@ -3101,13 +3122,17 @@ h2_director_shard_loop(): void ->
     tid = ensure_h2_mux_table(),
     inflight: Vec<H2DirInflight> = [],
     known: Vec<H2KnownEntry> = [],
-    while true {
+    running = true,
+    while running {
         cmd: H2DirCmd = receive
             H2DirCmd::Acquire(a) -> H2DirCmd::Acquire(a);
-            H2DirCmd::DialResult(r) -> H2DirCmd::DialResult(r)
+            H2DirCmd::DialResult(r) -> H2DirCmd::DialResult(r);
+            H2DirCmd::Stop -> H2DirCmd::Stop
         end,
         if tid == 0u64 -> tid = ensure_h2_mux_table() end,
         case cmd of
+            H2DirCmd::Stop ->
+                running = false;
             H2DirCmd::Acquire({caller, rid_in, mk_in, pk_bin, host_bin, port_num, is_tls, verify_none, ca_pem, h2c_prior, authority, conn_ms, wr_ms}) ->
                 req_id: u64 = rid_in,
                 mk1: u64 = mk_in,
@@ -3246,6 +3271,15 @@ ensure_h2_director_bin(): Binary ->
         fresh.push(process:spawn(fn() -> h2_director_shard_loop() end))
     },
     wcUrl:claim_singleton_shards(pt_key, fresh).
+
+/// 停止由二进制 PID 列表编码的旧全局 H2 协调器分片。
+stop_h2_shards_bin(b: Binary): void ->
+    if not wcUrl:is_valid_shards_bin(clone(b)) -> return end,
+    scnt = b.len() bsr 3,
+    for i in 0u64..scnt {
+        sp = process:u64_to_pid(unpack_u64_be_mux(clone(b), i * 8u64)),
+        process:send(sp, H2DirCmd::Stop)
+    }.
 
 acquire_shared_h2_mux(
     tid_in: u64,
@@ -3598,9 +3632,12 @@ ws_client_send_frame(sock: u64, opcode: u64, payload: Binary, write_timeout_ms: 
 ws_client_recv(ws_in: WsClientConn, timeout_ms: u64): Result<{WsFrameMsg, WsClientConn}, String> ->
     ws = ws_in,
     max_ws_bytes: u64 = 33554432u64,
-    frag_op: u64 = 0u64,
-    frag_total: u64 = 0u64,
-    frags: Vec<Binary> = [],
+    frag_op: u64 = ws.frag_op,
+    frag_total: u64 = ws.frag_total,
+    frags: Vec<Binary> = ws.frags,
+    ws.frag_op = 0u64,
+    ws.frag_total = 0u64,
+    ws.frags = [],
     while true {
         blen = ws.buf.len(),
         need_more = false,
@@ -3666,6 +3703,9 @@ ws_client_recv(ws_in: WsClientConn, timeout_ms: u64): Result<{WsFrameMsg, WsClie
                     if opcode == 9u64 ->
                         _ = ws_client_send_frame(ws.sock, 10u64, clone(payload), 5000u64);
                     opcode == 10u64 ->
+                        ws.frag_op = frag_op,
+                        ws.frag_total = frag_total,
+                        ws.frags = frags,
                         return Ok({WsFrameMsg { kind: 10u64, text_data: "", bin_data: payload, close_code: 0u64 }, ws});
                     opcode == 8u64 ->
                         p_len = payload.len(),
@@ -3683,6 +3723,9 @@ ws_client_recv(ws_in: WsClientConn, timeout_ms: u64): Result<{WsFrameMsg, WsClie
                     opcode == 0u64 ->
                         if frag_op == 0u64 ->
                             return Err("RFC 6455 violation: unexpected CONTINUATION frame")
+                        end,
+                        if frags.len() >= 1024u64 ->
+                            return Err("WebSocket fragmented message exceeds 1024 fragment limit")
                         end,
                         if plen > max_ws_bytes - frag_total ->
                             return Err("WebSocket fragmented message exceeds 32 MiB limit")

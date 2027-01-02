@@ -170,7 +170,21 @@ opts_with_socks5_proxy(opts: RequestOpts, host: String, port_num: u64, user: Str
 
 /// 配置全局共享池（L2 连接池、H2Director、H3Director）的分片数：传入 `0` 按当前 VM 调度线程数动态扩展（保底 `8` 分片、无硬上限），传入 `> 0` 使用显式分片数，返回实际生效分片数。
 configure_shards(num_shards: u64): u64 ->
-    wcUrl:configure_global_shards(num_shards).
+    old_gpool = case persistent_term:get(<<"__ewcli_gpool_bin_v1">>) of Ok(Some(b)) -> b; _ -> <<>> end,
+    old_h2 = case persistent_term:get(<<"__ewcli_h2dir_bin_v1">>) of Ok(Some(b)) -> b; _ -> <<>> end,
+    old_h3 = case persistent_term:get(<<"__ewcli_h3_dirs_v1">>) of Ok(Some(b)) -> b; _ -> <<>> end,
+    eff = wcUrl:configure_global_shards(num_shards),
+    want_len = eff * 8u64,
+    if old_gpool.len() > 0u64 andalso old_gpool.len() != want_len ->
+        wcPool:stop_shards_bin(old_gpool)
+    end,
+    if old_h2.len() > 0u64 andalso old_h2.len() != want_len ->
+        wcConn:stop_h2_shards_bin(old_h2)
+    end,
+    if old_h3.len() > 0u64 andalso old_h3.len() != want_len ->
+        wcH3:stop_h3_shards_bin(old_h3)
+    end,
+    eff.
 
 /// 查询当前全局生效的分片数量（显式配置值或按 `cel:schedulers()` 动态推导值）。
 effective_shards(): u64 ->
@@ -242,12 +256,43 @@ build_dial_opts(opts: RequestOpts, alpn_csv: String): wcSock::DialOpts ->
         proxy: opts.proxy
     }.
 
-/// 解析重定向 `Location`（支持绝对 URL、协议相对 `//host/path`、根相对 `/path` 与同目录相对路径）。
+/// 检查字符串是否带有显式 URI scheme（RFC 3986 §3.1：`scheme ":"` 出现在 `/`/`?`/`#` 之前）。
+has_explicit_scheme(b: Binary): bool ->
+    n = b.len(),
+    if n < 2u64 -> return false end,
+    c0 = b[0u64],
+    is_alpha0 = (c0 >= 65u64 andalso c0 <= 90u64) orelse (c0 >= 97u64 andalso c0 <= 122u64),
+    if not is_alpha0 -> return false end,
+    for i in 1u64..n {
+        c = b[i],
+        if c == 58u64 -> return true end,
+        if c == 47u64 orelse c == 63u64 orelse c == 35u64 -> return false end,
+        ok_sc = (c >= 65u64 andalso c <= 90u64) orelse (c >= 97u64 andalso c <= 122u64)
+            orelse (c >= 48u64 andalso c <= 57u64) orelse c == 43u64 orelse c == 45u64 orelse c == 46u64,
+        if not ok_sc -> return false end
+    },
+    false.
+
+/// 解析重定向 `Location`（支持大小写无关 HTTP/HTTPS 绝对 URL、协议相对 `//host/path`、根相对 `/path`、`?query` 相对与同目录相对路径，拒绝非 HTTP 协议）。
 resolve_redirect_url(u: wcUrl::WireUrl, loc_str: String): Option<String> ->
     trimmed = string:trim(loc_str),
     if clone(trimmed) == "" -> return None end,
-    if string:starts_with(clone(trimmed), "http://") orelse string:starts_with(clone(trimmed), "https://") ->
-        return Some(trimmed)
+    tbin = binary:from_utf8(clone(trimmed)),
+    tlen = tbin.len(),
+    if tlen >= 7u64 andalso wcConn:bin_eq(wcConn:ascii_lower(binary_slice(clone(tbin), 0u64, 7u64)), <<"http://">>) ->
+        return case binary:to_utf8(binary_slice(tbin, 7u64, tlen)) of
+            Ok(rs) -> Some("http://${rs}");
+            Err(_) -> None
+        end
+    end,
+    if tlen >= 8u64 andalso wcConn:bin_eq(wcConn:ascii_lower(binary_slice(clone(tbin), 0u64, 8u64)), <<"https://">>) ->
+        return case binary:to_utf8(binary_slice(tbin, 8u64, tlen)) of
+            Ok(rs) -> Some("https://${rs}");
+            Err(_) -> None
+        end
+    end,
+    if has_explicit_scheme(tbin) ->
+        return None
     end,
     if string:starts_with(clone(trimmed), "//") ->
         sch = if u.is_tls -> "https:"; _ -> "http:" end,
@@ -256,6 +301,13 @@ resolve_redirect_url(u: wcUrl::WireUrl, loc_str: String): Option<String> ->
     orig = wcUrl:wire_origin_str(clone(u)),
     if string:starts_with(clone(trimmed), "/") ->
         return Some("${orig}${trimmed}")
+    end,
+    if string:starts_with(clone(trimmed), "?") ->
+        p_str = case binary:to_utf8(u.path) of
+            Ok(ps) -> if clone(ps) == "" -> "/"; _ -> ps end;
+            Err(_) -> "/"
+        end,
+        return Some("${orig}${p_str}${trimmed}")
     end,
     pbin = u.path,
     last_slash: u64 = 0u64,
@@ -462,9 +514,12 @@ attempt_once_global(
                             headers: raw_a3.headers,
                             body: raw_a3.body
                         });
-                    Err(_) ->
+                    Err(e_a3) ->
                         // UDP 被拦截或对端 H3 不可达：立即驱逐失效 Alt-Svc 记录，防止后续每次请求白白卡顿超时
-                        wcAltSvc:clear_h3_alt_port_hash(u.origin_hash)
+                        wcAltSvc:clear_h3_alt_port_hash(u.origin_hash),
+                        if not wcRetry:is_idempotent(clone(method_bin)) andalso not opts.retry_non_idempotent ->
+                            return Err(e_a3)
+                        end
                 end;
             None ->
                 _ = 0u64
@@ -639,8 +694,11 @@ attempt_once(
                     Ok(raw_a3) ->
                         if had_strikes -> wcAltSvc:record_success_hash(cb_hash) end,
                         return Ok(Response { status: raw_a3.status, version: raw_a3.version, headers: raw_a3.headers, body: raw_a3.body });
-                    Err(_) ->
-                        wcAltSvc:clear_h3_alt_port_hash(u.origin_hash)
+                    Err(e_a3) ->
+                        wcAltSvc:clear_h3_alt_port_hash(u.origin_hash),
+                        if not wcRetry:is_idempotent(clone(method_bin)) andalso not opts.retry_non_idempotent ->
+                            return Err(e_a3)
+                        end
                 end;
             None ->
                 _ = 0u64
@@ -1455,6 +1513,10 @@ stream_sse_collect(
                         raw_buf = <<>>,
                         eof = true;
                     _ ->
+                        if csz > opts.max_body_bytes ->
+                            wcPool:checkin_global(gl, sock, false),
+                            return Err("SSE chunk exceeds max_body_bytes")
+                        end,
                         data_start = crlf + 2u64,
                         need = data_start + csz + 2u64,
                         rbl_now = raw_buf.len(),
@@ -1746,6 +1808,10 @@ stream_ndjson_collect(
                         raw_buf = <<>>,
                         eof = true;
                     _ ->
+                        if csz > opts.max_body_bytes ->
+                            wcPool:checkin_global(gl, sock, false),
+                            return Err("NDJSON chunk exceeds max_body_bytes")
+                        end,
                         data_start = crlf + 2u64,
                         need = data_start + csz + 2u64,
                         rbl_now = raw_buf.len(),

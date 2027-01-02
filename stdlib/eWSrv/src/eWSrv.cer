@@ -517,12 +517,13 @@ pump_h1_live_stream(sock: u64, stream_pid: u64, write_timeout_ms: u64, idle_time
     wend: Result<u64, String> = tcp:write_timeout(sock, <<"0\r\n\r\n">>, write_timeout_ms),
     not result:is_err(wend).
 
-/// 为 HTTP/2 与 HTTP/3 聚合 `mode == 3` 实时流生产者的输出块。
-collect_live_stream_body(stream_pid: u64): Binary ->
+/// 为 HTTP/2 与 HTTP/3 聚合 `mode == 3` 实时流生产者的输出块（受 `max_bytes` 内存上限保护）。
+collect_live_stream_body(stream_pid: u64, max_bytes: u64): Binary ->
     if stream_pid == 0u64 -> return <<>> end,
     p = process:u64_to_pid(stream_pid),
     process:send(p, StreamPumpStart { sink: process:self() }),
     parts: Vec<Binary> = [],
+    total_b: u64 = 0u64,
     collecting = true,
     while collecting {
         msg_opt: Option<StreamPumpMsg> = receive
@@ -535,8 +536,17 @@ collect_live_stream_body(stream_pid: u64): Binary ->
             None -> collecting = false;
             Some(StreamPumpMsg::Done) -> collecting = false;
             Some(StreamPumpMsg::Chunk({caller, req_id, data})) ->
-                if data.len() > 0u64 -> parts.push(data) end,
-                process:send(caller, StreamPumpAck { req_id, ok: true })
+                dlen = data.len(),
+                if dlen > max_bytes orelse total_b > max_bytes - dlen ->
+                    process:send(caller, StreamPumpAck { req_id, ok: false }),
+                    collecting = false;
+                _ ->
+                    if dlen > 0u64 ->
+                        total_b += dlen,
+                        parts.push(data)
+                    end,
+                    process:send(caller, StreamPumpAck { req_id, ok: true })
+                end
         end
     },
     wsProto:unwrap_bin_or(binary:concat_parts(parts), <<>>).
@@ -545,28 +555,38 @@ inject_alt_svc_if_needed(headers_in: Vec<{Binary, Binary}>, alt_svc_val: Binary)
     if alt_svc_val.len() == 0u64 ->
         return headers_in
     end,
-    if option:is_some(wsProto:find_header(clone(headers_in), <<"alt-svc">>)) ->
+    if option:is_some(wsProto:find_header_ci(clone(headers_in), <<"alt-svc">>)) ->
         return headers_in
     end,
     hdrs = headers_in,
     hdrs.push({<<"alt-svc">>, alt_svc_val}),
     hdrs.
 
-/// 将 `Resp` 物化为 HTTP/2 与 HTTP/3 回调所需的三元组 `{status, headers, body}`。
-materialize_stream_resp(resp: Resp, alt_svc_val: Binary): {u64, Vec<{Binary, Binary}>, Binary} ->
+/// 将 `Resp` 物化为 HTTP/2 与 HTTP/3 回调所需的三元组 `{status, headers, body}`（`HEAD` 跳过文件读取并立即中止实时流生产者）。
+materialize_stream_resp(resp: Resp, alt_svc_val: Binary, max_bytes: u64, is_head: bool): {u64, Vec<{Binary, Binary}>, Binary} ->
     hdrs = inject_alt_svc_if_needed(resp.headers, alt_svc_val),
     if resp.mode == 1u64 ->
         b1 = wsProto:unwrap_bin_or(binary:concat_parts(resp.chunks), <<>>),
         return {resp.status, hdrs, b1}
     end,
     if resp.mode == 2u64 ->
+        if is_head ->
+            if option:is_none(wsProto:find_header_ci(clone(hdrs), <<"content-length">>)) ->
+                hdrs.push({<<"content-length">>, wsProto:u64_to_bin(resp.file_len)})
+            end,
+            return {resp.status, hdrs, <<>>}
+        end,
         return case fs:read_range(resp.file_path, resp.file_offset, resp.file_len) of
             Ok(b2) -> {resp.status, hdrs, b2};
             Err(_) -> {500u64, [{<<"content-type">>, <<"text/plain">>}], <<"Read Error">>}
         end
     end,
     if resp.mode == 3u64 ->
-        b3 = collect_live_stream_body(resp.stream_pid),
+        if is_head ->
+            abort_stream_producer(resp.stream_pid),
+            return {resp.status, hdrs, <<>>}
+        end,
+        b3 = collect_live_stream_body(resp.stream_pid, max_bytes),
         return {resp.status, hdrs, b3}
     end,
     {resp.status, hdrs, resp.body}.
@@ -623,7 +643,16 @@ send_h1_custom_and_close(
 send_h1_error_and_close(sock: u64, status: u64, msg: Binary, write_timeout_ms: u64): void ->
     send_h1_custom_and_close(sock, <<"GET">>, status, [{<<"content-type">>, <<"text/plain">>}], msg, write_timeout_ms).
 
-/// 单趟 O(N) 增量接收并组装 HTTP/1.1 Chunked 请求体（无溢出 `chunk_sz > max_body_bytes - total` 检查）。
+/// 检查响应头是否显式包含 `Connection: close`（用于 HTTP/1.1 keep-alive 循环遵守 RFC 9112 §9.6）。
+resp_wants_close(headers: Vec<{Binary, Binary}>): bool ->
+    case wsProto:find_header_ci(headers, <<"connection">>) of
+        None -> false;
+        Some(cv) ->
+            cl = wsProto:ascii_lower(cv),
+            option:is_some(binary:find_from(cl, <<"close">>, 0u64))
+    end.
+
+/// 单趟 O(N) 增量接收并组装 HTTP/1.1 Chunked 请求体（无溢出 `chunk_sz > max_body_bytes - total` 检查与累计截止时间防 Slowloris）。
 /// 返回 `{tag, body, rest_buf}`：`tag == 1` 成功，`tag == 2` 超出 `max_body_bytes` (413)，`tag == 3` 协议格式错误 (400)，`tag == 0` 连接中断。
 read_h1_chunked_body(
     sock: u64,
@@ -634,6 +663,7 @@ read_h1_chunked_body(
     buf = buf_in,
     parts: Vec<Binary> = [],
     total: u64 = 0u64,
+    deadline_ms = time:monotonic_ms() + body_timeout_ms,
     while true {
         crlf_opt = binary:find_from(clone(buf), <<13, 10>>, 0u64),
         case crlf_opt of
@@ -641,7 +671,9 @@ read_h1_chunked_body(
                 if buf.len() > 4096u64 ->
                     return {3u64, <<>>, <<>>}
                 end,
-                r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, body_timeout_ms),
+                now_c = time:monotonic_ms(),
+                if now_c >= deadline_ms -> return {0u64, <<>>, <<>>} end,
+                r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, deadline_ms - now_c),
                 case r_res of
                     Ok(c) ->
                         if c.len() == 0u64 -> return {0u64, <<>>, <<>>} end,
@@ -679,7 +711,9 @@ read_h1_chunked_body(
                                 if blen - after_line > 32768u64 ->
                                     return {3u64, <<>>, <<>>}
                                 end,
-                                rt_res: Result<Binary, String> = tcp:recv_timeout(sock, 8192u64, body_timeout_ms),
+                                now_t = time:monotonic_ms(),
+                                if now_t >= deadline_ms -> return {0u64, <<>>, <<>>} end,
+                                rt_res: Result<Binary, String> = tcp:recv_timeout(sock, 8192u64, deadline_ms - now_t),
                                 case rt_res of
                                     Ok(tc) ->
                                         if tc.len() == 0u64 -> return {0u64, <<>>, <<>>} end,
@@ -698,8 +732,10 @@ read_h1_chunked_body(
                 end,
                 need = after_line + chunk_sz + 2u64,
                 if buf.len() < need ->
+                    now_e = time:monotonic_ms(),
+                    if now_e >= deadline_ms -> return {0u64, <<>>, <<>>} end,
                     missing = need - buf.len(),
-                    ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, missing, body_timeout_ms),
+                    ex_res: Result<Binary, String> = tcp:recv_exact_timeout(sock, missing, deadline_ms - now_e),
                     case ex_res of
                         Ok(tail) ->
                             case binary:concat(buf, tail) of
@@ -810,6 +846,10 @@ handle_h1_or_upgrade_conn(
 
         parsed_opt: Option<wsProto::ParsedHead> = None,
         switch_h2c = false,
+        head_deadline_ms: u64 = 0u64,
+        if buf.len() > 0u64 ->
+            head_deadline_ms = time:monotonic_ms() + cfg.header_timeout_ms
+        end,
         while keep_running andalso option:is_none(clone(parsed_opt)) andalso not switch_h2c {
             p_res = wsProto:parse_h1_head(
                 clone(buf),
@@ -850,30 +890,49 @@ handle_h1_or_upgrade_conn(
                     end
                 end,
                 if keep_running ->
-                    wait_ms: u64 = if buf.len() == 0u64 -> cfg.idle_timeout_ms; _ -> cfg.header_timeout_ms end,
-                    r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, wait_ms),
-                    case r_res of
-                        Ok(chunk) ->
-                            if chunk.len() == 0u64 ->
-                                keep_running = false;
-                            buf.len() == 0u64 ->
-                                buf = chunk;
-                            _ ->
-                                case binary:concat(buf, chunk) of
-                                    Ok(nb) -> buf = nb;
-                                    Err(_) -> keep_running = false
-                                end
-                            end;
-                        Err(_) ->
-                            keep_running = false
+                    wait_ms: u64 = if buf.len() == 0u64 ->
+                        cfg.idle_timeout_ms;
+                    _ ->
+                        now_h = time:monotonic_ms(),
+                        if head_deadline_ms == 0u64 ->
+                            head_deadline_ms = now_h + cfg.header_timeout_ms,
+                            cfg.header_timeout_ms;
+                        now_h >= head_deadline_ms ->
+                            0u64;
+                        _ ->
+                            head_deadline_ms - now_h
+                        end
+                    end,
+                    if wait_ms == 0u64 ->
+                        keep_running = false;
+                    _ ->
+                        r_res: Result<Binary, String> = tcp:recv_timeout(sock, 65536u64, wait_ms),
+                        case r_res of
+                            Ok(chunk) ->
+                                if chunk.len() == 0u64 ->
+                                    keep_running = false;
+                                buf.len() == 0u64 ->
+                                    buf = chunk,
+                                    head_deadline_ms = time:monotonic_ms() + cfg.header_timeout_ms;
+                                _ ->
+                                    case binary:concat(buf, chunk) of
+                                        Ok(nb) -> buf = nb;
+                                        Err(_) -> keep_running = false
+                                    end
+                                end;
+                            Err(_) ->
+                                keep_running = false
+                        end
                     end
                 end
             end
         },
 
         if switch_h2c ->
-            h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
-                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val))
+            max_b_h2c: u64 = cfg.max_body_bytes,
+            h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary, max_b_h2c: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
+                is_h = bin_eq(clone(wreq.method), <<"HEAD">>),
+                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val), max_b_h2c, is_h)
             end,
             if h2_async_conc > 0u64 ->
                 wsHttp2:serve_h2_conn_async(
@@ -955,9 +1014,11 @@ handle_h1_or_upgrade_conn(
                         gate_opt = safe_call_ws_upgrade_gate(clone(on_ws_upgrade), clone(ws_req)),
                         case gate_opt of
                             Some(rej_resp) ->
-                                rej_hdrs = inject_alt_svc_if_needed(rej_resp.headers, clone(alt_svc_val)),
+                                {rej_st, rej_hdrs, rej_body} = materialize_stream_resp(
+                                    rej_resp, clone(alt_svc_val), cfg.max_body_bytes, bin_eq(clone(ph.method), <<"HEAD">>)
+                                ),
                                 send_h1_custom_and_close(
-                                    sock, clone(ph.method), rej_resp.status, rej_hdrs, rej_resp.body, cfg.write_timeout_ms
+                                    sock, clone(ph.method), rej_st, rej_hdrs, rej_body, cfg.write_timeout_ms
                                 ),
                                 return;
                             None ->
@@ -1084,6 +1145,9 @@ handle_h1_or_upgrade_conn(
                     },
                     resp = safe_call_http_handler(clone(on_http), req),
                     resp_hdrs = inject_alt_svc_if_needed(resp.headers, clone(alt_svc_val)),
+                    if ph_ka andalso resp_wants_close(clone(resp_hdrs)) ->
+                        ph_ka = false
+                    end,
                     no_body_resp = bin_eq(clone(req_method_saved), <<"HEAD">>)
                         orelse resp.status == 204u64
                         orelse resp.status == 205u64
@@ -1289,8 +1353,10 @@ serve_accepted_socket(
             Err(_) -> return
         end,
         if cfg.enable_h2 andalso bin_eq(alpn, <<"h2">>) ->
-            h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
-                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val))
+            max_b_h2: u64 = cfg.max_body_bytes,
+            h2_cb = fn[on_http: Fn<Req, Resp>, alt_svc_val: Binary, max_b_h2: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
+                is_h = bin_eq(clone(wreq.method), <<"HEAD">>),
+                materialize_stream_resp(safe_call_http_handler(on_http, from_ws_req(wreq)), clone(alt_svc_val), max_b_h2, is_h)
             end,
             if h2_async_conc > 0u64 ->
                 wsHttp2:serve_h2_conn_async(
@@ -1408,7 +1474,7 @@ server_guardian_loop(starter: Pid, init_rid: u64, listener: u64, h3_listener: u6
         err: ""
     }),
     cmd: ServerGuardianShutdown = receive
-        msg -> msg
+        ServerGuardianShutdown { caller: sc, req_id: sr } -> ServerGuardianShutdown { caller: sc, req_id: sr }
     end,
     _ = atomic:store_bool(stop_flag, true),
     if listener > 0u64 ->
@@ -1514,12 +1580,14 @@ start_internal(
     {stop_flag, active_conns, total_accepted} = case g_ready of
         Some(gr) ->
             if not gr.ok orelse gr.req_id != init_rid ->
+                process:send(clone(guardian_pid), ServerGuardianShutdown { caller: clone(me_starter), req_id: init_rid }),
                 if listener > 0u64 -> _ = tcp:close(listener) end,
                 if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
                 return Err(if clone(gr.err) == "" -> "server guardian init failed"; _ -> gr.err end)
             end,
             {gr.stop_flag, gr.active_conns, gr.total_accepted};
         None ->
+            process:send(clone(guardian_pid), ServerGuardianShutdown { caller: clone(me_starter), req_id: init_rid }),
             if listener > 0u64 -> _ = tcp:close(listener) end,
             if h3_listener > 0u64 -> _ = http3:close(h3_listener) end,
             return Err("server guardian init timed out")
@@ -1586,8 +1654,9 @@ start_internal(
         agz = cfg.auto_gzip,
         for _j in 0u64..h3_acc_cnt {
             h_j = clone(on_http),
-            h3_cb = fn[h_j: Fn<Req, Resp>](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
-                materialize_stream_resp(safe_call_http_handler(h_j, from_ws_req(wreq)), <<>>)
+            h3_cb = fn[h_j: Fn<Req, Resp>, max_body: u64](wreq: wsProto::WsReq): {u64, Vec<{Binary, Binary}>, Binary} ->
+                is_h = bin_eq(clone(wreq.method), <<"HEAD">>),
+                materialize_stream_resp(safe_call_http_handler(h_j, from_ws_req(wreq)), <<>>, max_body, is_h)
             end,
             hp = process:spawn(fn[
                 h3_listener: u64,
